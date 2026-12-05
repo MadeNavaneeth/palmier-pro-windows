@@ -26,6 +26,52 @@ import { buildFfmpegArgs, videoCodecArgs } from './export-args';
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * Whether this FFmpeg build tolerates a frame-size change inside a filter
+ * graph. The animated transform animates `scale` with `eval=frame`, which
+ * changes the frame size per frame; builds carrying the CVE-2026-66036
+ * hardening reject that at the next filter ("Frame size or format changed
+ * without filter graph reinitialization"). On those builds the encode test is
+ * skipped rather than failed against a graph the app cannot emit (#65).
+ */
+let dynamicFrameSizeSupport: Promise<boolean> | undefined;
+function ffmpegSupportsDynamicFrameSize(): Promise<boolean> {
+  dynamicFrameSizeSupport ??= (async () => {
+    // The same graph shape the animated transform emits: a piecewise scale
+    // expression that changes the frame size, followed by rotate. Using the
+    // real expressions matters - a smooth 1+0.1*t at a few frames does not
+    // trip the check, while this piecewise form does.
+    const graph = "[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS[v0trimmed];"
+      + "[v0trimmed]fps=30,format=rgba,"
+      + "scale='(320.0)*(if(lte(t,0.500000),1.0000+0.100000*((t)-(0.000000))/((0.500000)-(0.000000)),1.1000))':'240':flags=bicubic:eval=frame,"
+      + "rotate='(if(lte(t,0.500000),0.0000+60.000000*((t)-(0.000000))/((0.500000)-(0.000000)),60.0000))*PI/180':ow='704':oh='704':c=black@0[v0scaled];"
+      + "[0:v][v0scaled]overlay=0:0[vout]";
+    try {
+      await execFileAsync('ffmpeg', [
+        '-hide_banner', '-v', 'error', '-y',
+        '-f', 'lavfi', '-i', 'color=c=black:s=320x240:d=1:r=30',
+        '-f', 'lavfi', '-i', 'color=red:s=320x240:d=1:r=30',
+        '-filter_complex', graph,
+        '-map', '[vout]', '-f', 'null', '-',
+      ]);
+      return true;
+    } catch (error) {
+      // Only the CVE-2026-66036 rejection means "this build cannot run the
+      // graph". A missing binary, a bad option or a resource error must reach
+      // CI as a failure rather than being reported as an unsupported build.
+      const stderr = (error as { stderr?: string }).stderr ?? '';
+      const message = error instanceof Error ? error.message : String(error);
+      if (`${message}\n${stderr}`.includes(
+        'Frame size or format changed without filter graph reinitialization',
+      )) {
+        return false;
+      }
+      throw error;
+    }
+  })();
+  return dynamicFrameSizeSupport;
+}
+
 // Real encodes are subprocess-bound; keep their timeout explicit so a loaded
 // parallel run does not inherit the 5 s default used by fast unit tests.
 const REAL_PROCESS_TIMEOUT_MS = 30_000;
@@ -1359,7 +1405,10 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     expect((await fs.stat(outputPath)).size).toBeGreaterThan(0);
   });
 
-  it('encodes an animated custom pivot without freezing the rotate box', async () => {
+  it('encodes an animated custom pivot without freezing the rotate box', async (ctx) => {
+    if (!(await ffmpegSupportsDynamicFrameSize())) {
+      ctx.skip('this FFmpeg build rejects per-frame frame-size changes (#65)');
+    }
     const outputPath = path.join(tmpDir, 'animated-combined.mp4');
     const args = buildFfmpegArgs(
       realProject({
