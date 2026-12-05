@@ -1051,8 +1051,9 @@ function buildFilterGraph(
       // per-frame size change hardened FFmpeg builds (CVE-2026-66036) reject
       // at the next filter. For the narrow gate below — custom anchor,
       // animated scale, no rotation, no motionX/Y, normal blend, and known
-      // finite positive asset dimensions (see the gate) — replace
-      // scale with one perspective warp on a frame whose size never changes.
+      // finite positive asset dimensions (see the gate) — replace the
+      // animating scale with a static reference scale plus one perspective
+      // warp on a frame whose size never changes.
       // Everything outside the gate stays on the byte-identical legacy path.
       //
       // Spike-verified on FFmpeg 9.1 (lavfi quadrant/solid sources):
@@ -1089,12 +1090,29 @@ function buildFilterGraph(
           ?? (Number.isFinite(clip.scaleX) ? clip.scaleX.toFixed(6) : '1.000000');
         const perspectiveScaleYExpr = motionExpression(clip.motionScaleY, rotSecPerFrame, perspectiveTimeVar)
           ?? (Number.isFinite(clip.scaleY) ? clip.scaleY.toFixed(6) : '1.000000');
-        // Post-crop frame size feeding this transform (edgeWidth/Height are
-        // exactly that, as the edge-mask stage above already assumes).
-        const contentWidth = Number.isFinite(edgeWidth) && edgeWidth > 0 ? edgeWidth : 1;
-        const contentHeight = Number.isFinite(edgeHeight) && edgeHeight > 0 ? edgeHeight : 1;
-        const clipBoxWidth = Number.isFinite(clip.width) ? clip.width : contentWidth;
-        const clipBoxHeight = Number.isFinite(clip.height) ? clip.height : contentHeight;
+        // Entering-frame dimensions are NOT the probed asset dimensions:
+        // probe.ts stores ffprobe's coded stream width/height verbatim and
+        // no rotation/display size is stored anywhere on MediaAsset, while
+        // FFmpeg autorotates by default (nothing here passes -noautorotate),
+        // so a 90/270-degree source enters this transform with swapped
+        // dimensions. Sizing pad/scale factors from the coded dims can
+        // reject the pad or distort the rect. Normalize first instead: a
+        // STATIC scale to the clip reference box (constant output size, so
+        // hardened builds accept it — only per-frame size changes trip
+        // CVE-2026-66036) makes the entering size known regardless of
+        // coded/display orientation, exactly as the legacy scale maps the
+        // full entering frame to clip.width*sx. Crop (cropChain above) is
+        // untouched, so cropped clips keep legacy crop-then-scale order.
+        const clipBoxWidth = Number.isFinite(clip.width)
+          ? clip.width
+          : (Number.isFinite(edgeWidth) && edgeWidth > 0 ? edgeWidth : 1);
+        const clipBoxHeight = Number.isFinite(clip.height)
+          ? clip.height
+          : (Number.isFinite(edgeHeight) && edgeHeight > 0 ? edgeHeight : 1);
+        const referenceWidth = Math.max(1, Math.round(clipBoxWidth));
+        const referenceHeight = Math.max(1, Math.round(clipBoxHeight));
+        const contentWidth = referenceWidth;
+        const contentHeight = referenceHeight;
         const padMargin = 16;
         // The box must contain the furthest the content rect can reach on
         // the canvas: right(t) = x + anchorX + sx(t)*(width-anchorX). The
@@ -1143,6 +1161,7 @@ function buildFilterGraph(
         const cornerX1 = `(${cornerX0})+(${((boxWidth * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
         const cornerY2 = `(${cornerY0})+(${((boxHeight * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
         transformFilters = [
+          `scale=${referenceWidth}:${referenceHeight}:flags=bicubic`,
           `pad=${boxWidth}:${boxHeight}:${padMargin}:${padMargin}:color=black@0`,
           `perspective=x0='${cornerX0}':y0='${cornerY0}':x1='${cornerX1}':y1='${cornerY0}'`
             + `:x2='${cornerX0}':y2='${cornerY2}':x3='${cornerX1}':y3='${cornerY2}'`

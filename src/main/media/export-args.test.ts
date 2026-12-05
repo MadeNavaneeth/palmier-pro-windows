@@ -1232,7 +1232,9 @@ describe('media anchor, opacity, and pipeline order', () => {
     // content+margin 272 (furthest bottom is 30 + 20 + 1.0*(240-20) = 270).
     expect(graph).toContain('pad=390:272:16:16:color=black@0');
     expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
-    expect(graph).not.toContain('scale=');
+    // Only a STATIC reference scale remains (constant size); the animating
+    // per-frame scale is gone.
+    expect(graph).toContain('scale=320:240:flags=bicubic,pad=390:272:16:16:color=black@0');
     expect(graph).not.toContain('flags=bicubic:eval=frame');
     // The perspective corners carry the anchor translation, so the overlay
     // itself sits at the canvas origin with no pivot compensation.
@@ -1377,6 +1379,40 @@ describe('media anchor, opacity, and pipeline order', () => {
     expect(graph).not.toContain('26550320');
     expect(graph).not.toContain('19800240');
     expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
+  });
+
+  it('normalizes swapped coded/display dimensions via a static reference scale (#68 review)', () => {
+    // MediaAsset stores ffprobe coded dims and no rotation, while FFmpeg
+    // autorotates on decode: for a 90/270-degree source the frame entering
+    // this transform has swapped dimensions. The gated graph must not size
+    // pad/scale factors from the coded dims — it statically scales the
+    // entering frame to the clip reference box first. Both orientations
+    // below would reject or distort under coded-dim sizing.
+    const variants = [
+      {
+        assetWidth: 240, assetHeight: 320, clipWidth: 320, clipHeight: 240,
+        chain: 'scale=320:240:flags=bicubic,pad=390:272:16:16:color=black@0',
+      },
+      {
+        assetWidth: 320, assetHeight: 240, clipWidth: 240, clipHeight: 320,
+        chain: 'scale=240:320:flags=bicubic,pad=302:352:16:16:color=black@0',
+      },
+    ];
+    for (const v of variants) {
+      const project = projectWithMedia(
+        [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: v.assetWidth, height: v.assetHeight }],
+        [{
+          type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+          x: 40, y: 30, width: v.clipWidth, height: v.clipHeight,
+          anchorX: 25, anchorY: 20,
+          motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+        }],
+      );
+      const graph = build(project).find((arg) => arg.includes('perspective='))!;
+      expect(graph).toContain(v.chain);
+      expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
+      expect(graph).not.toContain('flags=bicubic:eval=frame');
+    }
   });
 
   it('expands custom-anchor rotation around the requested pivot', () => {
