@@ -2152,7 +2152,7 @@ function MotionControls({ clipId }: { clipId: string }) {
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-motion-controls>
       <label className="text-2xs uppercase tracking-wide text-text-muted">Motion</label>
       <Hint>Keyframes interpolate position, rotation, and scale between frames.</Hint>
-      {axes.map(({ axis, label, track, base }) => (
+      {axes.map(({ axis, label, track, base: _base }) => (
         <div key={axis} className="rounded border border-surface-3 bg-surface-2 px-2 py-1">
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-medium text-text-secondary">{label}</span>

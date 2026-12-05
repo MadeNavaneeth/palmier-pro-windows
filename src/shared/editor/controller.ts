@@ -85,7 +85,7 @@ import { normalizeEasing, sanitizeMotion, type MotionTrack } from '../media/moti
 import { narrowProjectGradePresetLinks } from './grade-preset-store';
 import { clipEffectsEqual, effectsOf, sanitizeBlurRadius, sanitizeClarity, sanitizeGlow, sanitizeGrain, sanitizeVignette } from './effects';
 import { lutRefsEqual, sanitizeLutRef } from './lut';
-import { migrateProject, CURRENT_SCHEMA_VERSION } from './migrations';
+import { migrateProject } from './migrations';
 import { folderNamesMatch, narrowMediaFolders, sanitizeFolderName } from '../media/folders';
 import type { MediaFolder } from '../types/project';
 import { narrowAiDescription, sanitizeAiDescription } from '../media/ai-description';

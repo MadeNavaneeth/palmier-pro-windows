@@ -11,7 +11,7 @@ import { writeProjectFile } from '../services/project-writer';
 import os from 'os';
 import path from 'path';
 import { nanoid } from 'nanoid';
-import { tools, getToolByName, MAX_REFERENCE_IMAGE_BYTES, REFERENCE_IMAGE_EXTENSIONS } from './tools';
+import { getToolByName, MAX_REFERENCE_IMAGE_BYTES, REFERENCE_IMAGE_EXTENSIONS } from './tools';
 import { defaultSkillsDir, loadSkillBody } from './skills';
 import { clampFrame } from '../../shared/utils/safe-number';
 import type { TrimEdge } from '../../shared/editor/controller';

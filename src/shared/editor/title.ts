@@ -12,7 +12,7 @@
  *   expansion sequences, and '\\' starts escapes.
  */
 
-import type { Clip, Frame } from '../types/project';
+import type { Clip } from '../types/project';
 
 export const TITLE_TEXT_MAX_LENGTH = 300;
 
@@ -69,11 +69,11 @@ export const DEFAULT_TITLE_STYLE: TitleStyle = {
  * Only non-default values are emitted so the filter string stays minimal.
  *
  * @param clip - A title-bearing clip with optional style fields.
- * @param height - Project height in pixels, for font size scaling.
+ * @param _height - Project height in pixels, for font size scaling (currently unused).
  */
 export function drawtextStyleParams(
   clip: { titleBold?: boolean; titleFontFamily?: string; titleBackgroundColor?: string; titleBackgroundPadding?: number; titleLineSpacing?: number; titleStrokeWidth?: number; titleStrokeColor?: string },
-  height: number,
+  _height: number,
 ): string {
   const parts: string[] = [];
   if (clip.titleBold) parts.push('bold=1');
