@@ -168,27 +168,37 @@ describe('Exporter per-owner jobs (#137 Slice 3)', () => {
     const out = path.join(TMP, 'cancel-prep.mp4');
     const baked = path.join(TMP, 'baked-cancel-prep');
     await fsp.mkdir(baked, { recursive: true });
-    const filterDirsBefore = (await fsp.readdir(os.tmpdir()))
-      .filter((n) => n.startsWith('palmier-filter-'));
     const sink = { send: vi.fn() };
     const base = spawned.length;
+    // Track only the temp dirs THIS export creates (the prepare helper
+    // reaches fs.mkdtemp through the same promises object), instead of
+    // snapshotting the shared os.tmpdir() — parallel test workers create
+    // palmier-filter-* dirs of their own between snapshots.
+    const mkdtempSpy = vi.spyOn(fsp, 'mkdtemp');
+    try {
+      const run = exporter.export(
+        project,
+        { ...optionsFor(out), bakedTempDir: baked },
+        sink,
+        'own-cancel-prep',
+      );
+      exporter.cancel('own-cancel-prep');
+      await run;
 
-    const run = exporter.export(
-      project,
-      { ...optionsFor(out), bakedTempDir: baked },
-      sink,
-      'own-cancel-prep',
-    );
-    exporter.cancel('own-cancel-prep');
-    await run;
-
-    expect(spawned.length - base).toBe(0);
-    expect(sink.send).toHaveBeenCalledWith('export:error', 'Export cancelled');
-    await expect(fsp.stat(out)).rejects.toThrow();
-    await expect(fsp.stat(baked)).rejects.toThrow();
-    const filterDirsAfter = (await fsp.readdir(os.tmpdir()))
-      .filter((n) => n.startsWith('palmier-filter-'));
-    for (const dir of filterDirsAfter) expect(filterDirsBefore).toContain(dir);
+      expect(spawned.length - base).toBe(0);
+      expect(sink.send).toHaveBeenCalledWith('export:error', 'Export cancelled');
+      await expect(fsp.stat(out)).rejects.toThrow();
+      await expect(fsp.stat(baked)).rejects.toThrow();
+      const createdDirs = await Promise.all(
+        mkdtempSpy.mock.results.map((result) => result.value),
+      );
+      expect(createdDirs.length).toBeGreaterThan(0);
+      for (const dir of createdDirs) {
+        await expect(fsp.stat(dir)).rejects.toThrow();
+      }
+    } finally {
+      mkdtempSpy.mockRestore();
+    }
   });
 
   it('resolves export:cancel from the sender’s session only', async () => {
