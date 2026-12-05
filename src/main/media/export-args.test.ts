@@ -1227,15 +1227,15 @@ describe('media anchor, opacity, and pipeline order', () => {
       }],
     );
     const graph = build(project).find((arg) => arg.includes('perspective='))!;
-    // Constant box: reference is max(clip, 320, 240) = 320 per axis
-    // (320x320), + 2x16 margin = 352 floor; width widened to the furthest
-    // scaled reach 40 + 25 + 1.1*(320-25) = 389.5 -> 390. Height stays at
-    // the 352 floor (furthest bottom is 30 + 20 + 1.0*(240-20) = 270).
-    expect(graph).toContain('pad=390:352:16:16:color=black@0');
+    // Constant box: reference is max(clip, edge) per axis = 320x240,
+    // + 2x16 margin = 352x272 floor; width widened to the furthest scaled
+    // reach 40 + 25 + 1.1*(320-25) = 389.5 -> 390. Height stays at the 272
+    // floor (furthest bottom is 30 + 20 + 1.0*(240-20) = 270).
+    expect(graph).toContain('pad=390:272:16:16:color=black@0');
     expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
     // Only a STATIC reference scale remains (constant size); the animating
     // per-frame scale is gone.
-    expect(graph).toContain('scale=320:320:flags=bicubic,pad=390:352:16:16:color=black@0');
+    expect(graph).toContain('scale=320:240:flags=bicubic,pad=390:272:16:16:color=black@0');
     expect(graph).not.toContain('flags=bicubic:eval=frame');
     // The perspective corners carry the anchor translation, so the overlay
     // itself sits at the canvas origin with no pivot compensation.
@@ -1347,8 +1347,8 @@ describe('media anchor, opacity, and pipeline order', () => {
     // frame 0 scale is 2 + (1-2)*((0-15)/15) = 3, so the content right
     // edge reaches 40 + 25 + 3*(320-25) = 950. Keyframe magnitudes alone
     // (max 2) would bound the box at 655 and truncate the rect.
-    // Height is the reference floor: max(240, 320, 240) = 320, +32 = 352.
-    expect(graph).toContain('pad=950:352:16:16:color=black@0');
+    // Height is the reference floor: max(clip 240, edge 240) = 240, +32.
+    expect(graph).toContain('pad=950:272:16:16:color=black@0');
     expect(graph).toContain("overlay=x='0':y='0'");
   });
 
@@ -1375,9 +1375,9 @@ describe('media anchor, opacity, and pipeline order', () => {
     // easeIn extrapolated to frame 0 gives n=-300, scale 90001, and an
     // uncapped right edge of 26550320 — an allocation request, not a
     // visible extent. The cap is max(canvas, reference) + 2*margin per
-    // axis: max(320, 320)+32 = 352 wide, max(240, 320)+32 = 352 high,
+    // axis: max(320, 320)+32 = 352 wide, max(240, 240)+32 = 272 high,
     // which is also the reference-plus-margins floor the pad requires.
-    expect(graph).toContain('pad=352:352:16:16:color=black@0');
+    expect(graph).toContain('pad=352:272:16:16:color=black@0');
     expect(graph).not.toContain('26550320');
     expect(graph).not.toContain('19800240');
     expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
@@ -1430,14 +1430,54 @@ describe('media anchor, opacity, and pipeline order', () => {
       }],
     );
     const graph = build(project).find((arg) => arg.includes('perspective='))!;
-    // Reference per axis is max(clip, codedW, codedH): width max(1920,
-    // 3840, 2160) = 3840 retains the full coded width for the scale-2
-    // zoom; a clip-box reference would downsample to 1920 first and the
-    // perspective would only enlarge those pixels (legacy scales from
-    // the full-res source). Height is likewise 3840 (square-ish
-    // over-allocation on this gated path only).
-    expect(graph).toContain('scale=3840:3840:flags=bicubic');
+    // Reference per axis is max(clip, edge): width max(1920, 3840) = 3840
+    // and height max(1080, 2160) = 2160 retain the full coded frame for
+    // the scale-2 zoom; a clip-box reference would downsample to
+    // 1920x1080 first and the perspective would only enlarge those pixels
+    // (legacy scales from the full-res source).
+    expect(graph).toContain('scale=3840:2160:flags=bicubic');
     expect(graph).not.toContain('scale=1920:1080');
+  });
+
+  it('falls back to legacy when the capped pad box exceeds the pixel safety bound (#68 review)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 16384, height: 9000 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        inPoint: 0, outPoint: 60, x: 0, y: 0, width: 1920, height: 1080,
+        anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('trim='))!;
+    // Reference is 16384x9000, so even after the canvas cap the pad floor
+    // is 16416x9032 (~148M pixels, over the 64M bound where the
+    // perspective per-pixel table stays well under INT_MAX bytes). The
+    // clip must stay on the legacy animating-scale path.
+    expect(graph).toContain('flags=bicubic:eval=frame');
+    expect(graph).not.toContain('perspective=');
+  });
+
+  it('bounds the pad box by both endpoints under negative extrapolated scale (#68 review)', () => {
+    const scaleTrack = [
+      { frame: 30, value: 1, easing: 'easeOut' as const },
+      { frame: 60, value: 2 },
+    ];
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 0, y: 0, width: 320, height: 240, anchorX: 300, anchorY: 20,
+        motionScaleX: scaleTrack,
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    // easeOut extrapolated to frame 0: n=-1, eased=-3, scale=-2. The
+    // flipped rect spans x=260..900 at s=-2 (e(0)=900, e(320)=260), so
+    // the signed endpoint bound must cover right extent 900 — a
+    // magnitude-only bound sized from keyframes/fallback would stop at
+    // the 352 reference floor and truncate the visible rect.
+    expect(graph).toContain('scale=320:240:flags=bicubic,pad=900:272:16:16:color=black@0');
   });
 
   it('expands custom-anchor rotation around the requested pivot', () => {
