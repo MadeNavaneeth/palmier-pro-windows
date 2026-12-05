@@ -1218,7 +1218,7 @@ describe('media anchor, opacity, and pipeline order', () => {
 
   it('keeps animated custom-anchor scale at a constant frame size (#65)', () => {
     const project = projectWithMedia(
-      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
       [{
         type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
         x: 40, y: 30, width: 320, height: 240,
@@ -1242,7 +1242,7 @@ describe('media anchor, opacity, and pipeline order', () => {
 
     // Either axis alone opens the gate.
     const yOnly = projectWithMedia(
-      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
       [{
         type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
         x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
@@ -1254,7 +1254,7 @@ describe('media anchor, opacity, and pipeline order', () => {
 
   it('shifts a constant-size scale track by the clip start like rotateTimeVar', () => {
     const project = projectWithMedia(
-      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
       [{
         type: 'video', assetId: 'v', startFrame: 90, durationFrames: 60,
         x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
@@ -1269,7 +1269,7 @@ describe('media anchor, opacity, and pipeline order', () => {
   it('keeps animated custom-anchor scale on the legacy path outside the #65 gate', () => {
     const graphFor = (overrides: Partial<Clip>): string => {
       const project = projectWithMedia(
-        [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+        [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
         [{
           type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
           x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
@@ -1299,6 +1299,53 @@ describe('media anchor, opacity, and pipeline order', () => {
     const defaultAnchor = graphFor({ anchorX: 0, anchorY: 0 });
     expect(defaultAnchor).not.toContain('perspective=');
     expect(defaultAnchor).not.toContain('flags=bicubic:eval=frame');
+  });
+
+  it('falls back to legacy scale when asset dimensions are missing or zero (#65 gate)', () => {
+    const graphForAsset = (asset: { width?: number; height?: number }): string => {
+      const project = projectWithMedia(
+        [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, ...asset }],
+        [{
+          type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+          x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
+          motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+        }],
+      );
+      return build(project).find((arg) => arg.includes('trim='))!;
+    };
+    // The pad box is sized from the reported asset size; without finite
+    // positive dimensions in BOTH axes it could be smaller than the real
+    // decoded frame, so every such variant must stay on legacy scale.
+    const variants: Array<{ width?: number; height?: number }> = [
+      {},
+      { height: 240 },
+      { width: 320 },
+      { width: 0, height: 240 },
+      { width: 320, height: 0 },
+    ];
+    for (const asset of variants) {
+      const graph = graphForAsset(asset);
+      expect(graph).toContain('flags=bicubic:eval=frame');
+      expect(graph).not.toContain('perspective=');
+    }
+  });
+
+  it('sizes the constant-size box for pre-first-keyframe extrapolation (#65)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 30,
+        x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 15, value: 2 }, { frame: 30, value: 1 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    // The emitted formula extrapolates its first segment backwards: at
+    // frame 0 scale is 2 + (1-2)*((0-15)/15) = 3, so the content right
+    // edge reaches 40 + 25 + 3*(320-25) = 950. Keyframe magnitudes alone
+    // (max 2) would bound the box at 655 and truncate the rect.
+    expect(graph).toContain('pad=950:272:16:16:color=black@0');
+    expect(graph).toContain("overlay=x='0':y='0'");
   });
 
   it('expands custom-anchor rotation around the requested pivot', () => {

@@ -47,7 +47,7 @@ import {
 import { toFfmpegLutFilter } from '../../shared/editor/lut';
 import { ffmpegPanFilter, clampPan } from '../../shared/audio/pan';
 import { isCropped, cropRect } from '../../shared/media/source-crop';
-import { motionExpression } from '../../shared/media/motion';
+import { motionExpression, normalizeEasing, type MotionPoint } from '../../shared/media/motion';
 import { hasEdgeEffects, buildEdgeGeqExpr } from '../../shared/editor/edge-effects';
 import { chromaKeyOf, buildChromaKeyFilterChain } from '../../shared/editor/chroma-key';
 import { volumeFilterExpression } from '../../shared/audio/volume-keyframes';
@@ -762,6 +762,72 @@ function maxExportScaleMagnitude(
   return Math.max(1, ...values.map(Math.abs));
 }
 
+/**
+ * Value the emitted `motionExpression` formula takes at an absolute
+ * timeline frame. This deliberately mirrors the piecewise expression,
+ * not `evaluateMotion`: the nested-if formula only clamps AFTER the
+ * last keyframe, so before the first keyframe it extrapolates the first
+ * segment (easing included) backwards rather than holding the first
+ * value. A frame past the last keyframe takes the last value.
+ */
+function motionExpressionValueAtFrame(
+  track: MotionPoint[],
+  frame: number,
+): number {
+  for (let i = 1; i < track.length; i++) {
+    const a = track[i - 1]!;
+    const b = track[i]!;
+    if (frame <= b.frame) {
+      const span = b.frame - a.frame;
+      if (!Number.isFinite(span) || span === 0) return b.value;
+      const n = (frame - a.frame) / span;
+      let eased: number;
+      switch (normalizeEasing(a.easing)) {
+        case 'easeIn': eased = n * n; break;
+        case 'easeOut': eased = 1 - (1 - n) * (1 - n); break;
+        case 'easeInOut': eased = n <= 0.5 ? 2 * n * n : 1 - (Math.pow(-2 * n + 2, 2) / 2); break;
+        default: eased = n;
+      }
+      return a.value + (b.value - a.value) * eased;
+    }
+  }
+  return track[track.length - 1]!.value;
+}
+
+/**
+ * Largest scale magnitude `motionExpression` can emit over the exported
+ * interval [startFrame, endFrame] (absolute timeline frames), including
+ * the static fallback, every keyframe, and the formula's extrapolated
+ * values at both interval endpoints. Eased segments are monotonic
+ * between keyframes (the easeIn/easeInOut extrema sit at keyframe
+ * frames, where normalized time is 0), so endpoints plus keyframes
+ * bound the whole interval without changing expression behavior.
+ */
+function maxExportScaleMagnitudeOverInterval(
+  track: Clip['motionScaleX'] | undefined,
+  fallback: number,
+  intervalStartFrame: number,
+  intervalEndFrame: number,
+): number {
+  const values = [Number.isFinite(fallback) ? fallback : 1];
+  const points: MotionPoint[] = [];
+  if (Array.isArray(track)) {
+    for (const point of track) {
+      if (Number.isFinite(point?.frame) && Number.isFinite(point?.value)) {
+        values.push(point.value);
+        points.push(point);
+      }
+    }
+  }
+  if (points.length >= 2) {
+    for (const frame of [intervalStartFrame, intervalEndFrame]) {
+      const value = motionExpressionValueAtFrame(points, frame);
+      if (Number.isFinite(value)) values.push(value);
+    }
+  }
+  return Math.max(1, ...values.map(Math.abs));
+}
+
 function buildFilterGraph(
   project: Project,
   videoClips: Clip[],
@@ -984,7 +1050,8 @@ function buildFilterGraph(
       // animated scale/pivot otherwise forces scale:eval=frame, whose
       // per-frame size change hardened FFmpeg builds (CVE-2026-66036) reject
       // at the next filter. For the narrow gate below — custom anchor,
-      // animated scale, no rotation, no motionX/Y, normal blend — replace
+      // animated scale, no rotation, no motionX/Y, normal blend, and known
+      // finite positive asset dimensions (see the gate) — replace
       // scale with one perspective warp on a frame whose size never changes.
       // Everything outside the gate stays on the byte-identical legacy path.
       //
@@ -1001,12 +1068,18 @@ function buildFilterGraph(
       // margin in source pixels) lands scaled to clip.width*sx(t) by
       // clip.height*sy(t) with its top-left at the legacy
       // x + anchorX - anchorX*sx(t) (likewise y), overlaid at 0:0.
+      // The pad box is sized from edgeWidth/edgeHeight, which fall back to
+      // clip.width/height when the asset never reported dimensions — the
+      // real decoded frame can then be larger than the box. Require finite
+      // positive asset dimensions and leave those clips on legacy scale.
       const useConstantSizePerspectiveScale = hasCustomAnchor
         && Boolean(scaleXExpr || scaleYExpr)
         && !rotDegExpr
         && !motionExpression(clip.motionX, rotSecPerFrame, rotateTimeVar)
         && !motionExpression(clip.motionY, rotSecPerFrame, rotateTimeVar)
-        && !ffmpegBlendModeForClip(clip);
+        && !ffmpegBlendModeForClip(clip)
+        && Number.isFinite(asset.width) && (asset.width ?? 0) > 0
+        && Number.isFinite(asset.height) && (asset.height ?? 0) > 0;
       let transformFilters: string[];
       if (useConstantSizePerspectiveScale) {
         const perspectiveTimeVar = rotateSecShift !== 0
@@ -1024,13 +1097,21 @@ function buildFilterGraph(
         const clipBoxHeight = Number.isFinite(clip.height) ? clip.height : contentHeight;
         const padMargin = 16;
         // The box must contain the furthest the content rect can reach on
-        // the canvas: right(t) = x + anchorX + sx(t)*(width-anchorX), so
-        // maxExportScaleMagnitude bounds it for either sign of the span.
-        // Content past the canvas edge is clipped by the overlay as legacy.
+        // the canvas: right(t) = x + anchorX + sx(t)*(width-anchorX). The
+        // magnitude bound evaluates the emitted scale formula over the
+        // whole exported interval (absolute frames, as rotateSecShift
+        // maps local t back to them), including its backward extrapolation
+        // before the first keyframe — keyframe values alone under-bound
+        // that case and would truncate the rect. The end endpoint sits
+        // one frame past the last rendered frame so a still-rising
+        // segment at clip end is covered. Content past the canvas edge
+        // is clipped by the overlay as legacy.
+        const intervalStartFrame = clip.startFrame + rangeStartFrame;
+        const intervalEndFrame = intervalStartFrame + Math.max(0, clip.durationFrames);
         const maxRight = Math.round(clip.x) + anchorX
-          + maxExportScaleMagnitude(clip.motionScaleX, clip.scaleX) * Math.abs(clipBoxWidth - anchorX);
+          + maxExportScaleMagnitudeOverInterval(clip.motionScaleX, clip.scaleX, intervalStartFrame, intervalEndFrame) * Math.abs(clipBoxWidth - anchorX);
         const maxBottom = Math.round(clip.y) + anchorY
-          + maxExportScaleMagnitude(clip.motionScaleY, clip.scaleY) * Math.abs(clipBoxHeight - anchorY);
+          + maxExportScaleMagnitudeOverInterval(clip.motionScaleY, clip.scaleY, intervalStartFrame, intervalEndFrame) * Math.abs(clipBoxHeight - anchorY);
         const boxWidth = Math.max(1, Math.ceil(contentWidth) + 2 * padMargin, Math.ceil(maxRight));
         const boxHeight = Math.max(1, Math.ceil(contentHeight) + 2 * padMargin, Math.ceil(maxBottom));
         const scaleFactorX = clipBoxWidth / contentWidth;
