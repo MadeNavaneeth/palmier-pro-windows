@@ -81,6 +81,34 @@ function runTool(dir: string, file: string, edits: Edit[]): { status: number; ou
   }
 }
 
+/**
+ * Rows with exactly four cells, matching scripts/parity-table-check.mjs:
+ * fenced blocks and separator rows are skipped, and `\|` is a literal pipe.
+ * Duplicated here because vitest cannot import the CRLF `.mjs` scripts.
+ */
+function fourCellRowCount(text: string): number {
+  let inFence = false;
+  let count = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    if (!/^\s*\|/.test(line)) continue;
+    if (/^\s*\|(\s*:?-+:?\s*\|)+\s*$/.test(line)) continue;
+    const inner = line.replace(/^\s*\|/, '').replace(/\|\s*$/, '');
+    const cells: string[] = [];
+    let cur = '';
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i];
+      if (ch === '\\' && inner[i + 1] === '|') { cur += '|'; i += 1; continue; }
+      if (ch === '|') { cells.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    if (cells.length === 4) count += 1;
+  }
+  return count;
+}
+
 describe('upstream-record-edit', () => {
   let dir: string;
 
@@ -497,7 +525,7 @@ describe('upstream-record-edit', () => {
     expect(loneCr(after)).toBe(0);
     // The mojibake runs, the table shape and the four over-wide rows are all
     // reported unchanged, which is the same comparison the tool made itself.
-    expect(result.output).toMatch(/table shape after: .*4cells:61/);
+    expect(result.output).toContain(`4cells:${fourCellRowCount(before)}`);
     expect(result.output).toMatch(/over-wide rows after: 4/);
     expect(result.output).toMatch(/pre-existing mojibake runs preserved: \d/);
   });
