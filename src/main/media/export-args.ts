@@ -1097,20 +1097,33 @@ function buildFilterGraph(
         // so a 90/270-degree source enters this transform with swapped
         // dimensions. Sizing pad/scale factors from the coded dims can
         // reject the pad or distort the rect. Normalize first instead: a
-        // STATIC scale to the clip reference box (constant output size, so
-        // hardened builds accept it — only per-frame size changes trip
-        // CVE-2026-66036) makes the entering size known regardless of
-        // coded/display orientation, exactly as the legacy scale maps the
-        // full entering frame to clip.width*sx. Crop (cropChain above) is
-        // untouched, so cropped clips keep legacy crop-then-scale order.
+        // STATIC scale (constant output size, so hardened builds accept
+        // it — only per-frame size changes trip CVE-2026-66036) makes the
+        // entering size known regardless of coded/display orientation,
+        // exactly as the legacy scale maps the full entering frame to
+        // clip.width*sx. Crop (cropChain above) is untouched, so cropped
+        // clips keep legacy crop-then-scale order.
+        //
+        // The reference size also retains source detail at zoom: per axis
+        // it is the max of the clip dim and BOTH coded dims. Displayed
+        // dims are the coded dims in some order (autorotate may swap
+        // them), so neither axis can downsample the entering frame — a
+        // plain clip-box reference would discard hi-res detail the legacy
+        // full-res scale keeps at scale 2. The cost is square-ish
+        // over-allocation on this gated path only (a 3840x2160 source in a
+        // 1920x1080 clip gets a 3840x3840 reference; the perspective maps
+        // the full reference frame to the same destination rect, so the
+        // anisotropic stretch cancels in the net geometry).
         const clipBoxWidth = Number.isFinite(clip.width)
           ? clip.width
           : (Number.isFinite(edgeWidth) && edgeWidth > 0 ? edgeWidth : 1);
         const clipBoxHeight = Number.isFinite(clip.height)
           ? clip.height
           : (Number.isFinite(edgeHeight) && edgeHeight > 0 ? edgeHeight : 1);
-        const referenceWidth = Math.max(1, Math.round(clipBoxWidth));
-        const referenceHeight = Math.max(1, Math.round(clipBoxHeight));
+        const codedWidth = Number.isFinite(asset.width) && (asset.width ?? 0) > 0 ? asset.width! : 0;
+        const codedHeight = Number.isFinite(asset.height) && (asset.height ?? 0) > 0 ? asset.height! : 0;
+        const referenceWidth = Math.max(1, Math.round(Math.max(clipBoxWidth, codedWidth, codedHeight)));
+        const referenceHeight = Math.max(1, Math.round(Math.max(clipBoxHeight, codedWidth, codedHeight)));
         const contentWidth = referenceWidth;
         const contentHeight = referenceHeight;
         const padMargin = 16;
@@ -1136,7 +1149,9 @@ function buildFilterGraph(
         // extrapolation far outside the keyframes (easeIn at frame 0 for
         // keys at 300/301 gives scale 90001) would otherwise request a
         // multi-megapixel box for content the canvas clips anyway. The
-        // cap keeps the full source frame plus margins, and everything
+        // cap keeps the full reference frame plus margins (the pad lower
+        // bound below is reference + 2*margin, so pad always accepts the
+        // static-scale output), and everything
         // up to the canvas edge; the destination corners below are sized
         // from the capped box, so the content mapping inside the canvas
         // is unchanged.
