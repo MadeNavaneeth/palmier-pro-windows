@@ -831,8 +831,8 @@ function maxExportScaleMagnitudeOverInterval(
 function buildFilterGraph(
   project: Project,
   videoClips: Clip[],
-  _canvasWidth: number,
-  _canvasHeight: number,
+  canvasWidth: number,
+  canvasHeight: number,
   fps: number,
   inputIndexByPath: Map<string, number>,
   /**
@@ -1112,8 +1112,26 @@ function buildFilterGraph(
           + maxExportScaleMagnitudeOverInterval(clip.motionScaleX, clip.scaleX, intervalStartFrame, intervalEndFrame) * Math.abs(clipBoxWidth - anchorX);
         const maxBottom = Math.round(clip.y) + anchorY
           + maxExportScaleMagnitudeOverInterval(clip.motionScaleY, clip.scaleY, intervalStartFrame, intervalEndFrame) * Math.abs(clipBoxHeight - anchorY);
-        const boxWidth = Math.max(1, Math.ceil(contentWidth) + 2 * padMargin, Math.ceil(maxRight));
-        const boxHeight = Math.max(1, Math.ceil(contentHeight) + 2 * padMargin, Math.ceil(maxBottom));
+        const uncappedBoxWidth = Math.max(1, Math.ceil(contentWidth) + 2 * padMargin, Math.ceil(maxRight));
+        const uncappedBoxHeight = Math.max(1, Math.ceil(contentHeight) + 2 * padMargin, Math.ceil(maxBottom));
+        // Cap only the pad allocation, never the transform: easing
+        // extrapolation far outside the keyframes (easeIn at frame 0 for
+        // keys at 300/301 gives scale 90001) would otherwise request a
+        // multi-megapixel box for content the canvas clips anyway. The
+        // cap keeps the full source frame plus margins, and everything
+        // up to the canvas edge; the destination corners below are sized
+        // from the capped box, so the content mapping inside the canvas
+        // is unchanged.
+        const boxWidthCap = Math.ceil(Math.max(
+          Number.isFinite(canvasWidth) && canvasWidth > 0 ? canvasWidth : 0,
+          contentWidth,
+        )) + 2 * padMargin;
+        const boxHeightCap = Math.ceil(Math.max(
+          Number.isFinite(canvasHeight) && canvasHeight > 0 ? canvasHeight : 0,
+          contentHeight,
+        )) + 2 * padMargin;
+        const boxWidth = Math.max(Math.ceil(contentWidth) + 2 * padMargin, Math.min(uncappedBoxWidth, boxWidthCap));
+        const boxHeight = Math.max(Math.ceil(contentHeight) + 2 * padMargin, Math.min(uncappedBoxHeight, boxHeightCap));
         const scaleFactorX = clipBoxWidth / contentWidth;
         const scaleFactorY = clipBoxHeight / contentHeight;
         const anchorXText = anchorX.toFixed(6);

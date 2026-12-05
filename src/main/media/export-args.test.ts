@@ -1348,6 +1348,37 @@ describe('media anchor, opacity, and pipeline order', () => {
     expect(graph).toContain("overlay=x='0':y='0'");
   });
 
+  it('caps the constant-size pad box at canvas extent under easing extrapolation (#68 review)', () => {
+    const scaleTrack = [
+      { frame: 300, value: 1, easing: 'easeIn' as const },
+      { frame: 301, value: 2 },
+    ];
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 330,
+        inPoint: 0, outPoint: 330,
+        x: 0, y: 0, width: 320, height: 240, anchorX: 25, anchorY: 20,
+        motionScaleX: scaleTrack, motionScaleY: scaleTrack,
+      }],
+    );
+    const args = buildFfmpegArgs(
+      project,
+      { outputPath: 'out.mp4', format: 'mp4', quality: 'normal' },
+      320, 240, 30, 330,
+    );
+    const graph = args.find((arg) => arg.includes('perspective='))!;
+    // easeIn extrapolated to frame 0 gives n=-300, scale 90001, and an
+    // uncapped right edge of 26550320 — an allocation request, not a
+    // visible extent. The cap is max(canvas, source) + 2*margin per axis:
+    // max(320, 320)+32 = 352 wide, max(240, 240)+32 = 272 high, which is
+    // also the source-plus-margins floor.
+    expect(graph).toContain('pad=352:272:16:16:color=black@0');
+    expect(graph).not.toContain('26550320');
+    expect(graph).not.toContain('19800240');
+    expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
+  });
+
   it('expands custom-anchor rotation around the requested pivot', () => {
     const project = projectWithMedia(
       [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
