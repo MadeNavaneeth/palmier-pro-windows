@@ -1282,17 +1282,29 @@ describe('media anchor, opacity, and pipeline order', () => {
       );
       return build(project).find((arg) => arg.includes('trim='))!;
     };
-    const rotated = graphFor({
-      motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
-    });
-    expect(rotated).toContain('flags=bicubic:eval=frame');
-    expect(rotated).not.toContain('perspective=');
-
     const moving = graphFor({
       motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 80 }],
     });
     expect(moving).toContain('flags=bicubic:eval=frame');
     expect(moving).not.toContain('perspective=');
+
+    // Rotation alone now gates in (PR-2), but rotation combined with a
+    // position track or a non-normal blend mode stays legacy.
+    const rotatedMoving = graphFor({
+      motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 80 }],
+      motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
+    });
+    expect(rotatedMoving).toContain('flags=bicubic:eval=frame');
+    expect(rotatedMoving).toContain('rotate=');
+    expect(rotatedMoving).not.toContain('perspective=');
+
+    const rotatedBlended = graphFor({
+      blendMode: 'multiply',
+      motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
+    });
+    expect(rotatedBlended).toContain('flags=bicubic:eval=frame');
+    expect(rotatedBlended).not.toContain('perspective=');
+    expect(rotatedBlended).toContain("blend=all_mode='multiply'");
 
     const blended = graphFor({ blendMode: 'multiply' });
     expect(blended).toContain('flags=bicubic:eval=frame');
@@ -1302,6 +1314,47 @@ describe('media anchor, opacity, and pipeline order', () => {
     const defaultAnchor = graphFor({ anchorX: 0, anchorY: 0 });
     expect(defaultAnchor).not.toContain('perspective=');
     expect(defaultAnchor).not.toContain('flags=bicubic:eval=frame');
+  });
+
+  it('keeps animated scale+rotation at a constant frame size (#65 PR-2)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+        motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    // Radius bound around anchor dest (65,50): hypot(1.1*295, 1.0*220)
+    // = 392.05, so extent right/bottom ceil to 458/443 before cap.
+    expect(graph).toContain('scale=320:240:flags=bicubic,pad=458:443:16:16:color=black@0');
+    expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
+    expect(graph).toContain('cos((');
+    expect(graph).toContain('sin((');
+    expect(graph).toContain('if(lte((on-1)/30,0.500000)');
+    expect(graph).not.toContain('rotate=');
+    expect(graph).not.toContain('flags=bicubic:eval=frame');
+    expect(graph).toContain("overlay=x='0':y='0'");
+  });
+
+  it('keeps statically rotated animated scale at a constant frame size (#65 PR-2)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20, rotation: 45,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    expect(graph).toContain('scale=320:240:flags=bicubic,pad=458:443:16:16:color=black@0');
+    expect(graph).toContain('cos((45.000000)*PI/180)');
+    expect(graph).toContain('sin((45.000000)*PI/180)');
+    expect(graph).not.toContain('rotate=');
+    expect(graph).not.toContain('flags=bicubic:eval=frame');
+    expect(graph).toContain("overlay=x='0':y='0'");
   });
 
   it('falls back to legacy scale when asset dimensions are missing or zero (#65 gate)', () => {
@@ -1478,6 +1531,26 @@ describe('media anchor, opacity, and pipeline order', () => {
     // magnitude-only bound sized from keyframes/fallback would stop at
     // the 352 reference floor and truncate the visible rect.
     expect(graph).toContain('scale=320:240:flags=bicubic,pad=900:272:16:16:color=black@0');
+  });
+
+  it('serializes rotated scale ratios at round-trip precision (#68 review)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 3840, height: 2160 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 0, y: 0, width: 320, height: 240, anchorX: 160, anchorY: 120, rotation: 45,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    // Reference is 3840x2160, so ratios are 320/3840 and 240/2160. At
+    // toFixed(6) the rounding error, amplified by frame coordinates and
+    // animated scale, shifts the anchor by tens of pixels; round-trip
+    // serialization keeps the graph exact.
+    expect(graph).toContain(`${String(320 / 3840)}*(`);
+    expect(graph).toContain(`${String(240 / 2160)}*(`);
+    expect(graph).not.toContain('0.083333*(');
+    expect(graph).not.toContain('0.111111*(');
   });
 
   it('expands custom-anchor rotation around the requested pivot', () => {
@@ -1669,10 +1742,7 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     expect((await fs.stat(outputPath)).size).toBeGreaterThan(0);
   });
 
-  it('encodes an animated custom pivot without freezing the rotate box', async (ctx) => {
-    if (!(await ffmpegSupportsDynamicFrameSize())) {
-      ctx.skip('this FFmpeg build rejects per-frame frame-size changes (#65)');
-    }
+  it('encodes an animated custom pivot without freezing the rotate box', async () => {
     const outputPath = path.join(tmpDir, 'animated-combined.mp4');
     const args = buildFfmpegArgs(
       realProject({
@@ -1685,6 +1755,86 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     );
     await execFileAsync('ffmpeg', args);
     expect((await fs.stat(outputPath)).size).toBeGreaterThan(0);
+  });
+
+  it('encodes animated scale+rotation+motionX only on legacy-tolerant builds (probe-skipped)', async (ctx) => {
+    // Still outside the gate (motionX excluded): legacy scale:eval=frame +
+    // rotate graph, which hardened builds reject. This is the remaining
+    // case the dynamic-frame-size probe exists for.
+    if (!(await ffmpegSupportsDynamicFrameSize())) {
+      ctx.skip('this FFmpeg build rejects per-frame frame-size changes (#65)');
+    }
+    const outputPath = path.join(tmpDir, 'animated-rot-motionx.mp4');
+    const args = buildFfmpegArgs(
+      realProject({
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+        motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
+        motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 80 }],
+      }),
+      { outputPath, format: 'mp4', quality: 'draft' },
+      320, 240, 30, 30,
+    );
+    await execFileAsync('ffmpeg', args);
+    expect((await fs.stat(outputPath)).size).toBeGreaterThan(0);
+  });
+
+  it('encodes animated scale+rotation at constant size with correct pixels (#65 PR-2)', async () => {
+    // Solid red, frame 15: sx=1.1, sy=1, angle=45deg. Legacy affine dest
+    // corners are approx (59.7,16.4), (308.6,265.3), (138.9,435),
+    // (-110,186.1); anchor dest is (65,50) exactly. Sample (65,50) and
+    // (100,200) (inverse-maps to source ~(144,101), well inside) expect
+    // red; (10,10), (310,10), (200,20) inverse-map outside the rect.
+    const solidPath = path.join(tmpDir, 'solid-red-rot.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-scale-rot.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+        motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 45 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(
+      project,
+      { outputPath, format: 'mp4', quality: 'draft' },
+      320, 240, 30, 30,
+    );
+    const joined = args.join(' ');
+    expect(joined).toContain('perspective=');
+    expect(joined).not.toContain('rotate=');
+    expect(joined).not.toContain('flags=bicubic:eval=frame');
+    await execFileAsync('ffmpeg', args);
+    expect((await fs.stat(outputPath)).size).toBeGreaterThan(0);
+
+    const rawPath = path.join(tmpDir, 'animated-scale-rot-frame15.raw');
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', outputPath,
+      '-vf', "select='eq(n,15)'", '-frames:v', '1',
+      '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+    ]);
+    const raw = await fs.readFile(rawPath);
+    expect(raw.length).toBe(320 * 240 * 3);
+    const pixelAt = (x: number, y: number) => {
+      const off = (y * 320 + x) * 3;
+      return { r: raw[off]!, g: raw[off + 1]!, b: raw[off + 2]! };
+    };
+    for (const [x, y] of [[65, 50], [100, 200]] as const) {
+      const inside = pixelAt(x, y);
+      expect(inside.r).toBeGreaterThan(150);
+      expect(inside.r).toBeGreaterThan(inside.g + 80);
+    }
+    for (const [x, y] of [[10, 10], [310, 10], [200, 20]] as const) {
+      expect(pixelAt(x, y).r).toBeLessThan(80);
+    }
   });
 
   it('encodes animated custom-anchor scale at constant size with correct pixels (#65)', async () => {

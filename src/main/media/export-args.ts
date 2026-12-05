@@ -1053,11 +1053,11 @@ function buildFilterGraph(
       const scaleEval = hasCustomAnchor && (scaleXExpr || scaleYExpr)
         ? ':eval=frame'
         : '';
-      // Constant-size animated scale (#65, PR-1 slice): a custom anchor with
+      // Constant-size animated scale (#65): a custom anchor with
       // animated scale/pivot otherwise forces scale:eval=frame, whose
       // per-frame size change hardened FFmpeg builds (CVE-2026-66036) reject
       // at the next filter. For the narrow gate below — custom anchor,
-      // animated scale, no rotation, no motionX/Y, normal blend, and known
+      // animated scale, optional rotation, no motionX/Y, normal blend, and known
       // finite positive asset dimensions (see the gate) — replace the
       // animating scale with a static reference scale plus one perspective
       // warp on a frame whose size never changes.
@@ -1082,7 +1082,6 @@ function buildFilterGraph(
       // positive asset dimensions and leave those clips on legacy scale.
       const constantSizeCandidate = hasCustomAnchor
         && Boolean(scaleXExpr || scaleYExpr)
-        && !rotDegExpr
         && !motionExpression(clip.motionX, rotSecPerFrame, rotateTimeVar)
         && !motionExpression(clip.motionY, rotSecPerFrame, rotateTimeVar)
         && !ffmpegBlendModeForClip(clip)
@@ -1104,6 +1103,9 @@ function buildFilterGraph(
           ?? (Number.isFinite(clip.scaleX) ? clip.scaleX.toFixed(6) : '1.000000');
         const perspectiveScaleYExpr = motionExpression(clip.motionScaleY, rotSecPerFrame, perspectiveTimeVar)
           ?? (Number.isFinite(clip.scaleY) ? clip.scaleY.toFixed(6) : '1.000000');
+        const perspectiveRotDegExpr = motionExpression(clip.motionRot, rotSecPerFrame, perspectiveTimeVar)
+          ?? (Number.isFinite(clip.rotation) ? clip.rotation.toFixed(6) : '0.000000');
+        const perspectiveAngleExpr = `(${perspectiveRotDegExpr})*PI/180`;
         // Entering-frame dimensions are NOT the probed asset dimensions:
         // probe.ts stores ffprobe's coded stream width/height verbatim and
         // no rotation/display size is stored anywhere on MediaAsset, while
@@ -1166,18 +1168,36 @@ function buildFilterGraph(
         const scaleRangeY = exportScaleRangeOverInterval(
           clip.motionScaleY, clip.scaleY, intervalStartFrame, intervalEndFrame,
         );
-        const extentRight = Math.max(
+        let extentRight = Math.max(
           Math.round(clip.x) + anchorX + scaleRangeX.min * (0 - anchorX),
           Math.round(clip.x) + anchorX + scaleRangeX.min * (clipBoxWidth - anchorX),
           Math.round(clip.x) + anchorX + scaleRangeX.max * (0 - anchorX),
           Math.round(clip.x) + anchorX + scaleRangeX.max * (clipBoxWidth - anchorX),
         );
-        const extentBottom = Math.max(
+        let extentBottom = Math.max(
           Math.round(clip.y) + anchorY + scaleRangeY.min * (0 - anchorY),
           Math.round(clip.y) + anchorY + scaleRangeY.min * (clipBoxHeight - anchorY),
           Math.round(clip.y) + anchorY + scaleRangeY.max * (0 - anchorY),
           Math.round(clip.y) + anchorY + scaleRangeY.max * (clipBoxHeight - anchorY),
         );
+        if (rotDegExpr) {
+          // Rotated: a corner's x/y over the angle interval is sinusoidal
+          // with interior extrema, so endpoint evaluation alone is not a
+          // sound bound. Use the anchor radius instead: every dest point
+          // stays within |v| of the anchor dest point (base + anchor),
+          // where v is a pre-rotation corner vector bounded per axis by
+          // maxAbsScale * max(|anchor|, |dim-anchor|). This square bound
+          // overshoots the true rotated extent, which the canvas cap and
+          // pixel cap below then absorb.
+          const cornerRadius = Math.hypot(
+            Math.max(Math.abs(scaleRangeX.min), Math.abs(scaleRangeX.max))
+              * Math.max(Math.abs(anchorX), Math.abs(clipBoxWidth - anchorX)),
+            Math.max(Math.abs(scaleRangeY.min), Math.abs(scaleRangeY.max))
+              * Math.max(Math.abs(anchorY), Math.abs(clipBoxHeight - anchorY)),
+          );
+          extentRight = Math.round(clip.x) + anchorX + cornerRadius;
+          extentBottom = Math.round(clip.y) + anchorY + cornerRadius;
+        }
         const uncappedBoxWidth = Math.max(1, Math.ceil(contentWidth) + 2 * padMargin, Math.ceil(extentRight));
         const uncappedBoxHeight = Math.max(1, Math.ceil(contentHeight) + 2 * padMargin, Math.ceil(extentBottom));
         // Cap only the pad allocation, never the transform: easing
@@ -1206,17 +1226,51 @@ function buildFilterGraph(
         const anchorYText = anchorY.toFixed(6);
         const contentPosX = `(${Math.round(clip.x)})+(${anchorXText})-((${anchorXText})*(${perspectiveScaleXExpr}))`;
         const contentPosY = `(${Math.round(clip.y)})+(${anchorYText})-((${anchorYText})*(${perspectiveScaleYExpr}))`;
-        const cornerX0 = `(${contentPosX})-(${((padMargin * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
-        const cornerY0 = `(${contentPosY})-(${((padMargin * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
-        const cornerX1 = `(${cornerX0})+(${((boxWidth * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
-        const cornerY2 = `(${cornerY0})+(${((boxHeight * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
+        let cornerX0 = `(${contentPosX})-(${((padMargin * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
+        let cornerY0 = `(${contentPosY})-(${((padMargin * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
+        let cornerX1 = `(${cornerX0})+(${((boxWidth * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
+        let cornerY1 = cornerY0;
+        let cornerX2 = cornerX0;
+        let cornerY2 = `(${cornerY0})+(${((boxHeight * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
+        let cornerX3 = cornerX1;
+        let cornerY3 = cornerY2;
+        if (rotDegExpr) {
+          // Same affine as legacy, folded into the warp corners: legacy
+          // scales, rotates about the scaled centre, then the overlay
+          // pivot compensation (existing overlay section) places the
+          // anchor point at base + anchor. Cancelling the rotate centre
+          // and output-box centre leaves, for a reference-frame point p,
+          // D(p) = base + anchor + R(angle) * (sx*(sfX*p.x - anchorX),
+          // sy*(sfY*p.y - anchorY)) — T(position)*T(anchor)*R*S*T(-anchor)
+          // in reference coordinates (p here is box coords minus margin).
+          // Spike-verified against the legacy graph at 45 degrees (bbox
+          // and quadrant centroids within ~1px on FFmpeg 9.1).
+          // Ratios serialize at round-trip precision, not toFixed(6): here
+          // the ratio is multiplied by a frame coordinate AND by the
+          // animated scale, whose extrapolated values can reach ~90001,
+          // amplifying a 5e-7 rounding error to tens of pixels. (The
+          // unrotated margin/span constants are already products, so
+          // toFixed(6) there is an absolute ~5e-7 error — negligible.)
+          const rotatedCorner = (boxX: number, boxY: number): [string, string] => {
+            const vx = `(${perspectiveScaleXExpr})*(${String(scaleFactorX)}*(${boxX - padMargin})-(${anchorXText}))`;
+            const vy = `(${perspectiveScaleYExpr})*(${String(scaleFactorY)}*(${boxY - padMargin})-(${anchorYText}))`;
+            return [
+              `(${Math.round(clip.x)})+(${anchorXText})+((${vx})*cos(${perspectiveAngleExpr}))-((${vy})*sin(${perspectiveAngleExpr}))`,
+              `(${Math.round(clip.y)})+(${anchorYText})+((${vx})*sin(${perspectiveAngleExpr}))+((${vy})*cos(${perspectiveAngleExpr}))`,
+            ];
+          };
+          [cornerX0, cornerY0] = rotatedCorner(0, 0);
+          [cornerX1, cornerY1] = rotatedCorner(boxWidth, 0);
+          [cornerX2, cornerY2] = rotatedCorner(0, boxHeight);
+          [cornerX3, cornerY3] = rotatedCorner(boxWidth, boxHeight);
+        }
         if (boxWidth * boxHeight <= MAX_GATED_PAD_PIXELS) {
           useConstantSizePerspectiveScale = true;
           transformFilters = [
             `scale=${referenceWidth}:${referenceHeight}:flags=bicubic`,
             `pad=${boxWidth}:${boxHeight}:${padMargin}:${padMargin}:color=black@0`,
-            `perspective=x0='${cornerX0}':y0='${cornerY0}':x1='${cornerX1}':y1='${cornerY0}'`
-              + `:x2='${cornerX0}':y2='${cornerY2}':x3='${cornerX1}':y3='${cornerY2}'`
+            `perspective=x0='${cornerX0}':y0='${cornerY0}':x1='${cornerX1}':y1='${cornerY1}'`
+              + `:x2='${cornerX2}':y2='${cornerY2}':x3='${cornerX3}':y3='${cornerY3}'`
               + ':sense=destination:interpolation=cubic:eval=frame',
           ];
         }
