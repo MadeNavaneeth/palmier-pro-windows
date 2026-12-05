@@ -980,10 +980,81 @@ function buildFilterGraph(
       const scaleEval = hasCustomAnchor && (scaleXExpr || scaleYExpr)
         ? ':eval=frame'
         : '';
-      const transformFilters = [
-        `scale='${scaleWExpr}':'${scaleHExpr}':flags=bicubic${scaleEval}`,
-        ...(rotateChain ? [rotateChain.slice(1)] : []),
-      ];
+      // Constant-size animated scale (#65, PR-1 slice): a custom anchor with
+      // animated scale/pivot otherwise forces scale:eval=frame, whose
+      // per-frame size change hardened FFmpeg builds (CVE-2026-66036) reject
+      // at the next filter. For the narrow gate below — custom anchor,
+      // animated scale, no rotation, no motionX/Y, normal blend — replace
+      // scale with one perspective warp on a frame whose size never changes.
+      // Everything outside the gate stays on the byte-identical legacy path.
+      //
+      // Spike-verified on FFmpeg 9.1 (lavfi quadrant/solid sources):
+      // sense=destination maps the SOURCE frame's corners to the given
+      // locations, perspective has no t/n variable (undefined constant),
+      // and its `on` counter starts at 1 — so local time is (on-1)/fps,
+      // mirrored with rotateSecShift below exactly as rotateTimeVar shifts
+      // the legacy t-based tracks. Outside the destination quad the filter
+      // clamps sampling to the source edge, so padding at 0:0 would smear
+      // the content edge across the area above/left of the rect; the margin
+      // below makes that clamped edge transparent pad instead. The given
+      // corners are therefore the PADDED BOX corners: content (inset by the
+      // margin in source pixels) lands scaled to clip.width*sx(t) by
+      // clip.height*sy(t) with its top-left at the legacy
+      // x + anchorX - anchorX*sx(t) (likewise y), overlaid at 0:0.
+      const useConstantSizePerspectiveScale = hasCustomAnchor
+        && Boolean(scaleXExpr || scaleYExpr)
+        && !rotDegExpr
+        && !motionExpression(clip.motionX, rotSecPerFrame, rotateTimeVar)
+        && !motionExpression(clip.motionY, rotSecPerFrame, rotateTimeVar)
+        && !ffmpegBlendModeForClip(clip);
+      let transformFilters: string[];
+      if (useConstantSizePerspectiveScale) {
+        const perspectiveTimeVar = rotateSecShift !== 0
+          ? `((on-1)/${fps})+(${rotateSecShift.toFixed(6)})`
+          : `(on-1)/${fps}`;
+        const perspectiveScaleXExpr = motionExpression(clip.motionScaleX, rotSecPerFrame, perspectiveTimeVar)
+          ?? (Number.isFinite(clip.scaleX) ? clip.scaleX.toFixed(6) : '1.000000');
+        const perspectiveScaleYExpr = motionExpression(clip.motionScaleY, rotSecPerFrame, perspectiveTimeVar)
+          ?? (Number.isFinite(clip.scaleY) ? clip.scaleY.toFixed(6) : '1.000000');
+        // Post-crop frame size feeding this transform (edgeWidth/Height are
+        // exactly that, as the edge-mask stage above already assumes).
+        const contentWidth = Number.isFinite(edgeWidth) && edgeWidth > 0 ? edgeWidth : 1;
+        const contentHeight = Number.isFinite(edgeHeight) && edgeHeight > 0 ? edgeHeight : 1;
+        const clipBoxWidth = Number.isFinite(clip.width) ? clip.width : contentWidth;
+        const clipBoxHeight = Number.isFinite(clip.height) ? clip.height : contentHeight;
+        const padMargin = 16;
+        // The box must contain the furthest the content rect can reach on
+        // the canvas: right(t) = x + anchorX + sx(t)*(width-anchorX), so
+        // maxExportScaleMagnitude bounds it for either sign of the span.
+        // Content past the canvas edge is clipped by the overlay as legacy.
+        const maxRight = Math.round(clip.x) + anchorX
+          + maxExportScaleMagnitude(clip.motionScaleX, clip.scaleX) * Math.abs(clipBoxWidth - anchorX);
+        const maxBottom = Math.round(clip.y) + anchorY
+          + maxExportScaleMagnitude(clip.motionScaleY, clip.scaleY) * Math.abs(clipBoxHeight - anchorY);
+        const boxWidth = Math.max(1, Math.ceil(contentWidth) + 2 * padMargin, Math.ceil(maxRight));
+        const boxHeight = Math.max(1, Math.ceil(contentHeight) + 2 * padMargin, Math.ceil(maxBottom));
+        const scaleFactorX = clipBoxWidth / contentWidth;
+        const scaleFactorY = clipBoxHeight / contentHeight;
+        const anchorXText = anchorX.toFixed(6);
+        const anchorYText = anchorY.toFixed(6);
+        const contentPosX = `(${Math.round(clip.x)})+(${anchorXText})-((${anchorXText})*(${perspectiveScaleXExpr}))`;
+        const contentPosY = `(${Math.round(clip.y)})+(${anchorYText})-((${anchorYText})*(${perspectiveScaleYExpr}))`;
+        const cornerX0 = `(${contentPosX})-(${((padMargin * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
+        const cornerY0 = `(${contentPosY})-(${((padMargin * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
+        const cornerX1 = `(${cornerX0})+(${((boxWidth * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
+        const cornerY2 = `(${cornerY0})+(${((boxHeight * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
+        transformFilters = [
+          `pad=${boxWidth}:${boxHeight}:${padMargin}:${padMargin}:color=black@0`,
+          `perspective=x0='${cornerX0}':y0='${cornerY0}':x1='${cornerX1}':y1='${cornerY0}'`
+            + `:x2='${cornerX0}':y2='${cornerY2}':x3='${cornerX1}':y3='${cornerY2}'`
+            + ':sense=destination:interpolation=cubic:eval=frame',
+        ];
+      } else {
+        transformFilters = [
+          `scale='${scaleWExpr}':'${scaleHExpr}':flags=bicubic${scaleEval}`,
+          ...(rotateChain ? [rotateChain.slice(1)] : []),
+        ];
+      }
       const transformChain = `,${transformFilters.join(',')}`;
       // Effects subgroups (#157): blur, grain and vignette are linear
       // single-input filters behind invert; clarity and glow need a two-frame
@@ -1130,7 +1201,15 @@ function buildFilterGraph(
     let posX = motionXExpr ?? `${Math.round(clip.x)}`;
     let posY = motionYExpr ?? `${Math.round(clip.y)}`;
 
-    if (hasCustomAnchor) {
+    if (useConstantSizePerspectiveScale) {
+      // The perspective box already sits at canvas coordinates (its
+      // destination corners carry the anchor/scale translation), so the
+      // legacy pivot compensation — and its overlay_w/h terms — must not
+      // be applied a second time. The blend branch is unreachable here:
+      // the gate above excludes non-normal blend modes.
+      posX = '0';
+      posY = '0';
+    } else if (hasCustomAnchor) {
       const anchorXText = anchorX.toFixed(6);
       const anchorYText = anchorY.toFixed(6);
       const positionScaleXExpr = motionExpression(

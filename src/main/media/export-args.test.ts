@@ -1216,6 +1216,91 @@ describe('media anchor, opacity, and pipeline order', () => {
     );
   });
 
+  it('keeps animated custom-anchor scale at a constant frame size (#65)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 40, y: 30, width: 320, height: 240,
+        anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    // Constant box: content 320x240 + 2x16 margin, widened to the furthest
+    // scaled reach 40 + 25 + 1.1*(320-25) = 389.5 -> 390. Height stays the
+    // content+margin 272 (furthest bottom is 30 + 20 + 1.0*(240-20) = 270).
+    expect(graph).toContain('pad=390:272:16:16:color=black@0');
+    expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
+    expect(graph).not.toContain('scale=');
+    expect(graph).not.toContain('flags=bicubic:eval=frame');
+    // The perspective corners carry the anchor translation, so the overlay
+    // itself sits at the canvas origin with no pivot compensation.
+    expect(graph).toContain("overlay=x='0':y='0'");
+    // perspective has no t variable and its `on` counter starts at 1.
+    expect(graph).toContain('if(lte((on-1)/30,0.500000)');
+
+    // Either axis alone opens the gate.
+    const yOnly = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
+        motionScaleY: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+      }],
+    );
+    expect(build(yOnly).join(' ')).toContain('perspective=');
+  });
+
+  it('shifts a constant-size scale track by the clip start like rotateTimeVar', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 90, durationFrames: 60,
+        x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 90, value: 1 }, { frame: 105, value: 1.1 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    expect(graph).toContain('((on-1)/30)+(3.000000)');
+    expect(graph).toContain('if(lte(((on-1)/30)+(3.000000),3.500000)');
+  });
+
+  it('keeps animated custom-anchor scale on the legacy path outside the #65 gate', () => {
+    const graphFor = (overrides: Partial<Clip>): string => {
+      const project = projectWithMedia(
+        [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+        [{
+          type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+          x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
+          motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+          ...overrides,
+        }],
+      );
+      return build(project).find((arg) => arg.includes('trim='))!;
+    };
+    const rotated = graphFor({
+      motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
+    });
+    expect(rotated).toContain('flags=bicubic:eval=frame');
+    expect(rotated).not.toContain('perspective=');
+
+    const moving = graphFor({
+      motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 80 }],
+    });
+    expect(moving).toContain('flags=bicubic:eval=frame');
+    expect(moving).not.toContain('perspective=');
+
+    const blended = graphFor({ blendMode: 'multiply' });
+    expect(blended).toContain('flags=bicubic:eval=frame');
+    expect(blended).not.toContain('perspective=');
+    expect(blended).toContain("blend=all_mode='multiply'");
+
+    const defaultAnchor = graphFor({ anchorX: 0, anchorY: 0 });
+    expect(defaultAnchor).not.toContain('perspective=');
+    expect(defaultAnchor).not.toContain('flags=bicubic:eval=frame');
+  });
+
   it('expands custom-anchor rotation around the requested pivot', () => {
     const project = projectWithMedia(
       [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
@@ -1421,6 +1506,65 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     );
     await execFileAsync('ffmpeg', args);
     expect((await fs.stat(outputPath)).size).toBeGreaterThan(0);
+  });
+
+  it('encodes animated custom-anchor scale at constant size with correct pixels (#65)', async () => {
+    // Mirror of the scale+rotate test above WITHOUT motionRot: this slice
+    // must encode unskipped on hardened FFmpeg builds, and the warped
+    // content must land on the legacy rect. Solid red source so the pixel
+    // check is unambiguous; at frame 15 sx=1.1, sy=1 (static), so the rect
+    // is x=40+25-25*1.1=37.5 .. 389.5, y=30+20-20*1=30 .. 270 (canvas-clipped).
+    const solidPath = path.join(tmpDir, 'solid-red.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-scale.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(
+      project,
+      { outputPath, format: 'mp4', quality: 'draft' },
+      320, 240, 30, 30,
+    );
+    const joined = args.join(' ');
+    expect(joined).toContain('perspective=');
+    expect(joined).toContain('sense=destination');
+    expect(joined).not.toContain('flags=bicubic:eval=frame');
+    await execFileAsync('ffmpeg', args);
+    expect((await fs.stat(outputPath)).size).toBeGreaterThan(0);
+
+    const rawPath = path.join(tmpDir, 'animated-scale-frame15.raw');
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', outputPath,
+      '-vf', "select='eq(n,15)'", '-frames:v', '1',
+      '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+    ]);
+    const raw = await fs.readFile(rawPath);
+    expect(raw.length).toBe(320 * 240 * 3);
+    const pixelAt = (x: number, y: number) => {
+      const off = (y * 320 + x) * 3;
+      return { r: raw[off]!, g: raw[off + 1]!, b: raw[off + 2]! };
+    };
+    const inside = pixelAt(100, 100);
+    expect(inside.r).toBeGreaterThan(150);
+    expect(inside.r).toBeGreaterThan(inside.g + 80);
+    expect(inside.r).toBeGreaterThan(inside.b + 80);
+    expect(pixelAt(300, 220).r).toBeGreaterThan(150);
+    // Above/left of the rect the canvas must stay black: this also guards
+    // the perspective edge-clamp smear a margin-less pad would produce.
+    for (const [x, y] of [[10, 10], [100, 10], [10, 100]] as const) {
+      expect(pixelAt(x, y).r).toBeLessThan(80);
+    }
   });
 });
 
