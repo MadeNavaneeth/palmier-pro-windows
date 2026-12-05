@@ -5,7 +5,7 @@
  * the pass-through for ordinary commands.
  */
 
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, afterEach, vi } from 'vitest';
 import { promises as fs } from 'fs';
 import path from 'path';
 import {
@@ -14,6 +14,10 @@ import {
 } from './ffmpeg-spawn-args';
 
 const tempDirs: string[] = [];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 afterAll(async () => {
   for (const dir of tempDirs) {
@@ -47,6 +51,20 @@ describe('prepareFfmpegArgsForSpawn', () => {
     expect(await fs.readFile(result.tempFile!, 'utf8')).toBe(graph);
     // The substituted command line is back under the Windows cap.
     expect(estimateFfmpegCommandLineLength(result.args)).toBeLessThan(32767);
+  });
+
+  it('removes the temp dir when the script write fails', async () => {
+    const mkdtempSpy = vi.spyOn(fs, 'mkdtemp');
+    vi.spyOn(fs, 'writeFile').mockRejectedValueOnce(new Error('disk full'));
+    const graph = `[0:v]${'scale=1:1,'.repeat(4000)}null[o]`;
+    const args = ['-y', '-filter_complex', graph, '-map', '[o]'];
+    const result = await prepareFfmpegArgsForSpawn(args);
+    // Fallback is the original args, and the directory created before the
+    // failed write is gone (ownership never transferred to the caller).
+    expect(result.args).toBe(args);
+    expect(result.tempFile).toBeUndefined();
+    const dir = (await mkdtempSpy.mock.results[0]!.value) as string;
+    await expect(fs.stat(dir)).rejects.toThrow();
   });
 
   it('passes oversized args without a filter graph through unchanged', async () => {

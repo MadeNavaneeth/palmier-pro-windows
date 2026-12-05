@@ -149,6 +149,48 @@ describe('Exporter per-owner jobs (#137 Slice 3)', () => {
     );
   });
 
+  it('does not spawn when cancelled during oversized-graph preparation', async () => {
+    const exporter = new Exporter();
+    const project = projectWithClip();
+    // Enough clips that the joined command line passes the script-file
+    // threshold, so preparation awaits a real temp-file write. The
+    // cancel below runs synchronously right after export() suspends at
+    // that await, so it lands while no process exists yet.
+    const first = project.timeline.clips[0]!;
+    project.timeline.clips = Array.from({ length: 260 }, (_, i) => ({
+      ...first,
+      id: `cx-${i}`,
+      startFrame: i * 10,
+      durationFrames: 10,
+      inPoint: 0,
+      outPoint: 10,
+    }));
+    const out = path.join(TMP, 'cancel-prep.mp4');
+    const baked = path.join(TMP, 'baked-cancel-prep');
+    await fsp.mkdir(baked, { recursive: true });
+    const filterDirsBefore = (await fsp.readdir(os.tmpdir()))
+      .filter((n) => n.startsWith('palmier-filter-'));
+    const sink = { send: vi.fn() };
+    const base = spawned.length;
+
+    const run = exporter.export(
+      project,
+      { ...optionsFor(out), bakedTempDir: baked },
+      sink,
+      'own-cancel-prep',
+    );
+    exporter.cancel('own-cancel-prep');
+    await run;
+
+    expect(spawned.length - base).toBe(0);
+    expect(sink.send).toHaveBeenCalledWith('export:error', 'Export cancelled');
+    await expect(fsp.stat(out)).rejects.toThrow();
+    await expect(fsp.stat(baked)).rejects.toThrow();
+    const filterDirsAfter = (await fsp.readdir(os.tmpdir()))
+      .filter((n) => n.startsWith('palmier-filter-'));
+    for (const dir of filterDirsAfter) expect(filterDirsBefore).toContain(dir);
+  });
+
   it('resolves export:cancel from the sender’s session only', async () => {
     const project = projectWithClip();
     registerExportHandlers((sender) => {

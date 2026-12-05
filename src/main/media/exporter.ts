@@ -247,6 +247,20 @@ export class Exporter {
       const prepared = preparedOrPromise instanceof Promise ? await preparedOrPromise : preparedOrPromise;
       args = prepared.args;
       filterScriptTempFile = prepared.tempFile;
+      if (job.cancelled) {
+        // Cancelled while the script file was being written: no process
+        // exists yet to kill, so report through the cancelled path here
+        // instead of spawning a render nobody wants. Both temp dirs die
+        // with the run, mirroring the settle cleanup below.
+        sink.send('export:error', 'Export cancelled');
+        if (filterScriptTempFile) {
+          await fs.rm(path.dirname(filterScriptTempFile), { recursive: true, force: true }).catch(() => {});
+        }
+        if (options.bakedTempDir) {
+          await fs.rm(options.bakedTempDir, { recursive: true, force: true }).catch(() => {});
+        }
+        return;
+      }
       const run = new Promise<void>((resolve, reject) => {
         const proc = spawn('ffmpeg', args, {
           stdio: ['ignore', 'ignore', 'pipe'], // stderr for progress

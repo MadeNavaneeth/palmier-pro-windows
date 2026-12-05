@@ -53,8 +53,9 @@ export function prepareFfmpegArgsForSpawn(
   if (index < 0 || index + 1 >= args.length) return { args };
   const graph = args[index + 1]!;
   return (async (): Promise<PreparedFfmpegArgs> => {
+    let dir: string | undefined;
     try {
-      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-filter-'));
+      dir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-filter-'));
       const tempFile = path.join(dir, 'filter_complex.txt');
       await fs.writeFile(tempFile, graph, 'utf8');
       const next = [...args];
@@ -62,6 +63,10 @@ export function prepareFfmpegArgsForSpawn(
       next[index + 1] = tempFile;
       return { args: next, tempFile };
     } catch {
+      // Ownership only transfers on success: if the write failed the
+      // caller never learns the temp path, so remove the directory
+      // (and any partial file) here before falling back.
+      if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
       return { args };
     }
   })();
