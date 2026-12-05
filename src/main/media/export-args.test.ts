@@ -1533,6 +1533,26 @@ describe('media anchor, opacity, and pipeline order', () => {
     expect(graph).toContain('scale=320:240:flags=bicubic,pad=900:272:16:16:color=black@0');
   });
 
+  it('serializes rotated scale ratios at round-trip precision (#68 review)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 3840, height: 2160 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 0, y: 0, width: 320, height: 240, anchorX: 160, anchorY: 120, rotation: 45,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    // Reference is 3840x2160, so ratios are 320/3840 and 240/2160. At
+    // toFixed(6) the rounding error, amplified by frame coordinates and
+    // animated scale, shifts the anchor by tens of pixels; round-trip
+    // serialization keeps the graph exact.
+    expect(graph).toContain(`${String(320 / 3840)}*(`);
+    expect(graph).toContain(`${String(240 / 2160)}*(`);
+    expect(graph).not.toContain('0.083333*(');
+    expect(graph).not.toContain('0.111111*(');
+  });
+
   it('expands custom-anchor rotation around the requested pivot', () => {
     const project = projectWithMedia(
       [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],

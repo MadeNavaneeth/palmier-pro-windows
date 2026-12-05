@@ -1245,9 +1245,15 @@ function buildFilterGraph(
           // in reference coordinates (p here is box coords minus margin).
           // Spike-verified against the legacy graph at 45 degrees (bbox
           // and quadrant centroids within ~1px on FFmpeg 9.1).
+          // Ratios serialize at round-trip precision, not toFixed(6): here
+          // the ratio is multiplied by a frame coordinate AND by the
+          // animated scale, whose extrapolated values can reach ~90001,
+          // amplifying a 5e-7 rounding error to tens of pixels. (The
+          // unrotated margin/span constants are already products, so
+          // toFixed(6) there is an absolute ~5e-7 error — negligible.)
           const rotatedCorner = (boxX: number, boxY: number): [string, string] => {
-            const vx = `(${perspectiveScaleXExpr})*(${scaleFactorX.toFixed(6)}*(${boxX - padMargin})-(${anchorXText}))`;
-            const vy = `(${perspectiveScaleYExpr})*(${scaleFactorY.toFixed(6)}*(${boxY - padMargin})-(${anchorYText}))`;
+            const vx = `(${perspectiveScaleXExpr})*(${String(scaleFactorX)}*(${boxX - padMargin})-(${anchorXText}))`;
+            const vy = `(${perspectiveScaleYExpr})*(${String(scaleFactorY)}*(${boxY - padMargin})-(${anchorYText}))`;
             return [
               `(${Math.round(clip.x)})+(${anchorXText})+((${vx})*cos(${perspectiveAngleExpr}))-((${vy})*sin(${perspectiveAngleExpr}))`,
               `(${Math.round(clip.y)})+(${anchorYText})+((${vx})*sin(${perspectiveAngleExpr}))+((${vy})*cos(${perspectiveAngleExpr}))`,
