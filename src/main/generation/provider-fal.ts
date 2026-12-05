@@ -219,7 +219,7 @@ export class FalProvider implements GenerationProvider {
     return payload;
   }
 
-  private extractUrl(result: any, type: GenerationType): string | null {
+  private extractUrl(result: any, _type: GenerationType): string | null {
     // fal.ai returns different shapes per model
     if (result.images?.[0]?.url) return result.images[0].url;
     if (result.video?.url) return result.video.url;
