@@ -47,7 +47,7 @@ import {
 import { toFfmpegLutFilter } from '../../shared/editor/lut';
 import { ffmpegPanFilter, clampPan } from '../../shared/audio/pan';
 import { isCropped, cropRect } from '../../shared/media/source-crop';
-import { motionExpression } from '../../shared/media/motion';
+import { motionExpression, normalizeEasing, type MotionPoint } from '../../shared/media/motion';
 import { hasEdgeEffects, buildEdgeGeqExpr } from '../../shared/editor/edge-effects';
 import { chromaKeyOf, buildChromaKeyFilterChain } from '../../shared/editor/chroma-key';
 import { volumeFilterExpression } from '../../shared/audio/volume-keyframes';
@@ -748,6 +748,14 @@ function buildBlendedOverlayGraph(
   ];
 }
 
+/**
+ * Safe gated pad allocation ceiling. FFmpeg's perspective filter keeps a
+ * per-pixel table of roughly 16 bytes, so INT_MAX bytes bounds it near
+ * 134M pixels; 64M pixels (~1 GiB table) stays conservatively under that.
+ * Clips whose capped pad box exceeds this fall back to the legacy path.
+ */
+const MAX_GATED_PAD_PIXELS = 64 * 1024 * 1024;
+
 /** Largest finite scale magnitude a motion track can request, with a safe floor. */
 function maxExportScaleMagnitude(
   track: Clip['motionScaleX'] | undefined,
@@ -762,11 +770,76 @@ function maxExportScaleMagnitude(
   return Math.max(1, ...values.map(Math.abs));
 }
 
+/**
+ * Value the emitted `motionExpression` formula takes at an absolute
+ * timeline frame. This deliberately mirrors the piecewise expression,
+ * not `evaluateMotion`: the nested-if formula only clamps AFTER the
+ * last keyframe, so before the first keyframe it extrapolates the first
+ * segment (easing included) backwards rather than holding the first
+ * value. A frame past the last keyframe takes the last value.
+ */
+function motionExpressionValueAtFrame(
+  track: MotionPoint[],
+  frame: number,
+): number {
+  for (let i = 1; i < track.length; i++) {
+    const a = track[i - 1]!;
+    const b = track[i]!;
+    if (frame <= b.frame) {
+      const span = b.frame - a.frame;
+      if (!Number.isFinite(span) || span === 0) return b.value;
+      const n = (frame - a.frame) / span;
+      let eased: number;
+      switch (normalizeEasing(a.easing)) {
+        case 'easeIn': eased = n * n; break;
+        case 'easeOut': eased = 1 - (1 - n) * (1 - n); break;
+        case 'easeInOut': eased = n <= 0.5 ? 2 * n * n : 1 - (Math.pow(-2 * n + 2, 2) / 2); break;
+        default: eased = n;
+      }
+      return a.value + (b.value - a.value) * eased;
+    }
+  }
+  return track[track.length - 1]!.value;
+}
+
+/**
+ * Signed [min, max] scale `motionExpression` can emit over the exported
+ * interval (absolute timeline frames): static fallback, every keyframe,
+ * and the formula's values at both interval endpoints, extrapolations
+ * included. Unlike the magnitude helper this preserves sign — an
+ * extrapolated scale can go negative (e.g. easeOut before its first
+ * keyframe), flipping which rect endpoint reaches furthest right/down.
+ */
+function exportScaleRangeOverInterval(
+  track: Clip['motionScaleX'] | undefined,
+  fallback: number,
+  intervalStartFrame: number,
+  intervalEndFrame: number,
+): { min: number; max: number } {
+  const values = [Number.isFinite(fallback) ? fallback : 1];
+  const points: MotionPoint[] = [];
+  if (Array.isArray(track)) {
+    for (const point of track) {
+      if (Number.isFinite(point?.frame) && Number.isFinite(point?.value)) {
+        values.push(point.value);
+        points.push(point);
+      }
+    }
+  }
+  if (points.length >= 2) {
+    for (const frame of [intervalStartFrame, intervalEndFrame]) {
+      const value = motionExpressionValueAtFrame(points, frame);
+      if (Number.isFinite(value)) values.push(value);
+    }
+  }
+  return { min: Math.min(...values), max: Math.max(...values) };
+}
+
 function buildFilterGraph(
   project: Project,
   videoClips: Clip[],
-  _canvasWidth: number,
-  _canvasHeight: number,
+  canvasWidth: number,
+  canvasHeight: number,
   fps: number,
   inputIndexByPath: Map<string, number>,
   /**
@@ -980,10 +1053,174 @@ function buildFilterGraph(
       const scaleEval = hasCustomAnchor && (scaleXExpr || scaleYExpr)
         ? ':eval=frame'
         : '';
-      const transformFilters = [
+      // Constant-size animated scale (#65, PR-1 slice): a custom anchor with
+      // animated scale/pivot otherwise forces scale:eval=frame, whose
+      // per-frame size change hardened FFmpeg builds (CVE-2026-66036) reject
+      // at the next filter. For the narrow gate below — custom anchor,
+      // animated scale, no rotation, no motionX/Y, normal blend, and known
+      // finite positive asset dimensions (see the gate) — replace the
+      // animating scale with a static reference scale plus one perspective
+      // warp on a frame whose size never changes.
+      // Everything outside the gate stays on the byte-identical legacy path.
+      //
+      // Spike-verified on FFmpeg 9.1 (lavfi quadrant/solid sources):
+      // sense=destination maps the SOURCE frame's corners to the given
+      // locations, perspective has no t/n variable (undefined constant),
+      // and its `on` counter starts at 1 — so local time is (on-1)/fps,
+      // mirrored with rotateSecShift below exactly as rotateTimeVar shifts
+      // the legacy t-based tracks. Outside the destination quad the filter
+      // clamps sampling to the source edge, so padding at 0:0 would smear
+      // the content edge across the area above/left of the rect; the margin
+      // below makes that clamped edge transparent pad instead. The given
+      // corners are therefore the PADDED BOX corners: content (inset by the
+      // margin in source pixels) lands scaled to clip.width*sx(t) by
+      // clip.height*sy(t) with its top-left at the legacy
+      // x + anchorX - anchorX*sx(t) (likewise y), overlaid at 0:0.
+      // The pad box is sized from edgeWidth/edgeHeight, which fall back to
+      // clip.width/height when the asset never reported dimensions — the
+      // real decoded frame can then be larger than the box. Require finite
+      // positive asset dimensions and leave those clips on legacy scale.
+      const constantSizeCandidate = hasCustomAnchor
+        && Boolean(scaleXExpr || scaleYExpr)
+        && !rotDegExpr
+        && !motionExpression(clip.motionX, rotSecPerFrame, rotateTimeVar)
+        && !motionExpression(clip.motionY, rotSecPerFrame, rotateTimeVar)
+        && !ffmpegBlendModeForClip(clip)
+        && Number.isFinite(asset.width) && (asset.width ?? 0) > 0
+        && Number.isFinite(asset.height) && (asset.height ?? 0) > 0;
+      // Final gate additionally requires the capped pad box to stay within
+      // MAX_GATED_PAD_PIXELS (decided from the sized box below); until then
+      // every candidate defaults to the byte-identical legacy transform.
+      let useConstantSizePerspectiveScale = false;
+      let transformFilters: string[] = [
         `scale='${scaleWExpr}':'${scaleHExpr}':flags=bicubic${scaleEval}`,
         ...(rotateChain ? [rotateChain.slice(1)] : []),
       ];
+      if (constantSizeCandidate) {
+        const perspectiveTimeVar = rotateSecShift !== 0
+          ? `((on-1)/${fps})+(${rotateSecShift.toFixed(6)})`
+          : `(on-1)/${fps}`;
+        const perspectiveScaleXExpr = motionExpression(clip.motionScaleX, rotSecPerFrame, perspectiveTimeVar)
+          ?? (Number.isFinite(clip.scaleX) ? clip.scaleX.toFixed(6) : '1.000000');
+        const perspectiveScaleYExpr = motionExpression(clip.motionScaleY, rotSecPerFrame, perspectiveTimeVar)
+          ?? (Number.isFinite(clip.scaleY) ? clip.scaleY.toFixed(6) : '1.000000');
+        // Entering-frame dimensions are NOT the probed asset dimensions:
+        // probe.ts stores ffprobe's coded stream width/height verbatim and
+        // no rotation/display size is stored anywhere on MediaAsset, while
+        // FFmpeg autorotates by default (nothing here passes -noautorotate),
+        // so a 90/270-degree source enters this transform with swapped
+        // dimensions. Sizing pad/scale factors from the coded dims can
+        // reject the pad or distort the rect. Normalize first instead: a
+        // STATIC scale (constant output size, so hardened builds accept
+        // it — only per-frame size changes trip CVE-2026-66036) makes the
+        // entering size known regardless of coded/display orientation,
+        // exactly as the legacy scale maps the full entering frame to
+        // clip.width*sx. Crop (cropChain above) is untouched, so cropped
+        // clips keep legacy crop-then-scale order.
+        //
+        // The reference size also retains source detail at zoom: per axis
+        // it is the max of the clip dim and that axis's post-crop coded
+        // dim (edgeWidth/edgeHeight). A plain clip-box reference would
+        // discard hi-res detail the legacy full-res scale keeps at
+        // scale 2. Taking the longest coded side on BOTH axes instead
+        // would square the reference (16384x1024 -> 16384x16384) and its
+        // perspective table can exceed allocation limits, so the pixel
+        // cap below falls back to legacy past a safe pad area. Accepted
+        // trade-off: for a rotated source the static scale may lose some
+        // detail on the swapped axis versus a square reference, rather
+        // than failing the export outright. The perspective maps the
+        // full reference frame to the same destination rect, so net
+        // geometry is unchanged in both orientations.
+        const clipBoxWidth = Number.isFinite(clip.width)
+          ? clip.width
+          : (Number.isFinite(edgeWidth) && edgeWidth > 0 ? edgeWidth : 1);
+        const clipBoxHeight = Number.isFinite(clip.height)
+          ? clip.height
+          : (Number.isFinite(edgeHeight) && edgeHeight > 0 ? edgeHeight : 1);
+        const codedEdgeWidth = Number.isFinite(edgeWidth) && edgeWidth > 0 ? edgeWidth : 0;
+        const codedEdgeHeight = Number.isFinite(edgeHeight) && edgeHeight > 0 ? edgeHeight : 0;
+        const referenceWidth = Math.max(1, Math.round(Math.max(clipBoxWidth, codedEdgeWidth)));
+        const referenceHeight = Math.max(1, Math.round(Math.max(clipBoxHeight, codedEdgeHeight)));
+        const contentWidth = referenceWidth;
+        const contentHeight = referenceHeight;
+        const padMargin = 16;
+        // The box must contain the furthest the content rect can reach on
+        // the canvas. Evaluating the emitted scale formula over the whole
+        // exported interval (absolute frames, as rotateSecShift maps local
+        // t back to them), including backward extrapolation before the
+        // first keyframe, gives a SIGNED scale range per axis —
+        // extrapolated scales can go negative and flip the rect, so a
+        // magnitude-only right-edge bound under-covers that case. The end
+        // endpoint sits one frame past the last rendered frame so a
+        // still-rising segment at clip end is covered. Both rect endpoints
+        // at both scale extremes bound the extent:
+        // e(0) = pos + anchor + s*(0-anchor) and
+        // e(dim) = pos + anchor + s*(dim-anchor), matching contentPos
+        // below. Content left of 0 needs no allocation (canvas clips it
+        // as legacy); the box width must cover the right extent.
+        const intervalStartFrame = clip.startFrame + rangeStartFrame;
+        const intervalEndFrame = intervalStartFrame + Math.max(0, clip.durationFrames);
+        const scaleRangeX = exportScaleRangeOverInterval(
+          clip.motionScaleX, clip.scaleX, intervalStartFrame, intervalEndFrame,
+        );
+        const scaleRangeY = exportScaleRangeOverInterval(
+          clip.motionScaleY, clip.scaleY, intervalStartFrame, intervalEndFrame,
+        );
+        const extentRight = Math.max(
+          Math.round(clip.x) + anchorX + scaleRangeX.min * (0 - anchorX),
+          Math.round(clip.x) + anchorX + scaleRangeX.min * (clipBoxWidth - anchorX),
+          Math.round(clip.x) + anchorX + scaleRangeX.max * (0 - anchorX),
+          Math.round(clip.x) + anchorX + scaleRangeX.max * (clipBoxWidth - anchorX),
+        );
+        const extentBottom = Math.max(
+          Math.round(clip.y) + anchorY + scaleRangeY.min * (0 - anchorY),
+          Math.round(clip.y) + anchorY + scaleRangeY.min * (clipBoxHeight - anchorY),
+          Math.round(clip.y) + anchorY + scaleRangeY.max * (0 - anchorY),
+          Math.round(clip.y) + anchorY + scaleRangeY.max * (clipBoxHeight - anchorY),
+        );
+        const uncappedBoxWidth = Math.max(1, Math.ceil(contentWidth) + 2 * padMargin, Math.ceil(extentRight));
+        const uncappedBoxHeight = Math.max(1, Math.ceil(contentHeight) + 2 * padMargin, Math.ceil(extentBottom));
+        // Cap only the pad allocation, never the transform: easing
+        // extrapolation far outside the keyframes (easeIn at frame 0 for
+        // keys at 300/301 gives scale 90001) would otherwise request a
+        // multi-megapixel box for content the canvas clips anyway. The
+        // cap keeps the full reference frame plus margins (the pad lower
+        // bound below is reference + 2*margin, so pad always accepts the
+        // static-scale output), and everything
+        // up to the canvas edge; the destination corners below are sized
+        // from the capped box, so the content mapping inside the canvas
+        // is unchanged.
+        const boxWidthCap = Math.ceil(Math.max(
+          Number.isFinite(canvasWidth) && canvasWidth > 0 ? canvasWidth : 0,
+          contentWidth,
+        )) + 2 * padMargin;
+        const boxHeightCap = Math.ceil(Math.max(
+          Number.isFinite(canvasHeight) && canvasHeight > 0 ? canvasHeight : 0,
+          contentHeight,
+        )) + 2 * padMargin;
+        const boxWidth = Math.max(Math.ceil(contentWidth) + 2 * padMargin, Math.min(uncappedBoxWidth, boxWidthCap));
+        const boxHeight = Math.max(Math.ceil(contentHeight) + 2 * padMargin, Math.min(uncappedBoxHeight, boxHeightCap));
+        const scaleFactorX = clipBoxWidth / contentWidth;
+        const scaleFactorY = clipBoxHeight / contentHeight;
+        const anchorXText = anchorX.toFixed(6);
+        const anchorYText = anchorY.toFixed(6);
+        const contentPosX = `(${Math.round(clip.x)})+(${anchorXText})-((${anchorXText})*(${perspectiveScaleXExpr}))`;
+        const contentPosY = `(${Math.round(clip.y)})+(${anchorYText})-((${anchorYText})*(${perspectiveScaleYExpr}))`;
+        const cornerX0 = `(${contentPosX})-(${((padMargin * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
+        const cornerY0 = `(${contentPosY})-(${((padMargin * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
+        const cornerX1 = `(${cornerX0})+(${((boxWidth * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
+        const cornerY2 = `(${cornerY0})+(${((boxHeight * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
+        if (boxWidth * boxHeight <= MAX_GATED_PAD_PIXELS) {
+          useConstantSizePerspectiveScale = true;
+          transformFilters = [
+            `scale=${referenceWidth}:${referenceHeight}:flags=bicubic`,
+            `pad=${boxWidth}:${boxHeight}:${padMargin}:${padMargin}:color=black@0`,
+            `perspective=x0='${cornerX0}':y0='${cornerY0}':x1='${cornerX1}':y1='${cornerY0}'`
+              + `:x2='${cornerX0}':y2='${cornerY2}':x3='${cornerX1}':y3='${cornerY2}'`
+              + ':sense=destination:interpolation=cubic:eval=frame',
+          ];
+        }
+      }
       const transformChain = `,${transformFilters.join(',')}`;
       // Effects subgroups (#157): blur, grain and vignette are linear
       // single-input filters behind invert; clarity and glow need a two-frame
@@ -1130,7 +1367,15 @@ function buildFilterGraph(
     let posX = motionXExpr ?? `${Math.round(clip.x)}`;
     let posY = motionYExpr ?? `${Math.round(clip.y)}`;
 
-    if (hasCustomAnchor) {
+    if (useConstantSizePerspectiveScale) {
+      // The perspective box already sits at canvas coordinates (its
+      // destination corners carry the anchor/scale translation), so the
+      // legacy pivot compensation — and its overlay_w/h terms — must not
+      // be applied a second time. The blend branch is unreachable here:
+      // the gate above excludes non-normal blend modes.
+      posX = '0';
+      posY = '0';
+    } else if (hasCustomAnchor) {
       const anchorXText = anchorX.toFixed(6);
       const anchorYText = anchorY.toFixed(6);
       const positionScaleXExpr = motionExpression(
