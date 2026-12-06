@@ -20,7 +20,6 @@ import type { ShapeKind } from '../../shared/editor/shape';
 import type { SilenceConfig } from '../../shared/audio/silence-detector';
 import { mapSilenceRangesToTimeline, type OmittedSilenceRange } from '../../shared/editor/silence-scoping';
 import { nextEditPoint, previousEditPoint, timelineContentEnd } from '../../shared/editor/edit-points';
-import { createEmptyProject } from '../../shared/types/project';
 
 // ──── Types ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 

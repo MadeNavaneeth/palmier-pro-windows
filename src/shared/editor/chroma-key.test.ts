@@ -10,6 +10,7 @@ import {
   mergeChromaKey,
   sanitizeChromaColor,
 } from './chroma-key';
+import type { ChromaKey } from './chroma-key';
 import type { Clip } from '../types/project';
 
 function clip(overrides: Partial<Clip> = {}): Clip {
@@ -192,5 +193,182 @@ describe('buildChromaKeyFilterChain', () => {
     const chain = buildChromaKeyFilterChain({ keyColor: '#0000ff', tolerance: 0.15, softness: 0.05, spill: 0.5 });
     expect(chain).toContain('despill=type=blue');
     expect(chain).toContain('blue=-0.500000');
+  });
+});
+
+
+// --- Differential + performance guards -------------------------------------
+//
+// applyChromaKey is a hot per-pixel loop (preview compositing and thumbnail
+// bake run it on every decoded frame), so it is optimized for the loop body.
+// The reference below is the pre-optimization implementation, kept verbatim
+// so every optimization can be checked bit-for-bit rather than by eye.
+
+function colorDistanceReference(
+  r: number,
+  g: number,
+  b: number,
+  key: { r: number; g: number; b: number },
+): number {
+  const dr = r - key.r;
+  const dg = g - key.g;
+  const db = b - key.b;
+  return Math.sqrt(dr * dr + dg * dg + db * db) / (255 * Math.sqrt(3));
+}
+
+function applyChromaKeyReference(
+  pixels: Uint8ClampedArray | Uint8Array,
+  key: ChromaKey,
+): void {
+  const keyRgb = hexToRgb(key.keyColor);
+  const inner = key.tolerance;
+  const outer = key.tolerance + key.softness;
+  const band = outer - inner;
+
+  for (let i = 0; i < pixels.length; i += 4) {
+    const r = pixels[i];
+    const g = pixels[i + 1];
+    const b = pixels[i + 2];
+    const a = pixels[i + 3];
+    if (a === 0) continue;
+
+    const distance = colorDistanceReference(r, g, b, keyRgb);
+    let coverage = 1; // 1 = fully opaque (unkeyed), 0 = fully keyed out
+    if (distance <= inner) {
+      coverage = 0;
+    } else if (distance < outer && band > 0) {
+      coverage = (distance - inner) / band;
+    }
+
+    if (key.spill > 0 && coverage < 1) {
+      const spillAmount = key.spill * (1 - coverage);
+      const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      pixels[i] = r + (luma - r) * spillAmount;
+      pixels[i + 1] = g + (luma - g) * spillAmount;
+      pixels[i + 2] = b + (luma - b) * spillAmount;
+    }
+
+    pixels[i + 3] = Math.round(a * coverage);
+  }
+}
+
+/** Deterministic PRNG so a failure is reproducible from the seed. */
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function firstDifference(a: ArrayLike<number>, b: ArrayLike<number>): number {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return i;
+  }
+  return -1;
+}
+
+const DIFFERENTIAL_KEYS: ChromaKey[] = [
+  { keyColor: '#00ff00', tolerance: 0, softness: 0, spill: 0 },
+  { keyColor: '#00ff00', tolerance: 0, softness: 0.5, spill: 1 },
+  { keyColor: '#00ff00', tolerance: 0.2, softness: 0, spill: 0.5 },
+  { keyColor: '#00ff00', tolerance: 0.2, softness: 0.05, spill: 0.5 },
+  { keyColor: '#0000ff', tolerance: 0.35, softness: 0.4, spill: 0.75 },
+  { keyColor: '#ffffff', tolerance: 1, softness: 1, spill: 1 },
+  { keyColor: '#123456', tolerance: 0.5, softness: 0.5, spill: 0.1 },
+  { keyColor: '#00ff00', tolerance: 0.000001, softness: 0.000001, spill: 0.5 },
+];
+
+describe('applyChromaKey differential (optimized vs reference)', () => {
+  const SIZES: Array<[number, number]> = [[1, 1], [3, 2], [17, 5], [64, 36]];
+
+  it('matches the reference bit-for-bit on random frames, both array types', () => {
+    for (const key of DIFFERENTIAL_KEYS) {
+      for (const [width, height] of SIZES) {
+        const random = mulberry32(width * 7919 + height * 104729 + key.tolerance * 1e6);
+        const source = new Uint8Array(width * height * 4);
+        const keyRgb = hexToRgb(key.keyColor);
+        for (let i = 0; i < source.length; i += 4) {
+          const roll = random();
+          if (roll < 0.35) {
+            // Near the key color, to exercise the match and softness band.
+            source[i] = Math.max(0, Math.min(255, keyRgb.r + Math.floor(random() * 61) - 30));
+            source[i + 1] = Math.max(0, Math.min(255, keyRgb.g + Math.floor(random() * 61) - 30));
+            source[i + 2] = Math.max(0, Math.min(255, keyRgb.b + Math.floor(random() * 61) - 30));
+          } else {
+            source[i] = Math.floor(random() * 256);
+            source[i + 1] = Math.floor(random() * 256);
+            source[i + 2] = Math.floor(random() * 256);
+          }
+          const alphaRoll = random();
+          source[i + 3] = alphaRoll < 0.1 ? 0 : alphaRoll < 0.2 ? Math.floor(random() * 256) : 255;
+        }
+
+        const fast = new Uint8Array(source);
+        const reference = new Uint8Array(source);
+        applyChromaKey(fast, key);
+        applyChromaKeyReference(reference, key);
+        expect(firstDifference(fast, reference), `Uint8Array ${width}x${height} ${JSON.stringify(key)}`).toBe(-1);
+
+        const fastClamped = new Uint8ClampedArray(source);
+        const referenceClamped = new Uint8ClampedArray(source);
+        applyChromaKey(fastClamped, key);
+        applyChromaKeyReference(referenceClamped, key);
+        expect(
+          firstDifference(fastClamped, referenceClamped),
+          `Uint8ClampedArray ${width}x${height} ${JSON.stringify(key)}`,
+        ).toBe(-1);
+      }
+    }
+  });
+
+  it('matches the reference on the exact key color and threshold boundaries', () => {
+    // Pixels exactly at the key color, exactly at the tolerance distance, and
+    // just inside/outside the softness band, for a range of keys.
+    for (const key of DIFFERENTIAL_KEYS) {
+      const keyRgb = hexToRgb(key.keyColor);
+      const scale = 255 * Math.sqrt(3);
+      const source = new Uint8Array(4 * 6);
+      source.set([keyRgb.r, keyRgb.g, keyRgb.b, 255], 0);
+      const innerPx = Math.round(key.tolerance * scale);
+      source.set([
+        Math.min(255, keyRgb.r + innerPx), keyRgb.g, keyRgb.b, 255,
+        Math.min(255, keyRgb.r + innerPx + 1), keyRgb.g, keyRgb.b, 255,
+        keyRgb.r, Math.min(255, keyRgb.g + Math.round((key.tolerance + key.softness) * scale)), keyRgb.b, 255,
+        255 - keyRgb.r, 255 - keyRgb.g, 255 - keyRgb.b, 128,
+        0, 0, 0, 0,
+      ], 4);
+      const fast = new Uint8Array(source);
+      const reference = new Uint8Array(source);
+      applyChromaKey(fast, key);
+      applyChromaKeyReference(reference, key);
+      expect(firstDifference(fast, reference), JSON.stringify(key)).toBe(-1);
+    }
+  });
+
+  it('stays fast on a 1080p frame', () => {
+    const WIDTH = 1920;
+    const HEIGHT = 1080;
+    const pixels = new Uint8Array(WIDTH * HEIGHT * 4);
+    const random = mulberry32(42);
+    for (let i = 0; i < pixels.length; i += 4) {
+      pixels[i] = Math.floor(random() * 256);
+      pixels[i + 1] = Math.floor(random() * 256);
+      pixels[i + 2] = Math.floor(random() * 256);
+      pixels[i + 3] = 255;
+    }
+    const key: ChromaKey = { keyColor: '#00ff00', tolerance: 0.2, softness: 0.05, spill: 0.5 };
+
+    const started = performance.now();
+    applyChromaKey(pixels, key);
+    const elapsedMs = performance.now() - started;
+
+    // ~25 ms on a developer machine; 2 s leaves ~100x headroom for a loaded
+    // CI box while still catching an accidental quadratic or per-pixel
+    // allocation regression.
+    expect(elapsedMs).toBeLessThan(2000);
   });
 });

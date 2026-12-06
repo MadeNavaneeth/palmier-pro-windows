@@ -279,10 +279,12 @@ export class PreviewCompositor {
           // raster.x/y is the box position title-raster-cache.ts already
           // resolved (the clip's own box for a plain title, the canvas
           // origin for an advanced/baked one) -- title clips cannot carry a
-          // position motion track (set_clip_motion refuses title clips, and
+          // position motion track (set_clip_motion refuses title x/y/r, and
           // transferClipSettings never copies motion fields), so unlike the
-          // video/image branch below there is no motion track to
-          // evaluate here.
+          // video/image branch below there is no position track to
+          // evaluate here. Animated text size (#539) needs no evaluation
+          // here either: the renderer bakes the sampled factor into the
+          // raster's glyphs per frame, so this layer stays identity.
           x: Math.round(raster.x + titleDx + slide.dx),
           y: Math.round(raster.y + titleDy + slide.dy),
           opacity: effectiveAnimatedOpacity(clip, frameIndex),
