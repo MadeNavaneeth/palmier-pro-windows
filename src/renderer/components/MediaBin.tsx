@@ -1193,6 +1193,7 @@ export function CaptionAudioTrackField({
         onChange={(event) => onChange(event.target.value)}
         disabled={disabled}
         data-caption-track
+        aria-label="Audio track"
         className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-[11px] text-text-primary focus:border-accent focus:outline-none"
       >
         {audioTrackSelectOptions(tracks).map((option) => (

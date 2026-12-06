@@ -34,6 +34,9 @@ describe('CaptionAudioTrackField (#429)', () => {
 
     expect(markup).toContain('Audio track');
     expect(markup).toContain('data-caption-track');
+    // Field's label is not associated with the select, so the control
+    // carries its own accessible name.
+    expect(markup).toContain('aria-label="Audio track"');
     expect(markup).toContain('>Default</option>');
     expect(markup).toContain('Track 0 - aac, 2 ch, en');
     expect(markup).toContain('Track 1 - ac3, 6 ch');

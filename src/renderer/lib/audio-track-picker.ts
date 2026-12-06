@@ -77,7 +77,8 @@ export function audioTrackSelectOptions(
  * maps to undefined, which the caller must omit rather than send as 0.
  */
 export function selectedAudioTrackIndex(value: string): number | undefined {
-  if (value === DEFAULT_AUDIO_TRACK_VALUE) return undefined;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+  // Only the decimal forms the options produce. A regex rather than
+  // Number(), which would read ' ' as stream 0.
+  if (!/^\d+$/.test(value)) return undefined;
+  return Number(value);
 }

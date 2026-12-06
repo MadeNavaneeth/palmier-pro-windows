@@ -87,5 +87,7 @@ describe('selectedAudioTrackIndex', () => {
     expect(selectedAudioTrackIndex('two')).toBeUndefined();
     expect(selectedAudioTrackIndex('-1')).toBeUndefined();
     expect(selectedAudioTrackIndex('1.5')).toBeUndefined();
+    // Number(' ') is 0: whitespace must not silently select stream 0.
+    expect(selectedAudioTrackIndex(' ')).toBeUndefined();
   });
 });
