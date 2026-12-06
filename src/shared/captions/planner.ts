@@ -126,14 +126,41 @@ export function planCaptions(
     .filter((w) => w.word.length > 0 && Number.isFinite(w.startSec) && Number.isFinite(w.endSec))
     .sort((a, b) => a.startSec - b.startSec);
 
-  // Greedy line packing: fill lines up to maxChars, never splitting words. */
-  const fits = (words: string[]): boolean => {
-    const lines = packLines(words, maxCharsPerLine);
-    return lines.length <= maxLines && lines.every((line) => line.length <= maxCharsPerLine);
-  };
-
   const cues: CaptionCue[] = [];
   let bucket: WordTiming[] = [];
+
+  // Incremental equivalent of deciding `fits(bucket + word)` by re-running
+  // packLines over the whole bucket for every word (upstream PR #372: large
+  // caption jobs must not re-pack/re-join the bucket per word — that is
+  // O(bucket) string building per word, quadratic in bucket size when a
+  // caller passes a large budget). Only packing *lengths* are tracked here,
+  // applying the same greedy rule packLines uses: a word joins the current
+  // line when it fits within maxCharsPerLine, starts a new line otherwise,
+  // and a lone word wider than the budget still occupies its own (overlong)
+  // line. `packedOverlong` records whether any line already exceeds the
+  // budget, mirroring the `every(line.length <= maxCharsPerLine)` half of the
+  // old fits check — including for non-finite budgets, where `!(len <= max)`
+  // stays false-safe exactly as the length comparison did. flush() still
+  // renders the bucket through packLines once, so cue text is unchanged.
+  let packedLines = 0;
+  let packedLineLen = 0;
+  let packedOverlong = false;
+
+  const advancePacked = (wordLen: number): [number, number, boolean] => {
+    if (packedLines === 0) return [1, wordLen, !(wordLen <= maxCharsPerLine)];
+    const candidate = packedLineLen + 1 + wordLen;
+    if (candidate <= maxCharsPerLine) return [packedLines, candidate, packedOverlong];
+    return [
+      packedLines + 1,
+      wordLen,
+      packedOverlong || !(packedLineLen <= maxCharsPerLine) || !(wordLen <= maxCharsPerLine),
+    ];
+  };
+
+  const fitsNext = (wordLen: number): boolean => {
+    const [lines, , overlong] = advancePacked(wordLen);
+    return lines <= maxLines && !overlong;
+  };
 
   const flush = (): void => {
     if (bucket.length === 0) return;
@@ -144,6 +171,9 @@ export function planCaptions(
       text: lines.join('\n'),
     });
     bucket = [];
+    packedLines = 0;
+    packedLineLen = 0;
+    packedOverlong = false;
   };
 
   for (let i = 0; i < clean.length; i++) {
@@ -158,9 +188,10 @@ export function planCaptions(
 
     // Budget break decided by simulating the real line packing — a flat char
     // count drifts from greedy wrapping once word boundaries interfere (#91).
-    if (bucket.length > 0 && !fits([...bucket.map((w) => w.word), word.word])) flush();
+    if (bucket.length > 0 && !fitsNext(word.word.length)) flush();
 
     bucket.push(word);
+    [packedLines, packedLineLen, packedOverlong] = advancePacked(word.word.length);
 
     // Sentence-ending punctuation is a soft break even under budget — reading
     // rhythm beats packing density.

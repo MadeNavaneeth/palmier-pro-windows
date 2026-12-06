@@ -44,7 +44,6 @@ describe('compactTake (upstream PR #428)', () => {
   it('returns false when source clip does not overlap the range', () => {
     const ctrl = project();
     ctrl.setMarkedRange(500, 600); // range far from clip at 0-2000
-    const clips = ctrl.getClips().filter((c) => c.type === 'video');
     // Clip starts at 0, duration ~2000, range 500-600 does overlap
     // Need a clip that doesn't overlap — use a different approach
     // Place a clip at frame 800 and mark a range at 0-100
@@ -113,7 +112,6 @@ describe('compactTake (upstream PR #428)', () => {
     const ctrl = project();
     ctrl.setMarkedRange(100, 300);
     const clips = ctrl.getClips().filter((c) => c.type === 'video');
-    const before = ctrl.canUndo();
 
     ctrl.compactTake(clips[0].id);
     expect(ctrl.canUndo()).toBe(true);
