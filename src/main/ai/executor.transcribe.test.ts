@@ -128,6 +128,26 @@ describe('transcribe_audio', () => {
     expect(editor.getTracks().filter((t) => t.type === 'video')).toHaveLength(1); // default only
   });
 
+  it('discards captions when the timeline changed during transcription (#372)', async () => {
+    const { editor, executor } = harness({ baseUrl: 'https://x/v1', apiKey: 'k' });
+    mocks.transcribeAudio.mockImplementation(async () => {
+      // A concurrent edit (the user in the window, another surface) moves the
+      // project revision while the long transcription is still running.
+      editor.addMedia({
+        id: 'other', path: wavPath, filename: 'other.wav', type: 'audio',
+        duration: 1, fileSize: 1, addedAt: new Date().toISOString(),
+      });
+      return { text: 'Welcome back.', words: WORDS, segments: [], model: 'whisper-1' };
+    });
+
+    const result = await executor.execute('transcribe_audio', { assetId: 'speech' });
+
+    expect(result.success).toBe(false);
+    expect((result as { error?: string }).error).toMatch(/timeline changed/i);
+    // No caption track was placed: the stale plan never reached the editor.
+    expect(editor.getClips()).toHaveLength(0);
+  });
+
   it('surfaces transport failures without placing clips', async () => {
     const { editor, executor } = harness({ baseUrl: 'https://x/v1', apiKey: 'k' });
     mocks.transcribeAudio.mockRejectedValue(new Error('401 invalid key'));
