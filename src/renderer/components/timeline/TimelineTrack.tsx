@@ -14,8 +14,6 @@ import {
   getDroppedFilePath,
   isAssetCompatibleWithTrack,
 } from '../../lib/dnd';
-import { parseSrt } from '../../../shared/editor/srt';
-import { parseVtt } from '../../../shared/editor/vtt-parse';
 import { formatImportErrors } from '../../../shared/media/import-summary';
 import { useProjectStore } from '../../store/project';
 

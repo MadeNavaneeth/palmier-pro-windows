@@ -88,6 +88,7 @@ import {
 } from '../lib/opacity-track';
 import { curveForEditing } from '../lib/curve-editor';
 import { CurveEditor } from './CurveEditor';
+import { KeyframeLanes } from './KeyframeLanes';
 import { wheelsForEditing } from '../lib/color-wheels';
 import { ColorWheels } from './ColorWheels';
 import { hueCurvesForEditing } from '../lib/hue-curves';
@@ -474,6 +475,11 @@ export function Inspector() {
         {(clip.type === 'video' || clip.type === 'image' || clip.type === 'shape') && (
           <MotionControls clipId={clip.id} />
         )}
+
+        {/* Keyframe lanes: the compact visual summary of every active track on
+            the clip (motion axes, opacity, volume). Select-only in this slice;
+            edits stay in the controls above. Renders nothing without tracks. */}
+        <KeyframeLanes key={clip.id} clipId={clip.id} />
 
         {/* Audio tools — available for audio and video clips (both can carry sound). */}
         {clip.type !== 'image' && clip.type !== 'title' && clip.type !== 'shape' && (
@@ -2152,7 +2158,7 @@ function MotionControls({ clipId }: { clipId: string }) {
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-motion-controls>
       <label className="text-2xs uppercase tracking-wide text-text-muted">Motion</label>
       <Hint>Keyframes interpolate position, rotation, and scale between frames.</Hint>
-      {axes.map(({ axis, label, track, base }) => (
+      {axes.map(({ axis, label, track, base: _base }) => (
         <div key={axis} className="rounded border border-surface-3 bg-surface-2 px-2 py-1">
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-medium text-text-secondary">{label}</span>

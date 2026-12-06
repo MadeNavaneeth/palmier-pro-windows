@@ -33,33 +33,16 @@ function edgeMaskGeometry(
   };
 }
 
-/** The rounded-rectangle signed distance used by the export `geq` expression. */
-function roundedRectDistance(
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-  radius: number,
-): number {
-  const centerX = (width - 1) / 2;
-  const centerY = (height - 1) / 2;
-  const qx = Math.abs(x - centerX) - (centerX - radius);
-  const qy = Math.abs(y - centerY) - (centerY - radius);
-  return Math.sqrt(Math.max(qx, 0) ** 2 + Math.max(qy, 0) ** 2)
+/**
+ * Alpha coverage for one pixel from its rounded-rectangle q components,
+ * matching the FFmpeg `geq` edge expression. `qx`/`qy` are the same values
+ * `roundedRectDistance` uses: |x - centerX| - (centerX - radius) and the y
+ * counterpart.
+ */
+function edgeCoverageFromQ(qx: number, qy: number, radius: number, softness: number): number {
+  const distance = Math.sqrt(Math.max(qx, 0) ** 2 + Math.max(qy, 0) ** 2)
     + Math.min(Math.max(qx, qy), 0)
     - radius;
-}
-
-/** Alpha coverage for one pixel, matching the FFmpeg `geq` edge expression. */
-function edgeCoverage(
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-  radius: number,
-  softness: number,
-): number {
-  const distance = roundedRectDistance(x, y, width, height, radius);
   if (softness <= 0) return distance <= 0 ? 1 : 0;
   return Math.min(1, Math.max(0, -distance / softness));
 }
@@ -117,12 +100,32 @@ export function applyEdgeEffectsToRgba(
   );
   if (radius <= 0 && softness <= 0) return;
 
+  // Loops below are the same expression as roundedRectDistance, with the
+  // frame constants hoisted: qx = |x - centerX| - (centerX - radius) and the
+  // y counterpart, evaluated identically so the distance is bit-identical.
+  const centerX = (width - 1) / 2;
+  const centerY = (height - 1) / 2;
+  const cornerX = centerX - radius;
+  const cornerY = centerY - radius;
+  // With qx <= interior and qy <= interior (interior capped at 0, so both
+  // are <= 0), the distance is max(qx, qy) - radius <= interior - radius,
+  // which is <= -softness: -radius <= -softness when softness >= radius, and
+  // interior = radius - softness otherwise. The coverage is then exactly 1
+  // (for softness 0, distance <= -radius < 0 also yields 1), so skipping the
+  // pixel is identical to the coverage === 1 early exit below, without the
+  // sqrt. Capping at 0 matters: a positive q makes the sqrt term positive,
+  // and sqrt(qx^2 + qy^2) can exceed max(qx, qy).
+  const interior = Math.min(radius - softness, 0);
+
+  let index = 0;
   for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const index = (y * width + x) * 4;
+    const qy = Math.abs(y - centerY) - cornerY;
+    for (let x = 0; x < width; x += 1, index += 4) {
       const alpha = data[index + 3];
       if (alpha === 0) continue;
-      const coverage = edgeCoverage(x, y, width, height, radius, softness);
+      const qx = Math.abs(x - centerX) - cornerX;
+      if (qx <= interior && qy <= interior) continue;
+      const coverage = edgeCoverageFromQ(qx, qy, radius, softness);
       if (coverage === 1) continue;
       data[index + 3] = Math.round(alpha * coverage);
     }

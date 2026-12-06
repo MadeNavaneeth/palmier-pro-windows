@@ -28,7 +28,6 @@ export function useSnapIndicator(): SnapIndicator {
 
     // Check if the current position aligns with a snap point
     const snapPoints = useTimelineStore.getState().getSnapPoints(drag.clipId);
-    const threshold = useTimelineStore.getState().snapThresholdFrames;
 
     for (const point of snapPoints) {
       // Check clip start against snap point
