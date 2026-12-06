@@ -91,6 +91,29 @@ export function revealFailureMessage(result: unknown): string | null {
 }
 
 /**
+ * The name a Save preset would store, or `null` when Save must stay disabled.
+ *
+ * A typed name wins (trimmed); with the name box blank the deferred v1
+ * `savePreset` naming survives as the fallback (`My MP4 normal` and so on),
+ * so Save works straight away for the common case. A name already taken —
+ * compared case-insensitively, the way the grade-preset store refuses a
+ * duplicate name — is refused rather than overwritten: named-preset saves in
+ * this app do not prompt to overwrite, they ask for a fresh name.
+ */
+export function resolveNewExportPresetName(
+  typedName: string,
+  format: Format,
+  quality: Quality,
+  existingNames: readonly string[],
+): string | null {
+  const name = typedName.trim() || `My ${format.toUpperCase()} ${quality}`;
+  const taken = existingNames.some(
+    (existing) => existing.trim().toLowerCase() === name.toLowerCase(),
+  );
+  return taken ? null : name;
+}
+
+/**
  * Does the render actually put caption text on screen? The panel gates the
  * sidecar on this so a project with no titles never writes an empty `.vtt`.
  *
@@ -277,6 +300,11 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
   const hasTitles = useTimelineStore((s) => hasCaptionTitles(s.project));
   const [exportCaptions, setExportCaptions] = useState(true);
   const [presets, setPresets] = useState<ExportPreset[]>([]);
+  // The recall select is controlled so Save/Delete update the selection
+  // coherently: a fresh save selects the new preset, deleting the selected
+  // preset falls back to the placeholder instead of a stale id.
+  const [selectedPresetId, setSelectedPresetId] = useState('');
+  const [presetName, setPresetName] = useState('');
   const [recentExports, setRecentExports] = useState<ExportHistoryEntry[]>([]);
   const [isExporting, setIsExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
@@ -340,25 +368,34 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     setUseRange(preset.useRange && hasRange);
   }, [hasRange]);
 
+  const selectedPreset = presets.find((p) => p.id === selectedPresetId) ?? null;
+  const newPresetName = resolveNewExportPresetName(
+    presetName, format, quality, presets.map((p) => p.name),
+  );
+  const presetNameTaken = presetName.trim() !== '' && newPresetName === null;
+
   const savePreset = useCallback(() => {
-    const name = `My ${format.toUpperCase()} ${quality}`;
+    if (!newPresetName) return;
     const preset: ExportPreset = {
       id: `${Date.now()}`,
-      name,
+      name: newPresetName,
       format,
       quality,
       useRange,
     };
     const next = [...presets, preset];
     setPresets(next);
+    setSelectedPresetId(preset.id);
+    setPresetName('');
     void window.palmier.media.setPresets(next);
-  }, [presets, format, quality, useRange]);
+  }, [presets, format, quality, useRange, newPresetName]);
 
   const deletePreset = useCallback((id: string) => {
     const next = presets.filter((p) => p.id !== id);
     setPresets(next);
+    if (selectedPresetId === id) setSelectedPresetId('');
     void window.palmier.media.setPresets(next);
-  }, [presets]);
+  }, [presets, selectedPresetId]);
 
   const handleExport = useCallback(async () => {
     setError(null);
@@ -464,25 +501,62 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
 
         {!isExporting && !outputPath ? (
           <>
-            {/* Presets */}
-            {presets.length > 0 && (
-              <div className="mb-4">
-                <label className="block text-xs text-text-secondary mb-1.5">Presets</label>
-                <select
-                  onChange={(e) => {
-                    const preset = presets.find((p) => p.id === e.target.value);
-                    if (preset) applyPreset(preset);
+            {/* Presets: recall via the select; Save/Delete act on the
+                current settings and the selected preset. The section always
+                renders — gated on presets.length > 0 it could never create
+                the first preset. Button/input styling is the panel's own
+                secondary-button and select classes above. */}
+            <div className="mb-4">
+              <label className="block text-xs text-text-secondary mb-1.5">Presets</label>
+              <select
+                value={selectedPresetId}
+                onChange={(e) => {
+                  setSelectedPresetId(e.target.value);
+                  const preset = presets.find((p) => p.id === e.target.value);
+                  if (preset) applyPreset(preset);
+                }}
+                className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
+              >
+                <option value="">Choose a preset…</option>
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <input
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newPresetName) savePreset();
                   }}
-                  defaultValue=""
-                  className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
+                  placeholder="Preset name"
+                  aria-label="Preset name"
+                  className="min-w-0 flex-1 rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
+                />
+                <button
+                  onClick={savePreset}
+                  disabled={!newPresetName}
+                  className="rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-xs text-text-secondary transition hover:border-surface-4 hover:text-text-primary disabled:opacity-40"
                 >
-                  <option value="">Choose a preset…</option>
-                  {presets.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
+                  Save preset
+                </button>
+                <button
+                  onClick={() => {
+                    if (selectedPreset) deletePreset(selectedPreset.id);
+                  }}
+                  disabled={!selectedPreset}
+                  title={selectedPreset ? `Delete “${selectedPreset.name}”` : undefined}
+                  className="rounded border border-red-500/50 px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 transition disabled:opacity-40"
+                >
+                  Delete preset
+                </button>
               </div>
-            )}
+              {presetNameTaken && (
+                <p className="mt-1 text-[9px] text-red-400">
+                  A preset with that name already exists.
+                </p>
+              )}
+            </div>
 
             {/* Interchange (#154): project XML for Resolve / FCP / Premiere */}
             <div className="mb-4">
