@@ -2,14 +2,20 @@
  * Replicate Generation Provider — runs open-source models via API.
  *
  * Supported (including free-tier open models):
- * - stability-ai/sdxl, flux-schnell, flux-dev, realvisxl, stable-diffusion-3 (image)
- * - stability-ai/stable-video-diffusion, minimax, luma (video)
+ * - stability-ai/sdxl, flux-schnell, flux-dev, stable-diffusion-3 (image)
+ * - minimax/video-01 (video)
  * - meta/musicgen, suno/bark (audio)
+ *
+ * Catalog verified live 2026-12-06: adirik/realvisxl-v3-multi-controlnet-lora,
+ * stability-ai/stable-video-diffusion:latest and luma/dream-machine now 404
+ * with no official successor and were removed. The :latest audio/image ids
+ * stay unchanged pending an authenticated check (see PR notes).
  *
  * Uses the Replicate HTTP API directly.
  */
 
 import type {
+  GenerationDurationLimits,
   GenerationExecutionContext,
   GenerationProvider,
   GenerationRequest,
@@ -21,6 +27,15 @@ import { downloadFile, sleep } from './util';
 import { encodeReferenceImage } from './reference-image';
 
 const REPLICATE_API = 'https://api.replicate.com/v1';
+
+/**
+ * MiniMax video-01. Its Replicate model page
+ * (https://replicate.com/minimax/video-01) describes 6-second videos
+ * ("generates 6-second videos" / "up to 6 seconds") while its schema
+ * exposes no duration input at all. Provisional limit below: pre-call
+ * requests over 6s are refused; the payload is unchanged.
+ */
+const MINIMAX_VIDEO_01 = 'minimax/video-01';
 
 export class ReplicateProvider implements GenerationProvider {
   readonly id = 'replicate';
@@ -44,16 +59,11 @@ export class ReplicateProvider implements GenerationProvider {
         'stability-ai/sdxl:latest',
         'black-forest-labs/flux-schnell',
         'black-forest-labs/flux-dev',
-        'adirik/realvisxl-v3-multi-controlnet-lora',
         'stability-ai/stable-diffusion-3',
       ];
     }
     if (type === 'video') {
-      return [
-        'stability-ai/stable-video-diffusion:latest',
-        'minimax/video-01',
-        'luma/dream-machine',
-      ];
+      return [MINIMAX_VIDEO_01];
     }
     if (type === 'audio') {
       return [
@@ -62,6 +72,12 @@ export class ReplicateProvider implements GenerationProvider {
       ];
     }
     return [];
+  }
+
+  getModelDurationLimits(model: string): GenerationDurationLimits | undefined {
+    // Provisional, from the model-page prose above: no duration input in
+    // the schema, so there is no minimum to enforce — only the ceiling.
+    return model === MINIMAX_VIDEO_01 ? { kind: 'range', maxSeconds: 6 } : undefined;
   }
 
   async generate(
