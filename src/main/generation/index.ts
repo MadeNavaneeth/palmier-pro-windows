@@ -21,9 +21,11 @@ import {
   GenerationTimeoutError,
   configureGenerationProvider,
   configuredProvidersFor,
+  getGenerationProvider,
   listGenerationProviders,
   registerGenerationProvider,
   runGeneration,
+  validateGenerationDuration,
 } from './manager';
 
 // Builtin providers are registered here rather than in the manager so the
@@ -104,6 +106,22 @@ export function registerGenerationHandlers(): void {
         success: false,
         error: `No configured generation provider supports ${requestData.type}.`,
       };
+    }
+
+    // Per-model duration limit, pre-validated synchronously for the same
+    // reason as the provider checks above: the invoke fails with the named
+    // limit instead of a generic start failure, and no request is started.
+    // (runGeneration enforces the same rule again as the shared backstop.)
+    const durationProvider = providerId
+      ? getGenerationProvider(providerId)
+      : configuredProvidersFor(requestData.type)[0];
+    if (durationProvider) {
+      const durationModelId = (typeof requestData.extra?.model === 'string' && requestData.extra.model)
+        || durationProvider.getModels(requestData.type)[0];
+      const durationError = validateGenerationDuration(
+        durationProvider, durationModelId, requestData.durationSeconds,
+      );
+      if (durationError) return { success: false, error: durationError };
     }
 
     void runGeneration(requestData, {

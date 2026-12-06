@@ -132,6 +132,34 @@ describe('generation IPC lifecycle', () => {
     ]);
   });
 
+  it('refuses an over-limit duration synchronously, naming the model limit, without starting generation', async () => {
+    const generate = vi.fn(
+      async (request: GenerationRequest): Promise<GenerationResult> => ({
+        id: request.id,
+        status: 'completed',
+        outputPath: 'result.png',
+      }),
+    );
+    setGenerationProviders([fakeProvider({
+      getModelDurationLimits: (model) =>
+        model === 'fake-model' ? { kind: 'range', maxSeconds: 6 } : undefined,
+      generate,
+    })]);
+    const win = fakeWindow(1);
+    fromWebContents.mockImplementation(() => win);
+
+    const start = handler('generation:start');
+    const refused = await start(
+      { sender: { id: 1 } },
+      { type: 'video', prompt: 'x', provider: 'ipc-fake', durationSeconds: 8 },
+    ) as { success: boolean; error?: string };
+
+    expect(refused).toMatchObject({ success: false });
+    expect(refused.error).toContain('IPC Fake fake-model generates up to 6s (got 8s)');
+    expect(generate).not.toHaveBeenCalled();
+    expect(win.webContents.send).not.toHaveBeenCalled();
+  });
+
   it('emits no completion after cancellation, so a late result cannot be imported', async () => {
     let release!: (result: GenerationResult) => void;
     let captured!: () => void;

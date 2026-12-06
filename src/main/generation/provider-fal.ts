@@ -10,6 +10,7 @@
  */
 
 import type {
+  GenerationDurationLimits,
   GenerationExecutionContext,
   GenerationProvider,
   GenerationRequest,
@@ -21,6 +22,13 @@ import { downloadFile, sleep } from './util';
 import { encodeReferenceImage } from './reference-image';
 
 const FAL_API_BASE = 'https://queue.fal.run';
+
+/**
+ * Kling v1 text-to-video. Its fal schema types duration as the string enum
+ * "5" | "10" (default "5") — see the model API reference at
+ * https://fal.ai/models/fal-ai/kling-video/v1/standard/text-to-video/api (duration).
+ */
+const KLING_V1_TEXT_TO_VIDEO = 'fal-ai/kling-video/v1/standard/text-to-video';
 
 export class FalProvider implements GenerationProvider {
   readonly id = 'fal';
@@ -51,13 +59,20 @@ export class FalProvider implements GenerationProvider {
     }
     if (type === 'video') {
       return [
-        'fal-ai/kling-video/v1/standard/text-to-video',
+        KLING_V1_TEXT_TO_VIDEO,
         'fal-ai/minimax-video/video-01',
         'fal-ai/luma-dream-machine',
         'fal-ai/wan/v2.1/text-to-video',
       ];
     }
     return [];
+  }
+
+  getModelDurationLimits(model: string): GenerationDurationLimits | undefined {
+    // Sourced from the fal model API reference above: duration is the
+    // string enum "5" | "10". No other catalogued fal model publishes
+    // a duration limit here, so none is encoded for them.
+    return model === KLING_V1_TEXT_TO_VIDEO ? { kind: 'enum', values: [5, 10] } : undefined;
   }
 
   async generate(
@@ -214,7 +229,15 @@ export class FalProvider implements GenerationProvider {
         field: 'image_url',
       });
     }
-    if (request.durationSeconds) payload.duration = request.durationSeconds;
+    if (request.durationSeconds) {
+      // Kling v1 schema types duration as a string enum, so the number
+      // this adapter carries must be sent as "5"/"10" for that model;
+      // every other model keeps receiving the number as before. Omitted
+      // stays omitted above, leaving fal to apply the model default.
+      payload.duration = model === KLING_V1_TEXT_TO_VIDEO
+        ? String(request.durationSeconds)
+        : request.durationSeconds;
+    }
 
     return payload;
   }
