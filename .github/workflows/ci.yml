@@ -90,7 +90,20 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install FFmpeg
-        uses: FedericoCarboni/setup-ffmpeg@v3
+        # Downloaded directly rather than through setup-ffmpeg: the action
+        # resolves even a pinned version via the provider's readme, which
+        # intermittently fails ("Failed to read version from readme"). 7.0.2 is
+        # the version the export graph is validated against, and the archive's
+        # sha256 is pinned below. x64 only, matching the ubuntu-latest runner.
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+          curl -fsSL https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz -o /tmp/ffmpeg.tar.xz
+          echo "abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67  /tmp/ffmpeg.tar.xz" | sha256sum -c -
+          mkdir -p /tmp/ffmpeg
+          tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg --strip-components=1
+          sudo cp /tmp/ffmpeg/ffmpeg /tmp/ffmpeg/ffprobe /usr/local/bin/
+          ffmpeg -version | head -1
 
       - name: Install dependencies
         run: npm ci
