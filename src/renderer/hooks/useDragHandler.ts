@@ -44,7 +44,7 @@ export function useDragHandler() {
   );
 
   const handleMouseUp = useCallback(
-    (e: MouseEvent) => {
+    (_e: MouseEvent) => {
       if (!isDragging) return;
       if (rafRef.current) {
         cancelAnimationFrame(rafRef.current);

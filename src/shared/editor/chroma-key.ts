@@ -110,18 +110,6 @@ export function hexToRgb(hex: string): { r: number; g: number; b: number } {
 }
 
 /**
- * Per-pixel RGB distance to the key color, normalized so 1.0 spans the full
- * 0-255 cube diagonal — the same metric FFmpeg's colorkey filter uses, so
- * preview and export key the same pixels at the same tolerance value.
- */
-function colorDistance(r: number, g: number, b: number, key: { r: number; g: number; b: number }): number {
-  const dr = r - key.r;
-  const dg = g - key.g;
-  const db = b - key.b;
-  return Math.sqrt(dr * dr + dg * dg + db * db) / (255 * Math.sqrt(3));
-}
-
-/**
  * Apply chroma key + spill suppression to an RGBA buffer in place.
  *
  * `tolerance` sets the inner threshold; `softness` extends it into a linear
@@ -137,9 +125,18 @@ function colorDistance(r: number, g: number, b: number, key: { r: number; g: num
  */
 export function applyChromaKey(pixels: Uint8ClampedArray | Uint8Array, key: ChromaKey): void {
   const keyRgb = hexToRgb(key.keyColor);
+  const keyR = keyRgb.r;
+  const keyG = keyRgb.g;
+  const keyB = keyRgb.b;
+  // Normalization constant for the 0-255 cube diagonal: the same metric
+  // FFmpeg's colorkey filter uses, so preview and export key the same pixels
+  // at the same tolerance value. Hoisted out of the loop; Math.sqrt is
+  // deterministic, so the divisor is bit-identical to computing it per pixel.
+  const scale = 255 * Math.sqrt(3);
   const inner = key.tolerance;
   const outer = key.tolerance + key.softness;
   const band = outer - inner;
+  const spill = key.spill;
 
   for (let i = 0; i < pixels.length; i += 4) {
     const r = pixels[i];
@@ -148,26 +145,33 @@ export function applyChromaKey(pixels: Uint8ClampedArray | Uint8Array, key: Chro
     const a = pixels[i + 3];
     if (a === 0) continue;
 
-    const distance = colorDistance(r, g, b, keyRgb);
+    const dr = r - keyR;
+    const dg = g - keyG;
+    const db = b - keyB;
+    const distance = Math.sqrt(dr * dr + dg * dg + db * db) / scale;
     let coverage = 1; // 1 = fully opaque (unkeyed), 0 = fully keyed out
     if (distance <= inner) {
       coverage = 0;
     } else if (distance < outer && band > 0) {
       coverage = (distance - inner) / band;
     }
+    // Fully opaque: the alpha write below would store Math.round(a * 1) === a
+    // and spill is skipped, so the pixel is already its final value.
+    if (coverage === 1) continue;
 
-    if (key.spill > 0 && coverage < 1) {
+    if (spill > 0 && coverage < 1) {
       // Desaturate toward luma in proportion to how "keyed" this pixel is,
       // so a partially-keyed edge pixel loses its green/blue tint before
       // alpha drops it out entirely.
-      const spillAmount = key.spill * (1 - coverage);
+      const spillAmount = spill * (1 - coverage);
       const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       pixels[i] = r + (luma - r) * spillAmount;
       pixels[i + 1] = g + (luma - g) * spillAmount;
       pixels[i + 2] = b + (luma - b) * spillAmount;
     }
 
-    pixels[i + 3] = Math.round(a * coverage);
+    // coverage === 0 stores 0 directly: Math.round(a * 0) is exactly 0.
+    pixels[i + 3] = coverage === 0 ? 0 : Math.round(a * coverage);
   }
 }
 
