@@ -2040,14 +2040,58 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
       const raw = await fs.readFile(rawPath);
       return raw[(50 * 320 + x) * 3]!;
     };
-    // Legacy at canvas 45: position moves (pos70) but scale holds at the
-    // last real frame (local 29, abs 59: sx=89/60), left edge ~57.9.
-    // Unclamped clones would evaluate abs75 (sx=1.75, left ~51.3).
-    expect(await redAtFrame(45, 55)).toBeLessThan(80);
+    // Legacy at canvas 30: left edge 40 (compensation scale = warp scale
+    // at the first frame). Frozen-compensation would put it at ~27.9.
+    expect(await redAtFrame(30, 35)).toBeLessThan(80);
+    expect(await redAtFrame(30, 50)).toBeGreaterThan(150);
+    // Canvas 45: warp scale holds at last real (abs 59: sx=89/60) but
+    // anchor compensation evaluates on the canvas clock (abs 45:
+    // sx=1.25), so left edge ~63.8. Frozen compensation would put it
+    // at ~57.9; unclamped warp at ~51.3.
+    expect(await redAtFrame(45, 60)).toBeLessThan(80);
     expect(await redAtFrame(45, 90)).toBeGreaterThan(150);
-    // Canvas 59: legacy left ~86 (pos98, frozen sx); unclamped ~73.4.
+    // Canvas 59: both clocks reach abs 59, left edge ~85.9 either way.
     expect(await redAtFrame(59, 80)).toBeLessThan(80);
     expect(await redAtFrame(59, 110)).toBeGreaterThan(150);
+  });
+
+  it('holds scale/rotation at last real frame while anchor compensation follows canvas clock (#68 review)', async () => {
+    const solidPath = path.join(tmpDir, 'solid-red-delayed-rot.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-delayed-rot.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 90, value: 2 }],
+        motionX: [{ frame: 30, value: 40 }, { frame: 90, value: 160 }],
+        motionRot: [{ frame: 30, value: 0 }, { frame: 90, value: 90 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(project, { outputPath, format: 'mp4', quality: 'draft' }, 320, 240, 30, 60);
+    expect(args.join(' ')).toContain('perspective=');
+    expect(args.join(' ')).not.toContain('rotate=');
+    await execFileAsync('ffmpeg', args);
+    const rawPath = path.join(tmpDir, 'animated-delayed-rot-frame45.raw');
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', outputPath, '-vf', "select='eq(n,45)'", '-frames:v', '1',
+      '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+    ]);
+    const raw = await fs.readFile(rawPath);
+    const redAt = (x: number, y: number) => raw[(y * 320 + x) * 3]!;
+    // Canvas 45 via legacy affine (frozen warp sx=89/60, theta=43.5deg;
+    // canvas compensation sx=1.25, theta=22.5deg): (215,90) is inside
+    // the legacy rect but outside the frozen-compensation rect, and
+    // (20,235) is the converse — both >32px from every edge.
+    expect(redAt(215, 90)).toBeGreaterThan(150);
+    expect(redAt(20, 235)).toBeLessThan(80);
   });
 
   it('holds fade alpha after secondary EOF on delayed clips (#68 review)', async () => {

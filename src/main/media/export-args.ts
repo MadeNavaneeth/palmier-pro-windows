@@ -1135,6 +1135,16 @@ function buildFilterGraph(
         const perspectivePositionTimeVar = `((on-1)+(${rangeStartFrame}))/${fps}`;
         const perspectiveMotionXExpr = motionExpression(clip.motionX, rotSecPerFrame, perspectivePositionTimeVar);
         const perspectiveMotionYExpr = motionExpression(clip.motionY, rotSecPerFrame, perspectivePositionTimeVar);
+        // Anchor compensation follows the canvas clock (unclamped), as
+        // the legacy overlay pivot terms do; only the warp's own
+        // scale/rotation (perspectiveScaleTimeVar above) hold past EOF.
+        const perspectiveCanvasScaleXExpr = motionExpression(clip.motionScaleX, rotSecPerFrame, perspectivePositionTimeVar)
+          ?? (Number.isFinite(clip.scaleX) ? clip.scaleX.toFixed(6) : '1.000000');
+        const perspectiveCanvasScaleYExpr = motionExpression(clip.motionScaleY, rotSecPerFrame, perspectivePositionTimeVar)
+          ?? (Number.isFinite(clip.scaleY) ? clip.scaleY.toFixed(6) : '1.000000');
+        const perspectiveCanvasRotDegExpr = motionExpression(clip.motionRot, rotSecPerFrame, perspectivePositionTimeVar)
+          ?? (Number.isFinite(clip.rotation) ? clip.rotation.toFixed(6) : '0.000000');
+        const perspectiveCanvasAngleExpr = `(${perspectiveCanvasRotDegExpr})*PI/180`;
         const perspectivePosXExpr = perspectiveMotionXExpr ?? `${Math.round(clip.x)}`;
         const perspectivePosYExpr = perspectiveMotionYExpr ?? `${Math.round(clip.y)}`;
         // Entering-frame dimensions are NOT the probed asset dimensions:
@@ -1241,6 +1251,44 @@ function buildFilterGraph(
           );
           extentRight = positionRangeX.max + anchorX + cornerRadius;
           extentBottom = positionRangeY.max + anchorY + cornerRadius;
+          if (clip.startFrame > 0) {
+            // Split clocks post-EOF: translation terms now span the
+            // canvas-clock compensation and frozen centre/warp terms,
+            // so bound by their radii sum (see corner derivation).
+            const maxAbsSx = Math.max(Math.abs(scaleRangeX.min), Math.abs(scaleRangeX.max));
+            const maxAbsSy = Math.max(Math.abs(scaleRangeY.min), Math.abs(scaleRangeY.max));
+            const splitRadius = Math.hypot(
+              maxAbsSx * Math.abs(anchorX - clipBoxWidth / 2),
+              maxAbsSy * Math.abs(anchorY - clipBoxHeight / 2),
+            ) + Math.hypot(maxAbsSx * (clipBoxWidth / 2), maxAbsSy * (clipBoxHeight / 2))
+              + Math.hypot(maxAbsSx * clipBoxWidth, maxAbsSy * clipBoxHeight);
+            extentRight = positionRangeX.max + anchorX + splitRadius;
+            extentBottom = positionRangeY.max + anchorY + splitRadius;
+          }
+        } else if (clip.startFrame > 0) {
+          // Unrotated split clocks: left edge uses canvas-clock
+          // compensation, right edge adds the frozen warp width.
+          // Both scale extremes are candidates for each term.
+          let splitRight = -Infinity;
+          for (const pos of [positionRangeX.min, positionRangeX.max]) {
+            for (const sxCanvas of [scaleRangeX.min, scaleRangeX.max]) {
+              for (const sxFrozen of [scaleRangeX.min, scaleRangeX.max]) {
+                const left = pos + anchorX - anchorX * sxCanvas;
+                splitRight = Math.max(splitRight, left, left + clipBoxWidth * sxFrozen);
+              }
+            }
+          }
+          let splitBottom = -Infinity;
+          for (const pos of [positionRangeY.min, positionRangeY.max]) {
+            for (const syCanvas of [scaleRangeY.min, scaleRangeY.max]) {
+              for (const syFrozen of [scaleRangeY.min, scaleRangeY.max]) {
+                const top = pos + anchorY - anchorY * syCanvas;
+                splitBottom = Math.max(splitBottom, top, top + clipBoxHeight * syFrozen);
+              }
+            }
+          }
+          extentRight = splitRight;
+          extentBottom = splitBottom;
         }
         const uncappedBoxWidth = Math.max(1, Math.ceil(contentWidth) + 2 * padMargin, Math.ceil(extentRight));
         const uncappedBoxHeight = Math.max(1, Math.ceil(contentHeight) + 2 * padMargin, Math.ceil(extentBottom));
@@ -1268,8 +1316,8 @@ function buildFilterGraph(
         const scaleFactorY = clipBoxHeight / contentHeight;
         const anchorXText = anchorX.toFixed(6);
         const anchorYText = anchorY.toFixed(6);
-        const contentPosX = `(${perspectivePosXExpr})+(${anchorXText})-((${anchorXText})*(${perspectiveScaleXExpr}))`;
-        const contentPosY = `(${perspectivePosYExpr})+(${anchorYText})-((${anchorYText})*(${perspectiveScaleYExpr}))`;
+        const contentPosX = `(${perspectivePosXExpr})+(${anchorXText})-((${anchorXText})*(${perspectiveCanvasScaleXExpr}))`;
+        const contentPosY = `(${perspectivePosYExpr})+(${anchorYText})-((${anchorYText})*(${perspectiveCanvasScaleYExpr}))`;
         let cornerX0 = `(${contentPosX})-(${((padMargin * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
         let cornerY0 = `(${contentPosY})-(${((padMargin * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
         let cornerX1 = `(${cornerX0})+(${((boxWidth * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
@@ -1295,7 +1343,28 @@ function buildFilterGraph(
           // amplifying a 5e-7 rounding error to tens of pixels. (The
           // unrotated margin/span constants are already products, so
           // toFixed(6) there is an absolute ~5e-7 error — negligible.)
+          // Post-EOF split (delayed clips): legacy dest is
+          // base+anchor - R_canvas(pivot_canvas-centre_canvas)
+          // - R_frozen*centre_frozen + R_frozen*warp(p), with warp
+          // scale/rotation frozen at the last real frame but the
+          // compensation terms on the canvas clock. Pre-EOF (and at
+          // start frame 0) the clocks coincide and the compact form
+          // below reduces to exactly that.
+          const diffCanvasX = `(${perspectiveCanvasScaleXExpr})*(${anchorXText}-(${clipBoxWidth / 2}))`;
+          const diffCanvasY = `(${perspectiveCanvasScaleYExpr})*(${anchorYText}-(${clipBoxHeight / 2}))`;
+          const centreFrozenX = `(${perspectiveScaleXExpr})*(${clipBoxWidth / 2})`;
+          const centreFrozenY = `(${perspectiveScaleYExpr})*(${clipBoxHeight / 2})`;
           const rotatedCorner = (boxX: number, boxY: number): [string, string] => {
+            const wx = `(${perspectiveScaleXExpr})*(${String(scaleFactorX)}*(${boxX - padMargin}))`;
+            const wy = `(${perspectiveScaleYExpr})*(${String(scaleFactorY)}*(${boxY - padMargin}))`;
+            if (clip.startFrame > 0) {
+              const tx = `(${perspectivePosXExpr})+(${anchorXText})-((${diffCanvasX})*cos(${perspectiveCanvasAngleExpr})-(${diffCanvasY})*sin(${perspectiveCanvasAngleExpr}))-(${centreFrozenX}*cos(${perspectiveAngleExpr})-(${centreFrozenY})*sin(${perspectiveAngleExpr}))`;
+              const ty = `(${perspectivePosYExpr})+(${anchorYText})-((${diffCanvasX})*sin(${perspectiveCanvasAngleExpr})+(${diffCanvasY})*cos(${perspectiveCanvasAngleExpr}))-(${centreFrozenX}*sin(${perspectiveAngleExpr})+(${centreFrozenY})*cos(${perspectiveAngleExpr}))`;
+              return [
+                `(${tx})+((${wx})*cos(${perspectiveAngleExpr}))-((${wy})*sin(${perspectiveAngleExpr}))`,
+                `(${ty})+((${wx})*sin(${perspectiveAngleExpr}))+((${wy})*cos(${perspectiveAngleExpr}))`,
+              ];
+            }
             const vx = `(${perspectiveScaleXExpr})*(${String(scaleFactorX)}*(${boxX - padMargin})-(${anchorXText}))`;
             const vy = `(${perspectiveScaleYExpr})*(${String(scaleFactorY)}*(${boxY - padMargin})-(${anchorYText}))`;
             return [
