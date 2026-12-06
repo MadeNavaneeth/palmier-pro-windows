@@ -1291,11 +1291,26 @@ function buildFilterGraph(
           [cornerX2, cornerY2] = rotatedCorner(0, boxHeight);
           [cornerX3, cornerY3] = rotatedCorner(boxWidth, boxHeight);
         }
+        // Delayed-start clips: overlay framesync pairs local frame k with
+        // canvas frame k, but the trimmed secondary only carries
+        // ~durationFrames frames, so past its EOF the overlay repeats the
+        // final warped frame with its position frozen — while legacy
+        // keeps evaluating position on the canvas clock over the same
+        // repeated frame. Clone-pad before the warp when the rebased
+        // start leaves a shortfall, so cloned frames flow through the
+        // perspective with advancing `on` (position keeps moving; scale/
+        // rotation expressions are clamped by their tracks at clip end
+        // in the common case). Clones past the canvas end are never
+        // pulled, and the pad pixel cap above bounds their size.
+        const tpadFilter = clip.startFrame > 0
+          ? `tpad=stop_mode=clone:stop_duration=${((clip.startFrame + clip.durationFrames + 2) / fps).toFixed(6)}`
+          : null;
         if (boxWidth * boxHeight <= MAX_GATED_PAD_PIXELS) {
           useConstantSizePerspectiveScale = true;
           transformFilters = [
             `scale=${referenceWidth}:${referenceHeight}:flags=bicubic`,
             `pad=${boxWidth}:${boxHeight}:${padMargin}:${padMargin}:color=black@0`,
+            ...(tpadFilter ? [tpadFilter] : []),
             `perspective=x0='${cornerX0}':y0='${cornerY0}':x1='${cornerX1}':y1='${cornerY1}'`
               + `:x2='${cornerX2}':y2='${cornerY2}':x3='${cornerX3}':y3='${cornerY3}'`
               + ':sense=destination:interpolation=cubic:eval=frame',

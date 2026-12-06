@@ -1984,19 +1984,27 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
       320, 240, 30, 60,
     );
     expect(args.join(' ')).toContain('((on-1)+(0))/30');
+    expect(args.join(' ')).toContain('tpad=stop_mode=clone:stop_duration=2.066667');
     await execFileAsync('ffmpeg', args);
 
-    const rawPath = path.join(tmpDir, 'animated-motion30-frame30.raw');
-    await execFileAsync('ffmpeg', [
-      '-y', '-i', outputPath,
-      '-vf', "select='eq(n,30)'", '-frames:v', '1',
-      '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
-    ]);
-    const raw = await fs.readFile(rawPath);
-    const redAt = (x: number, y: number) => raw[(y * 320 + x) * 3]!;
+    const frameRedAt = async (frame: number, x: number, y: number) => {
+      const rawPath = path.join(tmpDir, `animated-motion30-frame${frame}.raw`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath,
+        '-vf', `select='eq(n,${frame})'`, '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+      ]);
+      const raw = await fs.readFile(rawPath);
+      return raw[(y * 320 + x) * 3]!;
+    };
     // First clip frame: content left edge is exactly x=40 (sx=1 there).
-    expect(redAt(50, 50)).toBeGreaterThan(150);
-    expect(redAt(10, 50)).toBeLessThan(80);
+    expect(await frameRedAt(30, 50, 50)).toBeGreaterThan(150);
+    expect(await frameRedAt(30, 10, 50)).toBeLessThan(80);
+    // Frame 45 (motionX=70, sx=1.1): legacy keeps evaluating position on
+    // the canvas clock, so the left edge is ~67.5 even after the
+    // 30-frame secondary stream EOFs and its last frame repeats.
+    expect(await frameRedAt(45, 60, 50)).toBeLessThan(80);
+    expect(await frameRedAt(45, 90, 50)).toBeGreaterThan(150);
   });
 
   it('encodes animated custom-anchor scale at constant size with correct pixels (#65)', async () => {
