@@ -642,8 +642,10 @@ export function buildFfmpegArgs(
       // shape overlay's motion expressions — the commas inside the
       // piecewise curves would otherwise read as option separators.
       // Titles without a scale track keep the byte-identical integer.
+      // shapeTimeVar (not bare t) keeps ranged exports on the absolute
+      // keyframe clock, exactly like the shape motion above.
       const baseFontPx = (clip.titleSizeRatio ?? 0.09) * height;
-      const animatedFontSize = titleFontSizeExpression(clip, baseFontPx, 1 / fps);
+      const animatedFontSize = titleFontSizeExpression(clip, baseFontPx, 1 / fps, shapeTimeVar);
       const fontsizePart = animatedFontSize !== undefined
         ? `:fontsize='${animatedFontSize}'`
         : `:fontsize=${Math.round(baseFontPx)}`;

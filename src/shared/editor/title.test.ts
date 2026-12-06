@@ -423,7 +423,7 @@ describe('animated text size (#539: scale tracks reuse)', () => {
     });
     const expr = titleFontSizeExpression(clip, 108, 1 / 30);
     expect(expr).toBeDefined();
-    expect(expr).toContain('108.0000*(');
+    expect(expr).toContain('max(8,108.0000*('); // 8px floor mirrors drawTitle
     expect(expr).toContain('min(');
     expect(expr).toContain('if(lte(t,');
     expect(expr).toContain('if(gt(');
@@ -437,5 +437,20 @@ describe('animated text size (#539: scale tracks reuse)', () => {
     }), 108, 1 / 30);
     expect(single).toBeDefined();
     expect(single).not.toContain('min(');
+  });
+
+  it('clamps each axis to its first value before the first keyframe (preview parity)', () => {
+    // Keys (60,1),(90,2) at 30fps: at frame 45 (1.5s) preview clamps to
+    // factor 1, while the raw motionExpression first segment extrapolates
+    // to 0.5. The title expression must clamp per axis before 2.000000s
+    // and keep the segment interpolation between the keys unchanged.
+    const clip = scaleClip({
+      motionScaleX: [{ frame: 60, value: 1 }, { frame: 90, value: 2 }],
+    });
+    expect(titleTextScaleAt(clip, 45)).toBe(1);
+    const expr = titleFontSizeExpression(clip, 108, 1 / 30);
+    expect(expr).toBeDefined();
+    expect(expr).toContain('if(lt(t,2.000000),1.0000,if(lte(t,3.000000),1.0000+1.000000*');
+    expect(expr).toContain('max(8,');
   });
 });

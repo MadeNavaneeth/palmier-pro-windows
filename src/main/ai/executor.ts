@@ -2297,16 +2297,21 @@ export class ToolExecutor {
           });
           return { success: true, data: { clipId: args.clipId, axis: args.axis, cleared: true } };
         }
-        const track = sanitizeMotion(args.points);
-        if (!track) {
-          return { success: false, error: 'Need at least two keyframes with finite frame and value.' };
-        }
         // A text-size factor must be positive: zero or a flip has no font
         // rendering (preview would degrade it to static size), so refuse
         // it at write time instead of storing an inert track. Media scale
-        // axes keep their sign (a negative sx flips the picture).
-        if (clip.type === 'title' && track.some((point) => point.value <= 0)) {
+        // axes keep their sign (a negative sx flips the picture). This
+        // checks the ORIGINAL points, before sanitizeMotion's duplicate
+        // collapse: [{0, 0}, {0, 1}, {60, 2}] must refuse, not silently
+        // succeed once the zero is collapsed away by the later POINT at
+        // the same frame.
+        if (clip.type === 'title' && Array.isArray(args.points)
+          && args.points.some((point: { value?: unknown }) => typeof point?.value === 'number' && point.value <= 0)) {
           return { success: false, error: 'Title text-size keyframes must be positive scale factors (greater than 0); 1 is the static size.' };
+        }
+        const track = sanitizeMotion(args.points);
+        if (!track) {
+          return { success: false, error: 'Need at least two keyframes with finite frame and value.' };
         }
         this.editor.applyClipProperties([args.clipId], 'Set motion', (draft) => {
           if (args.axis === 'x') draft.motionX = track;

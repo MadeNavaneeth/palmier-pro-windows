@@ -64,6 +64,24 @@ export interface RasterizedTitle {
 const cache = new Map<string, RasterizedTitle>();
 const MAX_ENTRIES = 64;
 
+/**
+ * Byte budget for retained rasters, alongside the entry cap. Animated
+ * text size (#539) keys one raster per sampled factor, and a grown
+ * factor forces a FULL-CANVAS raster (e.g. 3840x2160 RGBA is ~33MB):
+ * 64 such entries would retain ~2GiB. Cap total retained bytes at
+ * 256MiB — roughly eight 4K full-canvas rasters (a short scrub through
+ * grown frames) or ~32 1080p full-canvas rasters — evicting oldest
+ * first and never the just-inserted entry. Box-cropped plain titles are
+ * far smaller and are bounded by the entry cap in practice.
+ */
+export const TITLE_RASTER_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+let cacheBytes = 0;
+
+/** Retained size of one raster: its RGBA buffer (w*h*4 by construction). */
+function rasterBytes(value: RasterizedTitle): number {
+  return Math.max(value.data.byteLength, value.width * value.height * 4);
+}
+
 /** Every field drawTitle()/isAdvancedTitle() read, so the key can never miss a style change. */
 function styleKey(clip: Clip): string {
   return [
@@ -107,13 +125,25 @@ function cacheKey(clip: Clip, canvasWidth: number, canvasHeight: number, frame?:
   return `${clip.id}|${canvasWidth}x${canvasHeight}|${styleKey(clip)}${sizeSuffix}`;
 }
 
-/** LRU-by-recency eviction, matching the shape of the other renderer media caches. */
+/**
+ * LRU-by-recency eviction under both caps (entries and total bytes),
+ * matching the shape of the other renderer media caches. The just-
+ * inserted entry is most-recently-used and is never evicted here, even
+ * if a single raster alone exceeds the byte budget: the caller is
+ * about to hand it to the compositor for the current frame.
+ */
 function remember(key: string, value: RasterizedTitle): void {
+  const existing = cache.get(key);
+  if (existing) cacheBytes -= rasterBytes(existing);
   cache.delete(key);
   cache.set(key, value);
-  while (cache.size > MAX_ENTRIES) {
-    const oldest = cache.keys().next().value as string;
-    cache.delete(oldest);
+  cacheBytes += rasterBytes(value);
+  while (cache.size > MAX_ENTRIES || cacheBytes > TITLE_RASTER_CACHE_MAX_BYTES) {
+    const oldestKey = cache.keys().next().value as string;
+    if (oldestKey === key) break;
+    const oldest = cache.get(oldestKey)!;
+    cache.delete(oldestKey);
+    cacheBytes -= rasterBytes(oldest);
   }
 }
 
@@ -184,6 +214,7 @@ export function rasterizeTitle(
 /** Drop every cached bitmap (project switch, or when memory pressure calls for it). */
 export function clearTitleRasterCache(): void {
   cache.clear();
+  cacheBytes = 0;
 }
 
 /** One rasterized title layer, shaped for the compositor IPC payload. */

@@ -7,7 +7,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Clip } from '../../shared/types/project';
-import { rasterizeTitle, clearTitleRasterCache } from './title-raster-cache';
+import { rasterizeTitle, clearTitleRasterCache, TITLE_RASTER_CACHE_MAX_BYTES } from './title-raster-cache';
 
 interface ImageDataCall {
   x: number;
@@ -162,6 +162,37 @@ describe('rasterizeTitle geometry contract', () => {
     expect(rasterizeTitle(clip, 1920, 1080, 90)).toBe(grown);
     // No frame (nested-timeline rasterization) keeps today's static crop.
     expect(rasterizeTitle(clip, 1920, 1080)).toMatchObject({ width: 400, height: 120 });
+  });
+
+  it('bounds retained bytes under the byte budget across many growth factors', () => {
+    // Each factor > 1 forces a full-canvas raster; twelve distinct 4K
+    // factors would retain ~380MB under the entry cap alone (and 64
+    // entries ~2GiB). The byte budget must evict oldest-first while
+    // keeping the most recently requested raster cached.
+    const clip = titleClip({
+      titleSizeRatio: 0.1,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 900, value: 10 }],
+      motionScaleY: [{ frame: 0, value: 1 }, { frame: 900, value: 10 }],
+    });
+    const perRaster = 3840 * 2160 * 4;
+    expect(TITLE_RASTER_CACHE_MAX_BYTES).toBeGreaterThanOrEqual(perRaster);
+    expect(TITLE_RASTER_CACHE_MAX_BYTES).toBeLessThan(64 * perRaster);
+
+    // Identity is compared through booleans, never directly on the
+    // rasters: a failed toBe diff would serialize 33MB of RGBA.
+    const first = rasterizeTitle(clip, 3840, 2160, 10);
+    expect(first !== null).toBe(true);
+    let last = first;
+    for (const frame of [20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]) {
+      last = rasterizeTitle(clip, 3840, 2160, frame) ?? last;
+    }
+    expect(last !== null).toBe(true);
+
+    // The current (last) factor still hits the cache identically...
+    expect(rasterizeTitle(clip, 3840, 2160, 120) === last).toBe(true);
+    // ...while the earliest factor was evicted by the byte budget, so
+    // re-requesting it produces a fresh raster object.
+    expect(rasterizeTitle(clip, 3840, 2160, 10) === first).toBe(false);
   });
 
   it('rounds a fractional box to integer pixels', () => {

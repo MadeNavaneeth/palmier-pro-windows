@@ -409,8 +409,16 @@ function validStaticScale(value: number): number | null {
  * path): baseFontPx scaled by the same min-ratio factor preview samples
  * at a frame, expressed with the shared motionExpression piecewise-eased
  * curves so export and preview evaluate identical values. The
- * non-positive guard mirrors titleTextScaleAt's degrade-to-static rule;
- * the caller quotes the result (it contains commas) like every other
+ * non-positive guard mirrors titleTextScaleAt's degrade-to-static rule,
+ * and the result is floored at 8px mirroring drawTitle's Math.max(8, ...)
+ * (the static export path keeps its unclamped integer, unchanged).
+ * Each axis curve is ALSO clamped to its first value before its first
+ * keyframe: motionExpression extrapolates the first segment's easing
+ * formula below the first keypoint, while evaluateMotion (preview)
+ * clamps — so a title visible before its first keyframe would export
+ * at the extrapolated factor (keys (60,1),(90,2) at frame 45: preview
+ * 1, unclamped export 0.5) unless the title boundary clamps per axis.
+ * The caller quotes the result (it contains commas) like every other
  * motion expression in the graph. Returns undefined when the title has
  * no scale track or an unusable static scale, so static titles keep
  * their byte-identical integer fontsize.
@@ -423,8 +431,25 @@ export function titleFontSizeExpression(
 ): string | undefined {
   if (clip.type !== 'title' || !hasAnimatedTitleSize(clip)) return undefined;
   if (!Number.isFinite(baseFontPx) || baseFontPx <= 0) return undefined;
-  const scaleXExpr = motionExpression(clip.motionScaleX, secPerFrame, timeVar);
-  const scaleYExpr = motionExpression(clip.motionScaleY, secPerFrame, timeVar);
+  // Per-axis before-first-keyframe clamp (see doc): motionExpression's
+  // first segment extrapolates below its first keypoint; preview's
+  // evaluateMotion clamps there. Other tracks keep their extrapolation.
+  const clampBeforeFirst = (
+    track: Clip['motionScaleX'],
+    expr: string | undefined,
+  ): string | undefined => {
+    if (!expr || !track?.length) return expr;
+    const first = track[0]!;
+    return `if(lt(${timeVar},${(first.frame * secPerFrame).toFixed(6)}),${first.value.toFixed(4)},${expr})`;
+  };
+  const scaleXExpr = clampBeforeFirst(
+    clip.motionScaleX,
+    motionExpression(clip.motionScaleX, secPerFrame, timeVar),
+  );
+  const scaleYExpr = clampBeforeFirst(
+    clip.motionScaleY,
+    motionExpression(clip.motionScaleY, secPerFrame, timeVar),
+  );
   if (!scaleXExpr && !scaleYExpr) return undefined;
   const baseX = scaleXExpr ? validStaticScale(clip.scaleX) : 1;
   const baseY = scaleYExpr ? validStaticScale(clip.scaleY) : 1;
@@ -435,7 +460,9 @@ export function titleFontSizeExpression(
     ? `min(${ratioX},${ratioY})`
     : (scaleXExpr ? ratioX : ratioY);
   const guarded = `if(gt(${factor},0),${factor},1)`;
-  return `${baseFontPx.toFixed(4)}*(${guarded})`;
+  // 8px floor mirrors drawTitle's Math.max(8, ...) so a heavily shrunk
+  // animated title renders the same minimum size in export as preview.
+  return `max(8,${baseFontPx.toFixed(4)}*(${guarded}))`;
 }
 
 /**

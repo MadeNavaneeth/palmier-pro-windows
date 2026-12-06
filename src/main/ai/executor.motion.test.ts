@@ -99,6 +99,18 @@ describe('set_clip_motion (keyframes v1)', () => {
     expect(bad.success).toBe(false);
     expect(editor.getClips().find((c) => c.id === titleId)!.motionScaleY).toBeUndefined();
 
+    // Duplicate-frame collapse must not launder a non-positive value:
+    // [{0,0},{0,1},{60,2}] sanitizes to a valid track (zero collapsed
+    // away), but the ORIGINAL points refuse and the existing track is
+    // untouched.
+    const dupZero = await executor.execute('set_clip_motion', {
+      clipId: titleId, axis: 'sx',
+      points: [{ frame: 0, value: 0 }, { frame: 0, value: 1 }, { frame: 60, value: 2 }],
+    });
+    expect(dupZero.success).toBe(false);
+    expect(editor.getClips().find((c) => c.id === titleId)!.motionScaleX)
+      .toEqual([{ frame: 0, value: 1 }, { frame: 60, value: 2 }]);
+
     // Clearing works like every other axis.
     const cleared = await executor.execute('set_clip_motion', {
       clipId: titleId, axis: 'sx', points: [],
