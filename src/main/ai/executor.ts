@@ -3086,7 +3086,27 @@ export class ToolExecutor {
 
       case 'apply_layout': {
         try {
+          // Upstream PR #493 parity: every layout item must resolve before
+          // anything mutates — an unknown id (including a nested timeline's
+          // id passed where a clip id belongs) refuses the whole call, the
+          // same "clip not found" shape nest_clips/flatten_compound report.
+          // Compound clips (upstream mediaType 'sequence') are visual layout
+          // items like video/image clips: the layout positions the compound
+          // clip itself and never touches its nested content. Audio clips
+          // keep the controller's documented skip.
+          const knownClipIds = new Set(this.editor.getClips().map((clip) => clip.id));
+          for (const clipId of args.clipIds) {
+            if (!knownClipIds.has(clipId)) {
+              return { success: false, error: `Clip not found: ${clipId}` };
+            }
+          }
           const count = this.editor.applyLayout(args.clipIds, args.preset);
+          if (count === 0) {
+            return {
+              success: false,
+              error: 'apply_layout found no visual clips to arrange (audio clips are skipped).',
+            };
+          }
           return {
             success: true,
             data: {

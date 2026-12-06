@@ -1286,11 +1286,13 @@ export const tools = {
     description:
       'Arrange visual clips into a grid mosaic (upstream #410, #493). Each clip fills an equal cell of the project canvas. '
       + 'Clip ids are mapped to cells in order (first = top-left). Audio clips are skipped. '
+      + 'Compound clips (nested sequences from nest_clips) are arranged exactly like video/image clips — only the compound clip moves; its nested content is untouched. '
+      + 'Every clip id must exist (a nested timeline id is not a clip id); unknown ids refuse the call without changing anything. '
       + 'Grid presets: grid_2x2 (4 cells), grid_3x3 (9 cells), grid_4x4 (16 cells), three_stack (3 full-width rows: top, middle, bottom). '
       + 'Clips beyond the grid capacity are left untouched. Undoable.',
     parameters: z.object({
       clipIds: z.array(z.string().min(1)).min(1)
-        .describe('Clip IDs to arrange, in row-major order (top-left to bottom-right; three_stack rows run top to bottom).'),
+        .describe('Clip IDs to arrange, in row-major order (top-left to bottom-right; three_stack rows run top to bottom). Video, image, and compound (nested-sequence) clips are accepted; audio clips are skipped.'),
       preset: z.enum(['grid_2x2', 'grid_3x3', 'grid_4x4', 'three_stack'])
         .describe('Grid layout preset.'),
     }),
