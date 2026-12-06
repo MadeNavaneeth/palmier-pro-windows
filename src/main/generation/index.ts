@@ -15,7 +15,6 @@ import type {
 import { pruneGenerationCache } from './util';
 import { FalProvider } from './provider-fal';
 import { ReplicateProvider } from './provider-replicate';
-import { HiggsFieldProvider } from './provider-higgsfield';
 import {
   cancelGeneration,
   GenerationTimeoutError,
@@ -32,7 +31,16 @@ import {
 // executor-facing module stays import-clean of Electron transitives.
 registerGenerationProvider(new FalProvider());
 registerGenerationProvider(new ReplicateProvider());
-registerGenerationProvider(new HiggsFieldProvider());
+// Higgs Field is intentionally not registered: its diffuse-v1/diffuse-v1-turbo
+// models have no official-API counterpart (live-verified 2026-12-06) and the
+// old adapter contract (single Bearer key, POST /v1/generations, data.video_url)
+// mismatches the current official API (key id:secret auth, model-specific
+// paths, request_id/status_url, data.video.url) on every dimension. An empty
+// catalog was not a safe alternative: configuredProvidersFor would still
+// select a configured Higgs Field and getModels(type)[0] resolving to
+// undefined would resurrect the dead diffuse-v1 default in the manager and
+// executor. The adapter was removed with this de-registration; a rewrite
+// against the console-verified API must precede any return.
 
 // ─── Key storage ─────────────────────────────────────────────────────────────
 

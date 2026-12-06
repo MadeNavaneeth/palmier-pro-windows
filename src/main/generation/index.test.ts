@@ -196,6 +196,25 @@ describe('generation IPC lifecycle', () => {
   });
 });
 
+describe('default provider registration', () => {
+  it('registers only fal and Replicate (Higgs Field de-registered pending rewrite)', async () => {
+    // index.ts registers the builtins at module evaluation; re-import both
+    // modules in a fresh registry so the assertion sees that evaluation,
+    // not the fake providers beforeEach swaps in for the other tests.
+    vi.resetModules();
+    const manager = await import('./manager');
+    await import('./index');
+
+    const listed = manager.listGenerationProviders();
+    expect(listed.map((p) => p.id)).toEqual(['fal', 'replicate']);
+    const models = listed.flatMap((p) => Object.values(p.models).flat());
+    expect(models).not.toContain('diffuse-v1');
+    expect(models).not.toContain('diffuse-v1-turbo');
+    expect(models).toContain('fal-ai/recraft/v3/text-to-image');
+    expect(models).toContain('fal-ai/minimax/video-01');
+  });
+});
+
 /**
  * The dialog's path to the same adapters. The shell forwards the request
  * untouched, so the reference must survive to the provider as bytes on the wire

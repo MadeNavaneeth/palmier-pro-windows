@@ -3,8 +3,13 @@
  *
  * Supported models (free/open tiers where available):
  * - fal-ai/flux/dev, schnell, pro (text-to-image)
- * - fal-ai/ideogram/v2, recraft/v3, stable-diffusion-v3-medium (text-to-image)
- * - fal-ai/kling-video, minimax-video, luma-dream-machine, wan (video)
+ * - fal-ai/ideogram/v2, recraft/v3/text-to-image (text-to-image)
+ * - fal-ai/kling-video, minimax/video-01 (video)
+ *
+ * Catalog verified live 2026-12-06: the recraft successor and the renamed
+ * minimax successor below replaced ids that now 404 at fal, and the dead
+ * stable-diffusion-v3-medium, luma-dream-machine and wan/v2.1 ids were
+ * removed with no official successor.
  *
  * Uses the fal.ai REST API directly (no SDK dependency).
  */
@@ -30,6 +35,24 @@ const FAL_API_BASE = 'https://queue.fal.run';
  */
 const KLING_V1_TEXT_TO_VIDEO = 'fal-ai/kling-video/v1/standard/text-to-video';
 
+/**
+ * Recraft text-to-image successor (fal-ai/recraft/v3 now 404s). Its live
+ * schema (verified 2026-12-06) accepts only prompt, image_size, style,
+ * colors, style_id, enable_safety_checker and images — notably no
+ * negative_prompt and no image_url, so buildPayload withholds both (and a
+ * reference image is refused rather than silently dropped).
+ */
+const RECRAFT_V3_TEXT_TO_IMAGE = 'fal-ai/recraft/v3/text-to-image';
+
+/**
+ * MiniMax video-01 under its current fal id (fal-ai/minimax-video/video-01
+ * no longer resolves). Its live schema accepts only prompt,
+ * prompt_optimizer and enable_safety_checker — no duration, image_size,
+ * negative_prompt or image_url — so buildPayload sends the prompt alone
+ * for it and durationSeconds is ignored (no duration limit is published).
+ */
+const MINIMAX_VIDEO_01 = 'fal-ai/minimax/video-01';
+
 export class FalProvider implements GenerationProvider {
   readonly id = 'fal';
   readonly name = 'fal.ai';
@@ -53,16 +76,13 @@ export class FalProvider implements GenerationProvider {
         'fal-ai/flux/schnell',
         'fal-ai/flux-pro/v1.1',
         'fal-ai/ideogram/v2',
-        'fal-ai/recraft/v3',
-        'fal-ai/stable-diffusion-v3-medium',
+        RECRAFT_V3_TEXT_TO_IMAGE,
       ];
     }
     if (type === 'video') {
       return [
         KLING_V1_TEXT_TO_VIDEO,
-        'fal-ai/minimax-video/video-01',
-        'fal-ai/luma-dream-machine',
-        'fal-ai/wan/v2.1/text-to-video',
+        MINIMAX_VIDEO_01,
       ];
     }
     return [];
@@ -217,6 +237,41 @@ export class FalProvider implements GenerationProvider {
     const payload: Record<string, unknown> = {
       prompt: request.prompt,
     };
+
+    // Per-model schema restrictions for the renamed successors (see the
+    // constants above): each sends only keys its live schema accepts, and
+    // a reference it cannot carry is refused here, before any provider
+    // call, instead of being dropped into an unrelated generation.
+    if (model === RECRAFT_V3_TEXT_TO_IMAGE) {
+      if (request.width) payload.image_size = { width: request.width, height: request.height };
+      if (request.referenceImagePath) {
+        await encodeReferenceImage(request.referenceImagePath, {
+          provider: this.name,
+          model,
+          type: request.type,
+          field: 'image_url',
+          unsupported:
+            `fal.ai ${model} accepts no reference image (its schema has no image_url input), so ${request.referenceImagePath} cannot be sent. Drop referenceImagePath, or generate the still with a flux or ideogram model and cut it in.`,
+        });
+      }
+      return payload;
+    }
+    if (model === MINIMAX_VIDEO_01) {
+      if (request.referenceImagePath) {
+        // Text-to-video only: refuse any reference, including an
+        // image-typed request (encoding alone would accept the latter and
+        // the URI would then be discarded into a prompt-only submission).
+        await encodeReferenceImage(request.referenceImagePath, {
+          provider: this.name,
+          model,
+          type: request.type,
+          field: 'image_url',
+          unsupported:
+            `fal.ai ${model} is text-to-video only, so ${request.referenceImagePath} cannot be sent. Drop referenceImagePath.`,
+        });
+      }
+      return payload;
+    }
 
     if (request.width) payload.image_size = { width: request.width, height: request.height };
     if (request.negativePrompt) payload.negative_prompt = request.negativePrompt;
