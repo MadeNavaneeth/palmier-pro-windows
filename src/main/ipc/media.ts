@@ -14,7 +14,15 @@ import { loadPresets, savePresets } from '../media/export-presets';
 import { expandImportPaths } from '../media/import-expansion';
 // Probe lives in ../media/probe (electron-free) so the Agent executor can
 // import it without pulling Electron into unit tests.
-import { probeMedia } from '../media/probe';
+import {
+  audioTrackStableId,
+  describeAudioTracks,
+  extractAudioTrack,
+  probeAudioTracks,
+  probeMedia,
+  resolveAudioTrack,
+  type AudioTrackInfo,
+} from '../media/probe';
 import { getTranscribeConfig, setTranscribeConfig } from '../media/transcribe-config';
 import {
   DEFAULT_LOCAL_MODEL,
@@ -310,10 +318,37 @@ export function registerMediaHandlers(): void {
       model?: unknown;
       engine?: unknown;
       plan?: unknown;
+      trackIndex?: unknown;
     };
     if (typeof req.path !== 'string' || req.path.length === 0) {
       return { success: false, error: 'No asset selected.' };
     }
+    // Audio-track selection (#429), mirroring the transcribe_audio tool:
+    // validate the positional index once against ffprobe's audio streams
+    // and resolve it to the stream's stable identity before any engine
+    // runs. Omitted preserves each backend's existing default stream
+    // selection, unchanged.
+    let selectedTrack: AudioTrackInfo | null = null;
+    if (req.trackIndex !== undefined) {
+      if (typeof req.trackIndex !== 'number' || !Number.isInteger(req.trackIndex) || req.trackIndex < 0) {
+        return { success: false, error: 'trackIndex must be a non-negative integer audio-track index.' };
+      }
+      let available: AudioTrackInfo[];
+      try {
+        available = await probeAudioTracks(req.path);
+      } catch (err: unknown) {
+        return { success: false, error: 'Could not enumerate audio tracks of "' + path.basename(req.path) + '" to validate trackIndex ' + String(req.trackIndex) + ': ' + (err instanceof Error ? err.message : String(err)) };
+      }
+      selectedTrack = resolveAudioTrack(available, req.trackIndex) ?? null;
+      if (!selectedTrack) {
+        return { success: false, error: 'Audio track ' + String(req.trackIndex) + ' does not exist in "' + path.basename(req.path) + '". Available audio tracks: ' + describeAudioTracks(available) + '. Omit trackIndex to use the backend default stream selection.' };
+      }
+    }
+    const trackReceipt = selectedTrack ? {
+      audioTrackIndex: selectedTrack.trackIndex,
+      audioTrackId: audioTrackStableId(selectedTrack),
+      audioStreamIndex: selectedTrack.streamIndex,
+    } : {};
     const { getOpenAiCompatibleRuntime } = await import('../ai/ipc');
     const { getTranscribeConfig } = await import('../media/transcribe-config');
     const config = getTranscribeConfig();
@@ -363,6 +398,7 @@ export function registerMediaHandlers(): void {
           binaryOverride: config.localBinaryPath,
           modelId: resolution.modelId,
           audioPath: req.path,
+          ...(selectedTrack ? { audioStreamIndex: selectedTrack.streamIndex } : {}),
           language: typeof req.language === 'string' && req.language.trim() ? req.language.trim() : undefined,
           onProgress: (p) => sendSafe(event.sender, 'transcribe:progress', { engine: 'local', ...p }),
           signal: controller.signal,
@@ -376,6 +412,7 @@ export function registerMediaHandlers(): void {
           text: transcription.text,
           model: transcription.model,
           planOptions,
+          ...trackReceipt,
         };
       } catch (err: unknown) {
         return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -393,9 +430,20 @@ export function registerMediaHandlers(): void {
       };
     }
     const model = typeof req.model === 'string' && req.model.trim() ? req.model.trim() : undefined;
+    // A selected track (#429) is extracted to a temp WAV first (cloud
+    // endpoints otherwise pick the file's default stream); removed on
+    // every outcome.
+    let extractedPath: string | null = null;
+    if (selectedTrack) {
+      try {
+        extractedPath = await extractAudioTrack(req.path, selectedTrack);
+      } catch (err: unknown) {
+        return { success: false, error: 'Could not extract audio track ' + selectedTrack.trackIndex + ' (' + audioTrackStableId(selectedTrack) + ') from "' + path.basename(req.path) + '": ' + (err instanceof Error ? err.message : String(err)) };
+      }
+    }
     try {
       const { transcribeAudio } = await import('../ai/transcribe');
-      const transcription = await transcribeAudio(runtime, req.path, {
+      const transcription = await transcribeAudio(runtime, extractedPath ?? req.path, {
         model: model ?? (override ? config.model : undefined),
         language: typeof req.language === 'string' && req.language.trim() ? req.language.trim() : undefined,
       });
@@ -408,9 +456,12 @@ export function registerMediaHandlers(): void {
         text: transcription.text,
         model: transcription.model,
         planOptions,
+        ...trackReceipt,
       };
     } catch (err: unknown) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (extractedPath) await fs.rm(extractedPath, { force: true }).catch(() => undefined);
     }
   });
 

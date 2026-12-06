@@ -311,7 +311,7 @@ export class PreviewEngine {
     // Render each layer
     for (const clip of layers) {
       if (clip.type === 'title') {
-        this.renderTitleLayer(clip);
+        this.renderTitleLayer(clip, frame);
         continue;
       }
       if (clip.type === 'shape') {
@@ -326,12 +326,12 @@ export class PreviewEngine {
    * Delegates to the shared title renderer: the bake pipeline draws with
    * the exact same function, so preview and export pixels cannot drift.
    */
-  private renderTitleLayer(clip: Clip): void {
+  private renderTitleLayer(clip: Clip, frame: Frame): void {
     if (!this.project) return;
     drawTitle(this.ctx, clip, {
       width: this.project.settings.width,
       height: this.project.settings.height,
-    });
+    }, frame);
   }
 
   private async renderLayer(clip: Clip, currentFrame: Frame): Promise<void> {

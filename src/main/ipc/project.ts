@@ -2,68 +2,29 @@
  * IPC handlers for project file operations.
  * .vproj files are JSON with a defined schema (see shared/types/project.ts).
  *
- * This module also owns the one fact the project document cannot carry: which
- * file a session is holding. The renderer keeps it in its project store, where
- * every transition to a new path lands (open, Save As, New, a recovery
- * restore), and three of those four are invisible here — `createNew` writes no
- * file and reaches no main-owned channel, and a restore is a pure renderer-side
- * load — so the mirror reports the store's value and the session keeps it. That
- * record is what a reloaded window pulls alongside the project: without it the
- * window comes back to the right work and a Save that opens Save As over it.
+ * Which file a session holds is not kept here but in `../session-project-path`,
+ * which every side of the boundary records into — this module's two file
+ * operations, the renderer's own report of its store, and the agent's
+ * document switches. This file is the IPC surface over that record.
  */
 
 import { ipcMain, dialog, BrowserWindow } from 'electron';
 import fs from 'fs/promises';
 import path from 'path';
 import { writeProjectFile, pruneAbandonedWriteTemps } from '../services/project-writer';
+import { loadRecentProjects, recordRecentProject } from '../services/recent-projects';
 import {
   NO_SESSION_ERROR,
   getSessionForSender,
-  type Session,
-  type SessionSender,
 } from '../sessions';
+import {
+  rememberSessionPath,
+  isSessionFilePath,
+  consumeSessionProjectPathAnnouncement,
+} from '../session-project-path';
 
 const VPROJ_EXTENSION = '.vproj';
 const VPROJ_FILTER = { name: 'Palmier Project', extensions: ['vproj'] };
-/** Same bound autosave.ts applies to the path in a recovery snapshot. */
-const MAX_SESSION_PATH_LENGTH = 4096;
-
-/**
- * The .vproj each session holds, keyed by the session itself.
- *
- * A WeakMap rather than a field on the session, and that is the whole point:
- * "the window closed" clears the record by construction, because a removed
- * session is unreachable and the next session starts with no path. Nothing has
- * to remember to forget it on a teardown path that may not run, and no session
- * can ever read another's path. A plain map would keep a closed window's path
- * alive and would have to be pruned in step with the session registry.
- */
-const sessionProjectPaths = new WeakMap<Session, string>();
-
-/** The .vproj this session holds, or null when it holds none. */
-export function sessionProjectPathOf(session: Session): string | null {
-  return sessionProjectPaths.get(session) ?? null;
-}
-
-/** A reported or chosen path is a plain path string or nothing at all. */
-function isSessionFilePath(value: unknown): value is string {
-  return typeof value === 'string'
-    && value.length > 0
-    && value.length <= MAX_SESSION_PATH_LENGTH
-    && !value.includes('\0');
-}
-
-/**
- * Record the path for the sender's session, if it has one.
- *
- * The file operation itself never depends on a session — it has already
- * happened by the time this is called — so a sender that resolves to nothing
- * simply leaves the record alone rather than failing the write.
- */
-function rememberSessionPath(sender: SessionSender | null | undefined, filePath: string): void {
-  const session = getSessionForSender(sender);
-  if (session) sessionProjectPaths.set(session, filePath);
-}
 
 export function registerProjectHandlers(): void {
   // ─── Save Project ────────────────────────────────────────────────────────────
@@ -82,8 +43,10 @@ export function registerProjectHandlers(): void {
       targetPath = result.filePath;
     }
 
-    // Ensure extension
-    if (!targetPath.endsWith(VPROJ_EXTENSION)) {
+    // Ensure extension. Case-insensitively: a Windows volume folds case, so a
+    // user who chose CUT.VPROJ means the file we would call CUT.vproj, and a
+    // case-sensitive test appended a second one beside it.
+    if (!targetPath.toLowerCase().endsWith(VPROJ_EXTENSION)) {
       targetPath += VPROJ_EXTENSION;
     }
 
@@ -115,6 +78,9 @@ export function registerProjectHandlers(): void {
     // This handler wrote the file, so the path it landed on is the session's
     // path with no dependence on the renderer reporting it back.
     rememberSessionPath(event?.sender, targetPath);
+    // And it is a project this app has genuinely saved, which is what the
+    // recent list and the launch sweep that depends on it are built from.
+    recordRecentProject(targetPath);
 
     return { success: true, path: targetPath };
   });
@@ -139,6 +105,9 @@ export function registerProjectHandlers(): void {
       // Read the file here, so the session's path is known from this call alone
       // even if the window that asked dies before it can report anything.
       rememberSessionPath(event?.sender, filePath);
+      // A read that succeeded is the strongest evidence available that this is
+      // a project the user works in, so it is recorded for the same reasons.
+      recordRecentProject(filePath);
       return { success: true, data: content, path: filePath };
     } catch (err: any) {
       return { success: false, error: err.message };
@@ -156,22 +125,28 @@ export function registerProjectHandlers(): void {
   ipcMain.handle('project:set-session-path', (event, filePath: unknown) => {
     const session = getSessionForSender(event.sender);
     if (!session) return { success: false, error: NO_SESSION_ERROR };
-    if (filePath === null) {
-      sessionProjectPaths.delete(session);
-      return { success: true, filePath: null };
+    // The record and its validation live in `../session-project-path`, because
+    // the agent's own document switches record through the same pair.
+    //
+    // A report is a CONSUMPTION, not a write: a window sends one when its own
+    // store changed, which after adopting a pushed path is the only evidence
+    // main has that the path was applied. Recording it here would re-arm the
+    // announcement instead, and it would ride every later push forever. A report
+    // of some OTHER path is that window asserting a change of its own, and is
+    // recorded as one.
+    if (filePath === null || isSessionFilePath(filePath)) {
+      consumeSessionProjectPathAnnouncement(session, filePath);
+      return { success: true, filePath };
     }
-    if (!isSessionFilePath(filePath)) {
-      return { success: false, error: 'Invalid project file path.' };
-    }
-    sessionProjectPaths.set(session, filePath);
-    return { success: true, filePath };
+    return { success: false, error: 'Invalid project file path.' };
   });
 
   // ─── Recent Projects ─────────────────────────────────────────────────────────
-  ipcMain.handle('project:get-recent', async () => {
-    // TODO: persist recent list via electron-store
-    return [];
-  });
+  // Recorded by the two file-I/O handlers above, not by anything the renderer
+  // reports, and persisted by `recent-projects.ts`. A bare path list because no
+  // consumer exists yet: the preload exposes `getRecent` but no renderer calls
+  // it, so nothing constrains the shape and there is nothing to pre-shape for.
+  ipcMain.handle('project:get-recent', async () => loadRecentProjects());
 }
 
 /** A project document must at minimum parse as a JSON object. */

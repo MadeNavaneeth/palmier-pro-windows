@@ -51,17 +51,21 @@ import {
 } from '../../shared/editor/grade-preset-store';
 import { LUT_INTENSITY_LIMITS, lutRefsEqual, sanitizeLutRef } from '../../shared/editor/lut';
 import {
+  DEFAULT_CLARITY,
   DEFAULT_GLOW,
   DEFAULT_GRAIN,
   DEFAULT_VIGNETTE,
   EFFECT_LIMITS,
+  claritiesEqual,
   effectsOf,
   grainsEqual,
   glowsEqual,
+  sanitizeClarity,
   sanitizeGlow,
   sanitizeGrain,
   sanitizeVignette,
   vignettesEqual,
+  type Clarity,
   type Glow,
   type Grain,
   type Vignette,
@@ -84,6 +88,7 @@ import {
 } from '../lib/opacity-track';
 import { curveForEditing } from '../lib/curve-editor';
 import { CurveEditor } from './CurveEditor';
+import { KeyframeLanes } from './KeyframeLanes';
 import { wheelsForEditing } from '../lib/color-wheels';
 import { ColorWheels } from './ColorWheels';
 import { hueCurvesForEditing } from '../lib/hue-curves';
@@ -470,6 +475,11 @@ export function Inspector() {
         {(clip.type === 'video' || clip.type === 'image' || clip.type === 'shape') && (
           <MotionControls clipId={clip.id} />
         )}
+
+        {/* Keyframe lanes: the compact visual summary of every active track on
+            the clip (motion axes, opacity, volume). Select-only in this slice;
+            edits stay in the controls above. Renders nothing without tracks. */}
+        <KeyframeLanes key={clip.id} clipId={clip.id} />
 
         {/* Audio tools — available for audio and video clips (both can carry sound). */}
         {clip.type !== 'image' && clip.type !== 'title' && clip.type !== 'shape' && (
@@ -1221,6 +1231,17 @@ function EffectsControls({
     });
   };
 
+  const setClarity = (patch: Partial<Clarity>) => {
+    controller.applyClipProperties([clipId], 'Clarity', (draft) => {
+      const merged = { ...(sanitizeClarity(draft.clarity) ?? { ...DEFAULT_CLARITY }), ...patch };
+      const next = sanitizeClarity(merged);
+      if (claritiesEqual(next, draft.clarity)) return true;
+      if (next) draft.clarity = next;
+      else delete draft.clarity;
+      return true;
+    });
+  };
+
   const setVignette = (patch: Partial<Vignette>) => {
     controller.applyClipProperties([clipId], 'Vignette', (draft) => {
       const merged = { ...(sanitizeVignette(draft.vignette) ?? { ...DEFAULT_VIGNETTE }), ...patch };
@@ -1257,6 +1278,7 @@ function EffectsControls({
   const reset = () => {
     controller.applyClipProperties([clipId], 'Reset effects', (draft) => {
       delete draft.blurRadius;
+      delete draft.clarity;
       delete draft.vignette;
       delete draft.grain;
       delete draft.glow;
@@ -1264,6 +1286,7 @@ function EffectsControls({
     });
   };
 
+  const clarity = sanitizeClarity(clip.clarity) ?? { ...DEFAULT_CLARITY };
   const vignette = sanitizeVignette(clip.vignette) ?? { ...DEFAULT_VIGNETTE };
   const grain = sanitizeGrain(clip.grain) ?? { ...DEFAULT_GRAIN };
   const glow = sanitizeGlow(clip.glow) ?? { ...DEFAULT_GLOW };
@@ -1292,6 +1315,24 @@ function EffectsControls({
         step={1}
         format={px}
         onChange={setBlur}
+      />
+      <GradeSlider
+        label="Clarity"
+        value={clarity.clarity}
+        min={EFFECT_LIMITS.clarity.clarity.min}
+        max={EFFECT_LIMITS.clarity.clarity.max}
+        step={0.05}
+        format={signedPercent}
+        onChange={(value) => setClarity({ clarity: value })}
+      />
+      <GradeSlider
+        label="Dehaze"
+        value={clarity.dehaze}
+        min={EFFECT_LIMITS.clarity.dehaze.min}
+        max={EFFECT_LIMITS.clarity.dehaze.max}
+        step={0.05}
+        format={signedPercent}
+        onChange={(value) => setClarity({ dehaze: value })}
       />
       <GradeSlider
         label="Vignette amount"
@@ -2117,7 +2158,7 @@ function MotionControls({ clipId }: { clipId: string }) {
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-motion-controls>
       <label className="text-2xs uppercase tracking-wide text-text-muted">Motion</label>
       <Hint>Keyframes interpolate position, rotation, and scale between frames.</Hint>
-      {axes.map(({ axis, label, track, base }) => (
+      {axes.map(({ axis, label, track, base: _base }) => (
         <div key={axis} className="rounded border border-surface-3 bg-surface-2 px-2 py-1">
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-medium text-text-secondary">{label}</span>

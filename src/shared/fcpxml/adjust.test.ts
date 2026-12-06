@@ -14,7 +14,6 @@ import { exportFcpxml } from './exporter';
 import { parseFcpxml } from './importer';
 import { applyFcpxmlPlan } from './apply';
 
-const CANVAS = { width: 1920, height: 1080 };
 const DIMS = new Map([['X:/media/clip.mp4', { width: 1920, height: 1080 }]]);
 
 function sourceProject(): EditorController {
