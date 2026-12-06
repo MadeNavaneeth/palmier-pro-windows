@@ -193,15 +193,26 @@ export function extractAudioTrackArgs(
 
 /**
  * Extract one resolved audio stream to a standalone 16 kHz mono WAV (the
- * shape both transcription engines accept). The caller owns the returned
- * temp path and must remove it after use.
+ * shape both transcription engines accept). On success the caller owns
+ * the returned temp path and must remove it after use; on failure any
+ * partial file this call wrote is removed here and the original error
+ * rethrown (the caller never learns the dest path on failure, so its
+ * cleanup blocks cannot remove a partial WAV).
  */
 export async function extractAudioTrack(
   filePath: string,
   track: AudioTrackInfo,
   destPath?: string,
+  deps: { runFfmpeg?: (args: string[]) => Promise<unknown> } = {},
 ): Promise<string> {
   const dest = destPath ?? path.join(os.tmpdir(), 'palmier-track-' + randomUUID() + '.wav');
-  await execFileAsync('ffmpeg', extractAudioTrackArgs(filePath, track, dest));
+  try {
+    await (deps.runFfmpeg ?? ((args: string[]) => execFileAsync('ffmpeg', args)))(
+      extractAudioTrackArgs(filePath, track, dest),
+    );
+  } catch (err) {
+    await fs.rm(dest, { force: true }).catch(() => undefined);
+    throw err;
+  }
   return dest;
 }

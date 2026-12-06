@@ -326,7 +326,8 @@ export function registerMediaHandlers(): void {
     // Audio-track selection (#429), mirroring the transcribe_audio tool:
     // validate the positional index once against ffprobe's audio streams
     // and resolve it to the stream's stable identity before any engine
-    // runs. Omitted = default (first) stream, unchanged.
+    // runs. Omitted preserves each backend's existing default stream
+    // selection, unchanged.
     let selectedTrack: AudioTrackInfo | null = null;
     if (req.trackIndex !== undefined) {
       if (typeof req.trackIndex !== 'number' || !Number.isInteger(req.trackIndex) || req.trackIndex < 0) {
@@ -340,7 +341,7 @@ export function registerMediaHandlers(): void {
       }
       selectedTrack = resolveAudioTrack(available, req.trackIndex) ?? null;
       if (!selectedTrack) {
-        return { success: false, error: 'Audio track ' + String(req.trackIndex) + ' does not exist in "' + path.basename(req.path) + '". Available audio tracks: ' + describeAudioTracks(available) + '. Omit trackIndex to transcribe the first audio track.' };
+        return { success: false, error: 'Audio track ' + String(req.trackIndex) + ' does not exist in "' + path.basename(req.path) + '". Available audio tracks: ' + describeAudioTracks(available) + '. Omit trackIndex to use the backend default stream selection.' };
       }
     }
     const trackReceipt = selectedTrack ? {

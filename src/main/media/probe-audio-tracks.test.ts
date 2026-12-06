@@ -5,9 +5,14 @@
  * transcribe paths validate once against.
  */
 import { describe, it, expect } from 'vitest';
+import { promises as fs } from 'fs';
+import { randomUUID } from 'crypto';
+import os from 'os';
+import path from 'path';
 import {
   audioTrackStableId,
   describeAudioTracks,
+  extractAudioTrack,
   extractAudioTrackArgs,
   parseAudioTracks,
   resolveAudioTrack,
@@ -90,6 +95,37 @@ describe('describeAudioTracks / extractAudioTrackArgs (#429)', () => {
     expect(text).toContain('0 (stream 1, 0x1, aac, 2ch');
     expect(text).toContain('1 (stream 3, 0x3, ac3, 6ch');
     expect(describeAudioTracks([])).toBe('no audio tracks');
+  });
+
+  it('extractAudioTrack removes a partial dest when ffmpeg fails (#429 CR)', async () => {
+    const track = resolveAudioTrack(parseAudioTracks(PROBE), 1)!;
+    const dest = path.join(os.tmpdir(), 'palmier-extract-fail-' + randomUUID() + '.wav');
+    const failure = new Error('ffmpeg exited with code 1');
+    await expect(extractAudioTrack('movie.mkv', track, dest, {
+      runFfmpeg: async (args) => {
+        // Simulate ffmpeg writing a partial WAV before failing.
+        await fs.writeFile(args[args.length - 1]!, Buffer.alloc(8));
+        throw failure;
+      },
+    })).rejects.toThrow('ffmpeg exited with code 1');
+    await expect(fs.access(dest)).rejects.toThrow();
+  });
+
+  it('extractAudioTrack success leaves dest for caller-owned cleanup', async () => {
+    const track = resolveAudioTrack(parseAudioTracks(PROBE), 0)!;
+    const dest = path.join(os.tmpdir(), 'palmier-extract-ok-' + randomUUID() + '.wav');
+    try {
+      const out = await extractAudioTrack('movie.mkv', track, dest, {
+        runFfmpeg: async (args) => {
+          expect(args).toContain('0:1');
+          await fs.writeFile(args[args.length - 1]!, Buffer.alloc(8));
+        },
+      });
+      expect(out).toBe(dest);
+      await expect(fs.access(dest)).resolves.toBeUndefined();
+    } finally {
+      await fs.rm(dest, { force: true });
+    }
   });
 
   it('extracts by absolute stream index with the engines\' WAV shape', () => {

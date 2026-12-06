@@ -389,7 +389,8 @@ export interface RunLocalOptions {
   /**
    * Absolute ffprobe stream index of the one embedded audio stream to
    * transcribe (#429), already resolved by the caller from its validated
-   * positional trackIndex. Omitted = ffmpeg's default (best/first) audio.
+   * positional trackIndex. Omitted = ffmpeg's existing default audio
+   * stream selection (not necessarily the first audio stream).
    */
   audioStreamIndex?: number;
   language?: unknown;

@@ -2910,8 +2910,8 @@ export class ToolExecutor {
         // Audio-track selection (#429): validate the positional trackIndex
         // once against the asset's ffprobe audio streams and resolve it to
         // the stream's stable identity (absolute stream index + ffprobe id);
-        // engines below consume only that resolution. Omitted = today's
-        // default (first/best) stream, with no probe at all.
+        // engines below consume only that resolution. Omitted preserves
+        // each backend's existing default stream selection, with no probe.
         let selectedTrack: AudioTrackInfo | null = null;
         if (args.trackIndex !== undefined) {
           let available: AudioTrackInfo[];
@@ -2927,7 +2927,7 @@ export class ToolExecutor {
           if (!selectedTrack) {
             return {
               success: false,
-              error: 'Audio track ' + String(args.trackIndex) + ' does not exist in "' + asset.filename + '". Available audio tracks: ' + describeAudioTracks(available) + '. Omit trackIndex to transcribe the first audio track.',
+              error: 'Audio track ' + String(args.trackIndex) + ' does not exist in "' + asset.filename + '". Available audio tracks: ' + describeAudioTracks(available) + '. Omit trackIndex to use the backend default stream selection.',
             };
           }
         }

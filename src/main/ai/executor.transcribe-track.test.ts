@@ -147,7 +147,8 @@ describe('transcribe_audio track selection (#429)', () => {
     const error = (result as { error?: string }).error ?? '';
     expect(error).toContain('Audio track 5 does not exist');
     expect(error).toContain('0x3');
-    expect(error).toContain('Omit trackIndex');
+    expect(error).toContain('Omit trackIndex to use the backend default stream selection');
+    expect(error).not.toContain('first audio track');
     expect(mocks.transcribeAudio).not.toHaveBeenCalled();
     expect(extractAudioTrack).not.toHaveBeenCalled();
     expect(editor.getClips()).toHaveLength(0);
