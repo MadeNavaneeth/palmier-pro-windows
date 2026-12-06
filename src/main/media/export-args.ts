@@ -803,14 +803,15 @@ function motionExpressionValueAtFrame(
 }
 
 /**
- * Signed [min, max] scale `motionExpression` can emit over the exported
+ * Signed [min, max] value `motionExpression` can emit over the exported
  * interval (absolute timeline frames): static fallback, every keyframe,
  * and the formula's values at both interval endpoints, extrapolations
  * included. Unlike the magnitude helper this preserves sign — an
  * extrapolated scale can go negative (e.g. easeOut before its first
  * keyframe), flipping which rect endpoint reaches furthest right/down.
+ * Used for scale ranges and for motionX/motionY position ranges.
  */
-function exportScaleRangeOverInterval(
+function exportTrackRangeOverInterval(
   track: Clip['motionScaleX'] | undefined,
   fallback: number,
   intervalStartFrame: number,
@@ -1057,7 +1058,7 @@ function buildFilterGraph(
       // animated scale/pivot otherwise forces scale:eval=frame, whose
       // per-frame size change hardened FFmpeg builds (CVE-2026-66036) reject
       // at the next filter. For the narrow gate below — custom anchor,
-      // animated scale, optional rotation, no motionX/Y, normal blend, and known
+      // animated scale, optional rotation/motionX/Y/blend mode, and known
       // finite positive asset dimensions (see the gate) — replace the
       // animating scale with a static reference scale plus one perspective
       // warp on a frame whose size never changes.
@@ -1082,9 +1083,6 @@ function buildFilterGraph(
       // positive asset dimensions and leave those clips on legacy scale.
       const constantSizeCandidate = hasCustomAnchor
         && Boolean(scaleXExpr || scaleYExpr)
-        && !motionExpression(clip.motionX, rotSecPerFrame, rotateTimeVar)
-        && !motionExpression(clip.motionY, rotSecPerFrame, rotateTimeVar)
-        && !ffmpegBlendModeForClip(clip)
         && Number.isFinite(asset.width) && (asset.width ?? 0) > 0
         && Number.isFinite(asset.height) && (asset.height ?? 0) > 0;
       // Final gate additionally requires the capped pad box to stay within
@@ -1106,6 +1104,17 @@ function buildFilterGraph(
         const perspectiveRotDegExpr = motionExpression(clip.motionRot, rotSecPerFrame, perspectiveTimeVar)
           ?? (Number.isFinite(clip.rotation) ? clip.rotation.toFixed(6) : '0.000000');
         const perspectiveAngleExpr = `(${perspectiveRotDegExpr})*PI/180`;
+        // Position tracks are keyed to absolute timeline frames. Legacy
+        // overlay expressions evaluate them on the canvas clock (t plus
+        // a range-start shift); here the local perspective frame (on-1)
+        // corresponds to absolute frame (on-1) + clip.startFrame +
+        // rangeStartFrame — clip.startFrame is already range-rebased by
+        // the caller, exactly the shift rotateSecShift applies to scale.
+        const perspectivePositionTimeVar = `((on-1)+(${clip.startFrame + rangeStartFrame}))/${fps}`;
+        const perspectiveMotionXExpr = motionExpression(clip.motionX, rotSecPerFrame, perspectivePositionTimeVar);
+        const perspectiveMotionYExpr = motionExpression(clip.motionY, rotSecPerFrame, perspectivePositionTimeVar);
+        const perspectivePosXExpr = perspectiveMotionXExpr ?? `${Math.round(clip.x)}`;
+        const perspectivePosYExpr = perspectiveMotionYExpr ?? `${Math.round(clip.y)}`;
         // Entering-frame dimensions are NOT the probed asset dimensions:
         // probe.ts stores ffprobe's coded stream width/height verbatim and
         // no rotation/display size is stored anywhere on MediaAsset, while
@@ -1162,24 +1171,37 @@ function buildFilterGraph(
         // as legacy); the box width must cover the right extent.
         const intervalStartFrame = clip.startFrame + rangeStartFrame;
         const intervalEndFrame = intervalStartFrame + Math.max(0, clip.durationFrames);
-        const scaleRangeX = exportScaleRangeOverInterval(
+        const scaleRangeX = exportTrackRangeOverInterval(
           clip.motionScaleX, clip.scaleX, intervalStartFrame, intervalEndFrame,
         );
-        const scaleRangeY = exportScaleRangeOverInterval(
+        const scaleRangeY = exportTrackRangeOverInterval(
           clip.motionScaleY, clip.scaleY, intervalStartFrame, intervalEndFrame,
         );
-        let extentRight = Math.max(
-          Math.round(clip.x) + anchorX + scaleRangeX.min * (0 - anchorX),
-          Math.round(clip.x) + anchorX + scaleRangeX.min * (clipBoxWidth - anchorX),
-          Math.round(clip.x) + anchorX + scaleRangeX.max * (0 - anchorX),
-          Math.round(clip.x) + anchorX + scaleRangeX.max * (clipBoxWidth - anchorX),
+        // Position ranges over the same interval (fallback is the static
+        // clip position, rounded exactly as the legacy overlay base).
+        const positionRangeX = exportTrackRangeOverInterval(
+          clip.motionX, perspectiveMotionXExpr ? clip.x : Math.round(clip.x), intervalStartFrame, intervalEndFrame,
         );
-        let extentBottom = Math.max(
-          Math.round(clip.y) + anchorY + scaleRangeY.min * (0 - anchorY),
-          Math.round(clip.y) + anchorY + scaleRangeY.min * (clipBoxHeight - anchorY),
-          Math.round(clip.y) + anchorY + scaleRangeY.max * (0 - anchorY),
-          Math.round(clip.y) + anchorY + scaleRangeY.max * (clipBoxHeight - anchorY),
+        const positionRangeY = exportTrackRangeOverInterval(
+          clip.motionY, perspectiveMotionYExpr ? clip.y : Math.round(clip.y), intervalStartFrame, intervalEndFrame,
         );
+        const extentCandidates = (
+          range: { min: number; max: number },
+          positionRange: { min: number; max: number },
+          anchor: number,
+          dim: number,
+        ): number[] => {
+          const values: number[] = [];
+          for (const s of [range.min, range.max]) {
+            for (const pos of [positionRange.min, positionRange.max]) {
+              values.push(pos + anchor + s * (0 - anchor));
+              values.push(pos + anchor + s * (dim - anchor));
+            }
+          }
+          return values;
+        };
+        let extentRight = Math.max(...extentCandidates(scaleRangeX, positionRangeX, anchorX, clipBoxWidth));
+        let extentBottom = Math.max(...extentCandidates(scaleRangeY, positionRangeY, anchorY, clipBoxHeight));
         if (rotDegExpr) {
           // Rotated: a corner's x/y over the angle interval is sinusoidal
           // with interior extrema, so endpoint evaluation alone is not a
@@ -1195,8 +1217,8 @@ function buildFilterGraph(
             Math.max(Math.abs(scaleRangeY.min), Math.abs(scaleRangeY.max))
               * Math.max(Math.abs(anchorY), Math.abs(clipBoxHeight - anchorY)),
           );
-          extentRight = Math.round(clip.x) + anchorX + cornerRadius;
-          extentBottom = Math.round(clip.y) + anchorY + cornerRadius;
+          extentRight = positionRangeX.max + anchorX + cornerRadius;
+          extentBottom = positionRangeY.max + anchorY + cornerRadius;
         }
         const uncappedBoxWidth = Math.max(1, Math.ceil(contentWidth) + 2 * padMargin, Math.ceil(extentRight));
         const uncappedBoxHeight = Math.max(1, Math.ceil(contentHeight) + 2 * padMargin, Math.ceil(extentBottom));
@@ -1224,8 +1246,8 @@ function buildFilterGraph(
         const scaleFactorY = clipBoxHeight / contentHeight;
         const anchorXText = anchorX.toFixed(6);
         const anchorYText = anchorY.toFixed(6);
-        const contentPosX = `(${Math.round(clip.x)})+(${anchorXText})-((${anchorXText})*(${perspectiveScaleXExpr}))`;
-        const contentPosY = `(${Math.round(clip.y)})+(${anchorYText})-((${anchorYText})*(${perspectiveScaleYExpr}))`;
+        const contentPosX = `(${perspectivePosXExpr})+(${anchorXText})-((${anchorXText})*(${perspectiveScaleXExpr}))`;
+        const contentPosY = `(${perspectivePosYExpr})+(${anchorYText})-((${anchorYText})*(${perspectiveScaleYExpr}))`;
         let cornerX0 = `(${contentPosX})-(${((padMargin * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
         let cornerY0 = `(${contentPosY})-(${((padMargin * scaleFactorY).toFixed(6))})*(${perspectiveScaleYExpr})`;
         let cornerX1 = `(${cornerX0})+(${((boxWidth * scaleFactorX).toFixed(6))})*(${perspectiveScaleXExpr})`;
@@ -1255,8 +1277,8 @@ function buildFilterGraph(
             const vx = `(${perspectiveScaleXExpr})*(${String(scaleFactorX)}*(${boxX - padMargin})-(${anchorXText}))`;
             const vy = `(${perspectiveScaleYExpr})*(${String(scaleFactorY)}*(${boxY - padMargin})-(${anchorYText}))`;
             return [
-              `(${Math.round(clip.x)})+(${anchorXText})+((${vx})*cos(${perspectiveAngleExpr}))-((${vy})*sin(${perspectiveAngleExpr}))`,
-              `(${Math.round(clip.y)})+(${anchorYText})+((${vx})*sin(${perspectiveAngleExpr}))+((${vy})*cos(${perspectiveAngleExpr}))`,
+              `(${perspectivePosXExpr})+(${anchorXText})+((${vx})*cos(${perspectiveAngleExpr}))-((${vy})*sin(${perspectiveAngleExpr}))`,
+              `(${perspectivePosYExpr})+(${anchorYText})+((${vx})*sin(${perspectiveAngleExpr}))+((${vy})*cos(${perspectiveAngleExpr}))`,
             ];
           };
           [cornerX0, cornerY0] = rotatedCorner(0, 0);
@@ -1423,10 +1445,12 @@ function buildFilterGraph(
 
     if (useConstantSizePerspectiveScale) {
       // The perspective box already sits at canvas coordinates (its
-      // destination corners carry the anchor/scale translation), so the
-      // legacy pivot compensation — and its overlay_w/h terms — must not
-      // be applied a second time. The blend branch is unreachable here:
-      // the gate above excludes non-normal blend modes.
+      // destination corners carry the anchor/scale/position translation),
+      // so the legacy pivot compensation — and its overlay_w/h terms —
+      // must not be applied a second time. Blend clips (now gated in)
+      // feed this 0:0 overlay into the same blended graph as legacy:
+      // the warped frame's transparent pad composites identically there
+      // (spike-verified pixel-identical for multiply/screen).
       posX = '0';
       posY = '0';
     } else if (hasCustomAnchor) {
