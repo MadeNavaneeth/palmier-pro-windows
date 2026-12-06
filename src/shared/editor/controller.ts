@@ -3935,21 +3935,26 @@ export class EditorController {  private project: Project;
     const targetClipIds: string[] = [];
     const patches: Array<{ id: string; x: number; y: number; width: number; height: number; scaleX: number; scaleY: number }> = [];
 
+    // Skipped clips (audio, unknown ids) do not consume a cell: visual
+    // clips fill cells in order, so a linked A/V selection interleaving
+    // audio ids neither gaps the grid nor drops trailing visual clips.
+    let cellIndex = 0;
     for (let i = 0; i < clipIds.length; i++) {
-      if (i >= cells.length) break;
+      if (cellIndex >= cells.length) break;
       const clip = this.scopedTimeline().clips.find((c) => c.id === clipIds[i]);
       if (!clip) continue;
       if (clip.type === 'audio') continue;
       targetClipIds.push(clipIds[i]);
       patches.push({
         id: clipIds[i],
-        x: cells[i]!.x,
-        y: cells[i]!.y,
-        width: cells[i]!.width,
-        height: cells[i]!.height,
+        x: cells[cellIndex]!.x,
+        y: cells[cellIndex]!.y,
+        width: cells[cellIndex]!.width,
+        height: cells[cellIndex]!.height,
         scaleX: 1,
         scaleY: 1,
       });
+      cellIndex++;
       changed++;
     }
 
