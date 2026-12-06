@@ -1109,7 +1109,14 @@ function buildFilterGraph(
         // one frame at the boundary; that only shifts the hold point by
         // one cloned frame.) Position below stays unclamped.
         const realFrameCount = Math.max(1, Math.round(((trimEnd - trimStart) / speed) * fps));
-        const perspectiveScaleTimeVar = clip.startFrame > 0
+        // Clone padding is needed when displayed canvas frames can run
+        // past the secondary stream: a delayed start (framesync pairs
+        // local k with canvas k, so the window ends realFrameCount
+        // frames before the canvas window does) or a source shorter
+        // than the clip (trim window clamped to asset duration).
+        const needsTpad = clip.startFrame > 0 || realFrameCount < clip.durationFrames;
+        const gatedBlendMode = ffmpegBlendModeForClip(clip);
+        const perspectiveScaleTimeVar = needsTpad
           ? (rotateSecShift !== 0
             ? `((min(on,${realFrameCount})-1)/${fps})+(${rotateSecShift.toFixed(6)})`
             : `((min(on,${realFrameCount})-1)/${fps})`)
@@ -1251,21 +1258,25 @@ function buildFilterGraph(
           );
           extentRight = positionRangeX.max + anchorX + cornerRadius;
           extentBottom = positionRangeY.max + anchorY + cornerRadius;
-          if (clip.startFrame > 0) {
+          if (needsTpad) {
             // Split clocks post-EOF: translation terms now span the
             // canvas-clock compensation and frozen centre/warp terms,
             // so bound by their radii sum (see corner derivation).
             const maxAbsSx = Math.max(Math.abs(scaleRangeX.min), Math.abs(scaleRangeX.max));
             const maxAbsSy = Math.max(Math.abs(scaleRangeY.min), Math.abs(scaleRangeY.max));
+            // Frozen centre and warp share R_frozen*S_frozen: combined
+            // they are R_frozen*S_frozen*(p - centre), whose norm over
+            // content corners is hypot(sx*W/2, sy*H/2) — bounding them
+            // separately would sum centre+warp radii and inflate the
+            // box into the pixel-cap fallback for wide sources.
             const splitRadius = Math.hypot(
               maxAbsSx * Math.abs(anchorX - clipBoxWidth / 2),
               maxAbsSy * Math.abs(anchorY - clipBoxHeight / 2),
-            ) + Math.hypot(maxAbsSx * (clipBoxWidth / 2), maxAbsSy * (clipBoxHeight / 2))
-              + Math.hypot(maxAbsSx * clipBoxWidth, maxAbsSy * clipBoxHeight);
+            ) + Math.hypot(maxAbsSx * (clipBoxWidth / 2), maxAbsSy * (clipBoxHeight / 2));
             extentRight = positionRangeX.max + anchorX + splitRadius;
             extentBottom = positionRangeY.max + anchorY + splitRadius;
           }
-        } else if (clip.startFrame > 0) {
+        } else if (needsTpad) {
           // Unrotated split clocks: left edge uses canvas-clock
           // compensation, right edge adds the frozen warp width.
           // Both scale extremes are candidates for each term.
@@ -1357,7 +1368,7 @@ function buildFilterGraph(
           const rotatedCorner = (boxX: number, boxY: number): [string, string] => {
             const wx = `(${perspectiveScaleXExpr})*(${String(scaleFactorX)}*(${boxX - padMargin}))`;
             const wy = `(${perspectiveScaleYExpr})*(${String(scaleFactorY)}*(${boxY - padMargin}))`;
-            if (clip.startFrame > 0) {
+            if (needsTpad) {
               const tx = `(${perspectivePosXExpr})+(${anchorXText})-((${diffCanvasX})*cos(${perspectiveCanvasAngleExpr})-(${diffCanvasY})*sin(${perspectiveCanvasAngleExpr}))-(${centreFrozenX}*cos(${perspectiveAngleExpr})-(${centreFrozenY})*sin(${perspectiveAngleExpr}))`;
               const ty = `(${perspectivePosYExpr})+(${anchorYText})-((${diffCanvasX})*sin(${perspectiveCanvasAngleExpr})+(${diffCanvasY})*cos(${perspectiveCanvasAngleExpr}))-(${centreFrozenX}*sin(${perspectiveAngleExpr})+(${centreFrozenY})*cos(${perspectiveAngleExpr}))`;
               return [
@@ -1388,7 +1399,11 @@ function buildFilterGraph(
         // rotation expressions are clamped by their tracks at clip end
         // in the common case). Clones past the canvas end are never
         // pulled, and the pad pixel cap above bounds their size.
-        const tpadFilter = clip.startFrame > 0
+        // Blend clips get no clones: their overlay uses eof_action=pass,
+        // so after secondary EOF the base passes through untouched
+        // (legacy parity); cloning would keep blending warped frames
+        // into that window instead.
+        const tpadFilter = needsTpad && !gatedBlendMode
           ? `tpad=stop_mode=clone:stop_duration=${((clip.startFrame + clip.durationFrames + 2) / fps).toFixed(6)}`
           : null;
         if (boxWidth * boxHeight <= MAX_GATED_PAD_PIXELS) {
