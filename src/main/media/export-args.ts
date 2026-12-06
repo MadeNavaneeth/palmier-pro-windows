@@ -1097,11 +1097,28 @@ function buildFilterGraph(
         const perspectiveTimeVar = rotateSecShift !== 0
           ? `((on-1)/${fps})+(${rotateSecShift.toFixed(6)})`
           : `(on-1)/${fps}`;
-        const perspectiveScaleXExpr = motionExpression(clip.motionScaleX, rotSecPerFrame, perspectiveTimeVar)
+        // Scale/rotation hold at the last real frame past secondary EOF:
+        // tpad clones keep arriving with advancing `on`, but legacy
+        // repeats the final scaled/rotated frame, so clamp on at the
+        // expected real-frame count entering perspective. That count is
+        // the trimmed source window (trimEnd-trimStart source seconds)
+        // retimed by speed and resampled by the fps filter upstream:
+        // round(window/speed * fps) — exactly clip.durationFrames when
+        // the source suffices, the clamped window when it is short.
+        // (Graph trim bounds are rounded to 4dp, so this can be off by
+        // one frame at the boundary; that only shifts the hold point by
+        // one cloned frame.) Position below stays unclamped.
+        const realFrameCount = Math.max(1, Math.round(((trimEnd - trimStart) / speed) * fps));
+        const perspectiveScaleTimeVar = clip.startFrame > 0
+          ? (rotateSecShift !== 0
+            ? `((min(on,${realFrameCount})-1)/${fps})+(${rotateSecShift.toFixed(6)})`
+            : `((min(on,${realFrameCount})-1)/${fps})`)
+          : perspectiveTimeVar;
+        const perspectiveScaleXExpr = motionExpression(clip.motionScaleX, rotSecPerFrame, perspectiveScaleTimeVar)
           ?? (Number.isFinite(clip.scaleX) ? clip.scaleX.toFixed(6) : '1.000000');
-        const perspectiveScaleYExpr = motionExpression(clip.motionScaleY, rotSecPerFrame, perspectiveTimeVar)
+        const perspectiveScaleYExpr = motionExpression(clip.motionScaleY, rotSecPerFrame, perspectiveScaleTimeVar)
           ?? (Number.isFinite(clip.scaleY) ? clip.scaleY.toFixed(6) : '1.000000');
-        const perspectiveRotDegExpr = motionExpression(clip.motionRot, rotSecPerFrame, perspectiveTimeVar)
+        const perspectiveRotDegExpr = motionExpression(clip.motionRot, rotSecPerFrame, perspectiveScaleTimeVar)
           ?? (Number.isFinite(clip.rotation) ? clip.rotation.toFixed(6) : '0.000000');
         const perspectiveAngleExpr = `(${perspectiveRotDegExpr})*PI/180`;
         // Position tracks are keyed to absolute timeline frames, but the
@@ -1307,7 +1324,16 @@ function buildFilterGraph(
           : null;
         if (boxWidth * boxHeight <= MAX_GATED_PAD_PIXELS) {
           useConstantSizePerspectiveScale = true;
+          // Fade/opacity run BEFORE the warp on gated clips (suffix
+          // chains below suppress their own copies): they are per-frame
+          // uniform alpha ops, and tpad clones must inherit the last
+          // real frame's faded alpha instead of reaching the fade end
+          // state. Interior pixels are exact (uniform alpha commutes
+          // with the warp); only edge interpolation can differ by a
+          // few alpha levels versus applying them after.
           transformFilters = [
+            ...(fadeChain ? [fadeChain.slice(1)] : []),
+            ...(opacityChain ? [opacityChain.slice(1)] : []),
             `scale=${referenceWidth}:${referenceHeight}:flags=bicubic`,
             `pad=${boxWidth}:${boxHeight}:${padMargin}:${padMargin}:color=black@0`,
             ...(tpadFilter ? [tpadFilter] : []),
@@ -1317,6 +1343,8 @@ function buildFilterGraph(
           ];
         }
       }
+      const suffixFadeChain = useConstantSizePerspectiveScale ? '' : fadeChain;
+      const suffixOpacityChain = useConstantSizePerspectiveScale ? '' : opacityChain;
       const transformChain = `,${transformFilters.join(',')}`;
       // Effects subgroups (#157): blur, grain and vignette are linear
       // single-input filters behind invert; clarity and glow need a two-frame
@@ -1350,8 +1378,8 @@ function buildFilterGraph(
           ...fxFilters,
           ...(edgeChain ? [edgeChain.slice(1)] : []),
           ...transformFilters,
-          ...(fadeChain ? [fadeChain.slice(1)] : []),
-          ...(opacityChain ? [opacityChain.slice(1)] : []),
+          ...(suffixFadeChain ? [suffixFadeChain.slice(1)] : []),
+          ...(suffixOpacityChain ? [suffixOpacityChain.slice(1)] : []),
         ];
         filters.push(
           postSuffix.length > 0
@@ -1430,8 +1458,8 @@ function buildFilterGraph(
         const tail = [
           ...(edgeChain ? [edgeChain.slice(1)] : []),
           ...transformFilters,
-          ...(fadeChain ? [fadeChain.slice(1)] : []),
-          ...(opacityChain ? [opacityChain.slice(1)] : []),
+          ...(suffixFadeChain ? [suffixFadeChain.slice(1)] : []),
+          ...(suffixOpacityChain ? [suffixOpacityChain.slice(1)] : []),
         ];
         filters.push(
           tail.length > 0
@@ -1441,7 +1469,7 @@ function buildFilterGraph(
       } else {
         const fxJoin = fxFilters.length > 0 ? `,${fxFilters.join(',')}` : '';
         filters.push(
-          `[${trimmedLabel}]${processingBase}${colorChain}${fxJoin}${edgeChain}${transformChain}${fadeChain}${opacityChain}[${scaledLabel}]`,
+          `[${trimmedLabel}]${processingBase}${colorChain}${fxJoin}${edgeChain}${transformChain}${suffixFadeChain}${suffixOpacityChain}[${scaledLabel}]`,
         );
       }
 

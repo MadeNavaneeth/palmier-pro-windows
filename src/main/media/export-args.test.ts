@@ -1219,8 +1219,11 @@ describe('media anchor, opacity, and pipeline order', () => {
       }],
     );
     const graph = build(project).find((arg) => arg.includes('perspective='))!;
-    expect(graph).toContain('((on-1)/30)+(3.000000)');
-    expect(graph).toContain('if(lte(((on-1)/30)+(3.000000),3.500000)');
+    // Clamped at the real frame count entering perspective (trim window
+    // is 100 frames here) so post-EOF clones hold scale/rotation.
+    expect(graph).toContain('tpad=stop_mode=clone');
+    expect(graph).toContain('((min(on,100)-1)/30)+(3.000000)');
+    expect(graph).toContain('if(lte(((min(on,100)-1)/30)+(3.000000),3.500000)');
   });
 
   it('keeps animated custom-anchor scale on the legacy path outside the #65 gate', () => {
@@ -2005,6 +2008,82 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     // 30-frame secondary stream EOFs and its last frame repeats.
     expect(await frameRedAt(45, 60, 50)).toBeLessThan(80);
     expect(await frameRedAt(45, 90, 50)).toBeGreaterThan(150);
+  });
+
+  it('holds scale at the last real frame after secondary EOF on delayed clips (#68 review)', async () => {
+    const solidPath = path.join(tmpDir, 'solid-red-delayed.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-delayed-scale.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 90, value: 2 }],
+        motionX: [{ frame: 30, value: 40 }, { frame: 90, value: 160 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(project, { outputPath, format: 'mp4', quality: 'draft' }, 320, 240, 30, 60);
+    await execFileAsync('ffmpeg', args);
+    const redAtFrame = async (frame: number, x: number) => {
+      const rawPath = path.join(tmpDir, `animated-delayed-scale-frame${frame}.raw`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath, '-vf', `select='eq(n,${frame})'`, '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+      ]);
+      const raw = await fs.readFile(rawPath);
+      return raw[(50 * 320 + x) * 3]!;
+    };
+    // Legacy at canvas 45: position moves (pos70) but scale holds at the
+    // last real frame (local 29, abs 59: sx=89/60), left edge ~57.9.
+    // Unclamped clones would evaluate abs75 (sx=1.75, left ~51.3).
+    expect(await redAtFrame(45, 55)).toBeLessThan(80);
+    expect(await redAtFrame(45, 90)).toBeGreaterThan(150);
+    // Canvas 59: legacy left ~86 (pos98, frozen sx); unclamped ~73.4.
+    expect(await redAtFrame(59, 80)).toBeLessThan(80);
+    expect(await redAtFrame(59, 110)).toBeGreaterThan(150);
+  });
+
+  it('holds fade alpha after secondary EOF on delayed clips (#68 review)', async () => {
+    const solidPath = path.join(tmpDir, 'solid-red-delayed.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-delayed-fade.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20, fadeOutFrames: 1,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 45, value: 1.1 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(project, { outputPath, format: 'mp4', quality: 'draft' }, 320, 240, 30, 60);
+    await execFileAsync('ffmpeg', args);
+    const redAtFrame = async (frame: number, x: number) => {
+      const rawPath = path.join(tmpDir, `animated-delayed-fade-frame${frame}.raw`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath, '-vf', `select='eq(n,${frame})'`, '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+      ]);
+      const raw = await fs.readFile(rawPath);
+      return raw[(50 * 320 + x) * 3]!;
+    };
+    // fadeOutFrames=1: last real frame (local 29) is still opaque, and
+    // legacy repeats it opaque. Clones through a post-tpad fade would
+    // reach the fade end state (transparent) instead.
+    expect(await redAtFrame(30, 100)).toBeGreaterThan(150);
+    expect(await redAtFrame(45, 100)).toBeGreaterThan(150);
   });
 
   it('encodes animated custom-anchor scale at constant size with correct pixels (#65)', async () => {
