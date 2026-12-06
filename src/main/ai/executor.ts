@@ -17,7 +17,15 @@ import { clampFrame } from '../../shared/utils/safe-number';
 import type { TrimEdge } from '../../shared/editor/controller';
 import { detectSilenceForFile } from '../media/audio-envelope';
 import { loadSilenceSettings } from '../media/silence-settings';
-import { probeMedia } from '../media/probe';
+import {
+  audioTrackStableId,
+  describeAudioTracks,
+  extractAudioTrack,
+  probeAudioTracks,
+  probeMedia,
+  resolveAudioTrack,
+  type AudioTrackInfo,
+} from '../media/probe';
 import { secondsToProjectFrames } from '../../shared/media/source-time';
 import {
   configuredProvidersFor,
@@ -371,7 +379,18 @@ export interface ToolExecutorDeps {
     audioPath: string;
     language?: string;
     modelId: string;
+    /** Absolute ffprobe stream index of the selected embedded audio stream (#429). */
+    audioStreamIndex?: number;
+    /** Stable ffprobe id of the selected stream (#429). */
+    audioTrackId?: string;
   }) => Promise<TranscriptionResult>;
+  /**
+   * Audio-stream enumeration/extraction for transcribe_audio track
+   * selection (#429). Defaults to ffprobe/ffmpeg in ../media/probe;
+   * tests inject fakes so no media binary is needed.
+   */
+  probeAudioTracks?: (filePath: string) => Promise<AudioTrackInfo[]>;
+  extractAudioTrack?: (filePath: string, track: AudioTrackInfo) => Promise<string>;
   /**
    * Vision runtime for `describe_media` (BYOK; Anthropic or
    * OpenAI-compatible). Null = no usable vision provider configured.
@@ -2888,6 +2907,36 @@ export class ToolExecutor {
         const asset = this.editor.getMedia().find((m) => m.id === args.assetId);
         if (!asset) return { success: false, error: 'Asset not found.' };
 
+        // Audio-track selection (#429): validate the positional trackIndex
+        // once against the asset's ffprobe audio streams and resolve it to
+        // the stream's stable identity (absolute stream index + ffprobe id);
+        // engines below consume only that resolution. Omitted = today's
+        // default (first/best) stream, with no probe at all.
+        let selectedTrack: AudioTrackInfo | null = null;
+        if (args.trackIndex !== undefined) {
+          let available: AudioTrackInfo[];
+          try {
+            available = await (this.deps.probeAudioTracks ?? probeAudioTracks)(asset.path);
+          } catch (err: unknown) {
+            return {
+              success: false,
+              error: 'Could not enumerate audio tracks of "' + asset.filename + '" to validate trackIndex ' + String(args.trackIndex) + ': ' + (err instanceof Error ? err.message : String(err)),
+            };
+          }
+          selectedTrack = resolveAudioTrack(available, args.trackIndex) ?? null;
+          if (!selectedTrack) {
+            return {
+              success: false,
+              error: 'Audio track ' + String(args.trackIndex) + ' does not exist in "' + asset.filename + '". Available audio tracks: ' + describeAudioTracks(available) + '. Omit trackIndex to transcribe the first audio track.',
+            };
+          }
+        }
+        const trackReceipt = selectedTrack ? {
+          audioTrackIndex: selectedTrack.trackIndex,
+          audioTrackId: audioTrackStableId(selectedTrack),
+          audioStreamIndex: selectedTrack.streamIndex,
+        } : {};
+
         // Engine resolution (#39 local half / #287): per-job `engine`, else
         // the persisted choice; `auto` prefers local when its binary + model
         // are present, then the custom endpoint, then cloud BYOK. Explicit
@@ -2955,12 +3004,17 @@ export class ToolExecutor {
             audioPath: input.audioPath,
             language: input.language,
             modelId: input.modelId,
+            audioStreamIndex: input.audioStreamIndex,
           }));
           try {
             transcription = await runLocal({
               audioPath: asset.path,
               language: typeof args.language === 'string' ? args.language : undefined,
               modelId: resolution.modelId,
+              ...(selectedTrack ? {
+                audioStreamIndex: selectedTrack.streamIndex,
+                audioTrackId: audioTrackStableId(selectedTrack),
+              } : {}),
             });
           } catch (err: unknown) {
             return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -2973,20 +3027,36 @@ export class ToolExecutor {
           if (resolution.kind === 'custom') {
             args = { ...args, model: args.model ?? transcribeConfig.model };
           }
+          // Cloud/custom endpoints receive one file and pick its default
+          // stream, so a selected track (#429) is extracted to a temp WAV
+          // first; the extracted file is removed on every outcome.
+          let extractedPath: string | null = null;
+          if (selectedTrack) {
+            try {
+              extractedPath = await (this.deps.extractAudioTrack ?? extractAudioTrack)(asset.path, selectedTrack);
+            } catch (err: unknown) {
+              return {
+                success: false,
+                error: 'Could not extract audio track ' + selectedTrack.trackIndex + ' (' + audioTrackStableId(selectedTrack) + ') from "' + asset.filename + '": ' + (err instanceof Error ? err.message : String(err)),
+              };
+            }
+          }
           try {
             const { transcribeAudio } = await import('./transcribe');
-            transcription = await transcribeAudio(runtime, asset.path, {
+            transcription = await transcribeAudio(runtime, extractedPath ?? asset.path, {
               model: args.model,
               language: args.language,
             });
           } catch (err: unknown) {
             return { success: false, error: err instanceof Error ? err.message : String(err) };
+          } finally {
+            if (extractedPath) await fs.rm(extractedPath, { force: true }).catch(() => undefined);
           }
         }
         if (transcription.words.length === 0 && transcription.segments.length === 0) {
           return {
             success: true,
-            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.' },
+            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt },
           };
         }
 
@@ -3009,6 +3079,7 @@ export class ToolExecutor {
             words: transcription.words.length,
             model: transcription.model,
             previewText: cues[0]?.text ?? '',
+            ...trackReceipt,
           },
         };
       }

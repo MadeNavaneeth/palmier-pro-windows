@@ -386,6 +386,12 @@ export interface RunLocalOptions {
   binaryOverride?: string | null;
   modelId?: string;
   audioPath: string;
+  /**
+   * Absolute ffprobe stream index of the one embedded audio stream to
+   * transcribe (#429), already resolved by the caller from its validated
+   * positional trackIndex. Omitted = ffmpeg's default (best/first) audio.
+   */
+  audioStreamIndex?: number;
   language?: unknown;
   /** Source duration for progress ratios; parsed from stderr when omitted. */
   durationSec?: number | null;
@@ -403,14 +409,19 @@ export interface SpawnedProcess {
 }
 
 export interface RunLocalDeps extends ProbeDeps {
-  convertToWav?: (src: string, dest: string) => Promise<void>;
+  convertToWav?: (src: string, dest: string, audioStreamIndex?: number) => Promise<void>;
   spawnFn?: (cmd: string, args: string[]) => SpawnedProcess;
 }
 
-async function defaultConvertToWav(src: string, dest: string): Promise<void> {
+async function defaultConvertToWav(src: string, dest: string, audioStreamIndex?: number): Promise<void> {
   // whisper-cli only reads 16-bit WAV (upstream README quick start), so every
-  // library asset is normalised through the repo's FFmpeg first.
-  await execFileAsync('ffmpeg', ['-y', '-i', src, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', dest]);
+  // library asset is normalised through the repo's FFmpeg first. A resolved
+  // stream index (#429) maps exactly that embedded audio stream; omitted
+  // keeps ffmpeg's default stream choice byte-for-byte.
+  const args = ['-y', '-i', src];
+  if (audioStreamIndex !== undefined) args.push('-map', '0:' + audioStreamIndex);
+  args.push('-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', dest);
+  await execFileAsync('ffmpeg', args);
 }
 
 function defaultSpawnFn(cmd: string, args: string[]): SpawnedProcess {
@@ -434,6 +445,10 @@ export async function runLocalTranscription(
   }
   const lang = normalizeLanguageHint(opts.language ?? 'auto');
   if (lang === null) throw new Error(refuseLanguage(opts.language));
+  if (opts.audioStreamIndex !== undefined
+    && (!Number.isInteger(opts.audioStreamIndex) || opts.audioStreamIndex < 0)) {
+    throw new Error('Invalid audio stream index "' + String(opts.audioStreamIndex) + '" — pass the absolute stream index resolved from the asset\'s audio tracks.');
+  }
 
   const probe = await probeLocalBinary(
     { userDataDir: opts.userDataDir, override: opts.binaryOverride },
@@ -465,7 +480,7 @@ export async function runLocalTranscription(
 
   const wavPath = path.join(os.tmpdir(), `palmier-stt-${randomUUID()}.wav`);
   try {
-    await (deps.convertToWav ?? defaultConvertToWav)(opts.audioPath, wavPath);
+    await (deps.convertToWav ?? defaultConvertToWav)(opts.audioPath, wavPath, opts.audioStreamIndex);
   } catch (err: unknown) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
