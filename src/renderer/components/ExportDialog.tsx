@@ -305,6 +305,10 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
   // preset falls back to the placeholder instead of a stale id.
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [presetName, setPresetName] = useState('');
+  // Save stays disabled until the stored list has answered: saving from the
+  // initial empty state would persist that empty list over the real presets
+  // (setPresets replaces the whole list in main) before the load lands.
+  const [presetsLoaded, setPresetsLoaded] = useState(false);
   const [recentExports, setRecentExports] = useState<ExportHistoryEntry[]>([]);
   const [isExporting, setIsExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
@@ -359,7 +363,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     void window.palmier.media.getPresets().then((res: unknown) => {
       const r = res as { presets?: ExportPreset[] } | undefined;
       if (r?.presets) setPresets(r.presets);
-    });
+    }).finally(() => setPresetsLoaded(true));
   }, []);
 
   const applyPreset = useCallback((preset: ExportPreset) => {
@@ -372,10 +376,12 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
   const newPresetName = resolveNewExportPresetName(
     presetName, format, quality, presets.map((p) => p.name),
   );
-  const presetNameTaken = presetName.trim() !== '' && newPresetName === null;
+  // Covers a typed duplicate and the blank-box generated name colliding
+  // with a preset saved earlier (Save then waits for a distinct typed name).
+  const presetNameTaken = newPresetName === null;
 
   const savePreset = useCallback(() => {
-    if (!newPresetName) return;
+    if (!presetsLoaded || !newPresetName) return;
     const preset: ExportPreset = {
       id: `${Date.now()}`,
       name: newPresetName,
@@ -388,7 +394,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     setSelectedPresetId(preset.id);
     setPresetName('');
     void window.palmier.media.setPresets(next);
-  }, [presets, format, quality, useRange, newPresetName]);
+  }, [presets, format, quality, useRange, newPresetName, presetsLoaded]);
 
   const deletePreset = useCallback((id: string) => {
     const next = presets.filter((p) => p.id !== id);
@@ -527,7 +533,9 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                   value={presetName}
                   onChange={(e) => setPresetName(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && newPresetName) savePreset();
+                    // isComposing: Enter confirming an IME candidate must not
+                    // also commit the preset.
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && newPresetName) savePreset();
                   }}
                   placeholder="Preset name"
                   aria-label="Preset name"
@@ -535,7 +543,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 />
                 <button
                   onClick={savePreset}
-                  disabled={!newPresetName}
+                  disabled={!presetsLoaded || !newPresetName}
                   className="rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-xs text-text-secondary transition hover:border-surface-4 hover:text-text-primary disabled:opacity-40"
                 >
                   Save preset
