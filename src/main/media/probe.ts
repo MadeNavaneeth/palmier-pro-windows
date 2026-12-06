@@ -7,6 +7,8 @@
 
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { randomUUID } from 'crypto';
+import os from 'os';
 import path from 'path';
 import fs from 'fs/promises';
 import { pickTimecodeFromTags } from '../../shared/media/timecode';
@@ -75,4 +77,142 @@ export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
     type,
     ...(timecode ? { startTimecode: timecode } : {}),
   };
+}
+
+// ─── Embedded audio-track enumeration (#429) ────────────────────────────────
+
+/**
+ * One embedded audio stream of a media file, as ffprobe sees it. This is
+ * the stable identity a positional trackIndex request is resolved to
+ * (upstream PR #429 validates the index once and carries a stable track
+ * id thereafter): trackIndex is the caller's 0-based position among the
+ * audio streams, while streamIndex/streamId anchor to the stream itself
+ * in the file, so downstream ffmpeg mapping (0:<streamIndex>) does not
+ * depend on how the neighbouring streams are enumerated.
+ */
+export interface AudioTrackInfo {
+  /** 0-based position among the file's audio streams (0 = first audio). */
+  trackIndex: number;
+  /** Absolute ffprobe stream index — stable for this file. */
+  streamIndex: number;
+  /** ffprobe stream id (e.g. "0x2") when the container provides one. */
+  streamId?: string;
+  codec?: string;
+  channels?: number;
+  sampleRate?: number;
+  language?: string;
+  title?: string;
+}
+
+/** Pure ffprobe-JSON to audio-track list conversion (unit-testable). */
+export function parseAudioTracks(data: unknown): AudioTrackInfo[] {
+  const streams = (data as { streams?: unknown } | null)?.streams;
+  if (!Array.isArray(streams)) return [];
+  const tracks: AudioTrackInfo[] = [];
+  streams.forEach((stream, position) => {
+    const s = stream as Record<string, unknown>;
+    if (s?.codec_type !== 'audio') return;
+    const indexNum = Number(s.index);
+    const channelsNum = Number(s.channels);
+    const sampleRateNum = Number(s.sample_rate);
+    const tags = (s.tags ?? {}) as Record<string, unknown>;
+    const language = typeof tags.language === 'string' && tags.language ? tags.language : undefined;
+    const title = typeof tags.title === 'string' && tags.title ? tags.title : undefined;
+    const streamId = typeof s.id === 'string' && s.id
+      ? s.id
+      : (typeof s.id === 'number' && Number.isFinite(s.id) ? String(s.id) : undefined);
+    tracks.push({
+      trackIndex: tracks.length,
+      streamIndex: Number.isInteger(indexNum) && indexNum >= 0 ? indexNum : position,
+      ...(streamId ? { streamId } : {}),
+      ...(typeof s.codec_name === 'string' && s.codec_name ? { codec: s.codec_name } : {}),
+      ...(Number.isFinite(channelsNum) && channelsNum > 0 ? { channels: channelsNum } : {}),
+      ...(Number.isFinite(sampleRateNum) && sampleRateNum > 0 ? { sampleRate: sampleRateNum } : {}),
+      ...(language ? { language } : {}),
+      ...(title ? { title } : {}),
+    });
+  });
+  return tracks;
+}
+
+/** Enumerate a file's embedded audio streams via ffprobe. */
+export async function probeAudioTracks(filePath: string): Promise<AudioTrackInfo[]> {
+  const { stdout } = await execFileAsync('ffprobe', [
+    '-v', 'quiet',
+    '-print_format', 'json',
+    '-show_streams',
+    filePath,
+  ]);
+  return parseAudioTracks(JSON.parse(stdout));
+}
+
+/** Resolve a validated positional index to its stable track record. */
+export function resolveAudioTrack(
+  tracks: readonly AudioTrackInfo[],
+  trackIndex: number,
+): AudioTrackInfo | undefined {
+  if (!Number.isInteger(trackIndex) || trackIndex < 0) return undefined;
+  return tracks.find((t) => t.trackIndex === trackIndex);
+}
+
+/**
+ * The stable id a resolved track carries internally: the container's own
+ * ffprobe stream id when present, else its absolute stream index.
+ */
+export function audioTrackStableId(track: AudioTrackInfo): string {
+  return track.streamId ?? ('stream-' + track.streamIndex);
+}
+
+/** Human-readable available-track list for refusal messages. */
+export function describeAudioTracks(tracks: readonly AudioTrackInfo[]): string {
+  if (tracks.length === 0) return 'no audio tracks';
+  return tracks.map((t) => {
+    const parts = ['stream ' + t.streamIndex];
+    if (t.streamId) parts.push(t.streamId);
+    if (t.codec) parts.push(t.codec);
+    if (t.channels) parts.push(t.channels + 'ch');
+    if (t.language) parts.push('"' + t.language + '"');
+    if (t.title) parts.push('"' + t.title + '"');
+    return t.trackIndex + ' (' + parts.join(', ') + ')';
+  }).join(', ');
+}
+
+/** Pure ffmpeg argument builder for extracting one resolved audio stream. */
+export function extractAudioTrackArgs(
+  filePath: string,
+  track: AudioTrackInfo,
+  destPath: string,
+): string[] {
+  return [
+    '-y', '-i', filePath,
+    '-map', '0:' + track.streamIndex,
+    '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le',
+    destPath,
+  ];
+}
+
+/**
+ * Extract one resolved audio stream to a standalone 16 kHz mono WAV (the
+ * shape both transcription engines accept). On success the caller owns
+ * the returned temp path and must remove it after use; on failure any
+ * partial file this call wrote is removed here and the original error
+ * rethrown (the caller never learns the dest path on failure, so its
+ * cleanup blocks cannot remove a partial WAV).
+ */
+export async function extractAudioTrack(
+  filePath: string,
+  track: AudioTrackInfo,
+  destPath?: string,
+  deps: { runFfmpeg?: (args: string[]) => Promise<unknown> } = {},
+): Promise<string> {
+  const dest = destPath ?? path.join(os.tmpdir(), 'palmier-track-' + randomUUID() + '.wav');
+  try {
+    await (deps.runFfmpeg ?? ((args: string[]) => execFileAsync('ffmpeg', args)))(
+      extractAudioTrackArgs(filePath, track, dest),
+    );
+  } catch (err) {
+    await fs.rm(dest, { force: true }).catch(() => undefined);
+    throw err;
+  }
+  return dest;
 }

@@ -12,6 +12,7 @@ mod geometry;
 mod gpu;
 mod pipeline;
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use napi::bindgen_prelude::Buffer;
@@ -77,7 +78,7 @@ pub fn composite_frame_gpu(
     let gpu_layers: Vec<GpuLayer> = descriptors
         .into_iter()
         .zip(ranges)
-        .map(|(desc, range)| desc.into_gpu_layer(frame_buffers[range].to_vec()))
+        .map(|(desc, range)| desc.into_gpu_layer_ref(&frame_buffers[range]))
         .collect();
 
     // Try GPU path first, fall back to CPU
@@ -164,7 +165,20 @@ impl GpuLayerDesc {
     /// The GPU-side layer this describes, carrying its slice of the frame
     /// buffer. Split out from the napi entry point so the descriptor → layer
     /// mapping is testable without a device.
-    fn into_gpu_layer(self, rgba_data: Vec<u8>) -> GpuLayer {
+    fn into_gpu_layer(self, rgba_data: Vec<u8>) -> GpuLayer<'static> {
+        self.with_rgba_data(Cow::Owned(rgba_data))
+    }
+
+    /// The same layer, borrowing its pixels from a caller-owned buffer.
+    ///
+    /// The hot path uses this: the frame buffer is already one contiguous
+    /// allocation, so copying each layer out of it before the upload doubles
+    /// the CPU-side traffic of every frame for nothing.
+    fn into_gpu_layer_ref<'a>(self, rgba_data: &'a [u8]) -> GpuLayer<'a> {
+        self.with_rgba_data(Cow::Borrowed(rgba_data))
+    }
+
+    fn with_rgba_data<'a>(self, rgba_data: Cow<'a, [u8]>) -> GpuLayer<'a> {
         GpuLayer {
             rgba_data,
             width: self.width,
@@ -335,7 +349,7 @@ fn wipe_mask_cpu(mode: u32, progress: f32, softness: f32, u: f32, v: f32) -> f32
 /// so a rotated or scaled quad is resampled bilinearly on the GPU; a
 /// nearest-neighbour read here would put a second, subtler disagreement exactly
 /// where the transform is. Clamp-to-edge matches the sampler address mode.
-fn sample_layer_bilinear(layer: &GpuLayer, u: f32, v: f32) -> [f32; 4] {
+fn sample_layer_bilinear(layer: &GpuLayer<'_>, u: f32, v: f32) -> [f32; 4] {
     let fx = u * layer.width as f32 - 0.5;
     let fy = v * layer.height as f32 - 0.5;
     let x0 = fx.floor();
@@ -379,7 +393,7 @@ fn sample_layer_bilinear(layer: &GpuLayer, u: f32, v: f32) -> [f32; 4] {
 /// a corner case: `--mcp-server` mode never calls `gpuInit()`, so in MCP mode
 /// this function is the only compositor there is.
 fn cpu_composite_from_buffers(
-    layers: &[GpuLayer],
+    layers: &[GpuLayer<'_>],
     output_width: u32,
     output_height: u32,
 ) -> Result<Vec<u8>> {
