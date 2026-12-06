@@ -258,13 +258,16 @@ export class FalProvider implements GenerationProvider {
     }
     if (model === MINIMAX_VIDEO_01) {
       if (request.referenceImagePath) {
-        // Text-to-video only: encoding refuses for a video request, in the
-        // same words as every other fal video model.
+        // Text-to-video only: refuse any reference, including an
+        // image-typed request (encoding alone would accept the latter and
+        // the URI would then be discarded into a prompt-only submission).
         await encodeReferenceImage(request.referenceImagePath, {
           provider: this.name,
           model,
           type: request.type,
           field: 'image_url',
+          unsupported:
+            `fal.ai ${model} is text-to-video only, so ${request.referenceImagePath} cannot be sent. Drop referenceImagePath.`,
         });
       }
       return payload;

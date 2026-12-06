@@ -336,20 +336,25 @@ describe('reference images on the wire', () => {
     expect(bodies).toHaveLength(0);
   });
 
-  it('refuses a reference on the fal minimax successor before submitting', async () => {
+  it('refuses a reference on the fal minimax successor before submitting, whatever the request type', async () => {
     const { bodies } = stubbedSubmit();
 
-    const result = await fal().generate({
-      id: 'ref-minimax-fal',
-      provider: 'fal',
-      type: 'video',
-      prompt: 'slow push in',
-      referenceImagePath: referencePath,
-      extra: { model: 'fal-ai/minimax/video-01' },
-    });
+    // An image-typed request must refuse too: encoding alone accepts it for
+    // image requests, and the URI would then be discarded into a
+    // prompt-only submission that silently ignores the reference.
+    for (const type of ['video', 'image'] as const) {
+      const result = await fal().generate({
+        id: `ref-minimax-fal-${type}`,
+        provider: 'fal',
+        type,
+        prompt: 'slow push in',
+        referenceImagePath: referencePath,
+        extra: { model: 'fal-ai/minimax/video-01' },
+      });
 
-    expect(result.status).toBe('failed');
-    expect(result.error).toMatch(/fal\.ai fal-ai\/minimax\/video-01 generates video from text only/);
+      expect(result.status).toBe('failed');
+      expect(result.error).toContain('fal-ai/minimax/video-01 is text-to-video only');
+    }
     expect(bodies).toHaveLength(0);
   });
 
