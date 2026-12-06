@@ -26,52 +26,6 @@ import { buildFfmpegArgs, videoCodecArgs } from './export-args';
 
 const execFileAsync = promisify(execFile);
 
-/**
- * Whether this FFmpeg build tolerates a frame-size change inside a filter
- * graph. The animated transform animates `scale` with `eval=frame`, which
- * changes the frame size per frame; builds carrying the CVE-2026-66036
- * hardening reject that at the next filter ("Frame size or format changed
- * without filter graph reinitialization"). On those builds the encode test is
- * skipped rather than failed against a graph the app cannot emit (#65).
- */
-let dynamicFrameSizeSupport: Promise<boolean> | undefined;
-function ffmpegSupportsDynamicFrameSize(): Promise<boolean> {
-  dynamicFrameSizeSupport ??= (async () => {
-    // The same graph shape the animated transform emits: a piecewise scale
-    // expression that changes the frame size, followed by rotate. Using the
-    // real expressions matters - a smooth 1+0.1*t at a few frames does not
-    // trip the check, while this piecewise form does.
-    const graph = "[1:v]trim=start=0:end=1,setpts=PTS-STARTPTS[v0trimmed];"
-      + "[v0trimmed]fps=30,format=rgba,"
-      + "scale='(320.0)*(if(lte(t,0.500000),1.0000+0.100000*((t)-(0.000000))/((0.500000)-(0.000000)),1.1000))':'240':flags=bicubic:eval=frame,"
-      + "rotate='(if(lte(t,0.500000),0.0000+60.000000*((t)-(0.000000))/((0.500000)-(0.000000)),60.0000))*PI/180':ow='704':oh='704':c=black@0[v0scaled];"
-      + "[0:v][v0scaled]overlay=0:0[vout]";
-    try {
-      await execFileAsync('ffmpeg', [
-        '-hide_banner', '-v', 'error', '-y',
-        '-f', 'lavfi', '-i', 'color=c=black:s=320x240:d=1:r=30',
-        '-f', 'lavfi', '-i', 'color=red:s=320x240:d=1:r=30',
-        '-filter_complex', graph,
-        '-map', '[vout]', '-f', 'null', '-',
-      ]);
-      return true;
-    } catch (error) {
-      // Only the CVE-2026-66036 rejection means "this build cannot run the
-      // graph". A missing binary, a bad option or a resource error must reach
-      // CI as a failure rather than being reported as an unsupported build.
-      const stderr = (error as { stderr?: string }).stderr ?? '';
-      const message = error instanceof Error ? error.message : String(error);
-      if (`${message}\n${stderr}`.includes(
-        'Frame size or format changed without filter graph reinitialization',
-      )) {
-        return false;
-      }
-      throw error;
-    }
-  })();
-  return dynamicFrameSizeSupport;
-}
-
 // Real encodes are subprocess-bound; keep their timeout explicit so a loaded
 // parallel run does not inherit the 5 s default used by fast unit tests.
 const REAL_PROCESS_TIMEOUT_MS = 30_000;
@@ -1265,8 +1219,11 @@ describe('media anchor, opacity, and pipeline order', () => {
       }],
     );
     const graph = build(project).find((arg) => arg.includes('perspective='))!;
-    expect(graph).toContain('((on-1)/30)+(3.000000)');
-    expect(graph).toContain('if(lte(((on-1)/30)+(3.000000),3.500000)');
+    // Clamped at the real frame count entering perspective (trim window
+    // is 100 frames here) so post-EOF clones hold scale/rotation.
+    expect(graph).toContain('tpad=stop_mode=clone');
+    expect(graph).toContain('((min(on,100)-1)/30)+(3.000000)');
+    expect(graph).toContain('if(lte(((min(on,100)-1)/30)+(3.000000),3.500000)');
   });
 
   it('keeps animated custom-anchor scale on the legacy path outside the #65 gate', () => {
@@ -1282,38 +1239,24 @@ describe('media anchor, opacity, and pipeline order', () => {
       );
       return build(project).find((arg) => arg.includes('trim='))!;
     };
-    const moving = graphFor({
-      motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 80 }],
-    });
-    expect(moving).toContain('flags=bicubic:eval=frame');
-    expect(moving).not.toContain('perspective=');
-
-    // Rotation alone now gates in (PR-2), but rotation combined with a
-    // position track or a non-normal blend mode stays legacy.
-    const rotatedMoving = graphFor({
+    // MotionX/Y and blend modes gate in as of PR-3; the remaining legacy
+    // exclusions here are the default anchor and no animated scale.
+    const defaultAnchor = graphFor({
+      anchorX: 0, anchorY: 0,
       motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 80 }],
       motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
     });
-    expect(rotatedMoving).toContain('flags=bicubic:eval=frame');
-    expect(rotatedMoving).toContain('rotate=');
-    expect(rotatedMoving).not.toContain('perspective=');
-
-    const rotatedBlended = graphFor({
-      blendMode: 'multiply',
-      motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
-    });
-    expect(rotatedBlended).toContain('flags=bicubic:eval=frame');
-    expect(rotatedBlended).not.toContain('perspective=');
-    expect(rotatedBlended).toContain("blend=all_mode='multiply'");
-
-    const blended = graphFor({ blendMode: 'multiply' });
-    expect(blended).toContain('flags=bicubic:eval=frame');
-    expect(blended).not.toContain('perspective=');
-    expect(blended).toContain("blend=all_mode='multiply'");
-
-    const defaultAnchor = graphFor({ anchorX: 0, anchorY: 0 });
+    expect(defaultAnchor).toContain('rotate=');
     expect(defaultAnchor).not.toContain('perspective=');
     expect(defaultAnchor).not.toContain('flags=bicubic:eval=frame');
+
+    const noAnimatedScale = graphFor({
+      motionScaleX: undefined as never,
+      motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 80 }],
+      motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
+    });
+    expect(noAnimatedScale).toContain('rotate=');
+    expect(noAnimatedScale).not.toContain('perspective=');
   });
 
   it('keeps animated scale+rotation at a constant frame size (#65 PR-2)', () => {
@@ -1355,6 +1298,66 @@ describe('media anchor, opacity, and pipeline order', () => {
     expect(graph).not.toContain('rotate=');
     expect(graph).not.toContain('flags=bicubic:eval=frame');
     expect(graph).toContain("overlay=x='0':y='0'");
+  });
+
+  it('folds motionX into the constant-size warp (#65 PR-3)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+        motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 120 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    // Position range [40,120] x scale range [1,1.1]: furthest right is
+    // pos120 + anchor25 + 1.1*(320-25) = 469.5 -> pad width 470.
+    expect(graph).toContain('scale=320:240:flags=bicubic,pad=470:272:16:16:color=black@0');
+    // Position expressions run on the local perspective frame clock:
+    // absolute frame = (on-1) + clip.startFrame(0) + rangeStartFrame(0).
+    expect(graph).toContain('if(lte(((on-1)+(0))/30,1.000000)');
+    expect(graph).not.toContain('rotate=');
+    expect(graph).not.toContain('flags=bicubic:eval=frame');
+    expect(graph).toContain("overlay=x='0':y='0'");
+  });
+
+  it('folds motionX with rotation into the constant-size warp (#65 PR-3)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+        motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 120 }],
+        motionRot: [{ frame: 0, value: 0 }, { frame: 15, value: 60 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    // Radius bound from the furthest anchor dest: posMax120 + anchor25
+    // + hypot(1.1*295, 220) = 145 + 392.05 = 537.05 -> pad width 538.
+    expect(graph).toContain('pad=538:443:16:16:color=black@0');
+    expect(graph).not.toContain('rotate=');
+    expect(graph).not.toContain('flags=bicubic:eval=frame');
+    expect(graph).toContain("overlay=x='0':y='0'");
+  });
+
+  it('gates non-normal blend modes into the constant-size warp (#65 PR-3)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        x: 40, y: 30, width: 320, height: 240, anchorX: 25, anchorY: 20,
+        blendMode: 'multiply',
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+      }],
+    );
+    const graph = build(project).find((arg) => arg.includes('perspective='))!;
+    // The warped frame feeds the existing blended graph at 0:0.
+    expect(graph).toContain('perspective=');
+    expect(graph).not.toContain('flags=bicubic:eval=frame');
+    expect(graph).toContain("overlay=x='0':y='0'");
+    expect(graph).toContain("blend=all_mode='multiply'");
   });
 
   it('falls back to legacy scale when asset dimensions are missing or zero (#65 gate)', () => {
@@ -1490,6 +1493,32 @@ describe('media anchor, opacity, and pipeline order', () => {
     // (legacy scales from the full-res source).
     expect(graph).toContain('scale=3840:2160:flags=bicubic');
     expect(graph).not.toContain('scale=1920:1080');
+  });
+
+  it('bounds rotated delayed pads by the combined frozen radius (#68 review)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 3840, height: 2160 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, x: 0, y: 0, width: 3840, height: 2160,
+        anchorX: 1920, anchorY: 1080,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 60, value: 1.3 }],
+        motionRot: [{ frame: 30, value: 0 }, { frame: 60, value: 90 }],
+      }],
+    );
+    const args = buildFfmpegArgs(
+      project,
+      { outputPath: 'out.mp4', format: 'mp4', quality: 'normal' },
+      8192, 8192, 30, 60,
+    );
+    const graph = args.find((arg) => arg.includes('trim='))!;
+    // Frozen centre+warp share R_frozen*S_frozen: combined radius is
+    // hypot(1.3*1920, 1080) = 2719.6, not centre+warp separately summed.
+    // Extent right 1920+2719.6 -> pad 4640x3800 (~17.6M px), gated — not
+    // the 8224x8224 canvas-capped square that tripped the 64M fallback.
+    expect(graph).toContain('perspective=');
+    expect(graph).toContain('pad=4640:3800:16:16:color=black@0');
+    expect(graph).not.toContain('pad=8224:8224');
   });
 
   it('falls back to legacy when the capped pad box exceeds the pixel safety bound (#68 review)', () => {
@@ -1757,13 +1786,7 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     expect((await fs.stat(outputPath)).size).toBeGreaterThan(0);
   });
 
-  it('encodes animated scale+rotation+motionX only on legacy-tolerant builds (probe-skipped)', async (ctx) => {
-    // Still outside the gate (motionX excluded): legacy scale:eval=frame +
-    // rotate graph, which hardened builds reject. This is the remaining
-    // case the dynamic-frame-size probe exists for.
-    if (!(await ffmpegSupportsDynamicFrameSize())) {
-      ctx.skip('this FFmpeg build rejects per-frame frame-size changes (#65)');
-    }
+  it('encodes animated scale+rotation+motionX at constant size (#65 PR-3)', async () => {
     const outputPath = path.join(tmpDir, 'animated-rot-motionx.mp4');
     const args = buildFfmpegArgs(
       realProject({
@@ -1775,6 +1798,10 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
       { outputPath, format: 'mp4', quality: 'draft' },
       320, 240, 30, 30,
     );
+    const joined = args.join(' ');
+    expect(joined).toContain('perspective=');
+    expect(joined).not.toContain('rotate=');
+    expect(joined).not.toContain('flags=bicubic:eval=frame');
     await execFileAsync('ffmpeg', args);
     expect((await fs.stat(outputPath)).size).toBeGreaterThan(0);
   });
@@ -1835,6 +1862,399 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     for (const [x, y] of [[10, 10], [310, 10], [200, 20]] as const) {
       expect(pixelAt(x, y).r).toBeLessThan(80);
     }
+  });
+
+  it('moves a constant-size clip with motionX between sampled frames (#65 PR-3)', async () => {
+    const solidPath = path.join(tmpDir, 'solid-red-motion.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-motion.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+        motionX: [{ frame: 0, value: 40 }, { frame: 30, value: 120 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(
+      project,
+      { outputPath, format: 'mp4', quality: 'draft' },
+      320, 240, 30, 30,
+    );
+    expect(args.join(' ')).toContain('perspective=');
+    expect(args.join(' ')).not.toContain('flags=bicubic:eval=frame');
+    await execFileAsync('ffmpeg', args);
+
+    const pixelAtFrame = async (n: number, x: number, y: number) => {
+      const rawPath = path.join(tmpDir, `animated-motion-frame${n}.raw`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath,
+        '-vf', `select='eq(n,${n})'`, '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+      ]);
+      const raw = await fs.readFile(rawPath);
+      return raw[(y * 320 + x) * 3]!;
+    };
+    // Frame 0: pos x=40, left edge 40. Frame 15: pos x=80, left edge 77.5.
+    // The same pixel flips from inside the rect to the black canvas.
+    expect(await pixelAtFrame(0, 50, 50)).toBeGreaterThan(150);
+    expect(await pixelAtFrame(15, 50, 50)).toBeLessThan(80);
+    expect(await pixelAtFrame(15, 90, 50)).toBeGreaterThan(150);
+  });
+
+  it('blends a constant-size warped clip over the layer below (#65 PR-3)', async () => {
+    const grayPath = path.join(tmpDir, 'solid-gray.mp4');
+    const redPath = path.join(tmpDir, 'solid-red-blend.mp4');
+    for (const [src, file] of [[grayPath, 'gray'], [redPath, 'red']] as const) {
+      await execFileAsync('ffmpeg', [
+        '-y', '-f', 'lavfi', '-i', `color=c=${file}:s=320x240:d=1:r=30`,
+        '-pix_fmt', 'yuv420p', src,
+      ]);
+    }
+    for (const mode of ['multiply', 'screen'] as const) {
+      const outputPath = path.join(tmpDir, `animated-blend-${mode}.mp4`);
+      const project = projectWithMedia(
+        [
+          { id: 'g', path: grayPath, type: 'video', duration: 30, width: 320, height: 240 },
+          { id: 'r', path: redPath, type: 'video', duration: 30, width: 320, height: 240 },
+        ],
+        [
+          {
+            type: 'video', assetId: 'g', startFrame: 0, durationFrames: 30,
+            inPoint: 0, outPoint: 30, width: 320, height: 240, x: 0, y: 0,
+          },
+          {
+            type: 'video', assetId: 'r', startFrame: 0, durationFrames: 30,
+            inPoint: 0, outPoint: 30, width: 320, height: 240,
+            x: 40, y: 30, anchorX: 25, anchorY: 20, blendMode: mode,
+            motionScaleX: [{ frame: 0, value: 1 }, { frame: 15, value: 1.1 }],
+          },
+        ],
+      );
+      project.settings.width = 320;
+      project.settings.height = 240;
+      const args = buildFfmpegArgs(
+        project,
+        { outputPath, format: 'mp4', quality: 'draft' },
+        320, 240, 30, 30,
+      );
+      const joined = args.join(' ');
+      expect(joined).toContain('perspective=');
+      expect(joined).toContain(`blend=all_mode='${mode}'`);
+      expect(joined).not.toContain('flags=bicubic:eval=frame');
+      await execFileAsync('ffmpeg', args);
+
+      const rawPath = path.join(tmpDir, `animated-blend-${mode}-frame15.yuv`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath,
+        '-vf', "select='eq(n,15)'", '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'yuv420p', rawPath,
+      ]);
+      const raw = await fs.readFile(rawPath);
+      const lumaAt = (x: number, y: number) => raw[y * 320 + x]!;
+      // The legacy blend graph blends in yuva420p plane space (overlay's
+      // default output format), so even outside the top clip the layer's
+      // gray rgb multiplies/screens against itself there. Gated output
+      // must match that legacy equivalence (spike-verified identical
+      // YUV at inside/outside samples for both modes), not ideal RGB
+      // blend math. Frame 15 top rect starts at (37.5, 30).
+      const outsideY = lumaAt(10, 10);
+      const insideY = lumaAt(100, 100);
+      if (mode === 'multiply') {
+        // Y: outside ~62 (126*126/255), inside ~40 (126*76/255).
+        expect(outsideY).toBeGreaterThan(40);
+        expect(outsideY).toBeLessThan(85);
+        expect(insideY).toBeLessThan(outsideY);
+        expect(insideY).toBeGreaterThan(20);
+      } else {
+        // Y: outside ~190 (screen(126,126)), inside ~164 (screen(126,76)).
+        expect(outsideY).toBeGreaterThan(165);
+        expect(insideY).toBeGreaterThan(135);
+        expect(insideY).toBeLessThan(outsideY);
+      }
+    }
+  });
+
+  it('lands motionX at the keyframed position for a clip starting at frame 30 (#68 review)', async () => {
+    // Regression for the signed position time-var: the perspective chain
+    // is PTS-reset and overlay framesync pairs local frame k with canvas
+    // frame k, so at canvas frame 30 the displayed position must equal
+    // the legacy canvas-clock value (motionX=40 at absolute frame 30).
+    // Including clip.startFrame in the var would double-count it and
+    // display x=100 here (spike-verified against the legacy graph).
+    const solidPath = path.join(tmpDir, 'solid-red-motion30.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-motion30.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 45, value: 1.1 }],
+        motionX: [{ frame: 30, value: 40 }, { frame: 90, value: 160 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(
+      project,
+      { outputPath, format: 'mp4', quality: 'draft' },
+      320, 240, 30, 60,
+    );
+    expect(args.join(' ')).toContain('((on-1)+(0))/30');
+    expect(args.join(' ')).toContain('tpad=stop_mode=clone:stop_duration=2.066667');
+    await execFileAsync('ffmpeg', args);
+
+    const frameRedAt = async (frame: number, x: number, y: number) => {
+      const rawPath = path.join(tmpDir, `animated-motion30-frame${frame}.raw`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath,
+        '-vf', `select='eq(n,${frame})'`, '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+      ]);
+      const raw = await fs.readFile(rawPath);
+      return raw[(y * 320 + x) * 3]!;
+    };
+    // First clip frame: content left edge is exactly x=40 (sx=1 there).
+    expect(await frameRedAt(30, 50, 50)).toBeGreaterThan(150);
+    expect(await frameRedAt(30, 10, 50)).toBeLessThan(80);
+    // Frame 45 (motionX=70, sx=1.1): legacy keeps evaluating position on
+    // the canvas clock, so the left edge is ~67.5 even after the
+    // 30-frame secondary stream EOFs and its last frame repeats.
+    expect(await frameRedAt(45, 60, 50)).toBeLessThan(80);
+    expect(await frameRedAt(45, 90, 50)).toBeGreaterThan(150);
+  });
+
+  it('holds scale at the last real frame after secondary EOF on delayed clips (#68 review)', async () => {
+    const solidPath = path.join(tmpDir, 'solid-red-delayed.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-delayed-scale.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 90, value: 2 }],
+        motionX: [{ frame: 30, value: 40 }, { frame: 90, value: 160 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(project, { outputPath, format: 'mp4', quality: 'draft' }, 320, 240, 30, 60);
+    await execFileAsync('ffmpeg', args);
+    const redAtFrame = async (frame: number, x: number) => {
+      const rawPath = path.join(tmpDir, `animated-delayed-scale-frame${frame}.raw`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath, '-vf', `select='eq(n,${frame})'`, '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+      ]);
+      const raw = await fs.readFile(rawPath);
+      return raw[(50 * 320 + x) * 3]!;
+    };
+    // Legacy at canvas 30: left edge 40 (compensation scale = warp scale
+    // at the first frame). Frozen-compensation would put it at ~27.9.
+    expect(await redAtFrame(30, 35)).toBeLessThan(80);
+    expect(await redAtFrame(30, 50)).toBeGreaterThan(150);
+    // Canvas 45: warp scale holds at last real (abs 59: sx=89/60) but
+    // anchor compensation evaluates on the canvas clock (abs 45:
+    // sx=1.25), so left edge ~63.8. Frozen compensation would put it
+    // at ~57.9; unclamped warp at ~51.3.
+    expect(await redAtFrame(45, 60)).toBeLessThan(80);
+    expect(await redAtFrame(45, 90)).toBeGreaterThan(150);
+    // Canvas 59: both clocks reach abs 59, left edge ~85.9 either way.
+    expect(await redAtFrame(59, 80)).toBeLessThan(80);
+    expect(await redAtFrame(59, 110)).toBeGreaterThan(150);
+  });
+
+  it('holds scale/rotation at last real frame while anchor compensation follows canvas clock (#68 review)', async () => {
+    const solidPath = path.join(tmpDir, 'solid-red-delayed-rot.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-delayed-rot.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 90, value: 2 }],
+        motionX: [{ frame: 30, value: 40 }, { frame: 90, value: 160 }],
+        motionRot: [{ frame: 30, value: 0 }, { frame: 90, value: 90 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(project, { outputPath, format: 'mp4', quality: 'draft' }, 320, 240, 30, 60);
+    expect(args.join(' ')).toContain('perspective=');
+    expect(args.join(' ')).not.toContain('rotate=');
+    await execFileAsync('ffmpeg', args);
+    const rawPath = path.join(tmpDir, 'animated-delayed-rot-frame45.raw');
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', outputPath, '-vf', "select='eq(n,45)'", '-frames:v', '1',
+      '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+    ]);
+    const raw = await fs.readFile(rawPath);
+    const redAt = (x: number, y: number) => raw[(y * 320 + x) * 3]!;
+    // Canvas 45 via legacy affine (frozen warp sx=89/60, theta=43.5deg;
+    // canvas compensation sx=1.25, theta=22.5deg): (215,90) is inside
+    // the legacy rect but outside the frozen-compensation rect, and
+    // (20,235) is the converse — both >32px from every edge.
+    expect(redAt(215, 90)).toBeGreaterThan(150);
+    expect(redAt(20, 235)).toBeLessThan(80);
+  });
+
+  it('holds fade alpha after secondary EOF on delayed clips (#68 review)', async () => {
+    const solidPath = path.join(tmpDir, 'solid-red-delayed.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-delayed-fade.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20, fadeOutFrames: 1,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 45, value: 1.1 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(project, { outputPath, format: 'mp4', quality: 'draft' }, 320, 240, 30, 60);
+    await execFileAsync('ffmpeg', args);
+    const redAtFrame = async (frame: number, x: number) => {
+      const rawPath = path.join(tmpDir, `animated-delayed-fade-frame${frame}.raw`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath, '-vf', `select='eq(n,${frame})'`, '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+      ]);
+      const raw = await fs.readFile(rawPath);
+      return raw[(50 * 320 + x) * 3]!;
+    };
+    // fadeOutFrames=1: last real frame (local 29) is still opaque, and
+    // legacy repeats it opaque. Clones through a post-tpad fade would
+    // reach the fade end state (transparent) instead.
+    expect(await redAtFrame(30, 100)).toBeGreaterThan(150);
+    expect(await redAtFrame(45, 100)).toBeGreaterThan(150);
+  });
+
+  it('keeps moving after source EOF on frame-zero clips with short sources (#68 review)', async () => {
+    const solidPath = path.join(tmpDir, 'solid-red-early-eof.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-early-eof.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 0, durationFrames: 60,
+        inPoint: 0, outPoint: 60, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 60, value: 2 }],
+        motionX: [{ frame: 0, value: 40 }, { frame: 60, value: 160 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(project, { outputPath, format: 'mp4', quality: 'draft' }, 320, 240, 30, 60);
+    expect(args.join(' ')).toContain('tpad=stop_mode=clone');
+    await execFileAsync('ffmpeg', args);
+    const redAtFrame = async (frame: number, x: number) => {
+      const rawPath = path.join(tmpDir, `animated-early-eof-frame${frame}.raw`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath, '-vf', `select='eq(n,${frame})'`, '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+      ]);
+      const raw = await fs.readFile(rawPath);
+      return raw[(50 * 320 + x) * 3]!;
+    };
+    // Canvas 45: legacy left edge ~111.3 (pos130, canvas sx=1.75).
+    // Frozen-compensation/no-clone would leave it at ~85.9.
+    expect(await redAtFrame(45, 100)).toBeLessThan(80);
+    expect(await redAtFrame(45, 120)).toBeGreaterThan(150);
+    // Canvas 59: legacy left ~133.4 (pos158, sx~1.983).
+    expect(await redAtFrame(59, 120)).toBeLessThan(80);
+    expect(await redAtFrame(59, 150)).toBeGreaterThan(150);
+  });
+
+  it('passes the base through after EOF for delayed blend clips (no tpad) (#68 review)', async () => {
+    const grayPath = path.join(tmpDir, 'solid-gray60.mp4');
+    const redPath = path.join(tmpDir, 'solid-red-delayed-blend.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=gray:s=320x240:d=2:r=30',
+      '-pix_fmt', 'yuv420p', grayPath,
+    ]);
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', redPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-delayed-blend.mp4');
+    const project = projectWithMedia(
+      [
+        { id: 'g', path: grayPath, type: 'video', duration: 60, width: 320, height: 240 },
+        { id: 'r', path: redPath, type: 'video', duration: 30, width: 320, height: 240 },
+      ],
+      [
+        {
+          type: 'video', assetId: 'g', startFrame: 0, durationFrames: 60,
+          inPoint: 0, outPoint: 60, width: 320, height: 240, x: 0, y: 0,
+        },
+        {
+          type: 'video', assetId: 'r', startFrame: 30, durationFrames: 30,
+          inPoint: 0, outPoint: 30, width: 320, height: 240,
+          x: 40, y: 30, anchorX: 25, anchorY: 20, blendMode: 'multiply',
+          motionScaleX: [{ frame: 30, value: 1 }, { frame: 45, value: 1.1 }],
+        },
+      ],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(project, { outputPath, format: 'mp4', quality: 'draft' }, 320, 240, 30, 60);
+    const joined = args.join(' ');
+    expect(joined).toContain('perspective=');
+    expect(joined).not.toContain('tpad=');
+    await execFileAsync('ffmpeg', args);
+    const rawPath = path.join(tmpDir, 'animated-delayed-blend-frame45.raw');
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', outputPath, '-vf', "select='eq(n,45)'", '-frames:v', '1',
+      '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+    ]);
+    const raw = await fs.readFile(rawPath);
+    const pixelAt = (x: number, y: number) => {
+      const off = (y * 320 + x) * 3;
+      return { r: raw[off]!, g: raw[off + 1]!, b: raw[off + 2]! };
+    };
+    // After secondary EOF the blend overlay passes its main input (the
+    // transparent canvas) through, so inside the top clip's would-be
+    // rect the pixel must equal the base-only pixel outside it — the
+    // legacy eof_action=pass equivalence (the blend filter still
+    // plane-blends the whole frame, as it does outside the rect too).
+    const inside = pixelAt(100, 100);
+    const outside = pixelAt(10, 10);
+    expect(Math.abs(inside.r - outside.r)).toBeLessThanOrEqual(2);
+    expect(Math.abs(inside.g - outside.g)).toBeLessThanOrEqual(2);
+    expect(Math.abs(inside.b - outside.b)).toBeLessThanOrEqual(2);
+    // And it is no longer the red top clip (which would be red-dominant).
+    expect(inside.r).toBeLessThan(inside.g + 40);
   });
 
   it('encodes animated custom-anchor scale at constant size with correct pixels (#65)', async () => {
