@@ -7,6 +7,16 @@ export type GenerationType = 'image' | 'video' | 'audio';
 export type GenerationStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
 export type GenerationCancellationSupport = 'remote' | 'local-only';
 
+/**
+ * Per-model output-duration limits, only when the provider's own model
+ * definition documents them: either a closed set of allowed durations
+ * (enum) or a numeric range. A model with no entry has no per-model limit
+ * enforced — only the surfaces' global duration caps apply.
+ */
+export type GenerationDurationLimits =
+  | { kind: 'enum'; values: number[] }
+  | { kind: 'range'; minSeconds?: number; maxSeconds?: number };
+
 export interface GenerationRequest {
   id: string;
   type: GenerationType;
@@ -93,4 +103,12 @@ export interface GenerationProvider {
 
   /** List available models for this provider */
   getModels(type: GenerationType): string[];
+
+  /**
+   * Documented duration limits for one model, or undefined when the
+   * provider publishes none for it. Optional for compatibility with
+   * adapters/fakes that predate this field; omitted means no model has
+   * per-model limits.
+   */
+  getModelDurationLimits?(model: string): GenerationDurationLimits | undefined;
 }

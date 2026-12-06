@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!**/dist/**"
+    - "!**/build/**"
+    - "!**/node_modules/**"
+    - "!native/target/**"
+    - "!package-lock.json"
+    - "!**/*.lock"
+  path_instructions:
+    - path: "src/**/*.{ts,tsx}"
+      instructions: >-
+        Review for correctness, security, and maintainability. Skip formatting
+        and style nits that eslint or prettier already enforce.
+    - path: "native/**/*.rs"
+      instructions: >-
+        Review for memory safety, error handling, and justification of unsafe
+        blocks. Skip naming and formatting nits.
+chat:
+  auto_reply: true
