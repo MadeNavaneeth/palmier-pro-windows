@@ -2,9 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import type { GenerationProvider, GenerationRequest } from './types';
+import type { GenerationRequest } from './types';
 import { FalProvider } from './provider-fal';
-import { HiggsFieldProvider } from './provider-higgsfield';
 import { ReplicateProvider } from './provider-replicate';
 
 vi.mock('electron', () => ({ app: undefined }));
@@ -72,12 +71,6 @@ describe('generation provider cancellation contracts', () => {
         response: { request_id: 'fal-provider-id' },
         expected: 'fal-provider-id',
       },
-      {
-        provider: new HiggsFieldProvider(),
-        request: request('higgsfield', 'video'),
-        response: { id: 'higgsfield-provider-id' },
-        expected: 'higgsfield-provider-id',
-      },
     ];
 
     for (const testCase of cases) {
@@ -101,26 +94,22 @@ describe('generation provider cancellation contracts', () => {
     }
   });
 
-  it('declares fal and Higgs Field local-only instead of faking remote cancellation', () => {
+  it('declares fal local-only instead of faking remote cancellation', () => {
     expect(new ReplicateProvider().cancellationSupport).toBe('remote');
     expect(new FalProvider().cancellationSupport).toBe('local-only');
-    expect(new HiggsFieldProvider().cancellationSupport).toBe('local-only');
   });
 
   it('publishes only the sourced per-model duration limits', () => {
     const fal = new FalProvider();
     expect(fal.getModelDurationLimits('fal-ai/kling-video/v1/standard/text-to-video'))
       .toEqual({ kind: 'enum', values: [5, 10] });
-    expect(fal.getModelDurationLimits('fal-ai/wan/v2.1/text-to-video')).toBeUndefined();
+    // The renamed fal minimax successor publishes no duration input or
+    // limit in its live schema, so none is encoded for it.
+    expect(fal.getModelDurationLimits('fal-ai/minimax/video-01')).toBeUndefined();
 
     const replicate = new ReplicateProvider();
     expect(replicate.getModelDurationLimits('minimax/video-01'))
       .toEqual({ kind: 'range', maxSeconds: 6 });
-    expect(replicate.getModelDurationLimits('luma/dream-machine')).toBeUndefined();
-
-    // Higgs Field publishes no duration limits here.
-    const higgs: GenerationProvider = new HiggsFieldProvider();
-    expect(higgs.getModelDurationLimits?.('diffuse-v1')).toBeUndefined();
   });
 
   it('sends the Kling duration as a string enum value, and omits duration when not requested', async () => {
@@ -147,6 +136,97 @@ describe('generation provider cancellation contracts', () => {
     expect(typeof withDuration.duration).toBe('string');
     // Omitted stays omitted, so fal applies its own default ("5").
     expect(JSON.parse(bodies[1]!)).not.toHaveProperty('duration');
+  });
+
+  it('publishes only the live-verified catalog ids (2026-12-06)', () => {
+    const fal = new FalProvider();
+    expect(fal.getModels('image')).toEqual([
+      'fal-ai/flux/dev',
+      'fal-ai/flux/schnell',
+      'fal-ai/flux-pro/v1.1',
+      'fal-ai/ideogram/v2',
+      'fal-ai/recraft/v3/text-to-image',
+    ]);
+    expect(fal.getModels('video')).toEqual([
+      'fal-ai/kling-video/v1/standard/text-to-video',
+      'fal-ai/minimax/video-01',
+    ]);
+
+    const replicate = new ReplicateProvider();
+    expect(replicate.getModels('image')).toEqual([
+      'stability-ai/sdxl:latest',
+      'black-forest-labs/flux-schnell',
+      'black-forest-labs/flux-dev',
+      'stability-ai/stable-diffusion-3',
+    ]);
+    expect(replicate.getModels('video')).toEqual(['minimax/video-01']);
+    // The :latest audio ids are unchanged pending an authenticated check.
+    expect(replicate.getModels('audio')).toEqual([
+      'meta/musicgen:latest',
+      'suno-ai/bark:latest',
+    ]);
+
+    const dead = [
+      'fal-ai/stable-diffusion-v3-medium',
+      'fal-ai/luma-dream-machine',
+      'fal-ai/wan/v2.1/text-to-video',
+      'fal-ai/recraft/v3',
+      'fal-ai/minimax-video/video-01',
+      'adirik/realvisxl-v3-multi-controlnet-lora',
+      'stability-ai/stable-video-diffusion:latest',
+      'luma/dream-machine',
+    ];
+    const live = [
+      ...fal.getModels('image'), ...fal.getModels('video'),
+      ...replicate.getModels('image'), ...replicate.getModels('video'), ...replicate.getModels('audio'),
+    ];
+    for (const id of dead) expect(live, `${id} must not be catalogued`).not.toContain(id);
+  });
+
+  it('sends the recraft successor only supported keys (no negative_prompt)', async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return jsonResponse({}, { ok: false, status: 422 });
+    }));
+    const provider = new FalProvider();
+    provider.configure('fal-key');
+
+    await provider.generate({
+      id: 'recraft-plain', provider: 'fal', type: 'image', prompt: 'a red panda',
+      width: 1024, height: 1024, negativePrompt: 'blurry',
+      durationSeconds: 5,
+      extra: { model: 'fal-ai/recraft/v3/text-to-image' },
+    });
+
+    expect(bodies).toHaveLength(1);
+    const payload = JSON.parse(bodies[0]!) as Record<string, unknown>;
+    expect(Object.keys(payload)).toEqual(['prompt', 'image_size']);
+    expect(payload).not.toHaveProperty('negative_prompt');
+    expect(payload).not.toHaveProperty('image_url');
+    expect(payload).not.toHaveProperty('duration');
+  });
+
+  it('sends the fal minimax successor only the prompt (its schema has no other adapter fields)', async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return jsonResponse({}, { ok: false, status: 422 });
+    }));
+    const provider = new FalProvider();
+    provider.configure('fal-key');
+
+    await provider.generate({
+      id: 'minimax-plain', provider: 'fal', type: 'video', prompt: 'a cat',
+      width: 1280, height: 720, negativePrompt: 'blurry',
+      durationSeconds: 6,
+      extra: { model: 'fal-ai/minimax/video-01' },
+    });
+
+    expect(bodies).toHaveLength(1);
+    // durationSeconds is ignored for this model: its live schema accepts
+    // only prompt, prompt_optimizer and enable_safety_checker.
+    expect(JSON.parse(bodies[0]!)).toEqual({ prompt: 'a cat' });
   });
 });
 
@@ -203,12 +283,6 @@ describe('reference images on the wire', () => {
     return provider;
   }
 
-  function higgsfield(): HiggsFieldProvider {
-    const provider = new HiggsFieldProvider();
-    provider.configure('higgsfield-key');
-    return provider;
-  }
-
   it('sends fal a data URI in image_url, never the local path', async () => {
     const { bodies } = stubbedSubmit();
 
@@ -245,20 +319,37 @@ describe('reference images on the wire', () => {
     expect(bodies[0]).not.toContain(referencePath);
   });
 
-  it('refuses a Higgs Field reference, whose first frame is a URL it must fetch', async () => {
+  it('refuses a reference on the recraft successor, whose schema has no image_url', async () => {
     const { bodies } = stubbedSubmit();
 
-    const result = await higgsfield().generate({
-      id: 'ref-higgsfield',
-      provider: 'higgsfield',
-      type: 'video',
-      prompt: 'slow push in on the harbour',
+    const result = await fal().generate({
+      id: 'ref-recraft',
+      provider: 'fal',
+      type: 'image',
+      prompt: 'the same harbour at night',
       referenceImagePath: referencePath,
+      extra: { model: 'fal-ai/recraft/v3/text-to-image' },
     });
 
     expect(result.status).toBe('failed');
-    expect(result.error).toContain('Higgs Field diffuse-v1 conditions on a first frame the service fetches from a public URL');
-    expect(result.error).toContain('uploads nothing');
+    expect(result.error).toContain('fal-ai/recraft/v3/text-to-image accepts no reference image');
+    expect(bodies).toHaveLength(0);
+  });
+
+  it('refuses a reference on the fal minimax successor before submitting', async () => {
+    const { bodies } = stubbedSubmit();
+
+    const result = await fal().generate({
+      id: 'ref-minimax-fal',
+      provider: 'fal',
+      type: 'video',
+      prompt: 'slow push in',
+      referenceImagePath: referencePath,
+      extra: { model: 'fal-ai/minimax/video-01' },
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toMatch(/fal\.ai fal-ai\/minimax\/video-01 generates video from text only/);
     expect(bodies).toHaveLength(0);
   });
 
@@ -283,7 +374,7 @@ describe('reference images on the wire', () => {
         prompt: 'slow push in',
         referenceImagePath: reference,
       }),
-      reason: /Replicate stability-ai\/stable-video-diffusion:latest generates video from text only/,
+      reason: /Replicate minimax\/video-01 generates video from text only/,
     },
   ])('refuses a reference on a $label video model before submitting', async ({ generate, reason }) => {
     const { bodies } = stubbedSubmit();
@@ -305,10 +396,6 @@ describe('reference images on the wire', () => {
       {
         expected: '{"model":"stability-ai/sdxl:latest","input":{"prompt":"test"}}',
         run: () => replicate().generate({ id: 'plain-replicate', provider: 'replicate', type: 'image', prompt: 'test' }),
-      },
-      {
-        expected: '{"model":"diffuse-v1","prompt":"test","duration":5,"width":1280,"height":720}',
-        run: () => higgsfield().generate({ id: 'plain-higgsfield', provider: 'higgsfield', type: 'video', prompt: 'test' }),
       },
     ];
 

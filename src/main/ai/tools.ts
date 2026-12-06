@@ -832,12 +832,12 @@ export const tools = {
   generateMedia: {
     name: 'generate_media',
     description:
-      'Generate an image, video, or audio asset from a text prompt using a configured generation provider (fal.ai, Replicate, or HiggsField — whichever has an API key set; pass providerId to choose). The finished file is imported into the project media library and its asset id is returned. Video generations can take a few minutes. Pass referenceImagePath to generate from an existing picture.',
+      'Generate an image, video, or audio asset from a text prompt using a configured generation provider (fal.ai or Replicate — whichever has an API key set; pass providerId to choose). The finished file is imported into the project media library and its asset id is returned. Video generations can take a few minutes. Pass referenceImagePath to generate from an existing picture.',
     parameters: z.object({
       type: z.enum(['image', 'video', 'audio']).describe('Type of media to generate.'),
       prompt: z.string().min(1).max(2000).describe('Generation prompt.'),
       negativePrompt: z.string().max(1000).optional().describe('What to avoid.'),
-      providerId: z.string().optional().describe('Provider id ("fal", "replicate", "higgsfield"). Defaults to the first configured provider supporting the type.'),
+      providerId: z.string().optional().describe('Provider id ("fal", "replicate"). Defaults to the first configured provider supporting the type.'),
       modelId: z.string().optional().describe('Provider-specific model id. Defaults to the provider\'s default for the type.'),
       durationSeconds: z.number().finite().min(1).max(60).optional().describe('Duration for video/audio generation.'),
       width: z.number().int().min(256).max(4096).optional().describe('Output width in pixels.'),

@@ -2,9 +2,14 @@
  * Replicate Generation Provider — runs open-source models via API.
  *
  * Supported (including free-tier open models):
- * - stability-ai/sdxl, flux-schnell, flux-dev, realvisxl, stable-diffusion-3 (image)
- * - stability-ai/stable-video-diffusion, minimax, luma (video)
+ * - stability-ai/sdxl, flux-schnell, flux-dev, stable-diffusion-3 (image)
+ * - minimax/video-01 (video)
  * - meta/musicgen, suno/bark (audio)
+ *
+ * Catalog verified live 2026-12-06: adirik/realvisxl-v3-multi-controlnet-lora,
+ * stability-ai/stable-video-diffusion:latest and luma/dream-machine now 404
+ * with no official successor and were removed. The :latest audio/image ids
+ * stay unchanged pending an authenticated check (see PR notes).
  *
  * Uses the Replicate HTTP API directly.
  */
@@ -54,16 +59,11 @@ export class ReplicateProvider implements GenerationProvider {
         'stability-ai/sdxl:latest',
         'black-forest-labs/flux-schnell',
         'black-forest-labs/flux-dev',
-        'adirik/realvisxl-v3-multi-controlnet-lora',
         'stability-ai/stable-diffusion-3',
       ];
     }
     if (type === 'video') {
-      return [
-        'stability-ai/stable-video-diffusion:latest',
-        MINIMAX_VIDEO_01,
-        'luma/dream-machine',
-      ];
+      return [MINIMAX_VIDEO_01];
     }
     if (type === 'audio') {
       return [
