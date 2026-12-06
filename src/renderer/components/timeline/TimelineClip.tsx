@@ -406,21 +406,24 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   }, [editingTitle]);
 
   const startTitleEdit = useCallback(() => {
-    setEditingTitle(clip.text ?? 'Title');
+    setEditingTitle(clip.label ?? clip.text ?? 'Title');
     setTitleFontSize(String(Math.round((clip.titleSizeRatio ?? 0.09) * settingsHeight)));
     setTitleColor(clip.titleColor ?? '#ffffff');
-  }, [clip]);
+  }, [clip, settingsHeight]);
 
   const commitTitle = useCallback(() => {
     if (editingTitle === null) return;
     setTitleText(clip.id, editingTitle);
+    // Compare against the effective defaults startTitleEdit seeds (and the
+    // renderers fall back to), so a text-only edit on a title whose style
+    // fields are absent pushes no spurious resize/recolor undo step.
     const ratio = parseFloat(titleFontSize) / settingsHeight;
-    if (Number.isFinite(ratio) && ratio > 0 && Math.abs(ratio - (clip.titleSizeRatio ?? 0)) > 0.001) {
+    if (Number.isFinite(ratio) && ratio > 0 && Math.abs(ratio - (clip.titleSizeRatio ?? 0.09)) > 0.001) {
       useTimelineStore.getState().controller.applyClipProperties(
         [clip.id], 'Resize title', (draft) => { draft.titleSizeRatio = ratio; return true; },
       );
     }
-    if (titleColor && /^#[0-9a-fA-F]{6}$/.test(titleColor) && titleColor !== (clip.titleColor ?? '')) {
+    if (titleColor && /^#[0-9a-fA-F]{6}$/.test(titleColor) && titleColor !== (clip.titleColor ?? '#ffffff')) {
       useTimelineStore.getState().controller.applyClipProperties(
         [clip.id], 'Recolor title', (draft) => { draft.titleColor = titleColor; return true; },
       );
@@ -659,7 +662,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                   clip.type === 'title'
                     ? (event) => {
                         event.stopPropagation();
-                        setEditingTitle(clip.label ?? clip.text ?? 'Title');
+                        startTitleEdit();
                       }
                     : undefined
                 }
