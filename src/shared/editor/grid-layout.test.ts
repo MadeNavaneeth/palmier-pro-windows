@@ -209,4 +209,42 @@ describe('EditorController.applyLayout', () => {
     expect(middle).toMatchObject({ x: 0, y: 360, width: 1920, height: 360 });
     expect(bottom).toMatchObject({ x: 0, y: 720, width: 1920, height: 360 });
   });
+
+  it('frames a compound clip like any visual clip and leaves its nested content untouched (upstream PR #493)', () => {
+    const { ctrl, clips } = setup();
+    const receipt = ctrl.nestClips([clips[0]!]);
+    const compoundBefore = ctrl.getClips().find((c) => c.id === receipt.compoundClipId)!;
+    const nestedBefore = JSON.stringify(ctrl.getProject().timelines?.[receipt.timelineId]?.clips);
+
+    const changed = ctrl.applyLayout([receipt.compoundClipId, clips[1]!], 'grid_2x2');
+    expect(changed).toBe(2);
+
+    const allClips = ctrl.getClips();
+    const compound = allClips.find((c) => c.id === receipt.compoundClipId)!;
+    expect(compound.type).toBe('compound');
+    expect(compound).toMatchObject({ x: 0, y: 0, width: 960, height: 540 });
+    expect(allClips.find((c) => c.id === clips[1])).toMatchObject({ x: 960, y: 0, width: 960, height: 540 });
+    // Layout targets the compound clip as a unit: its timing/source window
+    // and every clip inside the nested timeline are untouched.
+    expect(compound.startFrame).toBe(compoundBefore.startFrame);
+    expect(compound.durationFrames).toBe(compoundBefore.durationFrames);
+    expect(compound.inPoint).toBe(compoundBefore.inPoint);
+    expect(compound.outPoint).toBe(compoundBefore.outPoint);
+    expect(JSON.stringify(ctrl.getProject().timelines?.[receipt.timelineId]?.clips)).toBe(nestedBefore);
+  });
+
+  it('three_stack re-lays out existing compound clips into full-width rows (upstream PR #493)', () => {
+    const { ctrl, clips } = setup();
+    const compounds = clips.slice(0, 3).map((clipId) => ctrl.nestClips([clipId]).compoundClipId);
+
+    const changed = ctrl.applyLayout(compounds, 'three_stack');
+    expect(changed).toBe(3);
+
+    const allClips = ctrl.getClips();
+    const rows = compounds.map((id) => allClips.find((c) => c.id === id)!);
+    expect(rows.map((c) => c.type)).toEqual(['compound', 'compound', 'compound']);
+    expect(rows[0]).toMatchObject({ x: 0, y: 0, width: 1920, height: 360 });
+    expect(rows[1]).toMatchObject({ x: 0, y: 360, width: 1920, height: 360 });
+    expect(rows[2]).toMatchObject({ x: 0, y: 720, width: 1920, height: 360 });
+  });
 });

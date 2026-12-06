@@ -3917,6 +3917,12 @@ export class EditorController {  private project: Project;
    * Clips are placed in order: first clip -> r1c1, second -> r1c2, etc.
    * Extra clips beyond the grid capacity are left unchanged.
    *
+   * Compound clips (upstream PR #493's mediaType 'sequence' carriers, #155)
+   * are visual layout items exactly like video/image clips: only the
+   * compound clip's own frame is assigned — its start/duration/source window
+   * and every clip inside its nested timeline are left untouched. Audio
+   * clips, unknown ids, and clips beyond the grid capacity are skipped.
+   *
    * @returns The number of clips that received new geometry.
    */
   applyLayout(clipIds: string[], preset: GridLayoutPreset): number {
