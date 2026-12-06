@@ -31,6 +31,7 @@ import {
   configuredProvidersFor,
   listGenerationProviders,
   runGeneration,
+  validateGenerationDuration,
 } from '../generation/manager';
 import type { GenerationType } from '../generation/types';
 
@@ -3153,6 +3154,13 @@ export class ToolExecutor {
         const provider = (args.providerId && configured.find((p) => p.id === args.providerId))
           ?? configured[0]!;
         const modelId = args.modelId ?? provider.getModels(args.type)[0];
+
+        // A duration the resolved model cannot honour (per the limits its
+        // provider publishes) refuses here, before any provider call — same
+        // boundary discipline as the reference check below. Omitted passes:
+        // the provider applies its own default.
+        const durationError = validateGenerationDuration(provider, modelId, args.durationSeconds);
+        if (durationError) return { success: false, error: durationError };
 
         // A reference image is validated against the resolved model before the
         // request exists, so a refused path costs no provider call and leaves

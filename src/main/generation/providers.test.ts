@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import type { GenerationRequest } from './types';
+import type { GenerationProvider, GenerationRequest } from './types';
 import { FalProvider } from './provider-fal';
 import { HiggsFieldProvider } from './provider-higgsfield';
 import { ReplicateProvider } from './provider-replicate';
@@ -105,6 +105,48 @@ describe('generation provider cancellation contracts', () => {
     expect(new ReplicateProvider().cancellationSupport).toBe('remote');
     expect(new FalProvider().cancellationSupport).toBe('local-only');
     expect(new HiggsFieldProvider().cancellationSupport).toBe('local-only');
+  });
+
+  it('publishes only the sourced per-model duration limits', () => {
+    const fal = new FalProvider();
+    expect(fal.getModelDurationLimits('fal-ai/kling-video/v1/standard/text-to-video'))
+      .toEqual({ kind: 'enum', values: [5, 10] });
+    expect(fal.getModelDurationLimits('fal-ai/wan/v2.1/text-to-video')).toBeUndefined();
+
+    const replicate = new ReplicateProvider();
+    expect(replicate.getModelDurationLimits('minimax/video-01'))
+      .toEqual({ kind: 'range', maxSeconds: 6 });
+    expect(replicate.getModelDurationLimits('luma/dream-machine')).toBeUndefined();
+
+    // Higgs Field publishes no duration limits here.
+    const higgs: GenerationProvider = new HiggsFieldProvider();
+    expect(higgs.getModelDurationLimits?.('diffuse-v1')).toBeUndefined();
+  });
+
+  it('sends the Kling duration as a string enum value, and omits duration when not requested', async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return jsonResponse({}, { ok: false, status: 422 });
+    }));
+    const provider = new FalProvider();
+    provider.configure('fal-key');
+
+    const kling = { model: 'fal-ai/kling-video/v1/standard/text-to-video' };
+    await provider.generate({
+      id: 'kling-10', provider: 'fal', type: 'video', prompt: 'test',
+      durationSeconds: 10, extra: kling,
+    });
+    await provider.generate({
+      id: 'kling-omitted', provider: 'fal', type: 'video', prompt: 'test', extra: kling,
+    });
+
+    expect(bodies).toHaveLength(2);
+    const withDuration = JSON.parse(bodies[0]!) as { duration: unknown };
+    expect(withDuration.duration).toBe('10');
+    expect(typeof withDuration.duration).toBe('string');
+    // Omitted stays omitted, so fal applies its own default ("5").
+    expect(JSON.parse(bodies[1]!)).not.toHaveProperty('duration');
   });
 });
 

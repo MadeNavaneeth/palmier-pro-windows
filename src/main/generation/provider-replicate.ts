@@ -10,6 +10,7 @@
  */
 
 import type {
+  GenerationDurationLimits,
   GenerationExecutionContext,
   GenerationProvider,
   GenerationRequest,
@@ -21,6 +22,15 @@ import { downloadFile, sleep } from './util';
 import { encodeReferenceImage } from './reference-image';
 
 const REPLICATE_API = 'https://api.replicate.com/v1';
+
+/**
+ * MiniMax video-01. Its Replicate model page
+ * (https://replicate.com/minimax/video-01) describes 6-second videos
+ * ("generates 6-second videos" / "up to 6 seconds") while its schema
+ * exposes no duration input at all. Provisional limit below: pre-call
+ * requests over 6s are refused; the payload is unchanged.
+ */
+const MINIMAX_VIDEO_01 = 'minimax/video-01';
 
 export class ReplicateProvider implements GenerationProvider {
   readonly id = 'replicate';
@@ -51,7 +61,7 @@ export class ReplicateProvider implements GenerationProvider {
     if (type === 'video') {
       return [
         'stability-ai/stable-video-diffusion:latest',
-        'minimax/video-01',
+        MINIMAX_VIDEO_01,
         'luma/dream-machine',
       ];
     }
@@ -62,6 +72,12 @@ export class ReplicateProvider implements GenerationProvider {
       ];
     }
     return [];
+  }
+
+  getModelDurationLimits(model: string): GenerationDurationLimits | undefined {
+    // Provisional, from the model-page prose above: no duration input in
+    // the schema, so there is no minimum to enforce — only the ceiling.
+    return model === MINIMAX_VIDEO_01 ? { kind: 'range', maxSeconds: 6 } : undefined;
   }
 
   async generate(
