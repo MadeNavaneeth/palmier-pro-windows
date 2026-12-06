@@ -1,13 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  ArrowDown,
-  ArrowUp,
   Eye,
   EyeOff,
   Link2,
   LockKeyhole,
   LockKeyholeOpen,
-  Trash2,
   Unlink2,
   Volume2,
   VolumeX,

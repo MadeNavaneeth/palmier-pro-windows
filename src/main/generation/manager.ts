@@ -9,7 +9,8 @@
  *
  * Contract: runGeneration resolves with the provider's result whatever the
  * outcome — callers branch on `status`. It rejects only for unknown/unconfigured
- * providers and the timeout. User cancellation resolves as `cancelled` so the
+ * providers, a duration over the resolved model's documented limit, and the
+ * timeout. User cancellation resolves as `cancelled` so the
  * IPC shell can suppress completion; both cancellation paths abort local work
  * and attempt provider cancellation with the provider's own job id.
  */
@@ -17,6 +18,7 @@
 import { nanoid } from 'nanoid';
 import type {
   GenerationCancellationSupport,
+  GenerationDurationLimits,
   GenerationProvider,
   GenerationRequest,
   GenerationResult,
@@ -112,6 +114,48 @@ export class GenerationTimeoutError extends Error {
   }
 }
 
+export class GenerationDurationLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GenerationDurationLimitError';
+  }
+}
+
+/**
+ * Per-model duration check for a generation about to be submitted, or the
+ * exact refusal when the requested duration breaks the model's documented
+ * limits. Pure and exported (mirroring the executor reference-image
+ * boundary check) so the Agent/MCP executor can refuse with its tool-error
+ * shape and `runGeneration` can enforce the same rule for the IPC dialog
+ * path — one rule, both surfaces, before any provider call.
+ *
+ * Omitted duration always passes (each provider applies its own default),
+ * as does a model whose provider publishes no limits. Refusals name the
+ * provider, model, the limit, and the requested value.
+ */
+export function validateGenerationDuration(
+  provider: Pick<GenerationProvider, 'name' | 'getModelDurationLimits'>,
+  modelId: string | undefined,
+  durationSeconds: number | undefined,
+): string | undefined {
+  if (durationSeconds === undefined || !modelId) return undefined;
+  const limits: GenerationDurationLimits | undefined = provider.getModelDurationLimits?.(modelId);
+  if (!limits) return undefined;
+  if (limits.kind === 'enum') {
+    if (!limits.values.includes(durationSeconds)) {
+      return `${provider.name} ${modelId} accepts durations of ${limits.values.map((v) => `${v}s`).join(', ')} only (got ${durationSeconds}s). Pass one of those values for durationSeconds, or omit it to use the model default.`;
+    }
+    return undefined;
+  }
+  if (limits.maxSeconds !== undefined && durationSeconds > limits.maxSeconds) {
+    return `${provider.name} ${modelId} generates up to ${limits.maxSeconds}s (got ${durationSeconds}s). Pass durationSeconds of ${limits.maxSeconds} or less, or omit it.`;
+  }
+  if (limits.minSeconds !== undefined && durationSeconds < limits.minSeconds) {
+    return `${provider.name} ${modelId} generates at least ${limits.minSeconds}s (got ${durationSeconds}s). Pass durationSeconds of ${limits.minSeconds} or more, or omit it.`;
+  }
+  return undefined;
+}
+
 export type RemoteCancellationOutcome =
   | 'confirmed'
   | 'unsupported'
@@ -199,6 +243,15 @@ export async function runGeneration(
       `${provider.name} has no API key set. Add it under Settings → Generation.`,
     );
   }
+
+  // Per-model duration backstop, resolved exactly as the adapters resolve
+  // their model (explicit extra.model, else the catalog head): a duration
+  // the model cannot honour is refused before a request id exists, so this
+  // costs no provider call on either surface.
+  const modelId = (typeof request.extra?.model === 'string' && request.extra.model)
+    || provider.getModels(request.type)[0];
+  const durationError = validateGenerationDuration(provider, modelId, request.durationSeconds);
+  if (durationError) throw new GenerationDurationLimitError(durationError);
 
   const id = nanoid();
   const full: GenerationRequest = { ...request, id };

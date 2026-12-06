@@ -83,9 +83,9 @@ import { placeCaptionCue } from '../captions/apply';
 import { colorGradeOf, gradeCurvesEqual, gradeWheelsEqual, hueCurvesEqual, sanitizeGradeCurve, sanitizeGradeWheels, sanitizeHueCurves } from './color-grade';
 import { normalizeEasing, sanitizeMotion, type MotionTrack } from '../media/motion';
 import { narrowProjectGradePresetLinks } from './grade-preset-store';
-import { clipEffectsEqual, effectsOf, sanitizeBlurRadius, sanitizeGlow, sanitizeGrain, sanitizeVignette } from './effects';
+import { clipEffectsEqual, effectsOf, sanitizeBlurRadius, sanitizeClarity, sanitizeGlow, sanitizeGrain, sanitizeVignette } from './effects';
 import { lutRefsEqual, sanitizeLutRef } from './lut';
-import { migrateProject, CURRENT_SCHEMA_VERSION } from './migrations';
+import { migrateProject } from './migrations';
 import { folderNamesMatch, narrowMediaFolders, sanitizeFolderName } from '../media/folders';
 import type { MediaFolder } from '../types/project';
 import { narrowAiDescription, sanitizeAiDescription } from '../media/ai-description';
@@ -2700,6 +2700,7 @@ export class EditorController {  private project: Project;
                       // overwrites the target's with undefined, and each
                       // sanitizer clones, so clips never share objects.
                       blurRadius: sanitizeBlurRadius(source.blurRadius),
+                      clarity: sanitizeClarity(source.clarity),
                       vignette: sanitizeVignette(source.vignette),
                       grain: sanitizeGrain(source.grain),
                       glow: sanitizeGlow(source.glow),
@@ -2754,8 +2755,8 @@ export class EditorController {  private project: Project;
         || !hueCurvesEqual(a.hueCurves, b.hueCurves)
         || !lutRefsEqual(a.lut, b.lut)
         || !clipEffectsEqual(
-          { blurRadius: a.blurRadius, vignette: a.vignette, grain: a.grain, glow: a.glow },
-          { blurRadius: b.blurRadius, vignette: b.vignette, grain: b.grain, glow: b.glow },
+          { blurRadius: a.blurRadius, clarity: a.clarity, vignette: a.vignette, grain: a.grain, glow: a.glow },
+          { blurRadius: b.blurRadius, clarity: b.clarity, vignette: b.vignette, grain: b.grain, glow: b.glow },
         )
       );
     };
@@ -3916,6 +3917,12 @@ export class EditorController {  private project: Project;
    * Clips are placed in order: first clip -> r1c1, second -> r1c2, etc.
    * Extra clips beyond the grid capacity are left unchanged.
    *
+   * Compound clips (upstream PR #493's mediaType 'sequence' carriers, #155)
+   * are visual layout items exactly like video/image clips: only the
+   * compound clip's own frame is assigned — its start/duration/source window
+   * and every clip inside its nested timeline are left untouched. Audio
+   * clips, unknown ids, and clips beyond the grid capacity are skipped.
+   *
    * @returns The number of clips that received new geometry.
    */
   applyLayout(clipIds: string[], preset: GridLayoutPreset): number {
@@ -3928,21 +3935,26 @@ export class EditorController {  private project: Project;
     const targetClipIds: string[] = [];
     const patches: Array<{ id: string; x: number; y: number; width: number; height: number; scaleX: number; scaleY: number }> = [];
 
+    // Skipped clips (audio, unknown ids) do not consume a cell: visual
+    // clips fill cells in order, so a linked A/V selection interleaving
+    // audio ids neither gaps the grid nor drops trailing visual clips.
+    let cellIndex = 0;
     for (let i = 0; i < clipIds.length; i++) {
-      if (i >= cells.length) break;
+      if (cellIndex >= cells.length) break;
       const clip = this.scopedTimeline().clips.find((c) => c.id === clipIds[i]);
       if (!clip) continue;
       if (clip.type === 'audio') continue;
       targetClipIds.push(clipIds[i]);
       patches.push({
         id: clipIds[i],
-        x: cells[i]!.x,
-        y: cells[i]!.y,
-        width: cells[i]!.width,
-        height: cells[i]!.height,
+        x: cells[cellIndex]!.x,
+        y: cells[cellIndex]!.y,
+        width: cells[cellIndex]!.width,
+        height: cells[cellIndex]!.height,
         scaleX: 1,
         scaleY: 1,
       });
+      cellIndex++;
       changed++;
     }
 

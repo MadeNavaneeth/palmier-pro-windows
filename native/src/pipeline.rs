@@ -8,6 +8,7 @@
 use crate::geometry;
 use crate::gpu;
 use bytemuck::{Pod, Zeroable};
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
@@ -36,8 +37,8 @@ pub struct LayerUniforms {
 
 // ─── GPU Layer descriptor (pre-parsed, with raw pixel data) ──────────────────
 
-pub struct GpuLayer {
-    pub rgba_data: Vec<u8>,
+pub struct GpuLayer<'a> {
+    pub rgba_data: Cow<'a, [u8]>,
     pub width: u32,
     pub height: u32,
     pub x: f32,
@@ -321,11 +322,83 @@ fn fast_path_hits() -> u32 {
 
 // ─── Pipeline state ──────────────────────────────────────────────────────────
 
+/// The full-canvas pair a frame renders into, kept across frames.
+///
+/// Both are megabytes of VRAM at 1080p, and creating them per frame made every
+/// frame pay two driver allocations. They are only valid for one canvas size;
+/// a resize replaces the pair.
+struct CanvasTargets {
+    width: u32,
+    height: u32,
+    output: wgpu::Texture,
+    output_view: wgpu::TextureView,
+    backdrop: wgpu::Texture,
+    backdrop_view: wgpu::TextureView,
+}
+
+/// Screen-space pixel bounds of a layer's transformed quad, clamped to the
+/// canvas.
+///
+/// The backdrop snapshot only has to be correct where the layer's pass will
+/// sample it, and the pass only shades fragments inside the quad, so copying
+/// the whole canvas per layer is wasted bandwidth for every layer smaller than
+/// the frame.
+///
+/// `None` means the quad does not intersect the canvas at all, so the layer
+/// cannot contribute a pixel and its upload and draw can be skipped. A
+/// non-finite transform cannot be bounded; it falls back to the whole canvas so
+/// the result matches the unbounded path instead of silently dropping a layer.
+fn layer_screen_bounds(
+    transform: &crate::geometry::AffineMatrix,
+    layer_width: f32,
+    layer_height: f32,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let m = &transform.0;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for (lx, ly) in [
+        (0.0, 0.0),
+        (layer_width, 0.0),
+        (0.0, layer_height),
+        (layer_width, layer_height),
+    ] {
+        let x = m[0][0] * lx + m[0][1] * ly + m[0][2];
+        let y = m[1][0] * lx + m[1][1] * ly + m[1][2];
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+        return Some((0, 0, canvas_width, canvas_height));
+    }
+
+    // A fragment is shaded when its centre falls inside the quad, so the box
+    // from floor(min) to ceil(max) covers every fragment the pass can write.
+    let x0 = min_x.floor().max(0.0) as u32;
+    let y0 = min_y.floor().max(0.0) as u32;
+    let x1 = max_x.ceil().min(canvas_width as f32) as u32;
+    let y1 = max_y.ceil().min(canvas_height as f32) as u32;
+
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
 pub struct CompositorPipeline {
     render_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     readback: Mutex<ReadbackPool>,
+    /// Reused render target + backdrop, keyed by canvas size.
+    canvas: Mutex<Option<CanvasTargets>>,
 }
 
 impl CompositorPipeline {
@@ -433,6 +506,7 @@ impl CompositorPipeline {
             bind_group_layout,
             sampler,
             readback: Mutex::new(ReadbackPool::new()),
+            canvas: Mutex::new(None),
         }
     }
 
@@ -452,44 +526,58 @@ impl CompositorPipeline {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layers: &[GpuLayer],
+        layers: &[GpuLayer<'_>],
         output_width: u32,
         output_height: u32,
     ) -> Result<Vec<u8>, String> {
-        // Create the output texture (render target)
-        let output_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("output-texture"),
-            size: wgpu::Extent3d {
+        // Render target and backdrop, reused while the canvas size is unchanged.
+        // Both are full-canvas VRAM allocations; building them per frame cost
+        // two driver allocations on every composite.
+        let mut canvas_guard = self.canvas.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_targets = !matches!(
+            canvas_guard.as_ref(),
+            Some(c) if c.width == output_width && c.height == output_height
+        );
+        if needs_targets {
+            let size = wgpu::Extent3d {
                 width: output_width,
                 height: output_height,
                 depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: COMPOSITE_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Backdrop texture — receives a copy of the accumulated composite before
-        // each layer pass so the shader can sample it for blend modes.
-        let backdrop_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("backdrop-texture"),
-            size: wgpu::Extent3d {
+            };
+            let output = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("output-texture"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: COMPOSITE_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let backdrop = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("backdrop-texture"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: COMPOSITE_FORMAT,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            *canvas_guard = Some(CanvasTargets {
                 width: output_width,
                 height: output_height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: COMPOSITE_FORMAT,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let backdrop_view = backdrop_texture.create_view(&wgpu::TextureViewDescriptor::default());
+                output_view: output.create_view(&wgpu::TextureViewDescriptor::default()),
+                output,
+                backdrop_view: backdrop.create_view(&wgpu::TextureViewDescriptor::default()),
+                backdrop,
+            });
+        }
+        let canvas = canvas_guard.as_ref().expect("canvas targets were just built");
+        let output_texture = &canvas.output;
+        let output_view = &canvas.output_view;
+        let backdrop_texture = &canvas.backdrop;
+        let backdrop_view = &canvas.backdrop_view;
 
         // Create command encoder
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -502,7 +590,7 @@ impl CompositorPipeline {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("clear-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &output_view,
+                    view: output_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
@@ -520,28 +608,6 @@ impl CompositorPipeline {
                 continue;
             }
 
-            // Upload layer texture
-            let tex = device.create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: Some("layer-texture"),
-                    size: wgpu::Extent3d {
-                        width: layer.width,
-                        height: layer.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: COMPOSITE_FORMAT,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &layer.rgba_data,
-            );
-            let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-
             // Compute affine transform
             let transform = geometry::affine_transform(
                 layer.x,
@@ -554,6 +620,60 @@ impl CompositorPipeline {
                 layer.anchor_x,
                 layer.anchor_y,
             );
+
+            // A layer entirely off-canvas cannot change a pixel, so it pays for
+            // neither the upload nor the draw.
+            if layer_screen_bounds(
+                &transform,
+                layer.width as f32,
+                layer.height as f32,
+                output_width,
+                output_height,
+            )
+            .is_none()
+            {
+                continue;
+            }
+
+            // Upload layer texture.
+            //
+            // `create_texture_with_data` allocates a staging buffer per layer
+            // per frame; `Queue::write_texture` copies through the queue's
+            // reusable staging belt instead.
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("layer-texture"),
+                size: wgpu::Extent3d {
+                    width: layer.width,
+                    height: layer.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: COMPOSITE_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                layer.rgba_data.as_ref(),
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(layer.width * 4),
+                    rows_per_image: Some(layer.height),
+                },
+                wgpu::Extent3d {
+                    width: layer.width,
+                    height: layer.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
 
             let uniforms = LayerUniforms {
                 transform_row0: [transform.0[0][0], transform.0[0][1], transform.0[0][2], 0.0],
@@ -596,22 +716,28 @@ impl CompositorPipeline {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&backdrop_view),
+                        resource: wgpu::BindingResource::TextureView(backdrop_view),
                     },
                 ],
             });
 
             // Snapshot the current composite into the backdrop texture so the
             // shader can read it (you cannot sample the render target you write).
+            //
+            // A sub-region copy is measurably slower here than a whole-texture
+            // one: D3D12 loses its fast blit path for a partial region, and the
+            // 1-layer 1080p frame went from 5.2 ms to 9.0 ms when this was
+            // bounded to the layer box. The box is still used above to drop
+            // layers that cannot touch the canvas.
             encoder.copy_texture_to_texture(
                 wgpu::ImageCopyTexture {
-                    texture: &output_texture,
+                    texture: output_texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::ImageCopyTexture {
-                    texture: &backdrop_texture,
+                    texture: backdrop_texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -628,7 +754,7 @@ impl CompositorPipeline {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("layer-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &output_view,
+                        view: output_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load, // preserve previous layers
@@ -653,7 +779,7 @@ impl CompositorPipeline {
 
         encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
-                texture: &output_texture,
+                texture: output_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1192,9 +1318,9 @@ mod tests {
     fn measure_whole_frames_at_1080p() {
         let state = gpu::initialize_state().expect("a GPU adapter must be available");
         for layer_count in [1usize, 6] {
-            let layers: Vec<GpuLayer> = (0..layer_count)
+            let layers: Vec<GpuLayer<'static>> = (0..layer_count)
                 .map(|i| GpuLayer {
-                    rgba_data: vec![(i as u8 % 251).wrapping_add(1); 1280 * 720 * 4],
+                    rgba_data: Cow::Owned(vec![(i as u8 % 251).wrapping_add(1); 1280 * 720 * 4]),
                     width: 1280,
                     height: 720,
                     x: 0.0,
@@ -1244,5 +1370,59 @@ mod tests {
             );
         }
     }
-}
 
+    #[test]
+    fn an_untransformed_layer_is_bounded_by_its_own_rect() {
+        let m = geometry::affine_transform(0.0, 0.0, 1280.0, 720.0, 0.0, 1.0, 1.0, 0.0, 0.0);
+        assert_eq!(
+            layer_screen_bounds(&m, 1280.0, 720.0, 1920, 1080),
+            Some((0, 0, 1280, 720))
+        );
+    }
+
+    #[test]
+    fn a_translated_layer_moves_its_box() {
+        let m = geometry::affine_transform(100.0, 50.0, 200.0, 100.0, 0.0, 1.0, 1.0, 0.0, 0.0);
+        assert_eq!(
+            layer_screen_bounds(&m, 200.0, 100.0, 1920, 1080),
+            Some((100, 50, 200, 100))
+        );
+    }
+
+    #[test]
+    fn a_box_is_clipped_to_the_canvas() {
+        let m = geometry::affine_transform(-50.0, -20.0, 100.0, 100.0, 0.0, 1.0, 1.0, 0.0, 0.0);
+        assert_eq!(
+            layer_screen_bounds(&m, 100.0, 100.0, 1920, 1080),
+            Some((0, 0, 50, 80))
+        );
+    }
+
+    #[test]
+    fn a_layer_entirely_outside_the_canvas_has_no_box() {
+        let m = geometry::affine_transform(-500.0, 0.0, 100.0, 100.0, 0.0, 1.0, 1.0, 0.0, 0.0);
+        assert_eq!(layer_screen_bounds(&m, 100.0, 100.0, 1920, 1080), None);
+    }
+
+    #[test]
+    fn a_rotated_layer_is_bounded_by_its_corners() {
+        // 100x100 rotated 45 degrees about its origin: the box grows to the
+        // diagonal's extent, not the square's.
+        let m = geometry::affine_transform(500.0, 500.0, 100.0, 100.0, 45.0, 1.0, 1.0, 0.0, 0.0);
+        let (x, y, w, h) = layer_screen_bounds(&m, 100.0, 100.0, 1920, 1080).unwrap();
+        // The far corner lands at 500 +/- 70.71, so the box is 142 px wide.
+        assert_eq!(x, 429);
+        assert_eq!(y, 500);
+        assert_eq!(w, 142);
+        assert_eq!(h, 142);
+    }
+
+    #[test]
+    fn a_non_finite_transform_falls_back_to_the_whole_canvas() {
+        let m = geometry::affine_transform(0.0, 0.0, 100.0, 100.0, 0.0, f32::NAN, 1.0, 0.0, 0.0);
+        assert_eq!(
+            layer_screen_bounds(&m, 100.0, 100.0, 1920, 1080),
+            Some((0, 0, 1920, 1080))
+        );
+    }
+}
