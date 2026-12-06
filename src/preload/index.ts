@@ -100,9 +100,21 @@ const api = {
         maxLines?: number;
         pauseBreakSec?: number;
       };
+      /**
+       * Embedded audio-stream selection (#429): 0-based position among the
+       * file's audio streams. Omit for the backend's default stream
+       * selection; main validates the index against ffprobe.
+       */
+      trackIndex?: number;
     }) => ipcRenderer.invoke('media:transcribe', payload),
     /** Stop the window's in-flight local transcription run. */
     cancelTranscribe: () => ipcRenderer.invoke('media:transcribe-cancel'),
+    /**
+     * Embedded audio streams of one media file (#429), for the Captions
+     * track picker: positional trackIndex plus codec/channels/language.
+     */
+    listAudioTracks: (filePath: string) =>
+      ipcRenderer.invoke('media:list-audio-tracks', filePath),
     /** Custom STT server preference (#287): read + persist. */
     getTranscribeConfig: () => ipcRenderer.invoke('media:get-transcribe-config'),
     setTranscribeConfig: (patch: {

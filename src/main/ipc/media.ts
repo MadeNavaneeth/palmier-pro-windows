@@ -327,6 +327,23 @@ export function registerMediaHandlers(): void {
     } catch { /* window closed mid-run */ }
   }
 
+  // Embedded audio streams for the Captions track picker (#429). Read-only
+  // probe; media:transcribe validates whatever positional index it receives.
+  ipcMain.handle('media:list-audio-tracks', async (_event, filePath: unknown) => {
+    if (typeof filePath !== 'string' || filePath.length === 0) {
+      return { success: false, error: 'No asset selected.', tracks: [] };
+    }
+    try {
+      return { success: true, tracks: await probeAudioTracks(filePath) };
+    } catch (err: unknown) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : String(err),
+        tracks: [],
+      };
+    }
+  });
+
   // Electron-bound runtime resolution (decrypted AI provider keys) + the
   // pure transports + planner run here; the returned cue plan is materialized
   // by the renderer onto its own controller via shared/captions/apply.ts.
