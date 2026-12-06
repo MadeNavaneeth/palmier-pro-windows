@@ -252,6 +252,7 @@ export function Preview() {
             </select>
           </label>
           <GuidesMenu />
+          <GridLayoutMenu selectedClipIds={selectedClipIds} applyLayout={applyLayout} />
           <div
             className="flex h-7 items-center gap-1 px-1.5 text-[10px] text-text-muted @max-xl:hidden"
             title="Canvas zoom"
