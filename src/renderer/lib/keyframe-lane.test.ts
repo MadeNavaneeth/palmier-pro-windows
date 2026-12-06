@@ -114,6 +114,13 @@ describe('nearestKeyframeFrame / nearestKeyframeToX', () => {
     expect(nearestKeyframeToX(undefined, 10, RANGE, 200)).toBeUndefined();
   });
 
+  it('compares distances before rounding the clicked frame', () => {
+    // x=90.8 in a 200px lane over 0..100 is frame 45.4: nearer 60 (14.6)
+    // than 30 (15.4). Rounding first gives 45, a tie the earlier point wins.
+    const track = [{ frame: 30, value: 0 }, { frame: 60, value: 1 }];
+    expect(nearestKeyframeToX(track, 90.8, RANGE, 200)).toBe(60);
+  });
+
   it('hit-tests a lane click at zoom', () => {
     // Frame 60 sits at x=120 in a 200px lane, x=240 in the 400px (2x) lane.
     expect(nearestKeyframeToX(TRACK, 118, RANGE, 200)).toBe(60);

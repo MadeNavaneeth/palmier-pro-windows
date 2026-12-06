@@ -124,6 +124,10 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
   ) => {
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault();
+    // The timeline's window-level shortcut listener maps arrows to playhead
+    // stepping and does not check defaultPrevented; the lane is select-only,
+    // so keep the event from reaching it.
+    event.stopPropagation();
     const next = stepKeyframeFrame(
       lane.track,
       frame,

@@ -479,7 +479,7 @@ export function Inspector() {
         {/* Keyframe lanes: the compact visual summary of every active track on
             the clip (motion axes, opacity, volume). Select-only in this slice;
             edits stay in the controls above. Renders nothing without tracks. */}
-        <KeyframeLanes clipId={clip.id} />
+        <KeyframeLanes key={clip.id} clipId={clip.id} />
 
         {/* Audio tools — available for audio and video clips (both can carry sound). */}
         {clip.type !== 'image' && clip.type !== 'title' && clip.type !== 'shape' && (

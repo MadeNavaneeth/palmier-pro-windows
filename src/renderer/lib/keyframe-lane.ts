@@ -94,6 +94,16 @@ export function nearestKeyframeFrame(
   return nearest;
 }
 
+/**
+ * Unrounded frame for an x, used only for distance comparison: rounding first
+ * would hand a click nearer to the next keyframe to the earlier one on a tie.
+ */
+function laneXToFrameExact(x: number, range: LaneRange, widthPx: number): number {
+  if (!(widthPx > 0)) return range.start;
+  const frame = range.start + (x / widthPx) * laneSpan(range);
+  return Math.min(range.end, Math.max(range.start, frame));
+}
+
 /** Nearest keyframe to a click at `x` in a lane `widthPx` wide. */
 export function nearestKeyframeToX(
   track: MotionTrack | undefined,
@@ -101,7 +111,7 @@ export function nearestKeyframeToX(
   range: LaneRange,
   widthPx: number,
 ): number | undefined {
-  return nearestKeyframeFrame(track, laneXToFrame(x, range, widthPx));
+  return nearestKeyframeFrame(track, laneXToFrameExact(x, range, widthPx));
 }
 
 /**
