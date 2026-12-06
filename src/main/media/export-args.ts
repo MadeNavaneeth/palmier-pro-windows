@@ -31,7 +31,9 @@ import {
   escapeDrawtext,
   drawtextStyleParams,
   applyTitleFontCase,
+  hasAnimatedTitleSize,
   isAdvancedTitle,
+  titleFontSizeExpression,
 } from '../../shared/editor/title';
 import { colorGradeOf, toFfmpegColorChain, toFfmpegPostLutChain, toFfmpegPreLutChain } from '../../shared/editor/color-grade';
 import {
@@ -584,6 +586,16 @@ export function buildFfmpegArgs(
       // difference-blends a white silhouette. Fades ride alpha on the bake.
       const bakedPath = bakedByClipId.get(clip.id);
       if (bakedPath) {
+        // The bake is one static PNG per clip, so an animated text size
+        // (#539) cannot be carried by it the way the drawtext expression
+        // below carries it for plain titles. Name the loss instead of
+        // shipping a plausible-looking static-size render; preview (the
+        // shared drawTitle sampled per frame) still animates.
+        if (hasAnimatedTitleSize(clip)) {
+          warnings?.push(
+            `Title clip "${clip.label ?? clip.id}" has animated text size, but its baked layer is a single static-size image, so this export renders it at the static size throughout. Preview animates the size; the baked export path does not yet bake per-frame sizes.`,
+          );
+        }
         const inputIdx = inputIndexByPath.get(bakedPath)!;
         let chain = `[${inputIdx}:v]format=rgba`;
         if (clip.opacity !== undefined && clip.opacity !== 1) {
@@ -623,6 +635,20 @@ export function buildFfmpegArgs(
           + 'did not have. Export it from the delivery panel to keep the styling.',
         );
       }
+      // Animated text size (#539): drawtext's fontsize is a per-frame
+      // string expression, so the plain-title path carries the same
+      // min-ratio scale factor preview samples (shared
+      // titleFontSizeExpression over motionExpression). Quoted like the
+      // shape overlay's motion expressions — the commas inside the
+      // piecewise curves would otherwise read as option separators.
+      // Titles without a scale track keep the byte-identical integer.
+      // shapeTimeVar (not bare t) keeps ranged exports on the absolute
+      // keyframe clock, exactly like the shape motion above.
+      const baseFontPx = (clip.titleSizeRatio ?? 0.09) * height;
+      const animatedFontSize = titleFontSizeExpression(clip, baseFontPx, 1 / fps, shapeTimeVar);
+      const fontsizePart = animatedFontSize !== undefined
+        ? `:fontsize='${animatedFontSize}'`
+        : `:fontsize=${Math.round(baseFontPx)}`;
       const styleParams = drawtextStyleParams(clip, height);
       const align = clip.titleAlign ?? 'center';
       const xExpr = align === 'left'
@@ -632,7 +658,7 @@ export function buildFfmpegArgs(
           : '(w-text_w)/2';
       filters.push(
         `${currentVideo}drawtext=text='${escapeDrawtext(applyTitleFontCase(clip.text, clip.titleFontCase))}'`
-        + `:fontsize=${Math.round((clip.titleSizeRatio ?? 0.09) * height)}`
+        + fontsizePart
         + `:fontcolor=${clip.titleColor ?? 'white'}`
         + `:x=${xExpr}:y=(h-text_h)/2`
         + `:enable='between(t,${startSec},${endSec})'`

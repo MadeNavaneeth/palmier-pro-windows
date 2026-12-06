@@ -2275,8 +2275,16 @@ export class ToolExecutor {
       case 'set_clip_motion': {
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
-        if (clip.type !== 'video' && clip.type !== 'image' && clip.type !== 'shape') {
-          return { success: false, error: 'Motion animation applies to video, image, and shape clips only (titles are static in v1).' };
+        // Titles animate text size only (#539): sx/sy reuse the ordinary
+        // scale tracks and scale the glyphs in preview and drawtext
+        // export (shared titleTextScaleAt). Position/rotation tracks on a
+        // title would be written but never rendered by any title path, so
+        // they stay refused rather than silently inert.
+        if (clip.type === 'title' && args.axis !== 'sx' && args.axis !== 'sy') {
+          return { success: false, error: 'Title clips animate text size only: set_clip_motion on a title accepts sx/sy axes (animated text size, upstream #539); position and rotation keyframes do not apply to titles.' };
+        }
+        if (clip.type !== 'video' && clip.type !== 'image' && clip.type !== 'shape' && clip.type !== 'title') {
+          return { success: false, error: 'Motion animation applies to video, image, shape, and title (sx/sy text size) clips only.' };
         }
         if (Array.isArray(args.points) && args.points.length === 0) {
           this.editor.applyClipProperties([args.clipId], 'Clear motion', (draft) => {
@@ -2288,6 +2296,18 @@ export class ToolExecutor {
             return true;
           });
           return { success: true, data: { clipId: args.clipId, axis: args.axis, cleared: true } };
+        }
+        // A text-size factor must be positive: zero or a flip has no font
+        // rendering (preview would degrade it to static size), so refuse
+        // it at write time instead of storing an inert track. Media scale
+        // axes keep their sign (a negative sx flips the picture). This
+        // checks the ORIGINAL points, before sanitizeMotion's duplicate
+        // collapse: [{0, 0}, {0, 1}, {60, 2}] must refuse, not silently
+        // succeed once the zero is collapsed away by the later POINT at
+        // the same frame.
+        if (clip.type === 'title' && Array.isArray(args.points)
+          && args.points.some((point: { value?: unknown }) => typeof point?.value === 'number' && point.value <= 0)) {
+          return { success: false, error: 'Title text-size keyframes must be positive scale factors (greater than 0); 1 is the static size.' };
         }
         const track = sanitizeMotion(args.points);
         if (!track) {

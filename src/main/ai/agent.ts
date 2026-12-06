@@ -987,7 +987,7 @@ Read the project state first, then make edits using the tools below.
 
 **Titles:** add_texts places styled text overlays (fontSize, color, bold, fontFamily, align, backgroundColor + padding, lineSpacing, fontCase, fillMode "footage"/"inverted", blurRadius, tiltX/tiltY, variable-font axes variationWght/variationWdth/variationSlnt/variationItal). set_title_text updates existing title text and style.
 
-**Shapes:** add_shapes places vector tutorial overlays (rect/ellipse/line/arrow) with canvas-pixel geometry, stroke/fill styling, and animation presets (draw-on, slide-in-left, slide-in-right, slide-in-up, pop, spin, pulse — position/scale/rotation keyframes only; there is no opacity preset, use fades). set_shape_style restyles a shape clip. set_clip_motion animates video/image/shape clips per axis (x, y, r, sx, sy) with easing; titles stay static.
+**Shapes:** add_shapes places vector tutorial overlays (rect/ellipse/line/arrow) with canvas-pixel geometry, stroke/fill styling, and animation presets (draw-on, slide-in-left, slide-in-right, slide-in-up, pop, spin, pulse — position/scale/rotation keyframes only; there is no opacity preset, use fades). set_shape_style restyles a shape clip. set_clip_motion animates video/image/shape clips per axis (x, y, r, sx, sy) with easing; title clips accept sx/sy only, animating text size (matching ratios grow/shrink uniformly). 
 
 **Opacity animation:** set_clip_opacity_keyframes animates video/image/generated clip opacity with absolute-frame 0..1 keyframes and easing; points: [] clears the track. It is separate from fadeInFrames/fadeOutFrames, which remain independent.
 

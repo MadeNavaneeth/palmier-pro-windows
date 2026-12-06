@@ -13,6 +13,7 @@
  */
 
 import type { Clip } from '../types/project';
+import { evaluateMotion, motionExpression } from '../media/motion';
 
 export const TITLE_TEXT_MAX_LENGTH = 300;
 
@@ -347,6 +348,121 @@ export function narrowTitleVariationClip<T extends TitleVariationLike>(clip: T):
     drop('titleVariationItal');
   }
   return (next ?? clip) as T;
+}
+
+/**
+ * Animated text size (upstream PR #539): text clips reuse the ordinary
+ * scale motion tracks, exactly as upstream reuses its visual scaleTrack —
+ * there is no text-only size track. Windows stores scale as factors
+ * (static clip.scaleX/scaleY, sampled motionScaleX/motionScaleY) where
+ * upstream stores normalized box sizes, so the translation happens here,
+ * at the text-rendering boundary only: the effective font factor at a
+ * frame is the MINIMUM of the sampled/static ratios over the animated
+ * axes (upstream textScaleAt returns baseScale * min(widthRatio,
+ * heightRatio) over its paired track), which is what makes "matching
+ * width/height ratios" the uniform-size authoring rule upstream
+ * documents for its Agent contract.
+ *
+ * A factor of 1 means static size: no scale track, a non-title clip, an
+ * invalid (non-finite / non-positive) static scale, or a sampled ratio
+ * that is non-finite or non-positive (a hostile or hand-edited track
+ * degrades to static size instead of a negative font size). Callers with
+ * no frame to sample (the static export bake) simply do not ask, and get
+ * the unanimated rendering they always had.
+ */
+export function titleTextScaleAt(clip: Clip, frame: number): number {
+  if (clip.type !== 'title' || !hasAnimatedTitleSize(clip)) return 1;
+  // Windows scale tracks are per-axis where upstream's scaleTrack is a
+  // pair, so the minimum runs over the ANIMATED axes only: a missing
+  // axis must not cap growth at 1 (the Agent sets one axis per call).
+  // With both axes animated this is exactly upstream's min(widthRatio,
+  // heightRatio); with one it is that axis's ratio.
+  const ratios: number[] = [];
+  if (clip.motionScaleX?.length) {
+    const baseX = validStaticScale(clip.scaleX);
+    if (baseX === null) return 1;
+    ratios.push((evaluateMotion(clip.motionScaleX, frame) ?? clip.scaleX) / baseX);
+  }
+  if (clip.motionScaleY?.length) {
+    const baseY = validStaticScale(clip.scaleY);
+    if (baseY === null) return 1;
+    ratios.push((evaluateMotion(clip.motionScaleY, frame) ?? clip.scaleY) / baseY);
+  }
+  if (ratios.length === 0) return 1;
+  if (ratios.some((ratio) => !Number.isFinite(ratio) || ratio <= 0)) return 1;
+  return Math.min(...ratios);
+}
+
+/** True when either scale track is present on the clip (the #539 condition). */
+export function hasAnimatedTitleSize(
+  clip: Pick<Clip, 'motionScaleX' | 'motionScaleY'>,
+): boolean {
+  return Boolean(clip.motionScaleX?.length || clip.motionScaleY?.length);
+}
+
+function validStaticScale(value: number): number | null {
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
+ * FFmpeg expression for a title's per-frame font size (export's drawtext
+ * path): baseFontPx scaled by the same min-ratio factor preview samples
+ * at a frame, expressed with the shared motionExpression piecewise-eased
+ * curves so export and preview evaluate identical values. The
+ * non-positive guard mirrors titleTextScaleAt's degrade-to-static rule,
+ * and the result is floored at 8px mirroring drawTitle's Math.max(8, ...)
+ * (the static export path keeps its unclamped integer, unchanged).
+ * Each axis curve is ALSO clamped to its first value before its first
+ * keyframe: motionExpression extrapolates the first segment's easing
+ * formula below the first keypoint, while evaluateMotion (preview)
+ * clamps — so a title visible before its first keyframe would export
+ * at the extrapolated factor (keys (60,1),(90,2) at frame 45: preview
+ * 1, unclamped export 0.5) unless the title boundary clamps per axis.
+ * The caller quotes the result (it contains commas) like every other
+ * motion expression in the graph. Returns undefined when the title has
+ * no scale track or an unusable static scale, so static titles keep
+ * their byte-identical integer fontsize.
+ */
+export function titleFontSizeExpression(
+  clip: Clip,
+  baseFontPx: number,
+  secPerFrame: number,
+  timeVar = 't',
+): string | undefined {
+  if (clip.type !== 'title' || !hasAnimatedTitleSize(clip)) return undefined;
+  if (!Number.isFinite(baseFontPx) || baseFontPx <= 0) return undefined;
+  // Per-axis before-first-keyframe clamp (see doc): motionExpression's
+  // first segment extrapolates below its first keypoint; preview's
+  // evaluateMotion clamps there. Other tracks keep their extrapolation.
+  const clampBeforeFirst = (
+    track: Clip['motionScaleX'],
+    expr: string | undefined,
+  ): string | undefined => {
+    if (!expr || !track?.length) return expr;
+    const first = track[0]!;
+    return `if(lt(${timeVar},${(first.frame * secPerFrame).toFixed(6)}),${first.value.toFixed(4)},${expr})`;
+  };
+  const scaleXExpr = clampBeforeFirst(
+    clip.motionScaleX,
+    motionExpression(clip.motionScaleX, secPerFrame, timeVar),
+  );
+  const scaleYExpr = clampBeforeFirst(
+    clip.motionScaleY,
+    motionExpression(clip.motionScaleY, secPerFrame, timeVar),
+  );
+  if (!scaleXExpr && !scaleYExpr) return undefined;
+  const baseX = scaleXExpr ? validStaticScale(clip.scaleX) : 1;
+  const baseY = scaleYExpr ? validStaticScale(clip.scaleY) : 1;
+  if (baseX === null || baseY === null) return undefined;
+  const ratioX = scaleXExpr ? `((${scaleXExpr}) / (${baseX.toFixed(6)}))` : '1';
+  const ratioY = scaleYExpr ? `((${scaleYExpr}) / (${baseY.toFixed(6)}))` : '1';
+  const factor = scaleXExpr && scaleYExpr
+    ? `min(${ratioX},${ratioY})`
+    : (scaleXExpr ? ratioX : ratioY);
+  const guarded = `if(gt(${factor},0),${factor},1)`;
+  // 8px floor mirrors drawTitle's Math.max(8, ...) so a heavily shrunk
+  // animated title renders the same minimum size in export as preview.
+  return `max(8,${baseFontPx.toFixed(4)}*(${guarded}))`;
 }
 
 /**

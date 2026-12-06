@@ -168,3 +168,47 @@ describe('drawTitle variable-font axes (#50)', () => {
     expect(defaults.fontVariationSettings).toBe('');
   });
 });
+
+describe('drawTitle animated text size (#539)', () => {
+  const size = { width: 1920, height: 1080 };
+  const animated = (overrides: Partial<Clip> = {}): Clip => clip({
+    titleSizeRatio: 0.1,
+    motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    motionScaleY: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    ...overrides,
+  });
+
+  it('scales the font by the sampled factor at the frame', () => {
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, animated(), size, 30);
+    expect(ctx.font).toContain('216px'); // 0.1 * 1080 * 2
+    const mid = new RecordingContext();
+    drawTitle(mid as unknown as CanvasRenderingContext2D, animated(), size, 15);
+    expect(mid.font).toContain('162px'); // midpoint factor 1.5
+  });
+
+  it('uses the minimum axis ratio', () => {
+    const ctx = new RecordingContext();
+    drawTitle(
+      ctx as unknown as CanvasRenderingContext2D,
+      animated({ motionScaleY: [{ frame: 0, value: 1 }, { frame: 30, value: 1.2 }] }),
+      size,
+      30,
+    );
+    expect(ctx.font).toContain('130px'); // round(108 * 1.2)
+  });
+
+  it('renders static size without a frame (the export bake) or without tracks', () => {
+    const noFrame = new RecordingContext();
+    drawTitle(noFrame as unknown as CanvasRenderingContext2D, animated(), size);
+    expect(noFrame.font).toContain('108px');
+    const noTrack = new RecordingContext();
+    drawTitle(
+      noTrack as unknown as CanvasRenderingContext2D,
+      clip({ titleSizeRatio: 0.1 }),
+      size,
+      15,
+    );
+    expect(noTrack.font).toContain('108px');
+  });
+});
