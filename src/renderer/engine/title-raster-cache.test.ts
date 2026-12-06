@@ -146,6 +146,24 @@ describe('rasterizeTitle geometry contract', () => {
     expect(firstCanvas!.ctx.getImageDataCalls).toEqual([{ x: 0, y: 0, w: 1920, h: 1080 }]);
   });
 
+  it('animates text size per frame (#539): grown glyphs stay full-canvas, cache keyed by factor', () => {
+    const clip = titleClip({
+      titleSizeRatio: 0.1,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 90, value: 2 }],
+      motionScaleY: [{ frame: 0, value: 1 }, { frame: 90, value: 2 }],
+    });
+    // At factor 1 the plain box crop applies; at factor 2 the raster must
+    // be full-canvas or the grown glyphs clip at the box edge.
+    const atStart = rasterizeTitle(clip, 1920, 1080, 0);
+    expect(atStart).toMatchObject({ width: 400, height: 120, x: 100, y: 50 });
+    const grown = rasterizeTitle(clip, 1920, 1080, 90);
+    expect(grown).toMatchObject({ width: 1920, height: 1080, x: 0, y: 0 });
+    // Same factor again is the cached raster, not a redraw.
+    expect(rasterizeTitle(clip, 1920, 1080, 90)).toBe(grown);
+    // No frame (nested-timeline rasterization) keeps today's static crop.
+    expect(rasterizeTitle(clip, 1920, 1080)).toMatchObject({ width: 400, height: 120 });
+  });
+
   it('rounds a fractional box to integer pixels', () => {
     const clip = titleClip({ x: 100.5, y: 50.4, width: 399.5, height: 120.2 });
     const result = rasterizeTitle(clip, 1920, 1080);

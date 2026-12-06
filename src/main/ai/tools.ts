@@ -1166,9 +1166,9 @@ export const tools = {
   setClipMotion: {
     name: 'set_clip_motion',
     description:
-      'Animate a video/image/shape clip\'s position with keyframes (#535 v1.5): at least two {frame, value} points per axis; values interpolate between frames with easing and clamp at the ends. An empty points array clears that axis. Titles are static in v1. Scale axes (sx/sy) default to 1.0 (identity).',
+      'Animate a video/image/shape clip\'s position with keyframes (#535 v1.5): at least two {frame, value} points per axis; values interpolate between frames with easing and clamp at the ends. An empty points array clears that axis. Scale axes (sx/sy) default to 1.0 (identity). Title clips accept sx/sy only (#539 animated text size): the two ratios scale the font size by their minimum, so matching sx/sy values give uniform text growth; values must be positive, and title x/y/r axes are refused.',
     parameters: z.object({
-      clipId: z.string().describe('The video, image, or shape clip to animate.'),
+      clipId: z.string().describe('The video, image, shape, or title (sx/sy text-size axes only) clip to animate.'),
       axis: z.enum(['x', 'y', 'r', 'sx', 'sy']).describe('Which axis to animate: x position, y position, rotation (degrees), scale X, or scale Y.'),
       points: z.array(z.object({
         frame: z.number().int().min(0).describe('Timeline frame for this keyframe.'),

@@ -199,6 +199,54 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(graph.match(/\[vt0\]/g)).toHaveLength(1);
   });
 
+  it('emits a per-frame fontsize expression for animated text size (#539)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        startFrame: 30,
+        durationFrames: 60,
+        text: 'Growing',
+        titleSizeRatio: 0.1,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 90, value: 2 }],
+        motionScaleY: [{ frame: 30, value: 1 }, { frame: 90, value: 2 }],
+      }],
+    );
+
+    const graph = build(project).find((arg) => arg.includes('drawtext'))!;
+    // Quoted expression: 108px base scaled by the min sx/sy ratio over the
+    // shared piecewise motion curves (absolute timeline frames at 30fps).
+    expect(graph).toContain("fontsize='108.0000*(if(gt(min(");
+    expect(graph).toContain('if(lte(t,3.000000)');
+    expect(graph).not.toContain('fontsize=108:');
+    expect(graph).toContain("between(t,1.0000,3.0000)");
+  });
+
+  it('warns that a baked advanced title keeps static size (#539 remainder)', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Animated knockout',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Knockout',
+        titleFillMode: 'footage',
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      }],
+    );
+
+    const warnings: string[] = [];
+    build(project, { bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png' }] }, warnings);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/Animated knockout/);
+    expect(warnings[0]).toMatch(/animated text size/);
+    expect(warnings[0]).toMatch(/static size/);
+  });
+
   it('applies font case to the drawtext text and emits line spacing (#330)', () => {
     const project = projectWithMedia(
       [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],

@@ -35,14 +35,20 @@
  * those to the box would truncate a tilt's projected overflow and scope an
  * inverted silhouette's blend to the wrong area, diverging from export.
  *
- * Neither case applies clip.rotation/scaleX/scaleY/anchor -- export's title
- * paths (drawtext and the baked overlay) never rotate or scale a title, so
- * the GPU layer built from this raster must use an identity transform too, or
- * preview would show a rotated/scaled title that exports unrotated.
+ * Neither case applies clip.rotation/scaleX/scaleY/anchor as a layer
+ * transform -- export's title paths (drawtext and the baked overlay) never
+ * rotate a title, so the GPU layer built from this raster must use an
+ * identity transform too, or preview would show a rotated title that
+ * exports unrotated. Animated text size (#539) is the one scale effect
+ * that does apply, and it applies inside the raster instead: drawTitle
+ * samples the scale tracks at the requested frame and draws larger or
+ * smaller glyphs (see titleTextScaleAt), the same translation upstream
+ * makes at its text-rendering boundary, while the layer transform stays
+ * identity so the glyphs are never scaled twice.
  */
 
 import type { Clip, Project } from '../../shared/types/project';
-import { isAdvancedTitle } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, titleTextScaleAt } from '../../shared/editor/title';
 import { drawTitle } from './title-render';
 
 export interface RasterizedTitle {
@@ -89,8 +95,16 @@ function styleKey(clip: Clip): string {
   ].join('|');
 }
 
-function cacheKey(clip: Clip, canvasWidth: number, canvasHeight: number): string {
-  return `${clip.id}|${canvasWidth}x${canvasHeight}|${styleKey(clip)}`;
+function cacheKey(clip: Clip, canvasWidth: number, canvasHeight: number, frame?: number): string {
+  // Animated text size (#539): the raster is a function of the sampled
+  // scale factor at the frame, so distinct factors cache distinctly and
+  // identical factors (clamped regions either side of the keyframes)
+  // reuse one raster. Frames are rounded only for key stability; the
+  // raster itself is drawn with the exact sampled factor.
+  const sizeSuffix = frame !== undefined && hasAnimatedTitleSize(clip)
+    ? `|ts=${titleTextScaleAt(clip, frame).toFixed(6)}`
+    : '';
+  return `${clip.id}|${canvasWidth}x${canvasHeight}|${styleKey(clip)}${sizeSuffix}`;
 }
 
 /** LRU-by-recency eviction, matching the shape of the other renderer media caches. */
@@ -114,10 +128,11 @@ export function rasterizeTitle(
   clip: Clip,
   canvasWidth: number,
   canvasHeight: number,
+  frame?: number,
 ): RasterizedTitle | null {
   if (clip.type !== 'title' || !clip.text) return null;
 
-  const key = cacheKey(clip, canvasWidth, canvasHeight);
+  const key = cacheKey(clip, canvasWidth, canvasHeight, frame);
   const cached = cache.get(key);
   if (cached) {
     // Re-insert to mark most-recently-used.
@@ -136,10 +151,17 @@ export function rasterizeTitle(
   // internal math (centerX/centerY, tilt corner projection) is written in
   // absolute canvas coordinates and must keep seeing the real canvas size.
   ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-  drawTitle(ctx, clip, { width: canvasWidth, height: canvasHeight });
+  drawTitle(ctx, clip, { width: canvasWidth, height: canvasHeight }, frame);
 
+  // Animated text size above static (#539) also stays full-canvas: glyphs
+  // grown past the clip box would be clipped by a box crop, while the
+  // canvas preview and the drawtext export draw them unclipped. A factor
+  // at or below 1 keeps the box crop (and its wipe-mask semantics).
+  const grownByAnimation = frame !== undefined
+    && hasAnimatedTitleSize(clip)
+    && titleTextScaleAt(clip, frame) > 1;
   let result: RasterizedTitle;
-  if (isAdvancedTitle(clip)) {
+  if (isAdvancedTitle(clip) || grownByAnimation) {
     // Matches the export bake path exactly: full canvas, placed at the origin.
     const imageData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
     result = { width: canvasWidth, height: canvasHeight, x: 0, y: 0, data: imageData.data };
@@ -221,7 +243,7 @@ function collectTitleRasters(
     if (!track || track.visible === false) continue;
     if (anySoloed && !track.soloed) continue;
     if (frame !== null && (frame < clip.startFrame || frame >= clip.startFrame + clip.durationFrames)) continue;
-    const rasterized = rasterizeTitle(clip as Clip, width, height);
+    const rasterized = rasterizeTitle(clip as Clip, width, height, frame ?? undefined);
     if (!rasterized) continue;
     results.push({
       clipId: clip.id,
