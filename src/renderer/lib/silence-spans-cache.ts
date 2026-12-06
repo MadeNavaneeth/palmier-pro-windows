@@ -45,7 +45,7 @@ export function getSilenceSpans(path: string): Promise<SilentRange[]> | null {
     const detected = window.palmier.media
       .detectSilence(path)
       .then((res) => (res.success && Array.isArray(res.ranges) ? (res.ranges as SilentRange[]) : []))
-      .catch((err: unknown) => {
+      .catch((_err: unknown) => {
         // A transient detection failure resolves empty for this caller but is
         // not cached, so a later draw retries instead of hiding spans forever.
         pending.delete(key);

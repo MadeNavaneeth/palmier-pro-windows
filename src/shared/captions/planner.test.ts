@@ -148,6 +148,32 @@ describe('planCaptions (#91)', () => {
     expect(cues).toHaveLength(2);
     expect(cues[0]!.text).toBe('Hello world.');
   });
+
+  it('plans a very large transcript in linear time (#372)', () => {
+    // Continuous speech with no sentence punctuation or pauses and a budget
+    // large enough to hold the whole transcript in one cue: the bucket then
+    // grows with the input, so a per-word re-pack of the bucket (the old
+    // fits check) is quadratic here — 20k words took seconds — while the
+    // incremental packing-length check stays O(1) per word. The bound is
+    // deliberately generous (post-fix runs take single-digit ms), following
+    // the timing-guard pattern in visible-clips.test.ts.
+    const N = 20000;
+    const big: WordTiming[] = Array.from({ length: N }, (_, i) => ({
+      word: 'word',
+      startSec: i * 0.4,
+      endSec: i * 0.4 + 0.3,
+    }));
+
+    const started = performance.now();
+    const cues = planCaptions(big, { maxCharsPerLine: 100000, maxLines: 100000 });
+    const elapsedMs = performance.now() - started;
+
+    expect(cues).toHaveLength(1);
+    expect(cues[0]!.startSec).toBe(0);
+    expect(cues[0]!.endSec).toBe((N - 1) * 0.4 + 0.3);
+    expect(cues[0]!.text.split(' ')).toHaveLength(N);
+    expect(elapsedMs).toBeLessThan(1000);
+  });
 });
 
 
