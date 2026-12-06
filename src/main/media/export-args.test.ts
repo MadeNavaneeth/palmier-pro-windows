@@ -1953,6 +1953,52 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     }
   });
 
+  it('lands motionX at the keyframed position for a clip starting at frame 30 (#68 review)', async () => {
+    // Regression for the signed position time-var: the perspective chain
+    // is PTS-reset and overlay framesync pairs local frame k with canvas
+    // frame k, so at canvas frame 30 the displayed position must equal
+    // the legacy canvas-clock value (motionX=40 at absolute frame 30).
+    // Including clip.startFrame in the var would double-count it and
+    // display x=100 here (spike-verified against the legacy graph).
+    const solidPath = path.join(tmpDir, 'solid-red-motion30.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
+      '-pix_fmt', 'yuv420p', solidPath,
+    ]);
+    const outputPath = path.join(tmpDir, 'animated-motion30.mp4');
+    const project = projectWithMedia(
+      [{ id: 'v', path: solidPath, type: 'video', duration: 30, width: 320, height: 240 }],
+      [{
+        type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, width: 320, height: 240,
+        x: 40, y: 30, anchorX: 25, anchorY: 20,
+        motionScaleX: [{ frame: 30, value: 1 }, { frame: 45, value: 1.1 }],
+        motionX: [{ frame: 30, value: 40 }, { frame: 90, value: 160 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const args = buildFfmpegArgs(
+      project,
+      { outputPath, format: 'mp4', quality: 'draft' },
+      320, 240, 30, 60,
+    );
+    expect(args.join(' ')).toContain('((on-1)+(0))/30');
+    await execFileAsync('ffmpeg', args);
+
+    const rawPath = path.join(tmpDir, 'animated-motion30-frame30.raw');
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', outputPath,
+      '-vf', "select='eq(n,30)'", '-frames:v', '1',
+      '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+    ]);
+    const raw = await fs.readFile(rawPath);
+    const redAt = (x: number, y: number) => raw[(y * 320 + x) * 3]!;
+    // First clip frame: content left edge is exactly x=40 (sx=1 there).
+    expect(redAt(50, 50)).toBeGreaterThan(150);
+    expect(redAt(10, 50)).toBeLessThan(80);
+  });
+
   it('encodes animated custom-anchor scale at constant size with correct pixels (#65)', async () => {
     // Mirror of the scale+rotate test above WITHOUT motionRot: this slice
     // must encode unskipped on hardened FFmpeg builds, and the warped

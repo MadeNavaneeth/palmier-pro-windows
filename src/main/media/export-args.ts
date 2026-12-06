@@ -1104,13 +1104,18 @@ function buildFilterGraph(
         const perspectiveRotDegExpr = motionExpression(clip.motionRot, rotSecPerFrame, perspectiveTimeVar)
           ?? (Number.isFinite(clip.rotation) ? clip.rotation.toFixed(6) : '0.000000');
         const perspectiveAngleExpr = `(${perspectiveRotDegExpr})*PI/180`;
-        // Position tracks are keyed to absolute timeline frames. Legacy
-        // overlay expressions evaluate them on the canvas clock (t plus
-        // a range-start shift); here the local perspective frame (on-1)
-        // corresponds to absolute frame (on-1) + clip.startFrame +
-        // rangeStartFrame — clip.startFrame is already range-rebased by
-        // the caller, exactly the shift rotateSecShift applies to scale.
-        const perspectivePositionTimeVar = `((on-1)+(${clip.startFrame + rangeStartFrame}))/${fps}`;
+        // Position tracks are keyed to absolute timeline frames, but the
+        // legacy overlay evaluates them on the CANVAS clock (t plus a
+        // range-start shift), unlike scale/rotation which evaluate on
+        // the PTS-reset secondary clock (hence rotateSecShift). The
+        // perspective stream is also PTS-reset, and overlay framesync
+        // pairs local frame k with canvas frame k by timestamp, so the
+        // baked position must equal the legacy canvas-clock value at
+        // that canvas frame: absolute frame = (on-1) + rangeStartFrame.
+        // Adding clip.startFrame here would double-count it (spike-
+        // verified: at canvas frame 30 with keys (30,40),(90,160) the
+        // double-counted form displays x=100, legacy displays x=40).
+        const perspectivePositionTimeVar = `((on-1)+(${rangeStartFrame}))/${fps}`;
         const perspectiveMotionXExpr = motionExpression(clip.motionX, rotSecPerFrame, perspectivePositionTimeVar);
         const perspectiveMotionYExpr = motionExpression(clip.motionY, rotSecPerFrame, perspectivePositionTimeVar);
         const perspectivePosXExpr = perspectiveMotionXExpr ?? `${Math.round(clip.x)}`;
