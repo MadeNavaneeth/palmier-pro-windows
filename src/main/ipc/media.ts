@@ -477,8 +477,13 @@ export function registerMediaHandlers(): void {
         return { success: false, error: 'Could not extract audio track ' + selectedTrack.trackIndex + ' (' + audioTrackStableId(selectedTrack) + ') from "' + path.basename(req.path) + '": ' + (err instanceof Error ? err.message : String(err)) };
       }
     }
-    // Superseded while the request was being prepared: do not start.
-    if (prep.cancelled) return captionPrepRefusal('cancelled');
+    // Superseded while the request was being prepared: do not start, and do
+    // not leave the extracted temp WAV behind (the try/finally below has not
+    // been entered yet).
+    if (prep.cancelled) {
+      if (extractedPath) await fs.rm(extractedPath, { force: true }).catch(() => undefined);
+      return captionPrepRefusal('cancelled');
+    }
     const cloudController = new AbortController();
     prep.onCancel(() => cloudController.abort());
     activeTranscribeRuns.set(event.sender.id, cloudController);
@@ -518,11 +523,17 @@ export function registerMediaHandlers(): void {
   // process or aborts the cloud request; partial output is discarded, never
   // placed) and cancel its prep handle so a late result cannot commit.
   ipcMain.handle('media:transcribe-cancel', (event) => {
+    // Cancel the prep handle first: during track probing or extraction no
+    // engine controller exists yet, and the request must still be marked
+    // cancelled so it cannot start an upload after the Cancel click.
+    const cancelledPrep = captionPrepQueues.get(event.sender.id)?.cancel() ?? false;
     const controller = activeTranscribeRuns.get(event.sender.id);
-    if (!controller) return { success: false, error: 'No transcription is running.' };
-    captionPrepQueues.get(event.sender.id)?.cancel();
-    controller.abort();
-    return { success: true };
+    if (controller) {
+      controller.abort();
+      return { success: true };
+    }
+    if (cancelledPrep) return { success: true };
+    return { success: false, error: 'No transcription is running.' };
   });
 
   // ─── Local STT setup (#39): status, on-demand downloads, removal ─────────
