@@ -160,6 +160,32 @@ describe('EditorController.applyLayout', () => {
 
     const changed = ctrl.applyLayout([audioClip, videoClip], 'grid_2x2');
     expect(changed).toBe(1); // only the video clip
+    // The skipped audio clip does not consume the first cell.
+    const video = ctrl.getClips().find((c) => c.id === videoClip)!;
+    expect(video).toMatchObject({ x: 0, y: 0, width: 960, height: 540 });
+  });
+
+  it('interleaved audio clips neither gap nor shrink the grid for visual clips', () => {
+    const ctrl = new EditorController();
+    for (const id of ['v1', 'v2', 'v3', 'v4']) {
+      ctrl.addMedia({ id, path: `/${id}.mp4`, filename: `${id}.mp4`, type: 'video', duration: 300, fileSize: 1, addedAt: new Date().toISOString() });
+    }
+    ctrl.addMedia({ id: 'a1', path: '/a.mp3', filename: 'a.mp3', type: 'audio', duration: 300, fileSize: 1, addedAt: new Date().toISOString() });
+    const add = (assetId: string, trackId: string) => ctrl.addClip({ assetId, trackId, startFrame: 0, durationFrames: 100 })!;
+    const v1 = add('v1', 'v1');
+    const a1 = add('a1', 'a1');
+    const v2 = add('v2', 'v1');
+    const a2 = add('a1', 'a1');
+    const v3 = add('v3', 'v1');
+    const v4 = add('v4', 'v1');
+
+    const changed = ctrl.applyLayout([v1, a1, v2, a2, v3, v4], 'grid_2x2');
+    expect(changed).toBe(4);
+    const byId = new Map(ctrl.getClips().map((c) => [c.id, c]));
+    expect(byId.get(v1)).toMatchObject({ x: 0, y: 0, width: 960, height: 540 });
+    expect(byId.get(v2)).toMatchObject({ x: 960, y: 0, width: 960, height: 540 });
+    expect(byId.get(v3)).toMatchObject({ x: 0, y: 540, width: 960, height: 540 });
+    expect(byId.get(v4)).toMatchObject({ x: 960, y: 540, width: 960, height: 540 });
   });
 
   it('returns 0 for empty clip list', () => {
