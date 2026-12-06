@@ -22,7 +22,7 @@ records the acceptance criteria for both.
 
 ## Track 1 — Parity to the frozen baseline
 
-Baseline: upstream `64b55e3` (v1.0.0-beta.7 appcast, 2026-12-01; source retired via PR #578); snapshot `64b55e3`. The `eeafde2` → `64b55e3` move is `appcast.xml` only, like `21f756e` → `eeafde2`. Previous source-era baselines: `b4b1333` (v0.9.0) and `8805801f` (v0.7.7+). Remaining work is the closed backlog in the ledger, not future commits.
+Baseline: upstream `2b62304` (v1.0.0 appcast, 2026-12-05; source retired via PR #578); snapshot `2b62304`. The `64b55e3` → `1f64f28` → `2b62304` move is `appcast.xml` only, like `eeafde2` → `64b55e3`. Previous source-era baselines: `b4b1333` (v0.9.0) and `8805801f` (v0.7.7+). Remaining work is the closed backlog in the ledger, not future commits.
 
 | Phase | Items | Exit criterion |
 |---|---|---|
