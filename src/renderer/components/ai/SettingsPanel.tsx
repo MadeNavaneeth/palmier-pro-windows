@@ -14,7 +14,6 @@ import React, { useState, useCallback, useEffect } from 'react';
 import {
   AlertTriangle,
   Check,
-  Film,
   Loader2,
   Sparkles,
   Globe,
@@ -77,7 +76,6 @@ function generationProviderLogo(id: string): React.ReactNode {
   switch (id) {
     case 'fal': return <Sparkles className={`${cls} text-violet-400`} />;
     case 'replicate': return <Boxes className={`${cls} text-sky-400`} />;
-    case 'higgsfield': return <Film className={`${cls} text-amber-400`} />;
     default: return <Boxes className={`${cls} text-text-muted`} />;
   }
 }

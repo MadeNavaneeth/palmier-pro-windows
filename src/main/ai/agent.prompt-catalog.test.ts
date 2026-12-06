@@ -9,7 +9,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { SYSTEM_PROMPT } from './agent';
 import { FalProvider } from '../generation/provider-fal';
 import { ReplicateProvider } from '../generation/provider-replicate';
-import { HiggsFieldProvider } from '../generation/provider-higgsfield';
 
 vi.mock('electron', () => ({ app: undefined }));
 
@@ -17,7 +16,7 @@ const TYPES = ['image', 'video', 'audio'] as const;
 
 /** Every model id the built-in providers currently expose. */
 function liveCatalog(): Set<string> {
-  const providers = [new FalProvider(), new ReplicateProvider(), new HiggsFieldProvider()];
+  const providers = [new FalProvider(), new ReplicateProvider()];
   return new Set(providers.flatMap((provider) => TYPES.flatMap((type) => provider.getModels(type))));
 }
 
@@ -57,7 +56,7 @@ describe('agent model recommendations match the live catalog', () => {
     // recommendation the catalog would have to contain.
     const allowed = new Set([
       'Model', 'Images', 'Video', 'Audio',
-      new FalProvider().name, new ReplicateProvider().name, new HiggsFieldProvider().name,
+      new FalProvider().name, new ReplicateProvider().name,
     ]);
     const brands = recommendations()
       .split(/(?<=[.!?:])\s+/)

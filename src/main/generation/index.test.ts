@@ -132,6 +132,34 @@ describe('generation IPC lifecycle', () => {
     ]);
   });
 
+  it('refuses an over-limit duration synchronously, naming the model limit, without starting generation', async () => {
+    const generate = vi.fn(
+      async (request: GenerationRequest): Promise<GenerationResult> => ({
+        id: request.id,
+        status: 'completed',
+        outputPath: 'result.png',
+      }),
+    );
+    setGenerationProviders([fakeProvider({
+      getModelDurationLimits: (model) =>
+        model === 'fake-model' ? { kind: 'range', maxSeconds: 6 } : undefined,
+      generate,
+    })]);
+    const win = fakeWindow(1);
+    fromWebContents.mockImplementation(() => win);
+
+    const start = handler('generation:start');
+    const refused = await start(
+      { sender: { id: 1 } },
+      { type: 'video', prompt: 'x', provider: 'ipc-fake', durationSeconds: 8 },
+    ) as { success: boolean; error?: string };
+
+    expect(refused).toMatchObject({ success: false });
+    expect(refused.error).toContain('IPC Fake fake-model generates up to 6s (got 8s)');
+    expect(generate).not.toHaveBeenCalled();
+    expect(win.webContents.send).not.toHaveBeenCalled();
+  });
+
   it('emits no completion after cancellation, so a late result cannot be imported', async () => {
     let release!: (result: GenerationResult) => void;
     let captured!: () => void;
@@ -165,6 +193,25 @@ describe('generation IPC lifecycle', () => {
     expect(win.webContents.send.mock.calls.some(
       ([channel]) => channel === 'generation:complete',
     )).toBe(false);
+  });
+});
+
+describe('default provider registration', () => {
+  it('registers only fal and Replicate (Higgs Field de-registered pending rewrite)', async () => {
+    // index.ts registers the builtins at module evaluation; re-import both
+    // modules in a fresh registry so the assertion sees that evaluation,
+    // not the fake providers beforeEach swaps in for the other tests.
+    vi.resetModules();
+    const manager = await import('./manager');
+    await import('./index');
+
+    const listed = manager.listGenerationProviders();
+    expect(listed.map((p) => p.id)).toEqual(['fal', 'replicate']);
+    const models = listed.flatMap((p) => Object.values(p.models).flat());
+    expect(models).not.toContain('diffuse-v1');
+    expect(models).not.toContain('diffuse-v1-turbo');
+    expect(models).toContain('fal-ai/recraft/v3/text-to-image');
+    expect(models).toContain('fal-ai/minimax/video-01');
   });
 });
 

@@ -22,6 +22,7 @@ import { offlineExportBlockers, formatOfflineNames } from '../../shared/media/of
 import { buildVtt } from '../../shared/editor/vtt';
 import { recordExport, loadExportHistory } from './export-history';
 import { buildFfmpegArgs as buildExportFfmpegArgs } from './export-args';
+import { prepareFfmpegArgsForSpawn } from './ffmpeg-spawn-args';
 import type { HdrProfile } from './export-args';
 import { validateLutFile } from './lut-loader';
 import type { SessionSender } from '../sessions';
@@ -237,7 +238,29 @@ export class Exporter {
     // so a cancel from the owning session reaches exactly this process.
     const job: ExportJob = { process: null, cancelled: false };
     this.jobs.set(owner, job);
+    let filterScriptTempFile: string | undefined;
     try {
+      // Windows caps spawned command lines at 32,767 chars: a graph
+      // past the conservative budget rides a temp script file instead
+      // (removed when the run settles, below).
+      const preparedOrPromise = prepareFfmpegArgsForSpawn(args);
+      const prepared = preparedOrPromise instanceof Promise ? await preparedOrPromise : preparedOrPromise;
+      args = prepared.args;
+      filterScriptTempFile = prepared.tempFile;
+      if (job.cancelled) {
+        // Cancelled while the script file was being written: no process
+        // exists yet to kill, so report through the cancelled path here
+        // instead of spawning a render nobody wants. Both temp dirs die
+        // with the run, mirroring the settle cleanup below.
+        sink.send('export:error', 'Export cancelled');
+        if (filterScriptTempFile) {
+          await fs.rm(path.dirname(filterScriptTempFile), { recursive: true, force: true }).catch(() => {});
+        }
+        if (options.bakedTempDir) {
+          await fs.rm(options.bakedTempDir, { recursive: true, force: true }).catch(() => {});
+        }
+        return;
+      }
       const run = new Promise<void>((resolve, reject) => {
         const proc = spawn('ffmpeg', args, {
           stdio: ['ignore', 'ignore', 'pipe'], // stderr for progress
@@ -345,6 +368,9 @@ export class Exporter {
         });
       });
       void run.finally(() => {
+        if (filterScriptTempFile) {
+          void fs.rm(path.dirname(filterScriptTempFile), { recursive: true, force: true }).catch(() => {});
+        }
         if (options.bakedTempDir) {
           void fs.rm(options.bakedTempDir, { recursive: true, force: true }).catch(() => {});
         }
