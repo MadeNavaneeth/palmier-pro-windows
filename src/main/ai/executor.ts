@@ -133,6 +133,7 @@ import { folderAssetCount } from '../../shared/media/folders';
 import { normalizePlan, planSummary, type PlanStep } from '../../shared/editor/plan';
 import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
 import { normalizeCaptionPlanOptions, planCaptions } from '../../shared/captions/planner';
+import { CaptionPrepQueue } from '../../shared/captions/prep';
 import { applyCaptionCues } from '../../shared/captions/apply';
 import type { TranscriptionResult } from './transcribe';
 import {
@@ -3017,6 +3018,10 @@ export class ToolExecutor {
           return { success: false, error: resolution.error };
         }
 
+        // The prep snapshot is taken immediately before the long phase: the
+        // revision must not move between the words being produced and the
+        // cues being placed, or the result is stale (upstream #372).
+        const revisionAtStart = this.editor.getProject().updatedAt;
         let transcription: TranscriptionResult;
         if (resolution.kind === 'local') {
           const runLocal = this.deps.runLocalTranscription ?? ((input) => runWhisperLocal({
@@ -3087,10 +3092,26 @@ export class ToolExecutor {
           ...(args.maxLines !== undefined ? { maxLines: args.maxLines } : {}),
           ...(args.pauseBreakSec !== undefined ? { pauseBreakSec: args.pauseBreakSec } : {}),
         });
-        const cues = planCaptions(transcription.words, planOptions);
+        // Planning is the fast pure pass; the commit is the guarded step: it
+        // revalidates the revision captured above, so a project edited during
+        // transcription (a user in the window, another agent tool) cannot be
+        // overwritten with cues anchored to the old state.
+        const prepared = new CaptionPrepQueue({
+          currentRevision: () => this.editor.getProject().updatedAt,
+        }).begin({ revision: revisionAtStart }).commit(
+          () => planCaptions(transcription.words, planOptions),
+        );
+        if (prepared.status !== 'current') {
+          return {
+            success: false,
+            error: prepared.status === 'stale'
+              ? 'The timeline changed while the asset was being transcribed; captions were not placed. Run transcribe_audio again.'
+              : 'Caption preparation was cancelled; nothing was placed.',
+          };
+        }
         // Anchored on the source asset, so cues land over the clip the speech
         // is in rather than at frame 0 (see shared/captions/apply.ts).
-        const applied = applyCaptionCues(this.editor, cues, { assetId: asset.id });
+        const applied = applyCaptionCues(this.editor, prepared.cues, { assetId: asset.id });
 
         return {
           success: true,
@@ -3099,7 +3120,7 @@ export class ToolExecutor {
             trackId: applied.trackId,
             words: transcription.words.length,
             model: transcription.model,
-            previewText: cues[0]?.text ?? '',
+            previewText: prepared.cues[0]?.text ?? '',
             ...trackReceipt,
           },
         };
