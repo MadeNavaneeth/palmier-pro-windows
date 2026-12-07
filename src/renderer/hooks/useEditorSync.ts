@@ -40,6 +40,26 @@ import type { Project } from '../../shared/types/project';
 
 const PUSH_DEBOUNCE_MS = 300;
 
+/**
+ * One identity per controller, stable across mounts of it.
+ *
+ * A development StrictMode double-mount creates a second sync instance on the
+ * SAME controller; minting a fresh identity there would look like a reload to
+ * the session and disable cross-process undo. A real reload builds a new
+ * controller, which is exactly when the identity must change - so the
+ * controller object, not the mount, is what it is keyed by.
+ */
+const historyInstanceIds = new WeakMap<EditorController, string>();
+
+function historyInstanceId(controller: EditorController): string {
+  let id = historyInstanceIds.get(controller);
+  if (!id) {
+    id = nanoid();
+    historyInstanceIds.set(controller, id);
+  }
+  return id;
+}
+
 interface RendererSyncMetadata {
   source: 'renderer';
   sequence: number;
@@ -347,10 +367,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * a sibling push would be replaced by the reply's older snapshot.
    */
   const queuedInboundPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
-  // Identity of this controller instance. A reload builds a new one around the
-  // same window, and the session must not read that as "the history was
-  // cleared" - the document did not change, only the stacks did.
-  const instanceId = nanoid();
+  const instanceId = historyInstanceId(controller);
   let lastReportedRevision = -1;
   let lastReportedEpoch = -1;
   let lastReportedSignature = '';
@@ -362,6 +379,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
       epoch: controller.getHistoryEpoch(),
       undo: controller.getHistorySnapshot(),
       redo: controller.getHistoryRedoSnapshot(),
+      unhistoryedWrites: controller.getUnhistoryedWrites(),
     };
   }
 
@@ -681,6 +699,29 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // the local transport's move would give it.
         adoptRendererState(project, false);
         return;
+      }
+
+      // A tagged edit is not always a NEW main step: after an agent undo or
+      // redo it names the step main moved onto, which this window may already
+      // shadow. Appending it again would leave `[A, B, A]` against main's
+      // `[A]` and no later undo could be ordered. Settle the shadow instead.
+      if (isMainSyncMetadata(metadata) && metadata.kind === 'edit'
+        && metadata.mainEntryId !== undefined) {
+        const reconciliation = controller.reconcileMainEntry(metadata.mainEntryId);
+        if (reconciliation.kind === 'blocked') {
+          reportDroppedSync('edit');
+          return;
+        }
+        if (reconciliation.kind !== 'published') {
+          controller.setProjectSilent(project as never);
+          useTimelineStore.getState().syncFromController();
+          // The project changed again, so the title bar must not keep saying
+          // saved; and the stacks moved silently, so the session is told here.
+          useProjectStore.getState().markDirty();
+          mirror.markConfirmed(incoming);
+          reportHistory();
+          return;
+        }
       }
 
       adopting = true;

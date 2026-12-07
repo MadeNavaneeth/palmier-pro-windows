@@ -40,6 +40,12 @@ export interface HistoryRegistration {
   undo: HistorySnapshotEntry[];
   /** The redo stack, in array order (the top is the last element). */
   redo: HistorySnapshotEntry[];
+  /**
+   * Authored writes in this window that no history entry covers (a media
+   * import adds assets without a command). The stacks cannot speak for them,
+   * so a session that sees one withholds any proof that an undo is safe.
+   */
+  unhistoryedWrites: number;
 }
 
 /** A history stack can never be longer than this in a report we accept. */
@@ -93,6 +99,7 @@ export function narrowHistoryRegistration(value: unknown): HistoryRegistration |
     epoch?: unknown;
     undo?: unknown;
     redo?: unknown;
+    unhistoryedWrites?: unknown;
   };
   if (typeof candidate.instanceId !== 'string' || candidate.instanceId.length === 0) {
     return null;
@@ -102,8 +109,19 @@ export function narrowHistoryRegistration(value: unknown): HistoryRegistration |
     || candidate.epoch < 0) {
     return null;
   }
+  if (typeof candidate.unhistoryedWrites !== 'number'
+    || !Number.isSafeInteger(candidate.unhistoryedWrites)
+    || candidate.unhistoryedWrites < 0) {
+    return null;
+  }
   const undo = narrowStack(candidate.undo);
   const redo = narrowStack(candidate.redo);
   if (!undo || !redo) return null;
-  return { instanceId: candidate.instanceId, epoch: candidate.epoch, undo, redo };
+  return {
+    instanceId: candidate.instanceId,
+    epoch: candidate.epoch,
+    undo,
+    redo,
+    unhistoryedWrites: candidate.unhistoryedWrites,
+  };
 }

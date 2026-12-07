@@ -38,6 +38,7 @@ import type {
   Command,
   HistoryEntryOrigin,
   HistorySnapshotEntry,
+  MainEntryReconciliation,
   TimelineScopeId,
   UndoRefusal,
 } from './commands';
@@ -815,6 +816,14 @@ export class EditorController {  private project: Project;
    * that owns its history alone, which is every renderer window.
    */
   private historyGuard: HistoryGuard | null = null;
+  /**
+   * Authored project writes that bypass the history entirely - today only the
+   * media-list mutators below. No history entry can ever cover them, so a
+   * cross-process ordering that only knows the stacks cannot prove an undo
+   * safe after one; the session reads this to withhold that proof. Cleared
+   * with the history, on the document boundary.
+   */
+  private unhistoryedWrites = 0;
   private listeners: Set<StateChangeListener> = new Set();
   /**
    * Clip lookups by id, valid only for the exact project object it was built
@@ -1277,6 +1286,17 @@ export class EditorController {  private project: Project;
   }
 
   /**
+   * Reconcile this shadow stack with a main-side transition onto
+   * `mainEntryId`; see `CommandHistory.reconcileMainEntry`. Silent, like the
+   * settles it generalizes: the caller adopts the project the push carried.
+   */
+  reconcileMainEntry(mainEntryId: number): MainEntryReconciliation {
+    const result = this.history.reconcileMainEntry(mainEntryId);
+    if (result.kind === 'undone' || result.kind === 'redone') this.coerceScope();
+    return result;
+  }
+
+  /**
    * The id of the entry an undo would apply, or null. Main stamps this into the
    * push that carries the edit, so a window can name the step it adopted.
    */
@@ -1300,6 +1320,11 @@ export class EditorController {  private project: Project;
   /** Monotonic count of history clears; a change means a new document's history. */
   getHistoryEpoch(): number {
     return this.history.getEpoch();
+  }
+
+  /** Authored writes no history entry covers; see the field. */
+  getUnhistoryedWrites(): number {
+    return this.unhistoryedWrites;
   }
 
   /** The undo stack as identity, oldest first; see `CommandHistory.historySnapshot`. */
@@ -4660,6 +4685,7 @@ export class EditorController {  private project: Project;
       media: [...this.project.media, asset],
       updatedAt: new Date().toISOString(),
     };
+    this.unhistoryedWrites += 1;
     this.notify();
   }
 
@@ -4669,6 +4695,7 @@ export class EditorController {  private project: Project;
       media: this.project.media.filter((m) => m.id !== assetId),
       updatedAt: new Date().toISOString(),
     };
+    this.unhistoryedWrites += 1;
     this.notify();
   }
 
@@ -4843,6 +4870,7 @@ export class EditorController {  private project: Project;
       )),
     ));
     this.history.clear();
+    this.unhistoryedWrites = 0;
     this.settingsSnapshot = null;
     this.activeTimelinePath = [];
     this.notify();
@@ -4885,21 +4913,15 @@ export class EditorController {  private project: Project;
    * and the mark setters on the renderer's side, extended to the mirror write
    * where it was missing. See `carriesAuthoredChange`.
    *
-   * `noteForeignWrite` is false when the sender registered the history that
-   * produced the push: the session ledger can then order main's entries
-   * against the window's stacks and refuses an out-of-order undo by identity,
-   * which is strictly stronger than a counter that cannot see an undone step.
-   * A push without a registration keeps the counter, exactly as before.
-   *
    * `loadProject` and `reset` need no counterpart: they clear the history
    * outright, which leaves nothing to stale.
    */
-  setProjectFromMirror(project: Project, noteForeignWrite = true): void {
+  setProjectFromMirror(project: Project): void {
     // Compare what main held against what the renderer pushed, before the
     // normalizers in `adoptSilently` get a chance to widen the difference.
     const before = this.project;
     this.adoptSilently(project);
-    if (noteForeignWrite && carriesAuthoredChange(before, project)) {
+    if (carriesAuthoredChange(before, project)) {
       this.history.noteForeignWrite();
     }
   }
@@ -4925,6 +4947,7 @@ export class EditorController {  private project: Project;
   reset(): void {
     this.project = createEmptyProject();
     this.history.clear();
+    this.unhistoryedWrites = 0;
     this.settingsSnapshot = null;
     this.activeTimelinePath = [];
     this.notify();

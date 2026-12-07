@@ -183,6 +183,9 @@ const MERGED_HISTORY_AMBIGUOUS =
 const MERGED_HISTORY_RELOADED =
   'Cannot undo: a window reloaded and its history no longer lines up with the main process. '
   + 'Reopen the project to continue undoing across windows.';
+const MERGED_HISTORY_CLOSED =
+  'Cannot undo: a window with newer edits closed, and those edits are still in the project. '
+  + 'Save and reopen the project to continue undoing across windows.';
 
 /**
  * Which step is on top of the session's merged history.
@@ -202,9 +205,6 @@ function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
 
   const branches: Array<{ windowId: number; entryId: number }> = [];
   for (const [windowId, report] of ledger.windows) {
-    // A closed window's history is gone with it; its last report is not a
-    // claim about the live document.
-    if (!session.windows.has(windowId)) continue;
     const adopted = report.undo
       .filter((entry) => entry.kind === 'main')
       .map((entry) => entry.mainEntryId);
@@ -215,6 +215,11 @@ function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
     if (!top || top.kind !== 'local') continue;
     const base = adopted[adopted.length - 1] ?? null;
     if (base !== mainTip) return { kind: 'refused', reason: MERGED_HISTORY_AMBIGUOUS };
+    // A closed window cannot undo its branch any more, but its edits are
+    // still in the session project. No main step below them may be undone.
+    if (!session.windows.has(windowId)) {
+      return { kind: 'refused', reason: MERGED_HISTORY_CLOSED };
+    }
     branches.push({ windowId, entryId: top.id });
   }
 
@@ -224,6 +229,20 @@ function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
   }
   if (mainTip === null) return { kind: 'none' };
   return { kind: 'main', mainEntryId: mainTip };
+}
+
+/**
+ * Whether any live window holds authored mutations that no history entry
+ * covers (a media import adds assets without a command). Their effect cannot
+ * be undone by any stack, so an undo below them would silently keep or drop
+ * them depending on the command - refuse the proof, not the ordinary undo.
+ */
+function hasUnhistoryedWrites(session: Session, ledger: SessionHistoryLedger): boolean {
+  for (const [windowId, report] of ledger.windows) {
+    if (!session.windows.has(windowId)) continue;
+    if (report.unhistoryedWrites > 0) return true;
+  }
+  return false;
 }
 
 /**
@@ -242,10 +261,18 @@ function installHistoryGuard(session: Session): void {
     // Nothing to order against: let the history report the empty stack itself.
     if (entryId === null) return null;
     const ledger = currentLedger(session);
-    if (ledger.unregisteredWrites > 0) return null;
+    // Vetoes always apply: a window branch above main's top makes ANY main
+    // undo unsafe, whatever else the session has seen. Only the override below
+    // needs a clean ledger, because it is a proof.
     const tip = mergedUndoTip(session, ledger);
     if (tip.kind === 'refused') return tip.reason;
     if (tip.kind === 'renderer') return MERGED_HISTORY_MOVED;
+    // An unregistered push may have written the project behind the history's
+    // back, and a window may hold authored mutations no command covers, so
+    // neither can be part of a proof. The counter keeps its veto; the ordinary
+    // version check still decides.
+    if (ledger.unregisteredWrites > 0) return null;
+    if (hasUnhistoryedWrites(session, ledger)) return null;
     if (tip.kind === 'main' && tip.mainEntryId === entryId) return 'allow';
     return null;
   });
@@ -441,7 +468,13 @@ export function registerEditorSyncHandlers(
       const parsed = JSON.parse(projectJson);
       const registration = narrowHistoryRegistration(history);
       const before = session.controller.getProject();
-      session.controller.setProjectFromMirror(parsed, registration === null);
+      // The stale counter always moves on an authored mirror write, even when
+      // the push is registered: the counter is what still protects REDO
+      // (phase 2b coordinates it), and a registered push must not leave an
+      // old redo entry looking current. The registration instead lets the
+      // undo guard PROVE the merged order and override the counter when the
+      // step really is the top.
+      session.controller.setProjectFromMirror(parsed);
       if (registration) {
         registerWindowHistory(session, currentLedger(session), event.sender.id, registration);
       } else if (carriesAuthoredChange(before, parsed)) {

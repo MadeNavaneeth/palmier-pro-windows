@@ -106,13 +106,14 @@ function mainSideEdit(session: Session, name: string): number {
 
 function registration(
   undo: HistoryRegistration['undo'],
-  options: Partial<Pick<HistoryRegistration, 'instanceId' | 'epoch' | 'redo'>> = {},
+  options: Partial<Pick<HistoryRegistration, 'instanceId' | 'epoch' | 'redo' | 'unhistoryedWrites'>> = {},
 ): HistoryRegistration {
   return {
     instanceId: options.instanceId ?? 'window-1',
     epoch: options.epoch ?? 0,
     undo,
     redo: options.redo ?? [],
+    unhistoryedWrites: options.unhistoryedWrites ?? 0,
   };
 }
 
@@ -162,15 +163,18 @@ describe('a renderer branch on top of main history', () => {
     expect(session.controller.getProject().name).not.toBe('Agent rename');
   });
 
-  it('lets a registered push replace the stale counter without letting an unregistered one through', () => {
+  it('lets a registered push be proven, without letting an unregistered one through', () => {
     const session = setup();
     const agentId = mainSideEdit(session, 'Agent rename');
     const adopted = session.controller.getProject();
 
     // A push that carries the registration of the stacks that produced it is
-    // accounted for: the ledger, not the counter, decides.
+    // accounted for: the ledger can prove the merged order and override the
+    // stale counter the push itself advanced (which still guards redo).
     sync(1, adopted, registration([{ kind: 'main', mainEntryId: agentId }]));
     expect(session.controller.undo()).toBe(true);
+    // The window settled the step to redo, exactly as the delegation reply does.
+    report(1, registration([]));
 
     // ...while a push without one is exactly the old case: the counter keeps
     // the undo refused, because nothing says what the write contained.
@@ -212,12 +216,25 @@ describe('a renderer branch on top of main history', () => {
     expect(session.controller.undoRefusalMessage('undo')).toContain('another window has newer edits');
   });
 
-  it('ignores a closed window’s last report', () => {
+  it('refuses once a window that held a branch closes', () => {
     const session = setup([1]);
     const agentId = mainSideEdit(session, 'Agent rename');
     report(1, registration([{ kind: 'main', mainEntryId: agentId }, { kind: 'local', id: 10, name: 'a' }]));
 
-    // The window closed with its branch applied; its history is gone with it.
+    // The window closed with its branch applied. Its history is gone, so the
+    // branch can never be undone - and its edits are still in the project.
+    session.windows.clear();
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('closed');
+  });
+
+  it('keeps ordering after a window with no branch closes', () => {
+    const session = setup([1]);
+    const agentId = mainSideEdit(session, 'Agent rename');
+    report(1, registration([{ kind: 'main', mainEntryId: agentId }]));
+
     session.windows.clear();
 
     expect(session.controller.undo()).toBe(true);
@@ -297,5 +314,40 @@ describe('the IPC path uses the same order', () => {
 
     expect(undo(1, agentId).success).toBe(true);
     expect(session.controller.canUndo()).toBe(false);
+  });
+});
+
+describe('what the undo proof may and may not assume', () => {
+  it('keeps the branch veto after an unregistered write', () => {
+    // An unregistered push disables the OVERRIDE, not the veto: the window's
+    // branch above main's top makes the undo unsafe whatever else arrived.
+    const session = setup();
+    const agentId = mainSideEdit(session, 'Agent rename');
+    report(1, registration([
+      { kind: 'main', mainEntryId: agentId },
+      { kind: 'local', id: 10, name: 'moveClip' },
+    ]));
+    sync(1, { ...session.controller.getProject(), name: 'Unregistered write' });
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('another window has newer edits');
+  });
+
+  it('withholds the proof when a window holds writes no command covers', () => {
+    // A media import adds assets through no command, so undoing an older main
+    // step could drop them even though the stack looks reconciled.
+    const session = setup();
+    const agentId = mainSideEdit(session, 'Agent rename');
+    const withImport = registration(
+      [{ kind: 'main', mainEntryId: agentId }],
+      { unhistoryedWrites: 1 },
+    );
+    report(1, withImport);
+    sync(1, { ...session.controller.getProject(), name: 'After import' }, withImport);
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('stale');
+    expect(session.controller.getUndoEntryId()).toBe(agentId);
   });
 });

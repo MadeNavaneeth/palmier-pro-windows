@@ -51,6 +51,86 @@ describe('history snapshots', () => {
   });
 });
 
+describe('reconciling a main-side transition into a shadow stack', () => {
+  const track = (id: string) => new AddTrackCommand(
+    { id, type: 'video', name: id, order: 0 } as never,
+  );
+
+  /** [local, main 7, main 8] - a window that edited, then adopted two pushes. */
+  function shadow(): CommandHistory {
+    const history = new CommandHistory();
+    let project = history.execute(track('t1'), createEmptyProject('P'));
+    project = history.execute(
+      new ReplaceProjectCommand(createEmptyProject('A'), 'AI A'),
+      project,
+      { origin: 'main', mainEntryId: 7 },
+    );
+    history.execute(
+      new ReplaceProjectCommand(createEmptyProject('B'), 'AI B'),
+      project,
+      { origin: 'main', mainEntryId: 8 },
+    );
+    return history;
+  }
+
+  it('moves the steps above a main entry to redo when main moves back', () => {
+    const history = shadow();
+
+    expect(history.reconcileMainEntry(7)).toEqual({ kind: 'undone' });
+
+    expect(history.historySnapshot()).toEqual([
+      { kind: 'local', id: 1, name: 'addTrack' },
+      { kind: 'main', mainEntryId: 7 },
+    ]);
+    // Top first, matching main's LIFO redo order.
+    expect(history.redoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 8 }]);
+  });
+
+  it('moves a redone main entry back onto the undo stack', () => {
+    const history = shadow();
+    history.reconcileMainEntry(7);
+
+    expect(history.reconcileMainEntry(8)).toEqual({ kind: 'redone' });
+
+    expect(history.historySnapshot()).toEqual([
+      { kind: 'local', id: 1, name: 'addTrack' },
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+    ]);
+    expect(history.redoSnapshot()).toEqual([]);
+  });
+
+  it('refuses to move a main entry under a local step', () => {
+    const history = new CommandHistory();
+    let project = history.execute(
+      new ReplaceProjectCommand(createEmptyProject('A'), 'AI A'),
+      createEmptyProject('P'),
+      { origin: 'main', mainEntryId: 7 },
+    );
+    project = history.execute(track('t1'), project);
+
+    const result = history.reconcileMainEntry(7);
+    expect(result).toMatchObject({ kind: 'blocked' });
+    // Nothing moved.
+    expect(history.historySnapshot()).toHaveLength(2);
+    expect(history.redoSnapshot()).toEqual([]);
+  });
+
+  it('refuses a redo buried under newer undone steps', () => {
+    const history = shadow();
+    history.undo(createEmptyProject('ignored'));
+    history.undo(createEmptyProject('ignored'));
+    // Redo stack is [8, 7]: 7 was undone after 8, so main cannot have redone
+    // 8 while 7 is still undone.
+    expect(history.reconcileMainEntry(8)).toMatchObject({ kind: 'blocked' });
+  });
+
+  it('reports an unknown main entry as a new step to adopt', () => {
+    const history = shadow();
+    expect(history.reconcileMainEntry(9)).toEqual({ kind: 'published' });
+  });
+});
+
 describe('the ordering refusals', () => {
   function seeded(): { editor: EditorController; trackCount: number } {
     const editor = new EditorController();

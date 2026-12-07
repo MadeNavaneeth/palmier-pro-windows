@@ -205,6 +205,97 @@ describe('history reports', () => {
     window.sync.dispose();
   });
 
+  it('keeps one identity across remounts of the same controller', async () => {
+    const first = mount();
+    await first.sync.ready;
+    const id = latest(first).instanceId;
+    first.sync.dispose();
+
+    // A development StrictMode double-mount is two sync instances on one
+    // controller - not a reload, which is what a fresh identity would mean.
+    const second = mount();
+    await second.sync.ready;
+    expect(latest(second).instanceId).toBe(id);
+    second.sync.dispose();
+  });
+
+  it('carries authored writes that no command covers', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushed.length = 0;
+
+    // A media import: the asset is added outside the history.
+    controller().addMedia({
+      id: 'm1',
+      path: 'X:/media/m.mp4',
+      filename: 'm.mp4',
+      type: 'video',
+      duration: 30,
+      fileSize: 1,
+      addedAt: '2026-01-01T00:00:00.000Z',
+    });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    expect(window.pushed).toHaveLength(1);
+    expect(window.pushed[0].unhistoryedWrites).toBe(1);
+    window.sync.dispose();
+  });
+
+  it('settles a main undo push instead of appending the step again', async () => {
+    const window = mount();
+    await window.sync.ready;
+    const a = createEmptyProject('A');
+    const b = createEmptyProject('B');
+    window.apply(JSON.stringify(a), { source: 'main', kind: 'edit', mainEntryId: 7 });
+    window.apply(JSON.stringify(b), { source: 'main', kind: 'edit', mainEntryId: 8 });
+    expect(controller().getHistorySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+    ]);
+
+    // The agent undoes B; main pushes A again, tagged with A. Appending it
+    // would give [A, B, A] against main's [A], which no prefix check can fix.
+    window.apply(JSON.stringify(a), { source: 'main', kind: 'edit', mainEntryId: 7 });
+
+    expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 7 }]);
+    expect(controller().getHistoryRedoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 8 }]);
+    expect(controller().getProject().name).toBe('A');
+
+    // ...and the agent's redo settles it forward again, with no new entry.
+    window.apply(JSON.stringify(b), { source: 'main', kind: 'edit', mainEntryId: 8 });
+    expect(controller().getHistorySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+    ]);
+    expect(controller().getHistoryRedoSnapshot()).toEqual([]);
+    window.sync.dispose();
+  });
+
+  it('refuses a main undo push that would move under a local edit', async () => {
+    const window = mount();
+    await window.sync.ready;
+    const a = createEmptyProject('A');
+    window.apply(JSON.stringify(a), { source: 'main', kind: 'edit', mainEntryId: 7 });
+    controller().addTrack('video', 'Local edit');
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    useProjectStore.setState({ droppedSync: null });
+
+    window.apply(JSON.stringify(createEmptyProject('A undone')), {
+      source: 'main',
+      kind: 'edit',
+      mainEntryId: 7,
+    });
+
+    // The local step's inverse belongs to this window's project, not to
+    // main's transition, so the push is refused and reported - never reordered.
+    expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+    expect(controller().getHistorySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      expect.objectContaining({ kind: 'local', name: 'addTrack' }),
+    ]);
+    window.sync.dispose();
+  });
+
   it('reports nothing after dispose', async () => {
     const window = mount();
     await window.sync.ready;

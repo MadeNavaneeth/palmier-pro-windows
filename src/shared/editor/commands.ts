@@ -133,6 +133,18 @@ export type HistorySnapshotEntry =
   | { kind: 'local'; id: number; name: string }
   | { kind: 'main'; mainEntryId: number };
 
+/**
+ * What a tagged main-side push means for a window's shadow stack, from
+ * `CommandHistory.reconcileMainEntry`: a new step to adopt, a step main moved
+ * back to (settle the ones above), a step main redid (settle it forward), or a
+ * stack that cannot follow without guessing.
+ */
+export type MainEntryReconciliation =
+  | { kind: 'published' }
+  | { kind: 'undone' }
+  | { kind: 'redone' }
+  | { kind: 'blocked'; reason: string };
+
 export class CommandHistory {
   private undoStack: HistoryEntry[] = [];
   private redoStack: HistoryEntry[] = [];
@@ -424,6 +436,71 @@ export class CommandHistory {
     if (!entry) return;
     this.undoStack.push(entry);
     this.revision += 1;
+  }
+
+  /**
+   * Line this shadow stack up with a main-side transition onto `mainEntryId`,
+   * instead of appending yet another snapshot of it.
+   *
+   * A main push is not always a new step. After an agent undo, main pushes the
+   * project of the step it moved back to, tagged with that step's id - and
+   * this stack may already hold that entry with the undone ones above it.
+   * Appending it again would give `[A, B, A]` against main's `[A]`, which no
+   * prefix check can ever reconcile. So:
+   *
+   * - the id is in the undo stack: main moved BACK to it. Every step above it
+   *   is moved to redo, in main's redo order, ready for a delegated redo.
+   * - the id is on top of the redo stack: main moved FORWARD onto it. It moves
+   *   back to undo.
+   * - neither: a genuinely new step, adopted as one entry by the caller.
+   *
+   * Refused when a local step sits above the target (its inverse belongs to
+   * this window's project, not to main's transition) or when the id is buried
+   * in redo (main redid under newer undone steps).
+   */
+  reconcileMainEntry(mainEntryId: number): MainEntryReconciliation {
+    let undoIndex = -1;
+    for (let i = this.undoStack.length - 1; i >= 0; i -= 1) {
+      if (this.undoStack[i]!.origin?.mainEntryId === mainEntryId) {
+        undoIndex = i;
+        break;
+      }
+    }
+    if (undoIndex !== -1) {
+      const above = this.undoStack.slice(undoIndex + 1);
+      if (above.some((entry) => !entry.origin)) {
+        return {
+          kind: 'blocked',
+          reason: 'Cannot adopt the main process step: newer local edits sit above it '
+            + 'in this window.',
+        };
+      }
+      // Top first, so the redo stack keeps main's LIFO order.
+      for (let i = above.length - 1; i >= 0; i -= 1) this.redoStack.push(above[i]!);
+      this.undoStack.length = undoIndex + 1;
+      this.revision += above.length;
+      return { kind: 'undone' };
+    }
+    let redoIndex = -1;
+    for (let i = this.redoStack.length - 1; i >= 0; i -= 1) {
+      if (this.redoStack[i]!.origin?.mainEntryId === mainEntryId) {
+        redoIndex = i;
+        break;
+      }
+    }
+    if (redoIndex !== -1) {
+      if (redoIndex !== this.redoStack.length - 1) {
+        return {
+          kind: 'blocked',
+          reason: 'Cannot adopt the main process redo: newer undone steps sit above it '
+            + 'in this window.',
+        };
+      }
+      this.undoStack.push(this.redoStack.pop()!);
+      this.revision += 1;
+      return { kind: 'redone' };
+    }
+    return { kind: 'published' };
   }
 
   clear(): void {
