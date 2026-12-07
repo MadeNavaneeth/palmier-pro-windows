@@ -7,7 +7,7 @@
  * operation (upstream PR #419).
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/shallow';
 import { Pipette } from 'lucide-react';
 import { useTimelineStore, type SilenceRemovalOutcome } from '../store/timeline';
@@ -89,6 +89,16 @@ import {
   removeOpacityKeyframe,
   withOpacityEasing,
 } from '../lib/opacity-track';
+import {
+  titleSizeAt,
+  titleSizeEasing,
+  titleSizeFrames,
+  titleSizeTracksOf,
+  withTitleSizeEasing,
+  withTitleSizeKeyframe,
+  withoutTitleSizeKeyframe,
+  writeTitleSizeEdit,
+} from '../lib/title-size-track';
 import { curveForEditing } from '../lib/curve-editor';
 import { CurveEditor } from './CurveEditor';
 import { KeyframeLanes } from './KeyframeLanes';
@@ -372,6 +382,10 @@ export function Inspector() {
             {clip.type === 'title' && (
               <TitleVariationControls clipId={clip.id} clip={clip} controller={controller} />
             )}
+
+             {/* Paired Size keyframes (upstream #535-541's Inspector Size row):
+                 one scalar size written to both scale axes as one undo step. */}
+            {clip.type === 'title' && <TitleSizeKeyframeControls clipId={clip.id} />}
 
              {/* Media stages below (grade, effects, chroma, edges) operate on
                  decoded frames. Title, shape, and compound clips use separate
@@ -1722,6 +1736,145 @@ function TitleVariationControls({
           });
         }}
       />
+    </div>
+  );
+}
+
+/**
+ * Paired Size keyframes for title clips (upstream #535-541's Inspector Size
+ * row).
+ *
+ * Upstream animates text size as ONE scalar; this model stores scale per axis
+ * and the title renderer takes the minimum ratio over the animated axes
+ * (`titleTextScaleAt`). The Size control shows that factor (1 = the static
+ * size) and writes it to BOTH axes in one `applyClipProperties` call - each
+ * axis stores the factor times its own static scale, so the first keyframe
+ * never changes the rendered size even when the static axes differ. One
+ * visible size, one undo step, and the union of both axes' frames listed as
+ * removable chips. MotionControls keeps its independent per-axis chips for
+ * non-title clips. The number field commits on Enter/blur rather than per
+ * keystroke: every committed write is a history entry, so a half-typed value
+ * must not become one, and Escape discards it.
+ */
+export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
+  const clip = useTimelineStore((s) =>
+    s.getScopeTimeline().clips.find((candidate) => candidate.id === clipId));
+  const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
+  const controller = useTimelineStore((s) => s.controller);
+  const [draft, setDraft] = useState<string | null>(null);
+  // Set by Escape before it blurs the field: onBlur still sees the last
+  // render's draft, so the cancellation has to be recorded out-of-band or
+  // Escape would commit the typed value it was meant to discard.
+  const cancelled = useRef(false);
+
+  // The field edits the keyframe at the playhead, so a moved playhead (or a
+  // new clip) must drop a half-typed value and show that frame's size again.
+  useEffect(() => {
+    setDraft(null);
+  }, [clipId, playhead]);
+
+  const tracks = clip ? titleSizeTracksOf(clip) : null;
+  if (!clip || !tracks) return null;
+
+  const frames = titleSizeFrames(tracks);
+  const current = titleSizeAt(tracks, clip.scaleX, clip.scaleY, playhead);
+  const format = (value: number) => String(Math.round(value * 1000) / 1000);
+
+  const setValue = (value: number) => {
+    // Same positive-factor rule as the Agent's title size writes: zero or a
+    // negative factor renders nothing, so it is not stored.
+    if (!Number.isFinite(value) || value <= 0) return;
+    writeTitleSizeEdit(
+      controller,
+      clipId,
+      withTitleSizeKeyframe(tracks, playhead, value, clip.scaleX, clip.scaleY),
+      'Set title size keyframe',
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-title-size-keyframes>
+      <div className="rounded border border-surface-3 bg-surface-2 px-2 py-1">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-medium text-text-secondary">Size</span>
+          <div className="flex items-center gap-1">
+            {frames.map((frame) => {
+              const value = titleSizeAt(tracks, clip.scaleX, clip.scaleY, frame);
+              return (
+                <button
+                  key={frame}
+                  title={`Frame ${frame}: ×${format(value)} - click to remove`}
+                  onClick={() =>
+                    writeTitleSizeEdit(
+                      controller,
+                      clipId,
+                      withoutTitleSizeKeyframe(tracks, frame),
+                      'Remove title size keyframe',
+                    )}
+                  data-title-size-chip={frame}
+                  className="rounded bg-surface-4/60 px-1 py-0.5 font-mono text-[8px] text-text-secondary hover:bg-red-500/20 hover:text-red-300"
+                >
+                  f{frame}:{format(value)}×
+                </button>
+              );
+            })}
+            <button
+              onClick={() => setValue(current)}
+              data-add-keyframe="title-size"
+              className="rounded border border-surface-4 px-1 py-0.5 text-[9px] text-text-secondary hover:bg-white/10 hover:text-text-primary"
+            >
+              + Keyframe
+            </button>
+          </div>
+        </div>
+        <input
+          type="number"
+          min={0.01}
+          step={0.01}
+          value={draft ?? format(current)}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => {
+            if (cancelled.current) {
+              cancelled.current = false;
+              return;
+            }
+            if (draft === null) return;
+            setValue(parseFloat(draft));
+            setDraft(null);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') event.currentTarget.blur();
+            if (event.key === 'Escape') {
+              cancelled.current = true;
+              setDraft(null);
+              event.currentTarget.blur();
+            }
+          }}
+          aria-label="Title size at the playhead"
+          data-title-size-input
+          className="mt-1 w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none"
+        />
+        {frames.length >= 2 && (
+          <select
+            value={titleSizeEasing(tracks)}
+            onChange={(event) =>
+              writeTitleSizeEdit(
+                controller,
+                clipId,
+                withTitleSizeEasing(tracks, event.target.value as MotionEasing),
+                'Title size keyframe easing',
+              )}
+            data-easing="title-size"
+            aria-label="Title size keyframe easing"
+            className="mt-1 w-full rounded border border-surface-3 bg-surface-1 px-1 py-0.5 text-[9px] text-text-secondary focus:border-accent focus:outline-none"
+          >
+            <option value="linear">Linear</option>
+            <option value="easeIn">Ease in</option>
+            <option value="easeOut">Ease out</option>
+            <option value="easeInOut">Ease in-out</option>
+          </select>
+        )}
+      </div>
     </div>
   );
 }
