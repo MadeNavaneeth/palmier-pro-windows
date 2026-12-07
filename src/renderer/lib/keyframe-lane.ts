@@ -161,14 +161,38 @@ export function grabKeyframeAtX(
 }
 
 /**
- * Frame a dragged keyframe lands on: the pointer's x snapped to a whole frame
- * (`laneXToFrame`) and clamped to the shared range and between its neighbours.
+ * `frame` clamped to the shared range and strictly between the neighbours of
+ * `fromFrame` (when it is still in the track).
  *
  * A keyframe keeps its identity and value while it moves, so it may never
  * cross a neighbour - crossing would silently swap which point owns which
  * value. Clamping is the ordering-preserving choice, and it also keeps the
  * track sorted and duplicate-free, which is what the motion and opacity
  * sanitizers accept.
+ *
+ * Shared by the drag preview and the commit re-check: the track can change
+ * under a held pointer (an agent edit, another Inspector control), so the
+ * destination accepted on the last move is re-validated against the track as
+ * it stands at pointerup.
+ */
+export function clampKeyframeFrame(
+  track: MotionTrack,
+  fromFrame: number,
+  frame: number,
+  range: LaneRange,
+): number {
+  const index = track.findIndex((point) => point.frame === fromFrame);
+  if (index === -1) return Math.min(range.end, Math.max(range.start, frame));
+  const previous = track[index - 1];
+  const next = track[index + 1];
+  const min = Math.max(range.start, previous ? previous.frame + 1 : range.start);
+  const max = Math.min(range.end, next ? next.frame - 1 : range.end);
+  return Math.min(max, Math.max(min, frame));
+}
+
+/**
+ * Frame a dragged keyframe lands on: the pointer's x snapped to a whole frame
+ * (`laneXToFrame`) and clamped by `clampKeyframeFrame`.
  */
 export function dragKeyframeTargetFrame(
   track: MotionTrack,
@@ -177,14 +201,7 @@ export function dragKeyframeTargetFrame(
   range: LaneRange,
   widthPx: number,
 ): number {
-  const wanted = laneXToFrame(pointerX, range, widthPx);
-  const index = track.findIndex((point) => point.frame === fromFrame);
-  if (index === -1) return wanted;
-  const previous = track[index - 1];
-  const next = track[index + 1];
-  const min = Math.max(range.start, previous ? previous.frame + 1 : range.start);
-  const max = Math.min(range.end, next ? next.frame - 1 : range.end);
-  return Math.min(max, Math.max(min, wanted));
+  return clampKeyframeFrame(track, fromFrame, laneXToFrame(pointerX, range, widthPx), range);
 }
 
 /**

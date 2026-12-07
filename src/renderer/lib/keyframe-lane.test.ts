@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import {
   KEYFRAME_GRAB_RADIUS_PX,
   LANE_ZOOM_STEPS,
+  clampKeyframeFrame,
   dragKeyframeTargetFrame,
   frameToLaneFraction,
   frameToLaneX,
@@ -212,6 +213,24 @@ describe('dragKeyframeTargetFrame', () => {
 
   it('falls back to the pointer frame for an unknown source', () => {
     expect(dragKeyframeTargetFrame(TRACK, 45, 120, RANGE, WIDTH)).toBe(60);
+  });
+});
+
+describe('clampKeyframeFrame', () => {
+  it('re-clamps a stored destination against neighbours that moved mid-drag', () => {
+    // The drag was clamped to 59 while the next point sat at 60; an external
+    // edit then moved that neighbour to 40 before pointerup.
+    const changed = [{ frame: 0, value: 0 }, { frame: 30, value: 1 }, { frame: 40, value: 2 }];
+    expect(clampKeyframeFrame(changed, 30, 59, RANGE)).toBe(39);
+  });
+
+  it('clamps to the range when the source no longer exists', () => {
+    expect(clampKeyframeFrame(TRACK, 45, 500, RANGE)).toBe(100);
+    expect(clampKeyframeFrame(TRACK, 45, -5, RANGE)).toBe(0);
+  });
+
+  it('leaves a still-valid destination alone', () => {
+    expect(clampKeyframeFrame(TRACK, 30, 45, RANGE)).toBe(45);
   });
 });
 

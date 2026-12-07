@@ -31,6 +31,7 @@ import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
 import {
   KEYFRAME_GRAB_RADIUS_PX,
   LANE_ZOOM_STEPS,
+  clampKeyframeFrame,
   dragKeyframeTargetFrame,
   frameToLaneFraction,
   grabKeyframeAtX,
@@ -50,6 +51,8 @@ interface LaneSpec {
 
 interface LaneDrag {
   laneId: string;
+  /** The pointer that owns the gesture; other pointers are ignored. */
+  pointerId: number;
   /** Frame the grabbed dot had when the drag started; its identity. */
   fromFrame: number;
   /** Frame the pointer is over now, after snapping and clamping. */
@@ -120,7 +123,10 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
   };
 
   // Escape cancels a live drag wherever focus is: the pointer is captured by
-  // the dot, but the key press is not guaranteed to reach it.
+  // the dot, but the key press is not guaranteed to reach it. Capture phase
+  // because the app-wide shortcut listener (also on window) maps Escape to
+  // deselectAll and was registered first; a bubble listener would run after
+  // it, when the Inspector is already being torn down.
   const dragging = drag !== null;
   useEffect(() => {
     if (!dragging) return;
@@ -131,8 +137,8 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
       dragRef.current = null;
       setDrag(null);
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
   }, [dragging]);
 
   // A committed move unmounts the dot at the old frame; put focus back on the
@@ -230,7 +236,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     // Keep the dot focused (and any text unselected): the default action of a
     // pointerdown on the lane would blur it, and Escape/arrows need it.
     event.preventDefault();
-    setDragState({ laneId: lane.id, fromFrame: frame, toFrame: frame });
+    setDragState({ laneId: lane.id, pointerId: event.pointerId, fromFrame: frame, toFrame: frame });
     setSelected({ laneId: lane.id, frame });
     dot.focus();
     dot.setPointerCapture(event.pointerId);
@@ -257,7 +263,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     lane: LaneSpec,
   ) => {
     const current = dragRef.current;
-    if (!current || current.laneId !== lane.id) return;
+    if (!current || current.laneId !== lane.id || current.pointerId !== event.pointerId) return;
     const rect = laneRefs.current.get(lane.id)?.getBoundingClientRect();
     if (!rect) return;
     const toFrame = dragKeyframeTargetFrame(
@@ -276,16 +282,20 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     commit: boolean,
   ) => {
     const current = dragRef.current;
-    if (!current || current.laneId !== lane.id) return;
+    if (!current || current.laneId !== lane.id || current.pointerId !== event.pointerId) return;
     setDragState(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    if (!commit || current.toFrame === current.fromFrame) return;
+    // The track can change under a held pointer; re-clamp the stored
+    // destination against the neighbours as they stand now so a commit can
+    // never cross them.
+    const toFrame = clampKeyframeFrame(lane.track, current.fromFrame, current.toFrame, range);
+    if (!commit || toFrame === current.fromFrame) return;
     suppressLaneClick.current = true;
-    commitMove(lane, current.fromFrame, current.toFrame);
-    setSelected({ laneId: lane.id, frame: current.toFrame });
-    pendingFocus.current = { laneId: lane.id, frame: current.toFrame };
+    commitMove(lane, current.fromFrame, toFrame);
+    setSelected({ laneId: lane.id, frame: toFrame });
+    pendingFocus.current = { laneId: lane.id, frame: toFrame };
   };
 
   const onDotKeyDown = (
@@ -412,8 +422,9 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                         onPointerMove={(event) => onDotPointerMove(event, lane)}
                         onPointerUp={(event) => finishDrag(event, lane, true)}
                         onPointerCancel={(event) => finishDrag(event, lane, false)}
-                        onLostPointerCapture={() => {
-                          if (dragRef.current) setDragState(null);
+                        onLostPointerCapture={(event) => {
+                          const current = dragRef.current;
+                          if (current && current.pointerId === event.pointerId) setDragState(null);
                         }}
                         onKeyDown={(event) => onDotKeyDown(event, lane, point.frame)}
                         aria-label={`${lane.label} keyframe at frame ${point.frame}, ${value}`}
