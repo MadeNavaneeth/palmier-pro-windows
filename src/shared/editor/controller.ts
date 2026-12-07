@@ -34,7 +34,13 @@ import {
   replaceScopeTimeline,
   trimWindowDurationFrames,
 } from './commands';
-import type { Command, HistoryEntryOrigin, TimelineScopeId, UndoRefusal } from './commands';
+import type {
+  Command,
+  HistoryEntryOrigin,
+  HistorySnapshotEntry,
+  TimelineScopeId,
+  UndoRefusal,
+} from './commands';
 import { resolveLayoutPreset, type GridLayoutPreset } from './grid-layout';
 import type { BlendMode } from '../types/blend-mode';
 import type { ClipTransition } from './transition';
@@ -134,6 +140,21 @@ import { timelineSilenceRanges } from './silence-scoping';
 export type StateChangeKind = 'edit' | 'playhead';
 
 export type StateChangeListener = (project: Project, kind: StateChangeKind) => void;
+
+/**
+ * A veto over one history step, owned by whoever knows the order across
+ * processes.
+ *
+ * `null` means no opinion, so the history's own checks decide. `'allow'`
+ * overrides the stale-version check for this step: only the session ledger
+ * returns it, and only when the step is the top of the merged history, which
+ * proves every write since was a registered step that has itself been undone.
+ * A string refuses the step and is reported verbatim.
+ */
+export type HistoryGuard = (
+  direction: 'undo' | 'redo',
+  entryId: number | null,
+) => 'allow' | string | null;
 
 export interface MediaPlacementResult {
   assetIds: string[];
@@ -788,6 +809,12 @@ function sameJsonValue(left: unknown, right: unknown): boolean {
 
 export class EditorController {  private project: Project;
   private history: CommandHistory;
+  /**
+   * Optional cross-process veto over undo/redo, installed by the session that
+   * knows the merged order (see `HistoryGuard`). Null in every controller
+   * that owns its history alone, which is every renderer window.
+   */
+  private historyGuard: HistoryGuard | null = null;
   private listeners: Set<StateChangeListener> = new Set();
   /**
    * Clip lookups by id, valid only for the exact project object it was built
@@ -1179,8 +1206,18 @@ export class EditorController {  private project: Project;
     }
   }
 
+  /** Install (or clear) the cross-process veto; see `HistoryGuard`. */
+  setHistoryGuard(guard: HistoryGuard | null): void {
+    this.historyGuard = guard;
+  }
+
   undo(): boolean {
-    const result = this.history.undo(this.project);
+    const verdict = this.historyGuard?.('undo', this.history.undoEntryId()) ?? null;
+    if (typeof verdict === 'string' && verdict !== 'allow') {
+      this.history.noteBlocked(verdict);
+      return false;
+    }
+    const result = this.history.undo(this.project, verdict === 'allow');
     if (result) {
       this.project = result;
       this.coerceScope();
@@ -1260,6 +1297,33 @@ export class EditorController {  private project: Project;
     return this.history.getRevision();
   }
 
+  /** Monotonic count of history clears; a change means a new document's history. */
+  getHistoryEpoch(): number {
+    return this.history.getEpoch();
+  }
+
+  /** The undo stack as identity, oldest first; see `CommandHistory.historySnapshot`. */
+  getHistorySnapshot(): HistorySnapshotEntry[] {
+    return this.history.historySnapshot();
+  }
+
+  /** The redo stack as identity; see `CommandHistory.redoSnapshot`. */
+  getHistoryRedoSnapshot(): HistorySnapshotEntry[] {
+    return this.history.redoSnapshot();
+  }
+
+  /**
+   * Drop this controller's history without touching the project or notifying.
+   *
+   * Used when the session learns its document changed underneath it: the
+   * entries describe a project that no longer exists, and their captured
+   * inverses must not be reachable from any surface. Unlike `loadProject`
+   * this leaves the project and the editing scope exactly as they are.
+   */
+  forgetHistory(): void {
+    this.history.clear();
+  }
+
   /**
    * Why the most recent `undo()`/`redo()` produced no change, or null when it
    * applied. `stale` means the project was written by something this controller's
@@ -1285,6 +1349,9 @@ export class EditorController {  private project: Project;
    * copy would be free to drift into telling the user something different.
    */
   undoRefusalMessage(direction: 'undo' | 'redo'): string | null {
+    if (this.history.lastRefusalReason() === 'blocked') {
+      return this.history.blockedRefusalMessage();
+    }
     if (this.history.lastRefusalReason() !== 'stale') return null;
     return direction === 'undo'
       ? 'Cannot undo: the project changed since that step was applied, so undoing it would '
@@ -4818,15 +4885,21 @@ export class EditorController {  private project: Project;
    * and the mark setters on the renderer's side, extended to the mirror write
    * where it was missing. See `carriesAuthoredChange`.
    *
+   * `noteForeignWrite` is false when the sender registered the history that
+   * produced the push: the session ledger can then order main's entries
+   * against the window's stacks and refuses an out-of-order undo by identity,
+   * which is strictly stronger than a counter that cannot see an undone step.
+   * A push without a registration keeps the counter, exactly as before.
+   *
    * `loadProject` and `reset` need no counterpart: they clear the history
    * outright, which leaves nothing to stale.
    */
-  setProjectFromMirror(project: Project): void {
+  setProjectFromMirror(project: Project, noteForeignWrite = true): void {
     // Compare what main held against what the renderer pushed, before the
     // normalizers in `adoptSilently` get a chance to widen the difference.
     const before = this.project;
     this.adoptSilently(project);
-    if (carriesAuthoredChange(before, project)) {
+    if (noteForeignWrite && carriesAuthoredChange(before, project)) {
       this.history.noteForeignWrite();
     }
   }

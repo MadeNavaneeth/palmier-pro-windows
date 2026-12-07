@@ -1,0 +1,301 @@
+/**
+ * Merged history ordering across the renderer and main (upstream #331, 2a).
+ *
+ * The two processes own a history each, and neither can see the other's stack.
+ * A window therefore reports its stacks as identity - local entries by id,
+ * adopted main steps by the main id they shadow - and the session lines them
+ * up: adopted main ids must be a prefix of main's undo stack, and a local
+ * entry on top is a branch that must be undone before anything below it.
+ *
+ * The tests pin the four answers that matter:
+ *   - a branch above a main entry refuses the main undo, with a reason;
+ *   - once the branch is undone, the same main undo is allowed again - the
+ *     stale counter cannot see an undone step, the ledger can;
+ *   - a branch based on an older main tip, or two windows branching at once,
+ *     is ambiguous and refused rather than guessed at;
+ *   - a document switch drops main's history instead of letting an undo
+ *     resurrect the document the user left.
+ */
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  attachSessionEditorPush,
+  registerEditorSyncHandlers,
+} from './editor-sync';
+import {
+  addWindow,
+  createSession,
+  resetSessions,
+  type Session,
+  type SessionWindow,
+} from '../sessions';
+import type { HistoryRegistration } from '../../shared/editor/history-sync';
+
+type MockIpcHandler = (
+  event: { sender: { id: number } },
+  ...args: unknown[]
+) => unknown;
+
+const electronMocks = vi.hoisted(() => ({
+  handlers: new Map<string, MockIpcHandler>(),
+  fromWebContents: vi.fn(),
+}));
+
+vi.mock('electron', () => ({
+  ipcMain: {
+    handle: (channel: string, listener: MockIpcHandler) => {
+      electronMocks.handlers.set(channel, listener);
+    },
+  },
+  dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() },
+  BrowserWindow: {
+    fromWebContents: electronMocks.fromWebContents,
+    getFocusedWindow: () => null,
+  },
+}));
+
+function fakeWindow(id: number): SessionWindow & { sent: unknown[] } {
+  const win = {
+    id,
+    sent: [] as unknown[],
+    isDestroyed: () => false,
+    send: (channel: string, ...args: unknown[]) => {
+      win.sent.push({ channel, args });
+    },
+  };
+  return win;
+}
+
+function handler(channel: string): MockIpcHandler {
+  const found = electronMocks.handlers.get(channel);
+  if (!found) throw new Error(`${channel} handler was not registered`);
+  return found;
+}
+
+function report(windowId: number, registration: HistoryRegistration): unknown {
+  return handler('editor:report-history')({ sender: { id: windowId } }, registration);
+}
+
+function sync(
+  windowId: number,
+  project: unknown,
+  registration?: HistoryRegistration,
+): unknown {
+  return handler('editor:sync-from-renderer')(
+    { sender: { id: windowId } },
+    JSON.stringify(project),
+    null,
+    registration,
+  );
+}
+
+function undo(windowId: number, entryId?: number): {
+  success: boolean;
+  error?: string;
+} {
+  return handler('editor:undo')({ sender: { id: windowId } }, entryId) as {
+    success: boolean;
+    error?: string;
+  };
+}
+
+/** A main-side (agent/MCP) edit: one undoable history entry. */
+function mainSideEdit(session: Session, name: string): number {
+  session.controller.adoptProject({ ...session.controller.getProject(), name });
+  return session.controller.getUndoEntryId()!;
+}
+
+function registration(
+  undo: HistoryRegistration['undo'],
+  options: Partial<Pick<HistoryRegistration, 'instanceId' | 'epoch' | 'redo'>> = {},
+): HistoryRegistration {
+  return {
+    instanceId: options.instanceId ?? 'window-1',
+    epoch: options.epoch ?? 0,
+    undo,
+    redo: options.redo ?? [],
+  };
+}
+
+function setup(windowIds: number[] = [1]): Session {
+  const session = createSession();
+  for (const id of windowIds) addWindow(session.id, fakeWindow(id));
+  attachSessionEditorPush(session);
+  return session;
+}
+
+beforeAll(() => {
+  registerEditorSyncHandlers();
+});
+
+beforeEach(() => {
+  resetSessions();
+  electronMocks.fromWebContents.mockReset();
+  electronMocks.fromWebContents.mockReturnValue(null);
+});
+afterEach(() => resetSessions());
+
+describe('a renderer branch on top of main history', () => {
+  it('refuses the main undo while the branch is applied, then allows it once undone', () => {
+    const session = setup();
+    const agentId = mainSideEdit(session, 'Agent rename');
+
+    // The window applied a local edit after adopting the agent step.
+    expect(report(1, registration([
+      { kind: 'main', mainEntryId: agentId },
+      { kind: 'local', id: 10, name: 'moveClip' },
+    ]))).toEqual({ success: true });
+
+    // The agent's undo cannot reach below the window's newer step. The reason
+    // is the ledger's, not the stale counter's.
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('another window has newer edits');
+    expect(session.controller.getProject().name).toBe('Agent rename');
+    expect(session.controller.canUndo()).toBe(true);
+
+    // The user undoes the local edit; the window reports the stack without it.
+    report(1, registration([{ kind: 'main', mainEntryId: agentId }]));
+
+    // The same undo now goes through: the ledger proves the entry is the
+    // merged top, which the stale counter could never know.
+    expect(session.controller.undo()).toBe(true);
+    expect(session.controller.getProject().name).not.toBe('Agent rename');
+  });
+
+  it('lets a registered push replace the stale counter without letting an unregistered one through', () => {
+    const session = setup();
+    const agentId = mainSideEdit(session, 'Agent rename');
+    const adopted = session.controller.getProject();
+
+    // A push that carries the registration of the stacks that produced it is
+    // accounted for: the ledger, not the counter, decides.
+    sync(1, adopted, registration([{ kind: 'main', mainEntryId: agentId }]));
+    expect(session.controller.undo()).toBe(true);
+
+    // ...while a push without one is exactly the old case: the counter keeps
+    // the undo refused, because nothing says what the write contained.
+    const second = mainSideEdit(session, 'Second rename');
+    sync(1, { ...session.controller.getProject(), name: 'Unregistered user edit' });
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('stale');
+    expect(session.controller.getUndoEntryId()).toBe(second);
+  });
+
+  it('refuses a branch whose base is not main’s top', () => {
+    const session = setup();
+    const first = mainSideEdit(session, 'First');
+    mainSideEdit(session, 'Second');
+
+    // The window's local edit was authored on top of the FIRST step, while
+    // main has moved on: the two were made against different states and their
+    // order is not knowable from the reports.
+    report(1, registration([
+      { kind: 'main', mainEntryId: first },
+      { kind: 'local', id: 10, name: 'moveClip' },
+    ]));
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('older history step');
+  });
+
+  it('refuses two windows branching at once instead of picking one', () => {
+    const session = setup([1, 2]);
+    const agentId = mainSideEdit(session, 'Agent rename');
+    report(1, registration([{ kind: 'main', mainEntryId: agentId }, { kind: 'local', id: 10, name: 'a' }]));
+    report(2, registration([{ kind: 'main', mainEntryId: agentId }, { kind: 'local', id: 20, name: 'b' }], {
+      instanceId: 'window-2',
+    }));
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('another window has newer edits');
+  });
+
+  it('ignores a closed window’s last report', () => {
+    const session = setup([1]);
+    const agentId = mainSideEdit(session, 'Agent rename');
+    report(1, registration([{ kind: 'main', mainEntryId: agentId }, { kind: 'local', id: 10, name: 'a' }]));
+
+    // The window closed with its branch applied; its history is gone with it.
+    session.windows.clear();
+
+    expect(session.controller.undo()).toBe(true);
+  });
+});
+
+describe('reports that no longer describe this session', () => {
+  it('refuses a prefix that main no longer holds', () => {
+    const session = setup();
+    const first = mainSideEdit(session, 'First');
+    const second = mainSideEdit(session, 'Second');
+    expect(session.controller.undo()).toBe(true);
+
+    // The window still shows both steps, but main has undone the second: the
+    // report is not a prefix of main's stack any more, so ordering against it
+    // would name a step that has moved.
+    report(1, registration([
+      { kind: 'main', mainEntryId: first },
+      { kind: 'main', mainEntryId: second },
+    ]));
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('older history step');
+  });
+
+  it('drops main’s history when a window reports a cleared one', () => {
+    const session = setup();
+    const agentId = mainSideEdit(session, 'Agent rename');
+    report(1, registration([{ kind: 'main', mainEntryId: agentId }]));
+    expect(session.controller.canUndo()).toBe(true);
+
+    // The window opened another document: its history epoch moved.
+    report(1, registration([], { epoch: 1 }));
+
+    expect(session.controller.canUndo()).toBe(false);
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('empty');
+  });
+
+  it('refuses after a reload until the document changes', () => {
+    const session = setup();
+    const agentId = mainSideEdit(session, 'Agent rename');
+    report(1, registration([{ kind: 'main', mainEntryId: agentId }, { kind: 'local', id: 10, name: 'a' }]));
+
+    // A reload rebuilt the renderer around a fresh controller: the old local
+    // work is still in the project but no longer in any history.
+    report(1, registration([], { instanceId: 'reloaded' }));
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('reloaded');
+  });
+});
+
+describe('the IPC path uses the same order', () => {
+  it('refuses an expected entry that is no longer the merged top', () => {
+    const session = setup();
+    const agentId = mainSideEdit(session, 'Agent rename');
+    report(1, registration([
+      { kind: 'main', mainEntryId: agentId },
+      { kind: 'local', id: 10, name: 'moveClip' },
+    ]));
+
+    const refused = undo(1, agentId);
+    expect(refused.success).toBe(false);
+    expect(refused.error).toContain('another window has newer edits');
+    // Neither stack moved.
+    expect(session.controller.getUndoEntryId()).toBe(agentId);
+    expect(session.controller.canRedo()).toBe(false);
+  });
+
+  it('allows the expected entry once the branch is undone', () => {
+    const session = setup();
+    const agentId = mainSideEdit(session, 'Agent rename');
+    report(1, registration([{ kind: 'main', mainEntryId: agentId }]));
+
+    expect(undo(1, agentId).success).toBe(true);
+    expect(session.controller.canUndo()).toBe(false);
+  });
+});

@@ -195,8 +195,12 @@ const api = {
     undo: (entryId?: number) => ipcRenderer.invoke('editor:undo', entryId),
     redo: (entryId?: number) => ipcRenderer.invoke('editor:redo', entryId),
     getState: () => ipcRenderer.invoke('editor:get-state'),
-    syncState: (projectJson: string, filePath?: string | null) =>
-      ipcRenderer.invoke('editor:sync-from-renderer', projectJson, filePath),
+    syncState: (projectJson: string, filePath?: string | null, history?: unknown) =>
+      ipcRenderer.invoke('editor:sync-from-renderer', projectJson, filePath, history),
+    // The window's undo/redo stacks as identity, so the session can order them
+    // against its own history (upstream #331, phase 2a).
+    reportHistory: (registration: unknown) =>
+      ipcRenderer.invoke('editor:report-history', registration),
   },
 
   // ── Timeline markers (upstream PR #560: rippleTimelineMarkers preference) ──

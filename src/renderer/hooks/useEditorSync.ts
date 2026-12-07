@@ -28,12 +28,14 @@
  */
 
 import { useEffect } from 'react';
+import { nanoid } from 'nanoid';
 import { useTimelineStore } from '../store/timeline';
 import { useProjectStore, type DroppedSyncConflict } from '../store/project';
 import { StateMirror } from '../../shared/editor/state-mirror';
 import { asMirroredProject } from '../../shared/ui/detached-panels';
 import { sameProjectExceptPlayhead, type EditorController } from '../../shared/editor/controller';
 import type { HistoryEntryOrigin } from '../../shared/editor/commands';
+import type { HistoryRegistration } from '../../shared/editor/history-sync';
 import type { Project } from '../../shared/types/project';
 
 const PUSH_DEBOUNCE_MS = 300;
@@ -222,8 +224,23 @@ export interface EditorSyncOptions {
    * is the one moment main learns which file the project it is being handed lives
    * in. Without it, a window whose snapshot won the session back from an agent
    * switch left main naming the agent's file over the window's project.
+   *
+   * `history` rides with it for the same reason: the push is the write the
+   * session has to account for, and a registration that arrived separately
+   * could be ordered before or after it. Sending them as one message makes
+   * "this project came from these stacks" atomic.
    */
-  pushSnapshot: (payload: string, filePath: string | null) => Promise<unknown>;
+  pushSnapshot: (
+    payload: string,
+    filePath: string | null,
+    history: HistoryRegistration,
+  ) => Promise<unknown>;
+  /**
+   * Report the window's history alone, for steps that change the stacks but
+   * no project: settling a delegated undo, for one. Absent where no session is
+   * reachable, exactly like `requestMainHistory`.
+   */
+  reportHistory?: (registration: HistoryRegistration) => Promise<unknown>;
   /** Listen for main -> renderer pushes; returns an unsubscribe. */
   onApply: (listener: (payload: unknown, metadata?: unknown) => void) => () => void;
   /** Report the renderer's project path to the session that owns the window. */
@@ -330,6 +347,51 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * a sibling push would be replaced by the reply's older snapshot.
    */
   const queuedInboundPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
+  // Identity of this controller instance. A reload builds a new one around the
+  // same window, and the session must not read that as "the history was
+  // cleared" - the document did not change, only the stacks did.
+  const instanceId = nanoid();
+  let lastReportedRevision = -1;
+  let lastReportedEpoch = -1;
+  let lastReportedSignature = '';
+
+  /** This window's history as identity; what the session ledger orders. */
+  function historyRegistration(): HistoryRegistration {
+    return {
+      instanceId,
+      epoch: controller.getHistoryEpoch(),
+      undo: controller.getHistorySnapshot(),
+      redo: controller.getHistoryRedoSnapshot(),
+    };
+  }
+
+  /**
+   * Tell the session what this window's stacks hold, if they changed.
+   *
+   * Reported on every history transition - publish, local undo/redo, adoption,
+   * settlement, clear - because the ledger's answer is only as fresh as the
+   * last report. Deduped by revision and epoch so a playhead notification (the
+   * common case) costs nothing.
+   */
+  function reportHistory(): void {
+    if (disposed || !options.reportHistory) return;
+    const revision = controller.getHistoryRevision();
+    const epoch = controller.getHistoryEpoch();
+    if (revision === lastReportedRevision && epoch === lastReportedEpoch) return;
+    const registration = historyRegistration();
+    const signature = JSON.stringify(registration);
+    lastReportedRevision = revision;
+    lastReportedEpoch = epoch;
+    if (signature === lastReportedSignature) return;
+    lastReportedSignature = signature;
+    void options.reportHistory(registration).catch((error: unknown) => {
+      console.warn(
+        '[useEditorSync] Could not report this window\'s history to the main process; '
+        + 'cross-process undo order may be stale until the next report.',
+        error,
+      );
+    });
+  }
 
   function applyRendererSync(
     sequence: number,
@@ -391,7 +453,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    */
   async function pushToMain(json: string, pending: PendingLocalSync): Promise<void> {
     const result = await mirror.push(json, async (payload) => {
-      const response = await pushSnapshot(payload, useProjectStore.getState().filePath);
+      const response = await pushSnapshot(
+        payload,
+        useProjectStore.getState().filePath,
+        historyRegistration(),
+      );
       if (rendererSyncWasRejected(response)) {
         throw new Error('The main process rejected the renderer editor sync.');
       }
@@ -423,6 +489,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // saved project and pressing Play would arm the autosave and the next
     // launch would offer to recover a project with no unsaved editorial work.
     if (kind !== 'playhead') useProjectStore.getState().markDirty();
+
+    // Every publish, undo, redo, adoption and clear lands here first; the
+    // report is deduped, so a cursor move reports nothing.
+    reportHistory();
 
     if (adopting) {
       adopting = false;
@@ -822,6 +892,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // that carries it be recognized as this window's own echo instead of
     // being adopted as a second undoable step.
     mirror.markConfirmed(JSON.stringify(reply.data));
+    // The settle moved the step to the other stack without notifying, so the
+    // session would otherwise keep ordering against the pre-undo snapshot.
+    reportHistory();
     // Main tells us how far its renderer-sync order had advanced when it
     // applied this step. A held sibling snapshot at or below that sequence was
     // accepted BEFORE the step and still carries the project as it was then;
@@ -855,6 +928,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   const ready = (async () => {
+    // The session starts out knowing nothing about this window; one report
+    // makes its (possibly empty) stacks part of the merged order.
+    reportHistory();
     if (disposed || !(await ownsTheProject())) return;
     const initialJson = controller.serialize();
     // An edit that arrived during the pull is already armed and owns the
@@ -890,7 +966,9 @@ export function useEditorSync() {
   useEffect(() => createEditorSync({
     controller,
     pullSessionState,
-    pushSnapshot: (payload, filePath) => window.palmier.editor.syncState(payload, filePath),
+    pushSnapshot: (payload, filePath, history) =>
+      window.palmier.editor.syncState(payload, filePath, history),
+    reportHistory: (registration) => window.palmier.editor.reportHistory(registration),
     onApply: (listener) => window.palmier.on('editor:apply-from-main', listener),
     reportSessionPath: (filePath) => window.palmier.project.setSessionPath(filePath),
     requestMainHistory: (direction, mainEntryId) => direction === 'undo'

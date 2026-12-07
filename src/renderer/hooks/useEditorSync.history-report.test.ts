@@ -1,0 +1,205 @@
+/**
+ * The window's half of merged history ordering (upstream #331, phase 2a).
+ *
+ * Main can only order the two processes' histories if the window tells it what
+ * its stacks hold, as identity: a local entry by its own id and label, an
+ * adopted main step by the main id it shadows. These tests pin WHEN that is
+ * reported - every history transition, including the ones that change no
+ * project and notify nobody - and WHAT it contains, because a report that
+ * lags the stack turns into a wrong undo order in main.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { EditorController } from '../../shared/editor/controller';
+import { createEmptyProject } from '../../shared/types/project';
+import type { HistoryRegistration } from '../../shared/editor/history-sync';
+import { useProjectStore } from '../store/project';
+import { useTimelineStore } from '../store/timeline';
+import { createEditorSync, type EditorSync } from './useEditorSync';
+
+const PUSH_DEBOUNCE_MS = 300;
+
+interface Mounted {
+  sync: EditorSync;
+  registrations: HistoryRegistration[];
+  /** Registrations that rode a project push, in push order. */
+  pushed: HistoryRegistration[];
+  apply: (payload: unknown, metadata?: unknown) => void;
+}
+
+function mount(options: {
+  requestMainHistory?: (direction: 'undo' | 'redo') => Promise<unknown>;
+} = {}): Mounted {
+  const registrations: HistoryRegistration[] = [];
+  const pushed: HistoryRegistration[] = [];
+  const listeners: Array<(payload: unknown, metadata?: unknown) => void> = [];
+  const sync = createEditorSync({
+    controller: useTimelineStore.getState().controller,
+    pullSessionState: async () => ({ project: null, filePath: null }),
+    pushSnapshot: async (_payload, _filePath, history) => {
+      pushed.push(history);
+      return { success: true, sequence: pushed.length };
+    },
+    reportHistory: async (registration) => {
+      registrations.push(registration);
+      return { success: true };
+    },
+    onApply: (listener) => {
+      listeners.push(listener);
+      return () => {
+        listeners.splice(listeners.indexOf(listener), 1);
+      };
+    },
+    reportSessionPath: async () => ({ success: true }),
+    ...(options.requestMainHistory
+      ? { requestMainHistory: options.requestMainHistory }
+      : {}),
+  });
+  return {
+    sync,
+    registrations,
+    pushed,
+    apply: (payload, metadata) => {
+      for (const listener of [...listeners]) listener(payload, metadata);
+    },
+  };
+}
+
+function controller(): EditorController {
+  return useTimelineStore.getState().controller;
+}
+
+function latest(mounted: Mounted): HistoryRegistration {
+  return mounted.registrations[mounted.registrations.length - 1];
+}
+
+function resetRenderer(): void {
+  controller().loadProject(createEmptyProject('Local'));
+  useProjectStore.setState({
+    name: 'Untitled Project',
+    filePath: null,
+    isLoaded: false,
+    hasUnsavedChanges: false,
+  });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  resetRenderer();
+  useTimelineStore.setState({ delegateHistory: null });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('history reports', () => {
+  it('reports the stacks on mount, with a stable instance identity', async () => {
+    const window = mount();
+    await window.sync.ready;
+
+    expect(latest(window)).toMatchObject({
+      epoch: controller().getHistoryEpoch(),
+      undo: [],
+      redo: [],
+    });
+    expect(latest(window).instanceId.length).toBeGreaterThan(0);
+    // Every later report of this window names the same controller instance, so
+    // the session can tell a reload from a cleared history.
+    const instanceId = latest(window).instanceId;
+    controller().addTrack('video', 'Local edit');
+    expect(latest(window).instanceId).toBe(instanceId);
+    window.sync.dispose();
+  });
+
+  it('reports a local entry by its own id and label, and drops it on undo', async () => {
+    const window = mount();
+    await window.sync.ready;
+
+    controller().addTrack('video', 'Local edit');
+    const entry = latest(window).undo;
+    expect(entry).toHaveLength(1);
+    expect(entry[0]).toMatchObject({ kind: 'local', name: 'addTrack' });
+    expect(latest(window).redo).toEqual([]);
+
+    controller().undo();
+    expect(latest(window).undo).toEqual([]);
+    expect(latest(window).redo).toEqual(entry);
+    window.sync.dispose();
+  });
+
+  it('reports an adopted main step by the main id it shadows', async () => {
+    const window = mount();
+    await window.sync.ready;
+
+    window.apply(JSON.stringify(createEmptyProject('Agent state')), {
+      source: 'main',
+      kind: 'edit',
+      mainEntryId: 7,
+    });
+
+    expect(latest(window).undo).toEqual([{ kind: 'main', mainEntryId: 7 }]);
+    window.sync.dispose();
+  });
+
+  it('reports the settle of a delegated undo even though it notifies nobody', async () => {
+    const before = createEmptyProject('Before agent');
+    const window = mount({
+      requestMainHistory: async () => ({ success: true, data: before }),
+    });
+    await window.sync.ready;
+    window.apply(JSON.stringify(createEmptyProject('After agent')), {
+      source: 'main',
+      kind: 'edit',
+      mainEntryId: 7,
+    });
+    expect(latest(window).undo).toEqual([{ kind: 'main', mainEntryId: 7 }]);
+
+    useTimelineStore.getState().undo();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The step moved to redo: main needs that to order the next undo.
+    expect(latest(window).undo).toEqual([]);
+    expect(latest(window).redo).toEqual([{ kind: 'main', mainEntryId: 7 }]);
+    window.sync.dispose();
+  });
+
+  it('reports a cleared history with its new epoch', async () => {
+    const window = mount();
+    await window.sync.ready;
+    controller().addTrack('video', 'Local edit');
+    const epoch = latest(window).epoch;
+
+    controller().loadProject(createEmptyProject('Other document'));
+
+    expect(latest(window)).toMatchObject({ epoch: epoch + 1, undo: [], redo: [] });
+    window.sync.dispose();
+  });
+
+  it('rides a project push so the write and the stacks that produced it arrive together', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushed.length = 0;
+
+    controller().addTrack('video', 'Local edit');
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    expect(window.pushed).toHaveLength(1);
+    expect(window.pushed[0].undo).toEqual([
+      expect.objectContaining({ kind: 'local', name: 'addTrack' }),
+    ]);
+    // Same identity as the standalone report: one controller instance.
+    expect(window.pushed[0].instanceId).toBe(latest(window).instanceId);
+    window.sync.dispose();
+  });
+
+  it('reports nothing after dispose', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.sync.dispose();
+    const count = window.registrations.length;
+
+    controller().addTrack('video', 'After dispose');
+
+    expect(window.registrations).toHaveLength(count);
+  });
+});
