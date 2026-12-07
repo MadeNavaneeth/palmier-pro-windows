@@ -118,6 +118,29 @@ export interface TimelineLaneRow {
   range: LaneRange;
 }
 
+/** Stable key of one rendered mini-lane row. */
+export function timelineLaneRowKey(row: TimelineLaneRow): string {
+  return `${row.clipId}:${row.lane.id}`;
+}
+
+/**
+ * Whether a live drag's source dot still exists in the current rows.
+ *
+ * A drag owns its pointer through the grabbed dot. If that dot disappears
+ * mid-gesture (undo, an agent edit, a selection change), the unmounted button
+ * never delivers a terminal pointer event or lost pointer capture, so the
+ * lane stack would keep the stale drag and refuse every later gesture until
+ * Escape. Neighbour-only changes keep the source, so they keep the drag.
+ */
+export function timelineLaneDragSourceExists(
+  rows: readonly TimelineLaneRow[],
+  rowKey: string,
+  frame: number,
+): boolean {
+  const row = rows.find((candidate) => timelineLaneRowKey(candidate) === rowKey);
+  return row?.lane.track.some((point) => point.frame === frame) ?? false;
+}
+
 /** Name a lane row announces: label, title text, then the asset id. */
 function clipLabelOf(clip: Clip): string {
   return clip.label ?? clip.text ?? clip.assetId;

@@ -11,9 +11,16 @@
 import { describe, expect, it } from 'vitest';
 import type { Clip } from '../../shared/types/project';
 import {
+  dragKeyframeTargetFrame,
+  frameToLaneFraction,
+  laneXToFrame,
+} from './keyframe-lane';
+import {
   KEYFRAME_LANE_ROW_HEIGHT,
   TRACK_ROW_HEIGHT,
+  timelineLaneDragSourceExists,
   timelineLaneRect,
+  timelineLaneRowKey,
   timelineLaneRowsForTrack,
   timelineTrackBlocks,
   trackIndexAtY,
@@ -96,6 +103,78 @@ describe('timelineLaneRect', () => {
 
   it('never collapses to a zero-width lane', () => {
     expect(timelineLaneRect({ start: 7, end: 8 }, 0, 0.1).width).toBe(1);
+  });
+});
+
+describe('timeline lane interaction mapping', () => {
+  const VIEWPORT = { scrollFrame: 5, pixelsPerFrame: 2 };
+  const row = () => timelineLaneRowsForTrack(
+    [clipWith({
+      startFrame: 10,
+      durationFrames: 50,
+      motionX: [
+        { frame: 10, value: 0 },
+        { frame: 40, value: 5 },
+        { frame: 60, value: 10 },
+      ],
+    })],
+    new Set(['clip-1']),
+  )[0]!;
+
+  it('maps a pointer x on a lane back to the timeline frame it sits over', () => {
+    // The editable lane reuses the timeline's own frame->pixel mapping, so a
+    // gesture on a dot must resolve to the frame that dot is drawn at.
+    const laneRow = row();
+    const rect = timelineLaneRect(laneRow.range, VIEWPORT.scrollFrame, VIEWPORT.pixelsPerFrame);
+    for (const frame of [laneRow.range.start, 25, laneRow.range.end]) {
+      const x = frameToLaneFraction(frame, laneRow.range) * rect.width;
+      expect(laneXToFrame(x, laneRow.range, rect.width)).toBe(frame);
+      // Same pixel the clip's ruler position puts that frame at.
+      expect(rect.left + x).toBe((frame - VIEWPORT.scrollFrame) * VIEWPORT.pixelsPerFrame);
+    }
+  });
+
+  it('plans drags with the shared snap and neighbour clamp', () => {
+    const laneRow = row();
+    const width = timelineLaneRect(laneRow.range, VIEWPORT.scrollFrame, VIEWPORT.pixelsPerFrame).width;
+    // Dragging frame 40 rightwards may not reach or pass 60...
+    expect(dragKeyframeTargetFrame(laneRow.lane.track, 40, 1000, laneRow.range, width)).toBe(59);
+    // ...nor leftwards reach or pass 10.
+    expect(dragKeyframeTargetFrame(laneRow.lane.track, 40, -1000, laneRow.range, width)).toBe(11);
+    // A pointer over the dot's own pixel is a no-op.
+    const ownX = frameToLaneFraction(40, laneRow.range) * width;
+    expect(dragKeyframeTargetFrame(laneRow.lane.track, 40, ownX, laneRow.range, width)).toBe(40);
+  });
+});
+
+describe('timelineLaneDragSourceExists', () => {
+  const rows = () => timelineLaneRowsForTrack(
+    [clipWith({ motionX: [{ frame: 0, value: 0 }, { frame: 10, value: 1 }] })],
+    new Set(['clip-1']),
+  );
+
+  it('keeps a drag while its row still carries the grabbed frame', () => {
+    const [row] = rows();
+    expect(timelineLaneRowKey(row!)).toBe('clip-1:x');
+    expect(timelineLaneDragSourceExists(rows(), 'clip-1:x', 10)).toBe(true);
+  });
+
+  it('drops a drag whose dot or row disappeared', () => {
+    expect(timelineLaneDragSourceExists(rows(), 'clip-1:x', 20)).toBe(false);
+    expect(timelineLaneDragSourceExists(rows(), 'clip-1:y', 10)).toBe(false);
+    expect(timelineLaneDragSourceExists([], 'clip-1:x', 10)).toBe(false);
+  });
+
+  it('ignores neighbour changes: only the source frame keeps the drag', () => {
+    const changed = timelineLaneRowsForTrack(
+      [clipWith({ motionX: [
+        { frame: 0, value: 0 },
+        { frame: 10, value: 1 },
+        { frame: 20, value: 2 },
+      ] })],
+      new Set(['clip-1']),
+    );
+    expect(timelineLaneDragSourceExists(changed, 'clip-1:x', 10)).toBe(true);
   });
 });
 

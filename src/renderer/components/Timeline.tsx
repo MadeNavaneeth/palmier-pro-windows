@@ -286,7 +286,11 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
                   />
                   <div id={`track-keyframe-lanes-${track.id}`}>
                     {expandedKeyframeTrackIds.has(track.id) && (
-                      <TimelineKeyframeLanes rows={rows} viewport={viewport} />
+                      <TimelineKeyframeLanes
+                        rows={rows}
+                        viewport={viewport}
+                        locked={track.locked}
+                      />
                     )}
                   </div>
                 </div>
