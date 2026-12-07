@@ -148,4 +148,22 @@ describe('Inspector keyframe lanes', () => {
     expect(html).toContain('Click a dot to select a keyframe');
     expect(html).not.toContain('data-lane-selection');
   });
+
+  it('documents add and remove gestures on the lane and its dots', () => {
+    state.clip = clipWith({ motionX: [{ frame: 0, value: 0 }, { frame: 60, value: 10 }] });
+    const html = render();
+
+    // The lane is a labelled group whose description explains the add gesture.
+    expect(html).toContain('role="group"');
+    expect(html).toContain('aria-label="X keyframe lane"');
+    expect(html).toContain('data-lane-add-hint');
+    expect(html).toContain('Double-click to add a keyframe at the clicked frame');
+    // Dots expose the remove gesture to assistive tech and in their tooltip.
+    expect(html).toContain('aria-keyshortcuts="Delete Backspace"');
+    expect(html).toContain('press Delete to remove this keyframe');
+    expect(html).toContain('Alt+click or Delete to remove');
+    // The visible hint teaches both gestures and the keyboard add.
+    expect(html).toContain('double-click a lane adds at that frame');
+    expect(html).toContain('Insert adds at the playhead');
+  });
 });

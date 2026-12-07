@@ -8,8 +8,10 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { evaluateMotion, sanitizeMotion } from '../../shared/media/motion';
 import {
   KEYFRAME_GRAB_RADIUS_PX,
+  addKeyframeToTrack,
   LANE_CURVE_SAMPLES_PER_SEGMENT,
   LANE_ZOOM_STEPS,
   clampKeyframeFrame,
@@ -20,12 +22,14 @@ import {
   laneCurvePolyline,
   laneRange,
   laneSpan,
+  laneValueAtFrame,
   laneValueRange,
   laneXToFrame,
   moveKeyframeInTrack,
   nearestKeyframeFrame,
   nearestKeyframeToX,
   nextLaneZoom,
+  removeKeyframeFromTrack,
   sampleLaneCurve,
   stepKeyframeFrame,
   valueToLaneFraction,
@@ -268,6 +272,116 @@ describe('moveKeyframeInTrack', () => {
     // track writer an unsorted track.
     expect(moveKeyframeInTrack(TRACK, 60, 5)?.map((point) => point.frame))
       .toEqual([0, 5, 30, 90]);
+  });
+});
+
+describe('laneValueAtFrame', () => {
+  it('captures the evaluated value, so an added point sits on the curve', () => {
+    // Same evaluator playback uses, including eased segments: at frame 45 the
+    // track is halfway between 20 (frame 30) and 30 (frame 60).
+    expect(laneValueAtFrame(TRACK, 45)).toBe(evaluateMotion(TRACK, 45));
+    expect(laneValueAtFrame(TRACK, 45)).toBe(25);
+    const eased = [{ frame: 0, value: 0, easing: 'easeIn' as const }, { frame: 10, value: 100 }];
+    expect(laneValueAtFrame(eased, 5)).toBe(evaluateMotion(eased, 5));
+    expect(laneValueAtFrame(eased, 5)).toBe(25);
+  });
+
+  it('clamps outside the ends exactly like playback', () => {
+    expect(laneValueAtFrame(TRACK, -50)).toBe(10);
+    expect(laneValueAtFrame(TRACK, 0)).toBe(10);
+    expect(laneValueAtFrame(TRACK, 500)).toBe(40);
+    expect(laneValueAtFrame(TRACK, 90)).toBe(40);
+  });
+
+  it('falls back to the static value when there is no track', () => {
+    expect(laneValueAtFrame(undefined, 30, 12)).toBe(12);
+    expect(laneValueAtFrame([], 30, -3)).toBe(-3);
+    expect(laneValueAtFrame(undefined, 30)).toBe(0);
+  });
+});
+
+describe('addKeyframeToTrack', () => {
+  it('inserts the captured point in frame order and keeps the others', () => {
+    const added = addKeyframeToTrack(TRACK, 45, 25);
+    expect(added.map((point) => point.frame)).toEqual([0, 30, 45, 60, 90]);
+    expect(added.find((point) => point.frame === 45)).toEqual({ frame: 45, value: 25 });
+    // Existing points, easing included, are untouched.
+    const eased = [
+      { frame: 0, value: 1, easing: 'easeIn' as const },
+      { frame: 10, value: 2 },
+    ];
+    expect(addKeyframeToTrack(eased, 5, 1.5)).toEqual([
+      { frame: 0, value: 1, easing: 'easeIn' },
+      { frame: 5, value: 1.5 },
+      { frame: 10, value: 2 },
+    ]);
+    // The input track is not mutated.
+    expect(TRACK).toHaveLength(4);
+  });
+
+  it('creates a one-point track when the track is absent or empty', () => {
+    expect(addKeyframeToTrack(undefined, 12, 7)).toEqual([{ frame: 12, value: 7 }]);
+    expect(addKeyframeToTrack([], 12, 7)).toEqual([{ frame: 12, value: 7 }]);
+  });
+
+  it('leaves duplicate frames to the sanitizer, which keeps the new point', () => {
+    // The component only adds on empty lane space, so this is the defensive
+    // path: the motion sanitizer collapses same-frame points last-wins.
+    const duplicated = addKeyframeToTrack(TRACK, 30, 99);
+    expect(duplicated).toHaveLength(5);
+    expect(sanitizeMotion(duplicated)).toEqual([
+      { frame: 0, value: 10 },
+      { frame: 30, value: 99 },
+      { frame: 60, value: 30 },
+      { frame: 90, value: 40 },
+    ]);
+  });
+
+  it('keeps a two-point track valid and a one-point track legal', () => {
+    const single = [{ frame: 10, value: 4 }];
+    const two = addKeyframeToTrack(single, 20, 4);
+    expect(sanitizeMotion(two)).toEqual(two);
+    // One point is legal in the Inspector even though the sanitizer refuses
+    // it; the component keeps it as-is, the same rule drag uses.
+    expect(sanitizeMotion(single)).toBeUndefined();
+  });
+});
+
+describe('removeKeyframeFromTrack', () => {
+  it('removes only the requested frame and keeps values and easing', () => {
+    const track = [
+      { frame: 0, value: 10 },
+      { frame: 30, value: 20, easing: 'easeOut' as const },
+      { frame: 60, value: 30 },
+    ];
+    expect(removeKeyframeFromTrack(track, 30)).toEqual([
+      { frame: 0, value: 10 },
+      { frame: 60, value: 30 },
+    ]);
+    expect(track).toHaveLength(3);
+  });
+
+  it('is undefined when there is nothing to remove', () => {
+    expect(removeKeyframeFromTrack(undefined, 0)).toBeUndefined();
+    expect(removeKeyframeFromTrack([], 0)).toBeUndefined();
+    expect(removeKeyframeFromTrack(TRACK, 45)).toBeUndefined();
+  });
+
+  it('returns an empty track for the last point, which callers clear', () => {
+    expect(removeKeyframeFromTrack([{ frame: 7, value: 3 }], 7)).toEqual([]);
+    // Nothing is left for the selection to point at.
+    expect(nearestKeyframeFrame([], 7)).toBeUndefined();
+  });
+
+  it('hands short remainders back to the writer rules', () => {
+    // Motion/volume accept one point; the opacity writer requires two, so the
+    // component clears instead of submitting a one-point opacity track.
+    const two = [{ frame: 0, value: 0 }, { frame: 10, value: 1 }];
+    const one = removeKeyframeFromTrack(two, 0);
+    expect(one).toEqual([{ frame: 10, value: 1 }]);
+    // The shared sanitizer refuses a one-point remainder: that is why the
+    // opacity writer clears, while motion/volume keep it via `?? next`.
+    expect(sanitizeMotion(one)).toBeUndefined();
   });
 });
 
