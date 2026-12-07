@@ -79,6 +79,61 @@ export function previousEditPoint(
   return null;
 }
 
+/** Options for {@link timelineExtent}. */
+export interface TimelineExtentOptions {
+  /**
+   * Frames appended after the last clip ends. The interactive timeline pads
+   * its scrollable length so there is room to drop clips past the end; the
+   * true content end passes nothing.
+   */
+  pad?: number;
+  /**
+   * Extent reported for an empty timeline, instead of padding. The editor
+   * store keeps a usable default length before the first clip exists; a
+   * content extent passes nothing and gets 0.
+   */
+  empty?: Frame;
+}
+
+/**
+ * Memoized content end, keyed by the clips array.
+ *
+ * Project state is immutable: every edit replaces the clips array rather than
+ * mutating it, so an unchanged reference means an unchanged extent. That turns
+ * the per-tick playback bound into a map lookup instead of a scan over every
+ * clip, and undo/redo needs no invalidation hook because a restored project
+ * brings its own array back with it.
+ */
+const contentEndCache = new WeakMap<readonly EditPointClip[], Frame>();
+
+/**
+ * Last frame occupied by any clip, plus optional padding.
+ *
+ * The one authoritative scan for every consumer of the composition's extent:
+ * the editor store's padded duration, preview playback bounds, the preview
+ * scrubber, the project digest, compound-clip creation, and export. Callers
+ * differ only in the options they pass, never in the arithmetic.
+ */
+export function timelineExtent(
+  clips: readonly EditPointClip[],
+  options: TimelineExtentOptions = {},
+): Frame {
+  const { pad = 0, empty = 0 } = options;
+  if (clips.length === 0) return empty;
+
+  let end = contentEndCache.get(clips);
+  if (end === undefined) {
+    end = 0;
+    for (const clip of clips) {
+      if (!Number.isFinite(clip.startFrame) || !Number.isFinite(clip.durationFrames)) continue;
+      end = Math.max(end, clip.startFrame + clip.durationFrames);
+    }
+    end = Math.max(0, Math.round(end));
+    contentEndCache.set(clips, end);
+  }
+  return end + pad;
+}
+
 /**
  * Last frame occupied by any clip — the true end of the edit.
  *
@@ -87,10 +142,5 @@ export function previousEditPoint(
  * of the material, not in that padding.
  */
 export function timelineContentEnd(clips: readonly EditPointClip[]): Frame {
-  let end = 0;
-  for (const clip of clips) {
-    if (!Number.isFinite(clip.startFrame) || !Number.isFinite(clip.durationFrames)) continue;
-    end = Math.max(end, clip.startFrame + clip.durationFrames);
-  }
-  return Math.max(0, Math.round(end));
+  return timelineExtent(clips);
 }

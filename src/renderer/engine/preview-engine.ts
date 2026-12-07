@@ -19,6 +19,7 @@ import { clampEdgeValue } from '../../shared/editor/edge-effects';
 import { drawTitle } from './title-render';
 import { drawShapeBox } from './shape-render';
 import { evaluateMotion } from '../../shared/media/motion';
+import { timelineExtent } from '../../shared/editor/edit-points';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -536,9 +537,7 @@ export class PreviewEngine {
 
   private getProjectDuration(): Frame {
     if (!this.project) return 0;
-    const clips = this.project.timeline.clips;
-    if (clips.length === 0) return 0;
-    return Math.max(...clips.map((c) => c.startFrame + c.durationFrames));
+    return timelineExtent(this.project.timeline.clips);
   }
 
   private clearCanvas(): void {

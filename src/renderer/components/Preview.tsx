@@ -24,6 +24,7 @@ import {
 } from '../../shared/editor/playback-rate';
 import { GUIDE_KINDS, GUIDE_LABELS, type GuideKind } from '../../shared/preview/guides';
 import { listGridLayoutPresets, type GridLayoutPreset } from '../../shared/editor/grid-layout';
+import { timelineExtent } from '../../shared/editor/edit-points';
 
 export { PLAYBACK_RATE_PRESETS } from '../../shared/editor/playback-rate';
 
@@ -52,12 +53,7 @@ export function Preview() {
   const loopInFrame = useTimelineStore((state) => state.project.timeline.inFrame);
   const loopOutFrame = useTimelineStore((state) => state.project.timeline.outFrame);
   const durationFrames = useTimelineStore((state) =>
-    Math.max(
-      1,
-      ...state.project.timeline.clips.map(
-        (clip) => clip.startFrame + clip.durationFrames,
-      ),
-    ),
+    Math.max(1, timelineExtent(state.project.timeline.clips)),
   );
   const hasVisualClipAtPlayhead = useTimelineStore((state) =>
     state.project.timeline.clips.some(

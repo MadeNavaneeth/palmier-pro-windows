@@ -8,6 +8,7 @@ import {
   nextEditPoint,
   previousEditPoint,
   timelineContentEnd,
+  timelineExtent,
   type EditPointClip,
 } from './edit-points';
 
@@ -107,5 +108,69 @@ describe('timelineContentEnd', () => {
         { startFrame: Number.NaN, durationFrames: 900, trackId: 'v1' },
       ]),
     ).toBe(30);
+  });
+});
+
+describe('timelineExtent', () => {
+  type ExtentTestClip = EditPointClip & { type: 'video' | 'title' };
+  const mediaAndCaption: ExtentTestClip[] = [
+    { startFrame: 0, durationFrames: 60, trackId: 'v1', type: 'video' },
+    { startFrame: 30, durationFrames: 90, trackId: 'c1', type: 'title' },
+  ];
+
+  it('takes the farthest end across media and caption clips', () => {
+    // The media ends at 60; the caption runs to 120 and wins.
+    expect(timelineExtent(mediaAndCaption)).toBe(120);
+  });
+
+  it('handles a caption-only timeline', () => {
+    const captions: ExtentTestClip[] = [
+      { startFrame: 45, durationFrames: 15, trackId: 'c1', type: 'title' },
+    ];
+    expect(timelineExtent(captions)).toBe(60);
+  });
+
+  it('reports zero for an empty timeline, or the caller default when given one', () => {
+    expect(timelineExtent([])).toBe(0);
+    expect(timelineExtent([], { empty: 300 })).toBe(300);
+  });
+
+  it('applies padding to the material, not to the empty default', () => {
+    expect(timelineExtent(mediaAndCaption, { pad: 90 })).toBe(210);
+    expect(timelineExtent([], { pad: 90, empty: 300 })).toBe(300);
+  });
+
+  it('ignores unusable geometry', () => {
+    expect(
+      timelineExtent([
+        { startFrame: Number.NaN, durationFrames: 900, trackId: 'v1' },
+        { startFrame: 0, durationFrames: Number.POSITIVE_INFINITY, trackId: 'v1' },
+        { startFrame: 40, durationFrames: 20, trackId: 'v1' },
+      ]),
+    ).toBe(60);
+  });
+
+  it('recomputes when the clips array changes', () => {
+    const first = [{ startFrame: 0, durationFrames: 30, trackId: 'v1' }];
+    expect(timelineExtent(first)).toBe(30);
+    const extended = [...first, { startFrame: 10, durationFrames: 50, trackId: 'v1' }];
+    expect(timelineExtent(extended)).toBe(60);
+  });
+
+  it('scans an unchanged clips array once', () => {
+    let durationReads = 0;
+    const clip: EditPointClip = { startFrame: 0, durationFrames: 30, trackId: 'v1' };
+    Object.defineProperty(clip, 'durationFrames', {
+      get: () => {
+        durationReads += 1;
+        return 30;
+      },
+    });
+    const clips = [clip];
+
+    expect(timelineExtent(clips)).toBe(30);
+    const readsAfterFirstScan = durationReads;
+    expect(timelineExtent(clips)).toBe(30);
+    expect(durationReads).toBe(readsAfterFirstScan);
   });
 });
