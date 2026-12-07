@@ -117,7 +117,7 @@ describe('loadNativeAddon', () => {
     const addon = await loadNativeAddon();
     expect(addon).not.toBeNull();
     // The surface the preview compositor calls.
-    expect(typeof addon.compositeFrameGpu).toBe('function');
+    expect(typeof addon?.compositeFrameGpu).toBe('function');
   }, 30_000);
 });
 
