@@ -7,6 +7,23 @@ export type GenerationType = 'image' | 'video' | 'audio';
 export type GenerationStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
 export type GenerationCancellationSupport = 'remote' | 'local-only';
 
+/** Input modalities a generation model can read. Every model takes the prompt text. */
+export type GenerationInputType = 'text' | 'image' | 'video';
+
+/**
+ * What one catalogued model can read and produce, when the provider documents
+ * it. Every field is optional: omitted means the provider publishes nothing
+ * for it, never an assumed capability.
+ */
+export interface GenerationModelCapabilities {
+  /** Input modalities the model's payload can carry (text is the prompt). */
+  input?: GenerationInputType[];
+  /** Output media types this model produces. */
+  output?: GenerationType[];
+  /** One-line description from the provider's own documentation. */
+  description?: string;
+}
+
 /**
  * Per-model output-duration limits, only when the provider's own model
  * definition documents them: either a closed set of allowed durations
@@ -111,4 +128,12 @@ export interface GenerationProvider {
    * per-model limits.
    */
   getModelDurationLimits?(model: string): GenerationDurationLimits | undefined;
+
+  /**
+   * Documented capabilities for one model, or undefined when the provider
+   * publishes none for it. Optional for compatibility with adapters/fakes
+   * that predate this field; omitted means no model has metadata, and the
+   * flat getModels(type) catalog is the only thing the UI has to show.
+   */
+  getModelCapabilities?(model: string): GenerationModelCapabilities | undefined;
 }

@@ -7,6 +7,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import type {
   GenerationExecutionContext,
+  GenerationModelCapabilities,
   GenerationProvider,
   GenerationRequest,
   GenerationResult,
@@ -16,6 +17,7 @@ import {
   setGenerationProviders,
   configuredProvidersFor,
   listGenerationProviders,
+  modelCapabilitiesFor,
   runGeneration,
   GenerationTimeoutError,
   GenerationDurationLimitError,
@@ -358,5 +360,83 @@ describe('per-model duration limits', () => {
     });
     expect(omitted.status).toBe('completed');
     expect(generate).toHaveBeenCalledTimes(2);
+  });
+});
+
+/**
+ * Capability-grouped catalog metadata (#406/#411 remainder): optional
+ * per-model metadata merged into the provider summary. Older adapters and
+ * fakes must keep the summary shape with an empty map, and a model listed
+ * under several types must merge rather than overwrite.
+ */
+describe('per-model capability metadata', () => {
+  it('is an empty map for a provider that publishes none', () => {
+    const provider = fakeProvider({ id: 'legacy' });
+    expect(provider.getModelCapabilities).toBeUndefined();
+    expect(modelCapabilitiesFor(provider)).toEqual({});
+    setGenerationProviders([provider]);
+    expect(listGenerationProviders()[0].modelCapabilities).toEqual({});
+  });
+
+  it('keys declared metadata by model and drops models the provider left undocumented', () => {
+    const provider = fakeProvider({
+      getModels: (type) => type === 'image' ? ['a', 'b'] : [],
+      getModelCapabilities: (model) => model === 'a'
+        ? { input: ['text', 'image'], output: ['image'], description: 'A.' }
+        : undefined,
+    });
+
+    expect(modelCapabilitiesFor(provider)).toEqual({
+      a: { input: ['text', 'image'], output: ['image'], description: 'A.' },
+    });
+  });
+
+  it('merges a model listed under several types by unioning inputs and outputs', () => {
+    const declarations: GenerationModelCapabilities[] = [
+      { input: ['text', 'image'], output: ['image'], description: 'First.' },
+      { input: ['text'], output: ['video'], description: 'Second.' },
+    ];
+    let next = 0;
+    const provider = fakeProvider({
+      getModels: (type) => type === 'image' || type === 'video' ? ['shared'] : [],
+      getModelCapabilities: () => declarations[next++],
+    });
+
+    // Input and output union (deduplicated) and the first description wins.
+    expect(modelCapabilitiesFor(provider)).toEqual({
+      shared: {
+        input: ['text', 'image'],
+        output: ['image', 'video'],
+        description: 'First.',
+      },
+    });
+
+    const laterDescription: GenerationModelCapabilities[] = [
+      { input: ['text'], output: ['image'] },
+      { input: ['text'], output: ['image'], description: 'Second.' },
+    ];
+    next = 0;
+    const fillsIn = fakeProvider({
+      getModels: (type) => type === 'image' || type === 'video' ? ['shared'] : [],
+      getModelCapabilities: () => laterDescription[next++],
+    });
+    // A later description still fills in when the first declaration omitted it.
+    expect(modelCapabilitiesFor(fillsIn)).toEqual({
+      shared: { input: ['text'], output: ['image'], description: 'Second.' },
+    });
+  });
+
+  it('surfaces the merged map on the IPC provider summary', () => {
+    setGenerationProviders([fakeProvider({
+      id: 'meta',
+      getModels: (type) => type === 'image' ? ['m1'] : [],
+      getModelCapabilities: () => ({ input: ['text'], output: ['image'] }),
+    })]);
+
+    expect(listGenerationProviders()[0]).toMatchObject({
+      id: 'meta',
+      models: { image: ['m1'], video: [], audio: [] },
+      modelCapabilities: { m1: { input: ['text'], output: ['image'] } },
+    });
   });
 });
