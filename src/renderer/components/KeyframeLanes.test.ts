@@ -129,6 +129,18 @@ describe('Inspector keyframe lanes', () => {
     expect(buttonTag('data-lane-zoom-in')).not.toContain('disabled=""');
   });
 
+  it('renders a per-lane curve view toggle, dots by default', () => {
+    state.clip = clipWith({ motionX: [{ frame: 0, value: 0 }, { frame: 60, value: 10 }] });
+    const html = render();
+
+    expect(html).toContain('data-lane-view-toggle="x"');
+    expect(html).toContain('aria-label="X lane curve view"');
+    expect(html).toContain('aria-pressed="false"');
+    expect(html).toContain('data-lane-view="dots"');
+    // The curve is opt-in: the default markup keeps the dot spine.
+    expect(html).not.toContain('data-lane-curve');
+  });
+
   it('shows the selection hint until a dot is selected', () => {
     state.clip = clipWith({ motionX: [{ frame: 0, value: 0 }, { frame: 60, value: 10 }] });
     const html = render();

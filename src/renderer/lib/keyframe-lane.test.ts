@@ -10,20 +10,26 @@
 import { describe, expect, it } from 'vitest';
 import {
   KEYFRAME_GRAB_RADIUS_PX,
+  LANE_CURVE_SAMPLES_PER_SEGMENT,
   LANE_ZOOM_STEPS,
   clampKeyframeFrame,
   dragKeyframeTargetFrame,
   frameToLaneFraction,
   frameToLaneX,
   grabKeyframeAtX,
+  laneCurvePolyline,
   laneRange,
   laneSpan,
+  laneValueRange,
   laneXToFrame,
   moveKeyframeInTrack,
   nearestKeyframeFrame,
   nearestKeyframeToX,
   nextLaneZoom,
+  sampleLaneCurve,
   stepKeyframeFrame,
+  valueToLaneFraction,
+  valueToLaneY,
 } from './keyframe-lane';
 
 const RANGE = { start: 0, end: 100 };
@@ -262,6 +268,117 @@ describe('moveKeyframeInTrack', () => {
     // track writer an unsorted track.
     expect(moveKeyframeInTrack(TRACK, 60, 5)?.map((point) => point.frame))
       .toEqual([0, 5, 30, 90]);
+  });
+});
+
+describe('laneValueRange / valueToLaneFraction / valueToLaneY', () => {
+  it('spans the min and max keyframe value', () => {
+    expect(laneValueRange([
+      { frame: 0, value: 30 },
+      { frame: 10, value: -5 },
+      { frame: 20, value: 12 },
+    ])).toEqual({ min: -5, max: 30 });
+  });
+
+  it('collapses to the single value of a one-point track', () => {
+    expect(laneValueRange([{ frame: 7, value: 42 }])).toEqual({ min: 42, max: 42 });
+    expect(laneValueRange([])).toEqual({ min: 0, max: 0 });
+  });
+
+  it('normalizes min to 0, max to 1 and clamps outside the range', () => {
+    const range = { min: 10, max: 20 };
+    expect(valueToLaneFraction(10, range)).toBe(0);
+    expect(valueToLaneFraction(15, range)).toBe(0.5);
+    expect(valueToLaneFraction(20, range)).toBe(1);
+    expect(valueToLaneFraction(5, range)).toBe(0);
+    expect(valueToLaneFraction(25, range)).toBe(1);
+  });
+
+  it('puts a degenerate range on the middle line instead of dividing by zero', () => {
+    const flat = { min: 5, max: 5 };
+    expect(valueToLaneFraction(5, flat)).toBe(0.5);
+    expect(valueToLaneY(5, flat)).toBe(50);
+    expect(valueToLaneY(5, flat, 20)).toBe(10);
+  });
+
+  it('inverts y so the maximum sits at the top', () => {
+    const range = { min: 0, max: 100 };
+    expect(valueToLaneY(0, range)).toBe(100);
+    expect(valueToLaneY(100, range)).toBe(0);
+    expect(valueToLaneY(25, range)).toBe(75);
+    expect(valueToLaneY(100, range, 20)).toBe(0);
+  });
+});
+
+describe('sampleLaneCurve', () => {
+  const TRACK_2 = [{ frame: 0, value: 0 }, { frame: 100, value: 100 }];
+  const RANGE_2 = { start: 0, end: 100 };
+
+  it('samples each easing through the shared playback curve', () => {
+    const expectedMidpoint = { linear: 50, easeIn: 25, easeOut: 75, easeInOut: 50 };
+    for (const easing of ['linear', 'easeIn', 'easeOut', 'easeInOut'] as const) {
+      const samples = sampleLaneCurve([{ ...TRACK_2[0]!, easing }, TRACK_2[1]!], RANGE_2, 8);
+      // The first keyframe plus 8 samples per segment.
+      expect(samples).toHaveLength(1 + 8);
+      expect(samples[0]).toEqual({ frame: 0, value: 0 });
+      expect(samples[samples.length - 1]).toEqual({ frame: 100, value: 100 });
+      // u = 0.5 is sample 4 of 8.
+      const midpoint = samples[4]!;
+      expect(midpoint.frame).toBe(50);
+      expect(midpoint.value).toBeCloseTo(expectedMidpoint[easing], 6);
+    }
+  });
+
+  it('distinguishes easeInOut from linear away from the midpoint', () => {
+    const track = [{ frame: 0, value: 0, easing: 'easeInOut' as const }, { frame: 100, value: 100 }];
+    const samples = sampleLaneCurve(track, RANGE_2, 8);
+    expect(samples[2]!.value).toBeCloseTo(12.5, 6); // u = 0.25
+    expect(samples[6]!.value).toBeCloseTo(87.5, 6); // u = 0.75
+  });
+
+  it('keeps the curve flat outside the first and last keyframe', () => {
+    const track = [{ frame: 20, value: 5 }, { frame: 40, value: 15 }];
+    const samples = sampleLaneCurve(track, { start: 0, end: 60 }, 4);
+    // Flat start + first keyframe + 4 samples + flat end.
+    expect(samples).toHaveLength(7);
+    expect(samples[0]).toEqual({ frame: 0, value: 5 });
+    expect(samples[samples.length - 1]).toEqual({ frame: 60, value: 15 });
+    expect(samples.filter((sample) => sample.frame < 20).every((sample) => sample.value === 5)).toBe(true);
+    expect(samples.filter((sample) => sample.frame > 40).every((sample) => sample.value === 15)).toBe(true);
+  });
+
+  it('draws a single-point track as one flat line', () => {
+    expect(sampleLaneCurve([{ frame: 30, value: 7 }], { start: 0, end: 60 })).toEqual([
+      { frame: 0, value: 7 },
+      { frame: 30, value: 7 },
+      { frame: 60, value: 7 },
+    ]);
+  });
+
+  it('has a default sample density and never returns zero samples per segment', () => {
+    const track = [{ frame: 0, value: 0 }, { frame: 10, value: 10 }];
+    expect(sampleLaneCurve(track, { start: 0, end: 10 }))
+      .toHaveLength(1 + LANE_CURVE_SAMPLES_PER_SEGMENT);
+    expect(sampleLaneCurve(track, { start: 0, end: 10 }, 0)).toHaveLength(2);
+    expect(sampleLaneCurve([], { start: 0, end: 10 })).toEqual([]);
+  });
+});
+
+describe('laneCurvePolyline', () => {
+  const TRACK = [{ frame: 0, value: 0 }, { frame: 100, value: 100 }];
+  const RANGE = { start: 0, end: 100 };
+
+  it('maps frames through frameToLaneFraction and values through the value span', () => {
+    // Two samples: frames 0, 50, 100 -> x 0, 50, 100; values 0, 50, 100 -> y 100, 50, 0.
+    expect(laneCurvePolyline(TRACK, RANGE, laneValueRange(TRACK), 2))
+      .toBe('0.00,100.00 50.00,50.00 100.00,0.00');
+  });
+
+  it('reuses the same x mapping as the dots', () => {
+    const xs = laneCurvePolyline(TRACK, RANGE, laneValueRange(TRACK), 2)
+      .split(' ')
+      .map((pair) => Number(pair.split(',')[0]));
+    expect(xs).toEqual([0, 50, 100].map((frame) => frameToLaneFraction(frame, RANGE) * 100));
   });
 });
 

@@ -2,7 +2,7 @@
  * Geometry and hit-testing rules for the Inspector's keyframe lanes.
  *
  * The lanes are a compact visual summary of a clip's active keyframe tracks
- * (upstream #535-541 "visual lane editor", slices 1-2). All lanes of one clip
+ * (upstream #535-541 "visual lane editor", slices 1-3). All lanes of one clip
  * share a single frame range so the tracks line up vertically, and that range
  * is the clip's own span widened to include any keyframe that sits outside it
  * (tracks are absolute-timeline frames and survive trims, so a dot must never
@@ -12,11 +12,17 @@
  * component renders the lane at `width * zoom` and every mapping here stays
  * linear in width. That keeps frame->x and x->frame exact inverses at any zoom.
  *
+ * Slice 3 adds the per-lane curve view: a polyline over the same frame->x
+ * mapping, with values normalized to the track's own min/max and segments
+ * sampled through the shared playback easing (`easedProgress`), so the drawn
+ * shape and the evaluated one cannot diverge. Before the first and after the
+ * last keyframe the curve is flat, matching the evaluator's clamp.
+ *
  * Pure by design: the repository has no DOM test setup, so the load-bearing
  * arithmetic is pinned here instead of in the component.
  */
 
-import type { MotionTrack } from '../../shared/media/motion';
+import { easedProgress, type MotionTrack } from '../../shared/media/motion';
 
 export interface LaneRange {
   /** First frame visible in every lane (inclusive). */
@@ -230,4 +236,96 @@ export function nextLaneZoom(zoom: number, direction: -1 | 1): number {
     return steps.find((step) => step > zoom) ?? steps[steps.length - 1]!;
   }
   return [...steps].reverse().find((step) => step < zoom) ?? steps[0]!;
+}
+
+/** Lowest and highest keyframe value in a track. */
+export interface LaneValueRange {
+  min: number;
+  max: number;
+}
+
+/** Value span of one track, used to normalize the curve view vertically. */
+export function laneValueRange(track: MotionTrack): LaneValueRange {
+  if (track.length === 0) return { min: 0, max: 0 };
+  let min = track[0]!.value;
+  let max = min;
+  for (const point of track) {
+    if (point.value < min) min = point.value;
+    if (point.value > max) max = point.value;
+  }
+  return { min, max };
+}
+
+/**
+ * Vertical fraction of `value` in the range: 0 at the minimum, 1 at the
+ * maximum. A degenerate range (one point, or every value equal) has no height
+ * to normalize against, so it sits on the middle line instead of dividing by
+ * zero. Values outside the range clamp rather than render off-lane.
+ */
+export function valueToLaneFraction(value: number, range: LaneValueRange): number {
+  const span = range.max - range.min;
+  if (!(span > 0)) return 0.5;
+  return Math.min(1, Math.max(0, (value - range.min) / span));
+}
+
+/** SVG y for `value` in a `height`-tall box: the maximum value is at the top. */
+export function valueToLaneY(value: number, range: LaneValueRange, height = 100): number {
+  return (1 - valueToLaneFraction(value, range)) * Math.max(0, height);
+}
+
+/** Samples per eased segment in the curve view polyline. */
+export const LANE_CURVE_SAMPLES_PER_SEGMENT = 8;
+
+export interface LaneCurveSample {
+  frame: number;
+  value: number;
+}
+
+/**
+ * Polyline samples for one track: the exact keyframes plus
+ * `samplesPerSegment` eased samples inside each segment, with the flat clamped
+ * runs before the first and after the last keyframe when `range` extends past
+ * them. Values go through the same `easedProgress` playback uses, so the
+ * curve view cannot drift from the evaluated track.
+ */
+export function sampleLaneCurve(
+  track: MotionTrack,
+  range: LaneRange,
+  samplesPerSegment: number = LANE_CURVE_SAMPLES_PER_SEGMENT,
+): LaneCurveSample[] {
+  if (track.length === 0) return [];
+  const samples = Math.max(1, Math.round(samplesPerSegment));
+  const first = track[0]!;
+  const last = track[track.length - 1]!;
+  const points: LaneCurveSample[] = [];
+  if (range.start < first.frame) points.push({ frame: range.start, value: first.value });
+  points.push({ frame: first.frame, value: first.value });
+  for (let i = 1; i < track.length; i++) {
+    const a = track[i - 1]!;
+    const b = track[i]!;
+    for (let step = 1; step <= samples; step++) {
+      const u = step / samples;
+      points.push({
+        frame: a.frame + (b.frame - a.frame) * u,
+        value: a.value + (b.value - a.value) * easedProgress(u, a.easing),
+      });
+    }
+  }
+  if (range.end > last.frame) points.push({ frame: range.end, value: last.value });
+  return points;
+}
+
+/**
+ * SVG `points` attribute for the curve view: samples mapped through the same
+ * frame->x fraction as the dots and normalized by the track's value span.
+ */
+export function laneCurvePolyline(
+  track: MotionTrack,
+  range: LaneRange,
+  valueRange: LaneValueRange = laneValueRange(track),
+  samplesPerSegment: number = LANE_CURVE_SAMPLES_PER_SEGMENT,
+): string {
+  return sampleLaneCurve(track, range, samplesPerSegment)
+    .map((sample) => `${(frameToLaneFraction(sample.frame, range) * 100).toFixed(2)},${valueToLaneY(sample.value, valueRange).toFixed(2)}`)
+    .join(' ');
 }
