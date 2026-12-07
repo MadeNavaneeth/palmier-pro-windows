@@ -4,7 +4,7 @@
  * keypoints, undefined fallback for absent tracks.
  */
 import { describe, it, expect } from 'vitest';
-import { sanitizeMotion, evaluateMotion } from './motion';
+import { easedProgress, evaluateMotion, sanitizeMotion } from './motion';
 
 describe('sanitizeMotion', () => {
   it('sorts, rounds frames, dedupes duplicates last-wins', () => {
@@ -49,6 +49,33 @@ describe('evaluateMotion', () => {
 
   it('returns undefined for an absent track so callers use the static field', () => {
     expect(evaluateMotion(undefined, 10)).toBeUndefined();
+  });
+});
+
+describe('easedProgress', () => {
+  it('hits the endpoints for every easing', () => {
+    for (const easing of ['linear', 'easeIn', 'easeOut', 'easeInOut'] as const) {
+      expect(easedProgress(0, easing)).toBe(0);
+      expect(easedProgress(1, easing)).toBe(1);
+    }
+  });
+
+  it('matches the playback curve at the midpoint', () => {
+    expect(easedProgress(0.5, 'linear')).toBe(0.5);
+    expect(easedProgress(0.5, 'easeIn')).toBe(0.25);
+    expect(easedProgress(0.5, 'easeOut')).toBe(0.75);
+    expect(easedProgress(0.5, 'easeInOut')).toBe(0.5);
+    // easeInOut is the one that differs from linear away from the midpoint.
+    expect(easedProgress(0.25, 'easeInOut')).toBeCloseTo(0.125, 6);
+    expect(easedProgress(0.75, 'easeInOut')).toBeCloseTo(0.875, 6);
+  });
+
+  it('clamps out-of-range time and treats unknown easing as linear', () => {
+    expect(easedProgress(-2, 'easeIn')).toBe(0);
+    expect(easedProgress(3, 'easeOut')).toBe(1);
+    expect(easedProgress(0.5, 'wobble')).toBe(0.5);
+    expect(easedProgress(0.5, undefined)).toBe(0.5);
+    expect(easedProgress(Number.NaN, 'easeIn')).toBe(0);
   });
 });
 
