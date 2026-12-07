@@ -53,6 +53,62 @@ const RECRAFT_V3_TEXT_TO_IMAGE = 'fal-ai/recraft/v3/text-to-image';
  */
 const MINIMAX_VIDEO_01 = 'fal-ai/minimax/video-01';
 
+/** Subset of fal's queue status document that this module reads. */
+interface FalQueueStatus {
+  status?: string;
+  error?: string;
+}
+
+/** Subset of fal's queue result document that this module reads. */
+interface FalResultPayload {
+  images?: Array<{ url?: string }>;
+  video?: { url?: string };
+  output?: { url?: string };
+  url?: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asUrlOutput(value: unknown): { url?: string } | undefined {
+  const record = asRecord(value);
+  return record ? { url: asString(record.url) } : undefined;
+}
+
+/**
+ * Narrow parsed fal JSON to the fields this module reads.
+ *
+ * fal's queue API crosses the network boundary and is parsed as unknown JSON,
+ * so every consumed field is checked here. Absent or wrongly-typed fields read
+ * as undefined, which is how fal already reports fields it has no value for.
+ */
+function parseQueueStatus(value: unknown): FalQueueStatus {
+  const record = asRecord(value) ?? {};
+  return { status: asString(record.status), error: asString(record.error) };
+}
+
+function parseResultPayload(value: unknown): FalResultPayload | null {
+  // A null document stays null so the existing timeout branch still fires;
+  // any other non-object reads as an empty result, as before.
+  if (value === null || value === undefined) return null;
+  const record = asRecord(value) ?? {};
+  return {
+    images: Array.isArray(record.images)
+      ? record.images.map((image) => ({ url: asString(asRecord(image)?.url) }))
+      : undefined,
+    video: asUrlOutput(record.video),
+    output: asUrlOutput(record.output),
+    url: asString(record.url),
+  };
+}
+
 export class FalProvider implements GenerationProvider {
   readonly id = 'fal';
   readonly name = 'fal.ai';
@@ -139,7 +195,7 @@ export class FalProvider implements GenerationProvider {
       execution?.onProviderRequest(request_id);
 
       // Poll for completion
-      let result: any = null;
+      let result: FalResultPayload | null = null;
       let attempts = 0;
       const maxAttempts = 300; // 5 min at 1s polling
 
@@ -156,7 +212,7 @@ export class FalProvider implements GenerationProvider {
         );
 
         if (!statusResponse.ok) continue;
-        const statusData = await statusResponse.json();
+        const statusData = parseQueueStatus(await statusResponse.json());
 
         if (statusData.status === 'COMPLETED') {
           // Fetch result
@@ -167,7 +223,7 @@ export class FalProvider implements GenerationProvider {
               signal: execution?.signal,
             },
           );
-          result = await resultResponse.json();
+          result = parseResultPayload(await resultResponse.json());
           break;
         }
 
@@ -212,11 +268,11 @@ export class FalProvider implements GenerationProvider {
         elapsedMs: Date.now() - startTime,
         metadata: { model, provider: 'fal' },
       };
-    } catch (err: any) {
+    } catch (err) {
       return {
         id: request.id,
         status: 'failed',
-        error: err.message,
+        error: err instanceof Error ? err.message : String(err),
         elapsedMs: Date.now() - startTime,
       };
     }
@@ -297,7 +353,7 @@ export class FalProvider implements GenerationProvider {
     return payload;
   }
 
-  private extractUrl(result: any, _type: GenerationType): string | null {
+  private extractUrl(result: FalResultPayload, _type: GenerationType): string | null {
     // fal.ai returns different shapes per model
     if (result.images?.[0]?.url) return result.images[0].url;
     if (result.video?.url) return result.video.url;
