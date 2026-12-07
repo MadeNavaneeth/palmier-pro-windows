@@ -102,12 +102,12 @@ describe('reconciling a main-side transition into a shadow stack', () => {
 
   it('refuses to move a main entry under a local step', () => {
     const history = new CommandHistory();
-    let project = history.execute(
+    const first = history.execute(
       new ReplaceProjectCommand(createEmptyProject('A'), 'AI A'),
       createEmptyProject('P'),
       { origin: 'main', mainEntryId: 7 },
     );
-    project = history.execute(track('t1'), project);
+    history.execute(track('t1'), first);
 
     const result = history.reconcileMainEntry(7);
     expect(result).toMatchObject({ kind: 'blocked' });
@@ -170,6 +170,23 @@ describe('the ordering refusals', () => {
     expect(editor.undo()).toBe(true);
     expect(editor.getUndoRefusal()).toBeNull();
     expect(editor.getTracks()).toHaveLength(tracksWithEdit - 1);
+  });
+
+  it('lets a guard that can prove the order override the stale check on redo too', () => {
+    const { editor, trackCount } = seeded();
+    editor.addTrack('video');
+    expect(editor.undo()).toBe(true);
+    // A mirror write after the undo makes the redo entry look stale.
+    editor.setProjectFromMirror({ ...editor.getProject(), name: 'Foreign' });
+
+    expect(editor.redo()).toBe(false);
+    expect(editor.getUndoRefusal()).toBe('stale');
+
+    // The proof is the guard's to give; the counter itself is untouched.
+    editor.setHistoryGuard(() => 'allow');
+    expect(editor.redo()).toBe(true);
+    expect(editor.getUndoRefusal()).toBeNull();
+    expect(editor.getTracks()).toHaveLength(trackCount + 1);
   });
 
   it('reports no message for a guard that stays out of the way', () => {

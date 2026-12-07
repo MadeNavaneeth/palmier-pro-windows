@@ -336,14 +336,19 @@ export class CommandHistory {
     return entry.command.undo(project);
   }
 
-  redo(project: Project): Project | null {
+  /**
+   * The redo counterpart of `undo(project, allowStale)`: the same proof - the
+   * entry is the top of the merged history - makes the version check
+   * redundant, and only the session ledger can supply it.
+   */
+  redo(project: Project, allowStale = false): Project | null {
     const entry = this.redoStack[this.redoStack.length - 1];
     if (!entry) {
       this.lastRefusal = 'empty';
       this.blockedRefusal = null;
       return null;
     }
-    if (entry.version !== this.foreignWrites) {
+    if (!allowStale && entry.version !== this.foreignWrites) {
       this.lastRefusal = 'stale';
       this.blockedRefusal = null;
       return null;
