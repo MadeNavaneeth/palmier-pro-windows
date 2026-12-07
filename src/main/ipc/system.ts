@@ -18,6 +18,27 @@ export type GpuInitResult =
   | { success: true; info: unknown }
   | { success: false; error: string };
 
+/** The one napi export `system:gpu-init` consumes (`gpu_init` in native/src/lib.rs). */
+export interface GpuInitAddon {
+  gpuInit(): string;
+}
+
+/**
+ * The napi exports the main process calls on the compositor addon, mirroring
+ * native/src/lib.rs (`gpu_init`, `composite_frame_gpu`; napi-rs exposes them
+ * camel-cased). There is no checked-in generated index.d.ts -- `napi build`
+ * emits one and the repository ignores it -- so this hand-written shape is what
+ * types the addon, and it must be kept in step with the Rust exports.
+ */
+export interface NativeCompositorAddon extends GpuInitAddon {
+  compositeFrameGpu(
+    layersJson: string,
+    frameBuffers: Buffer,
+    width: number,
+    height: number,
+  ): Buffer;
+}
+
 /**
  * Turn an addon into the `system:gpu-init` reply.
  *
@@ -27,7 +48,7 @@ export type GpuInitResult =
  * would be indistinguishable from a crash, while a well-formed failure is the
  * only thing it has to tell the user the preview is degraded with.
  */
-export function gpuInitResult(addon: any): GpuInitResult {
+export function gpuInitResult(addon: GpuInitAddon | null): GpuInitResult {
   if (!addon) return { success: false, error: 'Native addon not available' };
   try {
     return { success: true, info: JSON.parse(addon.gpuInit()) };
@@ -81,8 +102,8 @@ export function registerSystemHandlers(): void {
       const buffer = Buffer.from(encryptedBase64, 'base64');
       const decrypted = safeStorage.decryptString(buffer);
       return { success: true, data: decrypted };
-    } catch (err: any) {
-      return { success: false, error: err.message };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 }
@@ -92,7 +113,7 @@ export function registerSystemHandlers(): void {
 /** `napi build`'s binaryName; the .node artifact is this plus a suffix. */
 const NATIVE_ADDON_BASE = 'palmier-compositor';
 
-let nativeAddon: any = null;
+let nativeAddon: NativeCompositorAddon | null = null;
 let nativeLoadAttempted = false;
 
 /**
@@ -162,7 +183,7 @@ function nativeAddonDirs(): string[] {
  * enhancement at runtime, so a missing or broken build degrades to the CPU
  * composition path instead of failing startup.
  */
-export async function loadNativeAddon(): Promise<any> {
+export async function loadNativeAddon(): Promise<NativeCompositorAddon | null> {
   if (nativeLoadAttempted) return nativeAddon;
   nativeLoadAttempted = true;
 
