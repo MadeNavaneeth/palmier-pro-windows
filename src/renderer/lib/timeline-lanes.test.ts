@@ -1,0 +1,152 @@
+/**
+ * Geometry and row assembly for the timeline's keyframe lane stacks.
+ *
+ * The load-bearing part is the marquee mapping: expanded tracks make row
+ * heights unequal, so `trackIndexAtY` must walk cumulative offsets rather than
+ * divide by the fixed clip row. Also pinned: which clip/lane rows are built for
+ * a selection, and that a lane's pixel rect is the timeline's own frame->x
+ * mapping.
+ */
+
+import { describe, expect, it } from 'vitest';
+import type { Clip } from '../../shared/types/project';
+import {
+  KEYFRAME_LANE_ROW_HEIGHT,
+  TRACK_ROW_HEIGHT,
+  timelineLaneRect,
+  timelineLaneRowsForTrack,
+  timelineTrackBlocks,
+  trackIndexAtY,
+} from './timeline-lanes';
+
+function clipWith(overrides: Partial<Clip>): Clip {
+  return {
+    id: 'clip-1',
+    assetId: 'asset-1',
+    startFrame: 0,
+    durationFrames: 60,
+    ...overrides,
+  } as Clip;
+}
+
+describe('timelineTrackBlocks', () => {
+  it('keeps every row at the clip height when nothing is expanded', () => {
+    const blocks = timelineTrackBlocks(
+      ['t1', 't2'],
+      new Set(),
+      new Map([['t2', 3]]),
+    );
+    expect(blocks).toEqual([
+      { trackId: 't1', top: 0, clipHeight: 48, laneCount: 0, lanesHeight: 0, height: 48 },
+      { trackId: 't2', top: 48, clipHeight: 48, laneCount: 0, lanesHeight: 0, height: 48 },
+    ]);
+  });
+
+  it('adds one lane row per active lane on an expanded track and shifts later tracks', () => {
+    const blocks = timelineTrackBlocks(
+      ['t1', 't2', 't3'],
+      new Set(['t2']),
+      new Map([['t2', 2]]),
+    );
+    expect(blocks.map((block) => [block.trackId, block.top, block.lanesHeight, block.height]))
+      .toEqual([
+        ['t1', 0, 0, TRACK_ROW_HEIGHT],
+        ['t2', 48, 2 * KEYFRAME_LANE_ROW_HEIGHT, 48 + 2 * KEYFRAME_LANE_ROW_HEIGHT],
+        ['t3', 48 + 2 * KEYFRAME_LANE_ROW_HEIGHT + 48, 0, TRACK_ROW_HEIGHT],
+      ]);
+  });
+
+  it('an expanded track with no lanes keeps the plain clip row', () => {
+    const [block] = timelineTrackBlocks(['t1'], new Set(['t1']), new Map());
+    expect(block!.laneCount).toBe(0);
+    expect(block!.height).toBe(TRACK_ROW_HEIGHT);
+  });
+});
+
+describe('trackIndexAtY', () => {
+  const blocks = timelineTrackBlocks(
+    ['t1', 't2', 't3'],
+    new Set(['t2']),
+    new Map([['t2', 2]]),
+  );
+
+  it('maps y through expanded blocks, not by dividing by the clip row', () => {
+    // t1: 0-47, t2: 48-135 (48 px clip + 40 px lanes), t3: 136-183.
+    expect(trackIndexAtY(blocks, 0)).toBe(0);
+    expect(trackIndexAtY(blocks, 47)).toBe(0);
+    expect(trackIndexAtY(blocks, 48)).toBe(1);
+    expect(trackIndexAtY(blocks, 87)).toBe(1);
+    expect(trackIndexAtY(blocks, 135)).toBe(1);
+    expect(trackIndexAtY(blocks, 136)).toBe(2);
+  });
+
+  it('clamps above and below the stack', () => {
+    expect(trackIndexAtY(blocks, -5)).toBe(0);
+    expect(trackIndexAtY(blocks, 9999)).toBe(2);
+    expect(trackIndexAtY([], 10)).toBe(0);
+  });
+});
+
+describe('timelineLaneRect', () => {
+  it('maps the shared range through the timeline viewport', () => {
+    expect(timelineLaneRect({ start: 10, end: 60 }, 10, 2)).toEqual({ left: 0, width: 100 });
+    // Scrolled past the range start: the row clips the negative left edge.
+    expect(timelineLaneRect({ start: 10, end: 60 }, 20, 2)).toEqual({ left: -20, width: 100 });
+  });
+
+  it('never collapses to a zero-width lane', () => {
+    expect(timelineLaneRect({ start: 7, end: 8 }, 0, 0.1).width).toBe(1);
+  });
+});
+
+describe('timelineLaneRowsForTrack', () => {
+  it('lists only selected clips, ordered by start frame, lanes in Inspector order', () => {
+    const a = clipWith({
+      id: 'a',
+      startFrame: 30,
+      label: 'Clip A',
+      motionX: [{ frame: 30, value: 0 }, { frame: 40, value: 5 }],
+      motionY: [{ frame: 30, value: 0 }, { frame: 40, value: 5 }],
+    });
+    const b = clipWith({
+      id: 'b',
+      startFrame: 0,
+      label: 'Clip B',
+      opacityTrack: [{ frame: 0, value: 0 }, { frame: 10, value: 1 }],
+    });
+    const unselected = clipWith({
+      id: 'c',
+      startFrame: 10,
+      volumeDb: [{ frame: 10, value: -6 }, { frame: 20, value: 0 }],
+    });
+
+    const rows = timelineLaneRowsForTrack([a, b, unselected], new Set(['a', 'b']));
+    expect(rows.map((row) => `${row.clipId}:${row.lane.id}`))
+      .toEqual(['b:opacity', 'a:x', 'a:y']);
+  });
+
+  it('shares one range per clip, widened by keyframes outside the clip span', () => {
+    const clip = clipWith({
+      startFrame: 20,
+      durationFrames: 30,
+      motionY: [{ frame: 5, value: 0 }, { frame: 80, value: 10 }],
+    });
+    const [row] = timelineLaneRowsForTrack([clip], new Set([clip.id]));
+    expect(row!.range).toEqual({ start: 5, end: 80 });
+  });
+
+  it('returns no rows for unselected clips or clips without keyframes', () => {
+    const plain = clipWith({});
+    expect(timelineLaneRowsForTrack([plain], new Set(['clip-1']))).toEqual([]);
+    expect(timelineLaneRowsForTrack([plain], new Set())).toEqual([]);
+  });
+
+  it('names a row by label, then title text, then asset id', () => {
+    const labelled = clipWith({ label: 'Lower third', motionX: [{ frame: 0, value: 0 }] });
+    const titled = clipWith({ label: undefined, text: 'Hello', motionX: [{ frame: 0, value: 0 }] });
+    expect(timelineLaneRowsForTrack([labelled], new Set([labelled.id]))[0]!.clipLabel)
+      .toBe('Lower third');
+    expect(timelineLaneRowsForTrack([titled], new Set([titled.id]))[0]!.clipLabel)
+      .toBe('Hello');
+  });
+});
