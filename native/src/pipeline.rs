@@ -327,27 +327,30 @@ fn fast_path_hits() -> u32 {
 /// Both are megabytes of VRAM at 1080p, and creating them per frame made every
 /// frame pay two driver allocations. They are only valid for one canvas size;
 /// a resize replaces the pair.
+///
+/// Both textures carry the same roles because the composite alternates which
+/// one is the render target and which one is sampled as the backdrop.
 struct CanvasTargets {
     width: u32,
     height: u32,
-    output: wgpu::Texture,
-    output_view: wgpu::TextureView,
-    backdrop: wgpu::Texture,
-    backdrop_view: wgpu::TextureView,
+    a: wgpu::Texture,
+    a_view: wgpu::TextureView,
+    b: wgpu::Texture,
+    b_view: wgpu::TextureView,
 }
 
 /// Screen-space pixel bounds of a layer's transformed quad, clamped to the
 /// canvas.
 ///
-/// The backdrop snapshot only has to be correct where the layer's pass will
-/// sample it, and the pass only shades fragments inside the quad, so copying
-/// the whole canvas per layer is wasted bandwidth for every layer smaller than
-/// the frame.
+/// Two uses. `None` means the quad does not intersect the canvas at all, so
+/// the layer cannot contribute a pixel and its upload and draw are skipped.
+/// Otherwise the box is half of the scissor a composite pass is limited to (the
+/// union with the previous layer's box): outside that union the ping-pong target
+/// already holds exactly the backdrop, so only the union has to be shaded.
 ///
-/// `None` means the quad does not intersect the canvas at all, so the layer
-/// cannot contribute a pixel and its upload and draw can be skipped. A
-/// non-finite transform cannot be bounded; it falls back to the whole canvas so
-/// the result matches the unbounded path instead of silently dropping a layer.
+/// A non-finite transform cannot be bounded; it falls back to the whole canvas
+/// so the result matches the unbounded path instead of silently dropping a
+/// layer.
 fn layer_screen_bounds(
     transform: &crate::geometry::AffineMatrix,
     layer_width: f32,
@@ -397,7 +400,7 @@ pub struct CompositorPipeline {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     readback: Mutex<ReadbackPool>,
-    /// Reused render target + backdrop, keyed by canvas size.
+    /// Reused ping-pong target pair, keyed by canvas size.
     canvas: Mutex<Option<CanvasTargets>>,
 }
 
@@ -483,7 +486,7 @@ impl CompositorPipeline {
                     format: COMPOSITE_FORMAT,
                     // Compositing is done entirely in the fragment shader (it reads
                     // the backdrop and outputs the final pixel), so the fixed-function
-                    // blender just replaces the destination within the layer quad.
+                    // blender just replaces the destination.
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -522,6 +525,23 @@ impl CompositorPipeline {
 
     /// Composite multiple layers into an RGBA output buffer.
     /// Layers should be sorted by z_index (lowest first = painted first).
+    ///
+    /// The two full-canvas targets ping-pong: pass `i` renders into one while
+    /// sampling the other, then they swap roles. The draw is a full-screen
+    /// quad and the fragment shader inverse-maps the layer, copying the
+    /// backdrop through verbatim outside the layer's quad -- so a pass never
+    /// depends on what its target held before, and not one layer needs a
+    /// backdrop snapshot copied out of the render target it is about to write.
+    ///
+    /// Each pass is scissored to `bbox(previous quad ∪ this quad)` instead of
+    /// covering the canvas: the two targets cannot differ outside the region
+    /// the previous pass wrote, so outside that union the target already holds
+    /// exactly the backdrop the pass would copy into it. The union composites
+    /// the current quad and patches the rest from the backdrop. Pass 0 is
+    /// scissored to its own quad because both targets are cleared first.
+    ///
+    /// Which texture is the final result depends only on how many layers
+    /// actually drew, so the readback follows the parity of the pass count.
     pub fn composite(
         &self,
         device: &wgpu::Device,
@@ -530,9 +550,6 @@ impl CompositorPipeline {
         output_width: u32,
         output_height: u32,
     ) -> Result<Vec<u8>, String> {
-        // Render target and backdrop, reused while the canvas size is unchanged.
-        // Both are full-canvas VRAM allocations; building them per frame cost
-        // two driver allocations on every composite.
         let mut canvas_guard = self.canvas.lock().unwrap_or_else(|e| e.into_inner());
         let needs_targets = !matches!(
             canvas_guard.as_ref(),
@@ -544,71 +561,81 @@ impl CompositorPipeline {
                 height: output_height,
                 depth_or_array_layers: 1,
             };
-            let output = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("output-texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: COMPOSITE_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let backdrop = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("backdrop-texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: COMPOSITE_FORMAT,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING;
+            let make = |label: &str| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: COMPOSITE_FORMAT,
+                    usage,
+                    view_formats: &[],
+                })
+            };
+            let a = make("composite-texture-a");
+            let b = make("composite-texture-b");
             *canvas_guard = Some(CanvasTargets {
                 width: output_width,
                 height: output_height,
-                output_view: output.create_view(&wgpu::TextureViewDescriptor::default()),
-                output,
-                backdrop_view: backdrop.create_view(&wgpu::TextureViewDescriptor::default()),
-                backdrop,
+                a_view: a.create_view(&wgpu::TextureViewDescriptor::default()),
+                a,
+                b_view: b.create_view(&wgpu::TextureViewDescriptor::default()),
+                b,
             });
         }
-        let canvas = canvas_guard.as_ref().expect("canvas targets were just built");
-        let output_texture = &canvas.output;
-        let output_view = &canvas.output_view;
-        let backdrop_texture = &canvas.backdrop;
-        let backdrop_view = &canvas.backdrop_view;
+        let canvas = canvas_guard
+            .as_ref()
+            .expect("canvas targets were just built");
 
-        // Create command encoder
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("compositor-encoder"),
         });
 
-        // Clear pass — start from TRANSPARENT black so blend modes only take
-        // effect against real layer content (W3C semantics; matches CPU fallback).
+        // Both targets start as TRANSPARENT black: B is the first pass's
+        // backdrop, so blend modes only take effect against real layer content
+        // (W3C semantics; matches CPU fallback), and pass 0 is scissored to its
+        // own quad, so A must start transparent too or last frame's pixels
+        // would survive outside every layer's box.
+        fn clear(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
+            wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            }
+        }
         {
+            let attachments = [Some(clear(&canvas.a_view)), Some(clear(&canvas.b_view))];
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("clear-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: output_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &attachments,
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
         }
 
-        // Draw each layer
+        // Pass 0 writes A sampling B, pass 1 writes B sampling A, and so on.
+        let mut target_is_a = true;
+        // Where the last drawn layer's quad was, so a pass knows the only
+        // region in which the target can disagree with the backdrop.
+        let mut previous_bounds: Option<(u32, u32, u32, u32)> = None;
+
         for layer in layers {
             if layer.opacity <= 0.0 || layer.rgba_data.is_empty() {
                 continue;
             }
 
-            // Compute affine transform
             let transform = geometry::affine_transform(
                 layer.x,
                 layer.y,
@@ -621,25 +648,16 @@ impl CompositorPipeline {
                 layer.anchor_y,
             );
 
-            // A layer entirely off-canvas cannot change a pixel, so it pays for
-            // neither the upload nor the draw.
-            if layer_screen_bounds(
+            let Some(bounds) = layer_screen_bounds(
                 &transform,
                 layer.width as f32,
                 layer.height as f32,
                 output_width,
                 output_height,
-            )
-            .is_none()
-            {
+            ) else {
                 continue;
-            }
+            };
 
-            // Upload layer texture.
-            //
-            // `create_texture_with_data` allocates a staging buffer per layer
-            // per frame; `Queue::write_texture` copies through the queue's
-            // reusable staging belt instead.
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("layer-texture"),
                 size: wgpu::Extent3d {
@@ -698,6 +716,14 @@ impl CompositorPipeline {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
+            // The target is this pass's destination, the backdrop is the
+            // previous pass's result -- never the same texture.
+            let (target_view, backdrop_view) = if target_is_a {
+                (&canvas.a_view, &canvas.b_view)
+            } else {
+                (&canvas.b_view, &canvas.a_view)
+            };
+
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("layer-bind-group"),
                 layout: &self.bind_group_layout,
@@ -721,43 +747,17 @@ impl CompositorPipeline {
                 ],
             });
 
-            // Snapshot the current composite into the backdrop texture so the
-            // shader can read it (you cannot sample the render target you write).
-            //
-            // A sub-region copy is measurably slower here than a whole-texture
-            // one: D3D12 loses its fast blit path for a partial region, and the
-            // 1-layer 1080p frame went from 5.2 ms to 9.0 ms when this was
-            // bounded to the layer box. The box is still used above to drop
-            // layers that cannot touch the canvas.
-            encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
-                    texture: output_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::ImageCopyTexture {
-                    texture: backdrop_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: output_width,
-                    height: output_height,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            // Render pass for this layer (composites with the backdrop in-shader)
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("layer-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: output_view,
+                        view: target_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load, // preserve previous layers
+                            // The pass writes every pixel inside its scissor
+                            // and leaves the rest alone, so Load is exactly
+                            // what preserves the region the scissor excludes.
+                            load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -767,11 +767,31 @@ impl CompositorPipeline {
 
                 pass.set_pipeline(&self.render_pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
-                pass.draw(0..6, 0..1); // 6 vertices = fullscreen quad
+                // Only the previous quad (where the targets can differ)
+                // and this one (where the pass writes) need shading.
+                let (x, y, w, h) = match previous_bounds {
+                    Some((px, py, pw, ph)) => {
+                        let x0 = px.min(bounds.0);
+                        let y0 = py.min(bounds.1);
+                        let x1 = (px + pw).max(bounds.0 + bounds.2);
+                        let y1 = (py + ph).max(bounds.1 + bounds.3);
+                        (x0, y0, x1 - x0, y1 - y0)
+                    }
+                    None => bounds,
+                };
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..6, 0..1);
             }
+
+            previous_bounds = Some(bounds);
+            target_is_a = !target_is_a;
         }
 
-        // Copy output texture to a buffer for readback
+        // After the loop `target_is_a` names the texture the *next* pass
+        // would write, so the result is the other one -- and with no pass at
+        // all that is the cleared B.
+        let final_texture = if target_is_a { &canvas.b } else { &canvas.a };
+
         let bytes_per_row = output_width * 4;
         let padded_bytes_per_row = padded_bytes_per_row(bytes_per_row);
         let output_buffer_size = readback_buffer_size(padded_bytes_per_row, output_height);
@@ -779,7 +799,7 @@ impl CompositorPipeline {
 
         encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
-                texture: output_texture,
+                texture: final_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -801,7 +821,6 @@ impl CompositorPipeline {
 
         queue.submit(std::iter::once(encoder.finish()));
 
-        // Read back the buffer
         let buffer_slice = output_buffer.slice(..);
         let slot = MapSlot::default();
         buffer_slice.map_async(wgpu::MapMode::Read, {
@@ -810,15 +829,12 @@ impl CompositorPipeline {
         });
         await_mapped(device, &slot)?;
 
-        // Copy data, removing row padding
         let frame = {
             let mapped = buffer_slice.get_mapped_range();
             depad_rows(&mapped, output_width, output_height, padded_bytes_per_row)
         };
         output_buffer.unmap();
 
-        // Unmapped and idle again, so the next frame's readback reuses it
-        // rather than allocating the whole padded canvas again.
         self.readback().release(output_buffer);
 
         Ok(frame)
@@ -1368,6 +1384,169 @@ mod tests {
                 sorted[0],
                 sorted[sorted.len() - 1],
             );
+        }
+    }
+
+    /// A layer with every field spelled out once, so the ping-pong parity
+    /// scenes below only name the field they are actually varying.
+    fn test_layer(width: u32, height: u32, data: Vec<u8>) -> GpuLayer<'static> {
+        GpuLayer {
+            rgba_data: Cow::Owned(data),
+            width,
+            height,
+            x: 0.0,
+            y: 0.0,
+            opacity: 1.0,
+            rotation_deg: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+            blend_mode: 0,
+            wipe_mode: 0,
+            wipe_progress: 1.0,
+            wipe_softness: 0.0,
+        }
+    }
+
+    /// Every channel a different ramp, alpha included: a shared texel is only
+    /// provable against data where a wrong channel or a wrong tap changes the
+    /// byte.
+    fn gradient(width: u32, height: u32) -> Vec<u8> {
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                data.extend_from_slice(&[
+                    (x * 37 % 256) as u8,
+                    (y * 53 % 256) as u8,
+                    ((x + y) * 29 % 256) as u8,
+                    ((x * 7 + y * 11 + 40) % 256) as u8,
+                ]);
+            }
+        }
+        data
+    }
+
+    /// Pixels (not bytes) where the two frames differ, and the largest channel
+    /// delta. Edge coverage disagreements are a handful of pixels; a wrong
+    /// backdrop or blend order is the whole quad.
+    fn frame_diff(a: &[u8], b: &[u8]) -> (usize, u8) {
+        assert_eq!(a.len(), b.len());
+        let mut pixels = 0;
+        let mut worst = 0u8;
+        for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            let delta = pa
+                .iter()
+                .zip(pb)
+                .map(|(x, y)| x.abs_diff(*y))
+                .max()
+                .unwrap_or(0);
+            if delta > 0 {
+                pixels += 1;
+                worst = worst.max(delta);
+            }
+        }
+        (pixels, worst)
+    }
+
+    /// The GPU composite against the CPU fallback it must mirror.
+    ///
+    /// The scenes cover what the two implementations could disagree on: the
+    /// half-open quad edge (rotated, scaled and anchored gradient layers),
+    /// clipping (off-canvas layers), masked alpha (wipes), and the blend-mode
+    /// arithmetic itself (the full mode table over a shared backdrop).
+    ///
+    /// Axis-aligned quads are asserted byte-for-byte. Rotated or fractional
+    /// ones are not: the GPU rasterizes the quad while the fallback tests the
+    /// inverse-mapped uv, so a pixel centre sitting on the edge can fall on
+    /// either side of it in the two, which is a 1-LSB difference at the
+    /// boundary and never a different picture.
+    #[test]
+    #[ignore = "needs a real GPU adapter; run: cargo test -- --ignored"]
+    fn the_gpu_composite_agrees_with_the_cpu_fallback() {
+        let state = gpu::initialize_state().expect("a GPU adapter must be available for this test");
+
+        // name, layers, canvas, and whether the GPU is expected to agree with
+        // the CPU fallback exactly (axis-aligned quads) or only up to
+        // edge-pixel rounding (rotated or fractional ones).
+        let mut scenes: Vec<(String, Vec<GpuLayer<'static>>, u32, u32, bool)> = Vec::new();
+        let solid = |rgba: [u8; 4], count: usize| -> Vec<u8> { rgba.repeat(count) };
+
+        for mode in 0..=11u32 {
+            let mut top = test_layer(2, 1, solid([128, 200, 90, 255], 2));
+            top.blend_mode = mode;
+            scenes.push((
+                format!("blend mode {mode} over an opaque backdrop"),
+                vec![test_layer(2, 1, solid([90, 128, 200, 255], 2)), top],
+                2,
+                1,
+                true,
+            ));
+        }
+
+        let mut rotated = test_layer(40, 30, gradient(40, 30));
+        (rotated.x, rotated.y) = (5.3, 7.7);
+        rotated.rotation_deg = 13.0;
+        (rotated.scale_x, rotated.scale_y) = (0.9, 0.8);
+        (rotated.anchor_x, rotated.anchor_y) = (0.3, 0.6);
+        rotated.opacity = 0.8;
+        rotated.blend_mode = 1;
+        scenes.push((
+            "rotated, scaled, anchored translucent gradient".to_string(),
+            vec![
+                test_layer(64, 48, solid([30, 60, 90, 200], 64 * 48)),
+                rotated,
+            ],
+            64,
+            48,
+            false,
+        ));
+
+        let mut wiped = test_layer(64, 48, gradient(64, 48));
+        (wiped.wipe_mode, wiped.wipe_progress, wiped.wipe_softness) = (1, 0.4, 0.05);
+        scenes.push(("wiped layer".to_string(), vec![wiped], 64, 48, false));
+
+        let mut off_canvas = test_layer(30, 30, gradient(30, 30));
+        (off_canvas.x, off_canvas.y) = (-10.0, -5.0);
+        scenes.push((
+            "layer clipped by the canvas corner".to_string(),
+            vec![off_canvas],
+            64,
+            48,
+            true,
+        ));
+
+        let mut small = test_layer(9, 7, gradient(9, 7));
+        (small.x, small.y) = (20.5, 11.5);
+        small.blend_mode = 2;
+        small.opacity = 0.5;
+        scenes.push((
+            "small translucent screen layer".to_string(),
+            vec![
+                test_layer(64, 48, solid([200, 10, 60, 255], 64 * 48)),
+                small,
+            ],
+            64,
+            48,
+            false,
+        ));
+
+        for (name, layers, width, height, exact) in &scenes {
+            let gpu = state
+                .pipeline
+                .composite(&state.device, &state.queue, layers, *width, *height)
+                .expect("gpu composite");
+            let cpu = crate::cpu_composite_from_buffers(layers, *width, *height).unwrap();
+
+            let (pixels, worst) = frame_diff(&gpu, &cpu);
+            println!("{name}: gpu-vs-cpu {pixels} px (worst {worst})");
+            assert!(
+                worst <= 1,
+                "{name}: gpu differs from cpu by more than 1 LSB ({pixels} px, worst {worst})"
+            );
+            if *exact {
+                assert_eq!(gpu, cpu, "{name}");
+            }
         }
     }
 
