@@ -64,7 +64,6 @@ import {
   narrowHistoryRegistration,
   type HistoryRegistration,
 } from '../../shared/editor/history-sync';
-import type { HistorySnapshotEntry } from '../../shared/editor/commands';
 import type { Project } from '../../shared/types/project';
 import {
   NO_SESSION_ERROR,
@@ -186,6 +185,40 @@ const MERGED_HISTORY_RELOADED =
 const MERGED_HISTORY_CLOSED =
   'Cannot undo: a window with newer edits closed, and those edits are still in the project. '
   + 'Save and reopen the project to continue undoing across windows.';
+const MERGED_HISTORY_CONFLICT =
+  'Cannot undo: a window sent a project built on a history step the main process had already '
+  + 'undone, so the two histories no longer describe the same document. Save and reopen the '
+  + 'project to continue undoing across windows.';
+
+/** Main's undo stack as identity, oldest first. */
+function mainUndoIds(session: Session): number[] {
+  return session.controller.getHistorySnapshot().map((entry) => (
+    entry.kind === 'local' ? entry.id : entry.mainEntryId
+  ));
+}
+
+/** The main steps a window has adopted, in its stack order. */
+function adoptedMainIds(report: HistoryRegistration): number[] {
+  return report.undo
+    .filter((entry) => entry.kind === 'main')
+    .map((entry) => entry.mainEntryId);
+}
+
+/**
+ * Whether a window's adopted main steps are a prefix of main's undo stack.
+ *
+ * A window adopts main's pushes in the order main publishes them, so a report
+ * that agrees with main's stack is a prefix of it - never a reordering. A
+ * shorter prefix is a window that has not caught up, which is fine. An id
+ * main no longer holds, or one out of order, is not: the window's project was
+ * built on a step main has since undone.
+ */
+function reportLinesUpWithMain(session: Session, report: HistoryRegistration): boolean {
+  const mainIds = mainUndoIds(session);
+  const adopted = adoptedMainIds(report);
+  return adopted.length <= mainIds.length
+    && adopted.every((id, index) => id === mainIds[index]);
+}
 
 /**
  * Which step is on top of the session's merged history.
@@ -197,10 +230,7 @@ const MERGED_HISTORY_CLOSED =
  */
 function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTip {
   if (ledger.diverged !== null) return { kind: 'refused', reason: ledger.diverged };
-  const mainUndo: HistorySnapshotEntry[] = session.controller.getHistorySnapshot();
-  const mainIds = mainUndo.map((entry) => (
-    entry.kind === 'local' ? entry.id : entry.mainEntryId
-  ));
+  const mainIds = mainUndoIds(session);
   const mainTip = mainIds[mainIds.length - 1] ?? null;
 
   const branches: Array<{ windowId: number; entryId: number }> = [];
@@ -213,12 +243,10 @@ function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
       && !report.undo.some((entry) => entry.kind === 'local')) {
       continue;
     }
-    const adopted = report.undo
-      .filter((entry) => entry.kind === 'main')
-      .map((entry) => entry.mainEntryId);
-    const prefix = adopted.length <= mainIds.length
-      && adopted.every((id, index) => id === mainIds[index]);
-    if (!prefix) return { kind: 'refused', reason: MERGED_HISTORY_AMBIGUOUS };
+    const adopted = adoptedMainIds(report);
+    if (!reportLinesUpWithMain(session, report)) {
+      return { kind: 'refused', reason: MERGED_HISTORY_AMBIGUOUS };
+    }
     const top = report.undo[report.undo.length - 1];
     if (!top || top.kind !== 'local') continue;
     const base = adopted[adopted.length - 1] ?? null;
@@ -312,6 +340,7 @@ function registerWindowHistory(
       ledger.diverged = MERGED_HISTORY_RELOADED;
     }
     ledger.windows.set(windowId, registration);
+    noteRegistrationConflict(session, ledger, registration);
     return;
   }
   if (previous && previous.epoch !== registration.epoch) {
@@ -326,6 +355,32 @@ function registerWindowHistory(
     ledger.mainEpoch = session.controller.getHistoryEpoch();
   }
   ledger.windows.set(windowId, registration);
+  noteRegistrationConflict(session, ledger, registration);
+}
+
+/**
+ * Record when an accepted registration contradicts main's history.
+ *
+ * A report naming main steps main has already undone is not a stale view to
+ * wait out: the project it arrived with was ACCEPTED (the window is
+ * authoritative for its session), so the document now holds work main's
+ * history says is undone. Nothing in the stacks can repair that, and the
+ * report may be the last this window ever sends - a window that closes takes
+ * it out of the merged-order walk. Recording the divergence here, where the
+ * write is accepted, keeps the refusal after the report is gone.
+ *
+ * It is deliberately not set for a report that merely lags: a window that has
+ * not caught up with main's later undos still starts with main's stack, and
+ * must not block the ordinary two-undo case once it closes.
+ */
+function noteRegistrationConflict(
+  session: Session,
+  ledger: SessionHistoryLedger,
+  registration: HistoryRegistration,
+): void {
+  if (ledger.diverged !== null) return;
+  if (reportLinesUpWithMain(session, registration)) return;
+  ledger.diverged = MERGED_HISTORY_CONFLICT;
 }
 
 /**

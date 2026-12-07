@@ -268,7 +268,9 @@ describe('reports that no longer describe this session', () => {
 
     expect(session.controller.undo()).toBe(false);
     expect(session.controller.getUndoRefusal()).toBe('blocked');
-    expect(session.controller.undoRefusalMessage('undo')).toContain('older history step');
+    // The report contradicts main's accepted history, so the refusal is the
+    // recorded divergence, not a transient view of it.
+    expect(session.controller.undoRefusalMessage('undo')).toContain('already undone');
   });
 
   it('drops main’s history when a window reports a cleared one', () => {
@@ -376,6 +378,42 @@ describe('what the undo proof may and may not assume', () => {
 
     expect(session.controller.undo()).toBe(false);
     expect(session.controller.getUndoRefusal()).toBe('stale');
+  });
+
+  it('keeps divergence after a conflicting registration is accepted and its window closes', async () => {
+    const session = setup([1, 2]);
+    const first = mainSideEdit(session, 'First');
+    const second = mainSideEdit(session, 'Second');
+    report(1, registration([
+      { kind: 'main', mainEntryId: first },
+      { kind: 'main', mainEntryId: second },
+    ]));
+    report(2, registration([], { instanceId: 'window-2' }));
+    const beforeUndo = session.controller.getProject();
+
+    // The agent undoes the second step.
+    expect(session.controller.undo()).toBe(true);
+
+    // Window 1 had a pending local push and dropped the undo push; its
+    // debounce now sends the PRE-undo project with the PRE-undo registration.
+    expect(await sync(1, beforeUndo, registration([
+      { kind: 'main', mainEntryId: first },
+      { kind: 'main', mainEntryId: second },
+    ]))).toMatchObject({ success: true });
+    // The window is authoritative for its session, so the project is taken...
+    expect(session.controller.getProject()).toEqual(beforeUndo);
+
+    // ...and the window then closes. Its report is now frozen and branch-free,
+    // so the merged-order walk skips it - the conflicting write must still be
+    // remembered, or the older step would be undone over it.
+    session.windows.delete(1);
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('already undone');
+    // Neither stack moved, and the accepted project is untouched.
+    expect(session.controller.getProject()).toEqual(beforeUndo);
+    expect(session.controller.getUndoEntryId()).toBe(first);
   });
 
   it('refuses after a reload that had unhistoryed writes, even with empty stacks', () => {
