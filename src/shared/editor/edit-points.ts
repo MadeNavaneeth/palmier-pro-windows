@@ -93,16 +93,29 @@ export interface TimelineExtentOptions {
    * content extent passes nothing and gets 0.
    */
   empty?: Frame;
+  /**
+   * Reuse the extent cached for an unchanged clips array. Defaults to true:
+   * the editor treats project state as immutable snapshots, so array identity
+   * is a sound key and playback gets a map lookup per tick. A caller that
+   * cannot guarantee the array's clips are never mutated in place must pass
+   * false, which reads the current values on every call.
+   */
+  memo?: boolean;
 }
 
 /**
  * Memoized content end, keyed by the clips array.
  *
- * Project state is immutable: every edit replaces the clips array rather than
- * mutating it, so an unchanged reference means an unchanged extent. That turns
- * the per-tick playback bound into a map lookup instead of a scan over every
- * clip, and undo/redo needs no invalidation hook because a restored project
- * brings its own array back with it.
+ * The editor's project state is an immutable snapshot: every edit replaces
+ * the clips array rather than mutating it, so an unchanged reference means an
+ * unchanged extent. That turns the per-tick playback bound into a map lookup
+ * instead of a scan over every clip, and undo/redo needs no invalidation hook
+ * because a restored project brings its own array back with it.
+ *
+ * The cache trusts array identity. A caller that may hold the same array while
+ * mutating a clip's fields in place must opt out with `memo: false`; the project
+ * type does not require immutable clips, so the helper cannot assume it for
+ * everyone.
  */
 const contentEndCache = new WeakMap<readonly EditPointClip[], Frame>();
 
@@ -118,10 +131,10 @@ export function timelineExtent(
   clips: readonly EditPointClip[],
   options: TimelineExtentOptions = {},
 ): Frame {
-  const { pad = 0, empty = 0 } = options;
+  const { pad = 0, empty = 0, memo = true } = options;
   if (clips.length === 0) return empty;
 
-  let end = contentEndCache.get(clips);
+  let end = memo ? contentEndCache.get(clips) : undefined;
   if (end === undefined) {
     end = 0;
     for (const clip of clips) {
@@ -129,7 +142,7 @@ export function timelineExtent(
       end = Math.max(end, clip.startFrame + clip.durationFrames);
     }
     end = Math.max(0, Math.round(end));
-    contentEndCache.set(clips, end);
+    if (memo) contentEndCache.set(clips, end);
   }
   return end + pad;
 }

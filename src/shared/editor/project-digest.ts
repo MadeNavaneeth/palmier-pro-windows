@@ -22,7 +22,10 @@ export function buildProjectDigest(project: Project): string {
   const clips = project.timeline.clips;
   const tracks = project.timeline.tracks;
 
-  const contentEnd = timelineExtent(clips);
+  // The digest is rebuilt from whatever project a caller hands over, and the
+  // project type does not require immutable clips, so never trust the extent
+  // cache here: read the current clip values.
+  const contentEnd = timelineExtent(clips, { memo: false });
   const byType = (type: string) => clips.filter((clip) => clip.type === type).length;
   const locked = tracks.filter((track) => track.locked).length;
   const hidden = tracks.filter((track) => track.visible === false).length;

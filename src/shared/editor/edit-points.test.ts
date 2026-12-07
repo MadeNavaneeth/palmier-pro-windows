@@ -157,6 +157,19 @@ describe('timelineExtent', () => {
     expect(timelineExtent(extended)).toBe(60);
   });
 
+  it('trusts an unchanged array by default and reads current values without the memo', () => {
+    const mutated: EditPointClip[] = [{ startFrame: 0, durationFrames: 300, trackId: 'v1' }];
+    expect(timelineExtent(mutated)).toBe(300);
+
+    mutated[0]!.durationFrames = 600;
+
+    // Default contract: array identity is trusted, so an in-place mutation is
+    // intentionally invisible until the array is replaced.
+    expect(timelineExtent(mutated)).toBe(300);
+    // Opting out reads the mutated values.
+    expect(timelineExtent(mutated, { memo: false })).toBe(600);
+  });
+
   it('scans an unchanged clips array once', () => {
     let durationReads = 0;
     const clip: EditPointClip = { startFrame: 0, durationFrames: 30, trackId: 'v1' };
