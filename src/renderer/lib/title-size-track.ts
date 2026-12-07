@@ -77,10 +77,14 @@ export function titleSizeAt(
 ): number {
   const ratios: number[] = [];
   if (tracks.motionScaleX?.length) {
-    ratios.push((evaluateMotion(tracks.motionScaleX, frame) ?? baseX) / positiveBase(baseX));
+    // An invalid static base collapses the renderer's factor to 1; showing a
+    // ratio against a substituted base would claim a size it never applies.
+    if (!(Number.isFinite(baseX) && baseX > 0)) return 1;
+    ratios.push((evaluateMotion(tracks.motionScaleX, frame) ?? baseX) / baseX);
   }
   if (tracks.motionScaleY?.length) {
-    ratios.push((evaluateMotion(tracks.motionScaleY, frame) ?? baseY) / positiveBase(baseY));
+    if (!(Number.isFinite(baseY) && baseY > 0)) return 1;
+    ratios.push((evaluateMotion(tracks.motionScaleY, frame) ?? baseY) / baseY);
   }
   if (ratios.length === 0) return 1;
   if (ratios.some((ratio) => !Number.isFinite(ratio) || ratio <= 0)) return 1;
@@ -137,8 +141,10 @@ export function withoutTitleSizeKeyframe(
 export function titleSizeEasing(tracks: TitleSizeTracks): MotionEasing {
   const withSegment = [tracks.motionScaleX, tracks.motionScaleY]
     .find((track) => (track?.length ?? 0) >= 2);
-  return withSegment?.[0]?.easing
-    ?? tracks.motionScaleX?.[0]?.easing
+  // A segment-bearing axis owns the answer even when it is linear: falling
+  // back to a lone point's easing would show a choice no segment applies.
+  if (withSegment) return withSegment[0]?.easing ?? 'linear';
+  return tracks.motionScaleX?.[0]?.easing
     ?? tracks.motionScaleY?.[0]?.easing
     ?? 'linear';
 }

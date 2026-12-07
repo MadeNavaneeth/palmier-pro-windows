@@ -111,6 +111,18 @@ describe('titleSizeAt', () => {
       motionScaleX: [{ frame: 0, value: -1 }, { frame: 30, value: -2 }],
     }, 1, 1, 30)).toBe(1);
   });
+
+  it('is 1 when an animated axis has an invalid static base', () => {
+    // titleTextScaleAt returns 1 there; a ratio against a substituted base
+    // would show a size the renderer never applies.
+    const tracks = { motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }] };
+    for (const base of [0, -1, Number.NaN]) {
+      expect(titleSizeAt(tracks, base, 1, 30)).toBe(1);
+      expect(titleSizeAt(tracks, base, 1, 30)).toBe(
+        titleTextScaleAt(titleClip({ scaleX: base, motionScaleX: tracks.motionScaleX }), 30),
+      );
+    }
+  });
 });
 
 describe('withTitleSizeKeyframe', () => {
@@ -212,6 +224,12 @@ describe('withTitleSizeEasing', () => {
       motionScaleX: [{ frame: 0, value: 1, easing: 'easeOut' }],
       motionScaleY: [{ frame: 0, value: 1, easing: 'easeIn' }, { frame: 30, value: 2 }],
     })).toBe('easeIn');
+    // A segment-bearing axis with linear easing still owns the answer: the
+    // lone point's easing applies to no segment.
+    expect(titleSizeEasing({
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeOut' }],
+      motionScaleY: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    })).toBe('linear');
     expect(titleSizeEasing({ motionScaleX: [{ frame: 0, value: 1, easing: 'easeOut' }] })).toBe('easeOut');
     expect(titleSizeEasing({})).toBe('linear');
   });
