@@ -490,12 +490,15 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // launch would offer to recover a project with no unsaved editorial work.
     if (kind !== 'playhead') useProjectStore.getState().markDirty();
 
-    // Every publish, undo, redo, adoption and clear lands here first; the
-    // report is deduped, so a cursor move reports nothing.
-    reportHistory();
-
+    // An adoption changes the stacks without changing the project (main
+    // already holds it), so it is reported here. Everything else that changes
+    // the stacks ALSO changes the project, and is reported with the push that
+    // carries that project: a report sent ahead of the push would tell main
+    // the branch is gone while main still holds the project that has it, and
+    // an agent undo in that window would run over the user's un-pushed edit.
     if (adopting) {
       adopting = false;
+      reportHistory();
       return;
     }
     // A cursor move still has to reach main: `get_timeline` reports the

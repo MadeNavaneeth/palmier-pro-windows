@@ -107,23 +107,30 @@ describe('history reports', () => {
     // the session can tell a reload from a cleared history.
     const instanceId = latest(window).instanceId;
     controller().addTrack('video', 'Local edit');
-    expect(latest(window).instanceId).toBe(instanceId);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushed[window.pushed.length - 1].instanceId).toBe(instanceId);
     window.sync.dispose();
   });
 
   it('reports a local entry by its own id and label, and drops it on undo', async () => {
     const window = mount();
     await window.sync.ready;
+    window.pushed.length = 0;
 
     controller().addTrack('video', 'Local edit');
-    const entry = latest(window).undo;
+    // A stack change that changes the project rides its push: reporting it
+    // ahead of the project would let main undo underneath an un-pushed edit.
+    expect(window.registrations).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    const entry = window.pushed[0].undo;
     expect(entry).toHaveLength(1);
     expect(entry[0]).toMatchObject({ kind: 'local', name: 'addTrack' });
-    expect(latest(window).redo).toEqual([]);
+    expect(window.pushed[0].redo).toEqual([]);
 
     controller().undo();
-    expect(latest(window).undo).toEqual([]);
-    expect(latest(window).redo).toEqual(entry);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushed[1].undo).toEqual([]);
+    expect(window.pushed[1].redo).toEqual(entry);
     window.sync.dispose();
   });
 
@@ -167,11 +174,17 @@ describe('history reports', () => {
     const window = mount();
     await window.sync.ready;
     controller().addTrack('video', 'Local edit');
-    const epoch = latest(window).epoch;
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    const epoch = window.pushed[window.pushed.length - 1].epoch;
 
     controller().loadProject(createEmptyProject('Other document'));
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
 
-    expect(latest(window)).toMatchObject({ epoch: epoch + 1, undo: [], redo: [] });
+    expect(window.pushed[window.pushed.length - 1]).toMatchObject({
+      epoch: epoch + 1,
+      undo: [],
+      redo: [],
+    });
     window.sync.dispose();
   });
 
