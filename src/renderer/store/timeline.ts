@@ -377,6 +377,12 @@ export interface TimelineState {
   goToOutPoint: () => void;
 
   // Undo/Redo
+  /**
+   * Hands a UI undo/redo of an adopted main-origin step back to the session's
+   * main-process history. Installed by useEditorSync while a session mirror is
+   * mounted; null means no session is reachable and the local stack answers.
+   */
+  delegateHistory: ((direction: 'undo' | 'redo') => void) | null;
   undo: () => void;
   redo: () => void;
 
@@ -1301,8 +1307,26 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
 
     // ──── Undo / Redo ────────────────────────────────────────────────────────────────────────────────────────
-    undo: () => get().controller.undo(),
-    redo: () => get().controller.redo(),
+    delegateHistory: null,
+    // A step adopted from main's history is only a snapshot here, so its undo
+    // is delegated to the history that holds the command. Everything else
+    // stays on this window's stack, byte for byte as before.
+    undo: () => {
+      const { controller, delegateHistory } = get();
+      if (delegateHistory && controller.undoOrigin()) {
+        delegateHistory('undo');
+        return;
+      }
+      controller.undo();
+    },
+    redo: () => {
+      const { controller, delegateHistory } = get();
+      if (delegateHistory && controller.redoOrigin()) {
+        delegateHistory('redo');
+        return;
+      }
+      controller.redo();
+    },
 
     // ──── Viewport ─────────────────────────────────────────────────────────────────────────────────────────────
     zoomIn: () => {

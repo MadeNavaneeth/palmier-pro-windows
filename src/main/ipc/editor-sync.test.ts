@@ -118,7 +118,9 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     expect(JSON.parse(first.payload as string).name).toBe('From A agent');
     // The main-side push is the project plus a tag of its own shape, which
     // cannot be mistaken for the renderer tag that selects the silent branch.
-    expect(mainA.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit' });
+    // It names the main history entry it carries, so the window can delegate
+    // that step's undo back here.
+    expect(mainA.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', mainEntryId: 1 });
   });
 
   it('tags a cursor move as a playhead, not an edit', async () => {
@@ -163,7 +165,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
       await settle();
 
       expect(main.calls).toHaveLength(1);
-      expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit' });
+      expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', mainEntryId: 1 });
       const pushed = JSON.parse(main.calls[0].args[0] as string);
       expect(pushed.name).toBe('Agent rename');
       expect(pushed.timeline.playheadFrame).toBe(90);

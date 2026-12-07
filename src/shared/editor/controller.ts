@@ -34,7 +34,7 @@ import {
   replaceScopeTimeline,
   trimWindowDurationFrames,
 } from './commands';
-import type { Command, TimelineScopeId, UndoRefusal } from './commands';
+import type { Command, HistoryEntryOrigin, TimelineScopeId, UndoRefusal } from './commands';
 import { resolveLayoutPreset, type GridLayoutPreset } from './grid-layout';
 import type { BlendMode } from '../types/blend-mode';
 import type { ClipTransition } from './transition';
@@ -1061,12 +1061,12 @@ export class EditorController {  private project: Project;
 
   //  Command execution
 
-  execute(command: Command): void {
+  execute(command: Command, origin?: HistoryEntryOrigin): void {
     // A preview frame applies without publishing, so it never becomes a
     // history entry and never displaces one (see previewFrame).
     this.project = this.previewFrames > 0
       ? command.execute(this.project)
-      : this.history.execute(command, this.project);
+      : this.history.execute(command, this.project, origin);
     this.coerceScope();
     this.notify();
   }
@@ -1207,6 +1207,44 @@ export class EditorController {  private project: Project;
 
   canRedo(): boolean {
     return this.history.canRedo();
+  }
+
+  /**
+   * The main-process origin of the entry an undo would apply, or null when the
+   * entry is this history's own command.
+   *
+   * The renderer uses this to decide that an undo press belongs to main: the
+   * adopted AI step is only a snapshot here, and main's controller is the one
+   * holding the command that can reverse it.
+   */
+  undoOrigin(): HistoryEntryOrigin | null {
+    return this.history.undoOrigin();
+  }
+
+  /** The redo counterpart of `undoOrigin`. */
+  redoOrigin(): HistoryEntryOrigin | null {
+    return this.history.redoOrigin();
+  }
+
+  /**
+   * Move the top undo entry to redo without executing it, after main performed
+   * the undo. Keeps the UI's redo able to delegate the step back to main.
+   */
+  settleDelegatedUndo(): void {
+    this.history.settleDelegatedUndo();
+  }
+
+  /** The redo counterpart of `settleDelegatedUndo`. */
+  settleDelegatedRedo(): void {
+    this.history.settleDelegatedRedo();
+  }
+
+  /**
+   * The id of the entry an undo would apply, or null. Main stamps this into the
+   * push that carries the edit, so a window can name the step it adopted.
+   */
+  getUndoEntryId(): number | null {
+    return this.history.undoEntryId();
   }
 
   /**
@@ -4789,9 +4827,13 @@ export class EditorController {  private project: Project;
    * Adopt an externally-produced project (e.g. an AI agent edit) as a single
    * undoable step, so it is visible in the UI and reversible from the UI's
    * undo. Notifies subscribers.
+   *
+   * `origin` says the step came from the main-process history; the entry then
+   * carries main's id so the UI can hand its undo back to main instead of
+   * reversing the snapshot locally.
    */
-  adoptProject(project: Project, label = 'AI edit'): void {
-    this.execute(new ReplaceProjectCommand(project, label));
+  adoptProject(project: Project, label = 'AI edit', origin?: HistoryEntryOrigin): void {
+    this.execute(new ReplaceProjectCommand(project, label), origin);
   }
 
   reset(): void {

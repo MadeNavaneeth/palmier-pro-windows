@@ -21,6 +21,11 @@
  *   { source: 'renderer', sequence }  a sibling window's write
  *   { source: 'main', kind }          a main-side (agent/MCP) notification
  *
+ * A main-side `edit` also carries `mainEntryId`, the id of the main history
+ * entry it published (see `CommandHistory`). The window tags the one undoable
+ * step it adopts with it, so a later UI undo can be handed back to the history
+ * that owns the command instead of reversing the adopted snapshot locally.
+ *
  * The main-side kind is the controller's own verdict, forwarded rather than
  * re-derived. The renderer already has `sameProjectExceptPlayhead` for the
  * sibling case, where no sender volunteered a verdict, but on the main-side
@@ -253,9 +258,17 @@ export function attachSessionEditorPush(session: Session): void {
       // Taken inside the timer, like the project below: a write that lands
       // inside the 30ms window is a change this push is the first to carry.
       const filePath = takeSessionProjectPathAnnouncement(session);
+      // The main history entry this push's edit stands for, read at send time
+      // like the project above: a window that adopts the snapshot can hand its
+      // undo back to the history that owns the command. A playhead push
+      // published no command, so it names none.
+      const mainEntryId = collapsedKind === 'edit'
+        ? session.controller.getUndoEntryId()
+        : null;
       const metadata = {
         source: MAIN_SYNC_SOURCE,
         kind: collapsedKind,
+        ...(mainEntryId === null ? {} : { mainEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
       };
       collapsedKind = 'playhead';

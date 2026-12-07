@@ -65,14 +65,37 @@ interface TransactionScope {
 }
 
 /**
+ * Where a history entry came from, when it was not produced by this history's
+ * own command.
+ *
+ * An entry adopted from the main-process history stands for a step main still
+ * owns: main's controller executed the command, and this history holds only a
+ * snapshot of the result so the UI has an undoable step. The id belongs to
+ * main's history, not this one, and is what lets the UI hand an undo of that
+ * step back to the history that can actually reverse it.
+ */
+export interface HistoryEntryOrigin {
+  origin: 'main';
+  /** The main-process history entry this adopted step stands for. */
+  mainEntryId: number;
+}
+
+/**
  * One history entry: the command, plus the project version it was applied at.
  * A command captures its inverse state when it first executes, so that capture
  * only describes the project while nothing else has changed it since.
+ *
+ * `id` is assigned when the entry is published and never changes, including
+ * when undo/redo moves it between the stacks. Main sends the id of the entry a
+ * push carried, so a window can name the step it adopted.
  */
 interface HistoryEntry {
+  id: number;
   command: Command;
   /** `CommandHistory`'s version counter at the moment this entry was applied. */
   version: number;
+  /** Set when this entry was adopted from the main-process history. */
+  origin?: HistoryEntryOrigin;
 }
 
 /**
@@ -102,6 +125,12 @@ export class CommandHistory {
    * it and no sequence of undos would ever get past the first.
    */
   private foreignWrites = 0;
+  /**
+   * Next entry id. Monotonic for the life of the history, like `foreignWrites`:
+   * a cleared history must never hand a new entry an id an older adopted step
+   * still names, or a stale tag would delegate to the wrong command.
+   */
+  private nextEntryId = 1;
   /** Why the most recent undo/redo produced nothing, or null if it succeeded. */
   private lastRefusal: UndoRefusal | null = null;
 
@@ -112,12 +141,17 @@ export class CommandHistory {
   /**
    * Execute one command. Outside a transaction it becomes one history entry;
    * inside the innermost open scope it is collected for that scope to publish.
+   *
+   * `origin` tags the entry as one adopted from the main-process history. It is
+   * honored only for a directly published entry: a transaction publishes one
+   * grouped command, and a delegation needs a one-to-one entry it can hand
+   * back, so an adopted step is never grouped.
    */
-  execute(command: Command, project: Project): Project {
+  execute(command: Command, project: Project, origin?: HistoryEntryOrigin): Project {
     const result = command.execute(project);
     const scope = this.scopes[this.scopes.length - 1];
     if (scope) scope.commands.push(command);
-    else this.publish(command);
+    else this.publish(command, origin);
     return result;
   }
 
@@ -180,8 +214,13 @@ export class CommandHistory {
   }
 
   /** Publish one committed history entry, clearing redo and trimming the cap. */
-  private publish(entry: Command): void {
-    this.undoStack.push({ command: entry, version: this.foreignWrites });
+  private publish(entry: Command, origin?: HistoryEntryOrigin): void {
+    this.undoStack.push({
+      id: this.nextEntryId++,
+      command: entry,
+      version: this.foreignWrites,
+      ...(origin ? { origin } : {}),
+    });
     this.redoStack = []; // clear redo on new action
 
     // Trim if over max size
@@ -258,6 +297,48 @@ export class CommandHistory {
   lastCommandName(): string | null {
     const last = this.undoStack[this.undoStack.length - 1];
     return last ? last.command.name : null;
+  }
+
+  /** The id of the entry an undo would apply, or null when there is none. */
+  undoEntryId(): number | null {
+    const entry = this.undoStack[this.undoStack.length - 1];
+    return entry ? entry.id : null;
+  }
+
+  /** The id of the entry a redo would apply, or null when there is none. */
+  redoEntryId(): number | null {
+    const entry = this.redoStack[this.redoStack.length - 1];
+    return entry ? entry.id : null;
+  }
+
+  /** The origin of the entry an undo would apply, or null for a local command. */
+  undoOrigin(): HistoryEntryOrigin | null {
+    return this.undoStack[this.undoStack.length - 1]?.origin ?? null;
+  }
+
+  /** The origin of the entry a redo would apply, or null for a local command. */
+  redoOrigin(): HistoryEntryOrigin | null {
+    return this.redoStack[this.redoStack.length - 1]?.origin ?? null;
+  }
+
+  /**
+   * Move the top undo entry to the redo stack WITHOUT executing it, for an undo
+   * that was performed in the main-process history instead.
+   *
+   * The entry is kept rather than discarded so the UI's redo can hand the step
+   * back to main as well: main's redo stack now holds the command this entry
+   * stands for, and dropping the entry here would leave the UI unable to redo
+   * what it just undid.
+   */
+  settleDelegatedUndo(): void {
+    const entry = this.undoStack.pop();
+    if (entry) this.redoStack.push(entry);
+  }
+
+  /** The redo counterpart of `settleDelegatedUndo`. */
+  settleDelegatedRedo(): void {
+    const entry = this.redoStack.pop();
+    if (entry) this.undoStack.push(entry);
   }
 
   clear(): void {
