@@ -26,10 +26,8 @@
  * maps frames to the same x as the dots and values to y across the track's own
  * min/max, sampling each segment through the shared playback easing; the flat
  * runs before the first and after the last keyframe match the evaluator's
- * clamp. Dots stay rendered and selectable on the curve, but dragging is a
- * dots-view gesture: in curve view a click only selects the nearest keyframe.
- * The view mode is component-local (session only) and never touches project
- * schema. Vertical editing and dragging in curve view remain for later slices.
+ * clamp. Dots stay rendered and selectable on the curve. The view mode is
+ * component-local (session only) and never touches project schema.
  *
  * Slice 4 adds keyframes from the lane. Double-clicking lane space adds a
  * point at the snapped frame with the track's evaluated value there
@@ -39,6 +37,18 @@
  * Insert adds at the playhead for keyboard users. Each edit is ONE undo entry
  * through the track's existing writer, and removing the last point deletes the
  * track field (the opacity writer, which requires two points, clears instead).
+ *
+ * Slice 5 adds dragging in curve view: pointerdown grabs the nearest dot in
+ * two dimensions (frame->x and value->y) within the same grab radius as dots
+ * view. Horizontal movement follows the dots-view rules exactly (snap to
+ * whole frames, clamp between neighbours and the shared range, never swap);
+ * vertical movement edits the grabbed point's value by inverting the curve's
+ * y mapping, quantized to four decimals. The value range is captured at drag
+ * start so the lane cannot re-normalize under the pointer, intersected with
+ * the lane's domain when it has one (opacity 0..1, volume dB range); the curve
+ * rescales from the committed values on release. The preview is local (dot and
+ * curve only), Escape or pointercancel drops it, and pointerup commits frame
+ * and value as ONE undo entry through the track's existing writer.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -52,10 +62,14 @@ import {
   LANE_ZOOM_STEPS,
   addKeyframeToTrack,
   clampKeyframeFrame,
+  dragCurveKeyframeTarget,
+  dragKeyframeInTrack,
   dragKeyframeTargetFrame,
   frameToLaneFraction,
+  grabCurveKeyframeAt,
   grabKeyframeAtX,
   laneCurvePolyline,
+  laneDragValueRange,
   laneRange,
   laneValueAtFrame,
   laneValueRange,
@@ -64,11 +78,13 @@ import {
   nearestKeyframeFrame,
   nearestKeyframeToX,
   nextLaneZoom,
+  quantizeLaneValue,
   removeKeyframeFromTrack,
   stepKeyframeFrame,
   lanesForClip,
   valueToLaneY,
   type LaneSpec,
+  type LaneValueRange,
 } from '../lib/keyframe-lane';
 
 /** Per-lane presentation, session-local: dots are the default view. */
@@ -82,6 +98,13 @@ interface LaneDrag {
   fromFrame: number;
   /** Frame the pointer is over now, after snapping and clamping. */
   toFrame: number;
+  /** Value the pointer is over now; equals the grabbed value in dots view. */
+  toValue: number;
+  /**
+   * Value range captured at drag start for the y->value mapping. Null in dots
+   * view, where the drag only moves the frame.
+   */
+  valueRange: LaneValueRange | null;
 }
 
 const dotKey = (laneId: string, frame: number) => `${laneId}:${frame}`;
@@ -152,12 +175,11 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
   const playheadVisible = playhead >= range.start && playhead <= range.end;
 
   const selectedLane = selected ? lanes.find((lane) => lane.id === selected.laneId) : undefined;
-  // During a drag the readout follows the preview frame while still showing
-  // the dragged point's value (values do not move in this slice).
-  const previewFrame = selected && drag && drag.laneId === selected.laneId
-    && drag.fromFrame === selected.frame
-    ? drag.toFrame
-    : selected?.frame;
+  // During a drag the readout follows the preview frame and value.
+  const previewing = selected && drag && drag.laneId === selected.laneId
+    && drag.fromFrame === selected.frame;
+  const previewFrame = previewing ? drag.toFrame : selected?.frame;
+  const previewValue = previewing ? drag.toValue : undefined;
   const selectedPoint = selected
     ? selectedLane?.track.find((point) => point.frame === selected.frame)
     : undefined;
@@ -182,10 +204,10 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
 
   const toggleLaneView = (laneId: string) => {
     const next = laneView(laneId) === 'dots' ? 'curve' : 'dots';
-    // A drag is a dots-view gesture: switching the lane to curve mid-gesture
-    // would keep the preview moving and could commit on release in a view
-    // that cannot drag. Switching back to dots leaves the drag alone.
-    if (next === 'curve') cancelDrag(laneId);
+    // A drag's preview is expressed in the view it started in (a curve drag
+    // carries a captured value range); switching views mid-gesture would keep
+    // it moving under a different mapping and could commit the wrong axes.
+    cancelDrag(laneId);
     setLaneViews((current) => ({ ...current, [laneId]: next }));
   };
 
@@ -312,14 +334,23 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     event: React.PointerEvent<HTMLElement>,
     lane: LaneSpec,
     frame: number,
+    valueRange: LaneValueRange | null,
   ) => {
     if (event.button !== 0 || event.altKey || dragRef.current) return;
     const dot = dotRefs.current.get(dotKey(lane.id, frame));
-    if (!dot) return;
+    const value = lane.track.find((point) => point.frame === frame)?.value;
+    if (!dot || value === undefined) return;
     // Keep the dot focused (and any text unselected): the default action of a
     // pointerdown on the lane would blur it, and Escape/arrows need it.
     event.preventDefault();
-    setDragState({ laneId: lane.id, pointerId: event.pointerId, fromFrame: frame, toFrame: frame });
+    setDragState({
+      laneId: lane.id,
+      pointerId: event.pointerId,
+      fromFrame: frame,
+      toFrame: frame,
+      toValue: value,
+      valueRange,
+    });
     setSelected({ laneId: lane.id, frame });
     dot.focus();
     dot.setPointerCapture(event.pointerId);
@@ -330,18 +361,32 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     lane: LaneSpec,
   ) => {
     if (event.button !== 0 || event.altKey || dragRef.current) return;
-    // Dragging is a dots-view gesture; the curve view is select-only in this
-    // slice, so a pointerdown there must not start a move.
-    if (laneView(lane.id) === 'curve') return;
     const rect = event.currentTarget.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    if (laneView(lane.id) === 'curve') {
+      // Curve dots are placed by value as well as frame, so the grab radius
+      // is measured in both axes; the range is captured here, once, and the
+      // whole gesture maps against it.
+      const valueRange = laneDragValueRange(lane.track, lane.valueBounds);
+      const frame = grabCurveKeyframeAt(
+        lane.track,
+        x,
+        event.clientY - rect.top,
+        range,
+        rect.width,
+        valueRange,
+      );
+      if (frame !== undefined) startDrag(event, lane, frame, valueRange);
+      return;
+    }
     const frame = grabKeyframeAtX(
       lane.track,
-      event.clientX - rect.left,
+      x,
       range,
       rect.width,
       KEYFRAME_GRAB_RADIUS_PX,
     );
-    if (frame !== undefined) startDrag(event, lane, frame);
+    if (frame !== undefined) startDrag(event, lane, frame, null);
   };
 
   const onDotPointerMove = (
@@ -352,10 +397,28 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     if (!current || current.laneId !== lane.id || current.pointerId !== event.pointerId) return;
     const rect = laneRefs.current.get(lane.id)?.getBoundingClientRect();
     if (!rect) return;
+    const pointerX = event.clientX - rect.left;
+    if (current.valueRange) {
+      const target = dragCurveKeyframeTarget(
+        lane.track,
+        current.fromFrame,
+        pointerX,
+        // The inverse mapping lives in the curve box, inset inside the row.
+        event.clientY - rect.top - LANE_CURVE_INSET_PX,
+        range,
+        rect.width,
+        current.valueRange,
+      );
+      if (!target) return;
+      if (target.frame !== current.toFrame || target.value !== current.toValue) {
+        setDragState({ ...current, toFrame: target.frame, toValue: target.value });
+      }
+      return;
+    }
     const toFrame = dragKeyframeTargetFrame(
       lane.track,
       current.fromFrame,
-      event.clientX - rect.left,
+      pointerX,
       range,
       rect.width,
     );
@@ -377,7 +440,30 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     // destination against the neighbours as they stand now so a commit can
     // never cross them.
     const toFrame = clampKeyframeFrame(lane.track, current.fromFrame, current.toFrame, range);
-    if (!commit || toFrame === current.fromFrame) return;
+    if (!commit) return;
+    if (current.valueRange) {
+      // Curve drag: the value is re-clamped against the range captured at
+      // drag start (the lane's domain was already intersected into it) and
+      // re-quantized. A point removed mid-drag has nothing to commit.
+      if (!lane.track.some((point) => point.frame === current.fromFrame)) return;
+      const value = quantizeLaneValue(
+        Math.min(current.valueRange.max, Math.max(current.valueRange.min, current.toValue)),
+      );
+      const next = dragKeyframeInTrack(lane.track, current.fromFrame, toFrame, value);
+      if (!next) return;
+      suppressLaneClick.current = true;
+      commitTrack(
+        lane,
+        next,
+        toFrame === current.fromFrame
+          ? `Edit ${lane.label} keyframe`
+          : `Move ${lane.label} keyframe`,
+      );
+      setSelected({ laneId: lane.id, frame: toFrame });
+      pendingFocus.current = { laneId: lane.id, frame: toFrame };
+      return;
+    }
+    if (toFrame === current.fromFrame) return;
     suppressLaneClick.current = true;
     commitMove(lane, current.fromFrame, toFrame);
     setSelected({ laneId: lane.id, frame: toFrame });
@@ -500,6 +586,21 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
             const view = laneView(lane.id);
             const isCurve = view === 'curve';
             const valueRange = isCurve ? laneValueRange(lane.track) : undefined;
+            // A live drag owns the lane's mapping: the range captured at drag
+            // start (not the one just recomputed from the unmoved track) keeps
+            // the dot under the pointer, and the previewed track redraws the
+            // curve through it. Commit re-normalizes on the next render.
+            const activeDrag = drag && drag.laneId === lane.id ? drag : null;
+            const dragValueRange = activeDrag?.valueRange ?? undefined;
+            const renderValueRange = dragValueRange ?? valueRange;
+            const previewTrack = isCurve && activeDrag && dragValueRange
+              ? dragKeyframeInTrack(
+                  lane.track,
+                  activeDrag.fromFrame,
+                  activeDrag.toFrame,
+                  activeDrag.toValue,
+                )
+              : undefined;
             return (
               <div
                 key={lane.id}
@@ -520,7 +621,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                   }}
                   role="group"
                   aria-label={`${lane.label} keyframe lane`}
-                  aria-description="Double-click empty lane space to add a keyframe at the clicked frame; Alt+click a keyframe dot to remove it."
+                  aria-description="Double-click empty lane space to add a keyframe at the clicked frame; Alt+click a keyframe dot to remove it; drag a dot to move it, and in curve view to edit its value."
                   title="Double-click to add a keyframe at the clicked frame"
                   data-lane-add-hint
                   className="relative h-5 flex-1 cursor-pointer select-none rounded-sm bg-surface-1"
@@ -542,7 +643,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                       style={{ top: LANE_CURVE_INSET_PX, height: LANE_CURVE_HEIGHT_PX }}
                     >
                       <polyline
-                        points={laneCurvePolyline(lane.track, range, valueRange)}
+                        points={laneCurvePolyline(previewTrack ?? lane.track, range, renderValueRange)}
                         fill="none"
                         strokeWidth={1.5}
                         strokeLinecap="round"
@@ -571,10 +672,9 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                   {lane.track.map((point) => {
                     const isSelected = selected?.laneId === lane.id && selected.frame === point.frame;
                     const value = lane.formatValue(point.value);
-                    const draggedFrame = drag && drag.laneId === lane.id && drag.fromFrame === point.frame
-                      ? drag.toFrame
-                      : undefined;
-                    const displayFrame = draggedFrame ?? point.frame;
+                    const dragged = activeDrag?.fromFrame === point.frame;
+                    const displayFrame = dragged ? activeDrag.toFrame : point.frame;
+                    const displayValue = dragged ? activeDrag.toValue : point.value;
                     return (
                       <button
                         key={point.frame}
@@ -592,13 +692,12 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                             removeKeyframeAt(lane, point.frame);
                             return;
                           }
-                          // In dots view a drag's trailing click is not a
-                          // selection: the pointerdown already selected the
-                          // dot, and the dot may have moved since (keyboard
-                          // activation, detail 0, still selects). Curve view
-                          // has no drag, so a click there is the selection.
+                          // A drag's trailing click is not a selection,
+                          // in either view: the pointerdown already selected
+                          // the dot, and the dot may have moved since.
+                          // Keyboard activation (detail 0) still selects.
                           suppressLaneClick.current = false;
-                          if (!isCurve && event.detail > 0) return;
+                          if (event.detail > 0) return;
                           if (isCurve) selectKeyframe(lane.id, point.frame);
                           else setSelected({ laneId: lane.id, frame: point.frame });
                         }}
@@ -608,7 +707,13 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                           event.stopPropagation();
                         }}
                         onPointerDown={(event) => {
-                          if (!isCurve && !event.altKey) startDrag(event, lane, point.frame);
+                          if (event.altKey) return;
+                          startDrag(
+                            event,
+                            lane,
+                            point.frame,
+                            isCurve ? laneDragValueRange(lane.track, lane.valueBounds) : null,
+                          );
                         }}
                         onPointerMove={(event) => onDotPointerMove(event, lane)}
                         onPointerUp={(event) => finishDrag(event, lane, true)}
@@ -622,9 +727,9 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                         aria-pressed={isSelected}
                         aria-keyshortcuts="Delete Backspace"
                         aria-description="Alt+click or press Delete to remove this keyframe."
-                        title={`Frame ${displayFrame}: ${value} - Alt+click or Delete to remove`}
+                        title={`Frame ${displayFrame}: ${lane.formatValue(displayValue)} - Alt+click or Delete to remove`}
                         data-keyframe-dot={`${lane.id}:${point.frame}`}
-                        data-dragging={draggedFrame !== undefined ? 'true' : undefined}
+                        data-dragging={dragged ? 'true' : undefined}
                         className={`absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 touch-none rounded-full border transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                           isSelected
                             ? 'border-accent bg-accent ring-1 ring-accent/50'
@@ -635,10 +740,10 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                           // Dots sit on the centre line in dots view and on
                           // their value in curve view, inset like the curve
                           // (inline top overrides the top-1/2 class).
-                          ...(valueRange
+                          ...(renderValueRange
                             ? {
                                 top: `${LANE_CURVE_INSET_PX
-                                  + valueToLaneY(point.value, valueRange, LANE_CURVE_HEIGHT_PX)}px`,
+                                  + valueToLaneY(displayValue, renderValueRange, LANE_CURVE_HEIGHT_PX)}px`,
                               }
                             : {}),
                         }}
@@ -673,11 +778,11 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
         >
           <span className="text-text-muted">{selectedLane.label}</span>
           <span>frame {previewFrame ?? selectedPoint.frame}</span>
-          <span>{selectedLane.formatValue(selectedPoint.value)}</span>
+          <span>{selectedLane.formatValue(previewValue ?? selectedPoint.value)}</span>
         </div>
       ) : (
         <p className="text-[10px] text-text-muted">
-          Click a dot to select a keyframe; ←/→ steps between dots; drag moves in dots view; double-click a lane adds at that frame; Alt+click or Delete removes; Insert adds at the playhead.
+          Click a dot to select a keyframe; ←/→ steps between dots; drag moves it (curve view also edits its value); double-click a lane adds at that frame; Alt+click or Delete removes; Insert adds at the playhead.
         </p>
       )}
     </div>
