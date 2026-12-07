@@ -288,6 +288,12 @@ export function dragKeyframeTargetFrame(
 export interface LaneDragTarget {
   frame: number;
   value: number;
+  /**
+   * Whether the vertical axis produced a value change. The component keeps
+   * this sticky for the gesture: comparing values instead would misread a
+   * drag that returns to the pointerdown value after an undo.
+   */
+  valueMoved: boolean;
 }
 
 /** Pointerdown state a curve drag maps its vertical movement from. */
@@ -330,13 +336,14 @@ export function dragCurveKeyframeTarget(
   // unquantized and unclamped. It can change under the pointer (undo), and a
   // stored value may legitimately sit outside the captured window (a title
   // scale below the flat-track floor), so neither may be rewritten here.
-  if (quantizeLaneValue(delta) === 0) return { frame, value: source.value };
+  if (quantizeLaneValue(delta) === 0) return { frame, value: source.value, valueMoved: false };
   return {
     frame,
     value: Math.min(
       valueRange.max,
       Math.max(valueRange.min, quantizeLaneValue(source.value + delta)),
     ),
+    valueMoved: true,
   };
 }
 

@@ -98,14 +98,18 @@ interface LaneDrag {
   pointerId: number;
   /** Frame the grabbed dot had when the drag started; its identity. */
   fromFrame: number;
-  /** Value the grabbed dot had when the drag started. */
-  fromValue: number;
   /**
    * Pointer y inside the curve box at pointerdown. Vertical movement is
    * mapped from the delta against this, so grabbing a dot off-centre does
    * not snap its value. Unused (0) in dots view.
    */
   originY: number;
+  /**
+   * Whether the vertical axis ever produced a value change during this drag.
+   * Sticky, and separate from value equality: after an undo the preview can
+   * return to the pointerdown value while the user is still editing y.
+   */
+  valueMoved: boolean;
   /** Frame the pointer is over now, after snapping and clamping. */
   toFrame: number;
   /** Value the pointer is over now; equals the grabbed value in dots view. */
@@ -358,8 +362,8 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
       laneId: lane.id,
       pointerId: event.pointerId,
       fromFrame: frame,
-      fromValue: value,
       originY: laneRect ? event.clientY - laneRect.top - LANE_CURVE_INSET_PX : 0,
+      valueMoved: false,
       toFrame: frame,
       toValue: value,
       valueRange,
@@ -423,8 +427,18 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
         current.valueRange,
       );
       if (!target) return;
-      if (target.frame !== current.toFrame || target.value !== current.toValue) {
-        setDragState({ ...current, toFrame: target.frame, toValue: target.value });
+      const valueMoved = current.valueMoved || target.valueMoved;
+      if (
+        target.frame !== current.toFrame
+        || target.value !== current.toValue
+        || valueMoved !== current.valueMoved
+      ) {
+        setDragState({
+          ...current,
+          toFrame: target.frame,
+          toValue: target.value,
+          valueMoved,
+        });
       }
       return;
     }
@@ -463,7 +477,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
       // nothing to commit.
       const source = lane.track.find((point) => point.frame === current.fromFrame);
       if (!source) return;
-      const value = current.toValue === current.fromValue ? source.value : current.toValue;
+      const value = current.valueMoved ? current.toValue : source.value;
       const next = dragKeyframeInTrack(lane.track, current.fromFrame, toFrame, value);
       if (!next) return;
       suppressLaneClick.current = true;

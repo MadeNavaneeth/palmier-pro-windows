@@ -624,6 +624,7 @@ describe('dragCurveKeyframeTarget', () => {
     const target = dragCurveKeyframeTarget(TRACK, origin(), 90, 0, RANGE, WIDTH, VALUE_RANGE);
     expect(target?.frame).toBe(45);
     expect(target?.value).toBe(35);
+    expect(target?.valueMoved).toBe(true);
   });
 
   it('keeps the current value on a horizontal-only drag, without quantizing it', () => {
@@ -640,6 +641,8 @@ describe('dragCurveKeyframeTarget', () => {
     );
     expect(target?.frame).toBe(45);
     expect(target?.value).toBe(0.123456);
+    // The sticky flag, not value equality, is what the commit keys off.
+    expect(target?.valueMoved).toBe(false);
   });
 
   it('keeps an off-centre grab offset instead of snapping to the pointer', () => {
