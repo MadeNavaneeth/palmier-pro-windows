@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   Link2,
@@ -12,12 +14,18 @@ import {
 } from 'lucide-react';
 import type { Track } from '../../../shared/types/project';
 import { useTimelineStore } from '../../store/timeline';
+import { useUiStore } from '../../store/ui';
 
 interface TrackHeaderProps {
   track: Track;
+  /**
+   * Keyframe mini-lanes available for the selected clips on this track. The
+   * disclosure control only exists when there is something to disclose.
+   */
+  laneRowCount?: number;
 }
 
-export function TrackHeader({ track }: TrackHeaderProps) {
+export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
   const isAudio = track.type === 'audio';
   const tint = isAudio ? '#2e7765' : '#1d5878';
   const setTrackLocked = useTimelineStore((state) => state.setTrackLocked);
@@ -31,6 +39,10 @@ export function TrackHeader({ track }: TrackHeaderProps) {
   const clipCount = useTimelineStore(
     (state) => state.getClips().filter((clip) => clip.trackId === track.id).length,
   );
+  const keyframeLanesOpen = useUiStore(
+    (state) => state.expandedKeyframeTrackIds.has(track.id),
+  );
+  const toggleKeyframeTrackLanes = useUiStore((state) => state.toggleKeyframeTrackLanes);
   const syncLocked = track.syncLocked !== false;
   const soloDim = anySoloed && !track.soloed;
   const controlClass =
@@ -71,6 +83,22 @@ export function TrackHeader({ track }: TrackHeaderProps) {
         className="absolute inset-y-1 left-0 w-0.5 rounded-r"
         style={{ backgroundColor: tint }}
       />
+      {laneRowCount > 0 && (
+        <button
+          type="button"
+          onClick={() => toggleKeyframeTrackLanes(track.id)}
+          aria-expanded={keyframeLanesOpen}
+          aria-controls={`track-keyframe-lanes-${track.id}`}
+          aria-label={keyframeLanesOpen ? 'Hide keyframes' : 'Show keyframes'}
+          title={keyframeLanesOpen ? 'Hide keyframe lanes' : 'Show keyframe lanes'}
+          data-keyframe-lanes-toggle
+          className={`flex size-3 shrink-0 items-center justify-center rounded transition hover:bg-white/[0.08] hover:text-text-primary ${
+            keyframeLanesOpen ? 'text-accent' : 'text-text-muted'
+          }`}
+        >
+          {keyframeLanesOpen ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
+        </button>
+      )}
       {renaming ? (
         <input
           ref={renameRef}

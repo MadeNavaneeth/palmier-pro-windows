@@ -43,11 +43,12 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useTimelineStore } from '../store/timeline';
-import type { Clip } from '../../shared/types/project';
 import { sanitizeMotion, type MotionTrack } from '../../shared/media/motion';
 import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
 import {
   KEYFRAME_GRAB_RADIUS_PX,
+  LANE_CURVE_HEIGHT_PX,
+  LANE_CURVE_INSET_PX,
   LANE_ZOOM_STEPS,
   addKeyframeToTrack,
   clampKeyframeFrame,
@@ -65,28 +66,13 @@ import {
   nextLaneZoom,
   removeKeyframeFromTrack,
   stepKeyframeFrame,
+  lanesForClip,
   valueToLaneY,
+  type LaneSpec,
 } from '../lib/keyframe-lane';
-
-interface LaneSpec {
-  id: string;
-  label: string;
-  track: MotionTrack;
-  formatValue: (value: number) => string;
-}
 
 /** Per-lane presentation, session-local: dots are the default view. */
 type LaneView = 'dots' | 'curve';
-
-/**
- * The lane row is h-5 (20 px) and a dot is h-2 (8 px). The curve and the dots
- * are inset by half a dot so an extreme value cannot centre a dot on the row
- * boundary, where the neighbouring lane's dot would cover it and steal clicks.
- */
-const LANE_HEIGHT_PX = 20;
-const LANE_DOT_SIZE_PX = 8;
-const LANE_CURVE_INSET_PX = LANE_DOT_SIZE_PX / 2;
-const LANE_CURVE_HEIGHT_PX = LANE_HEIGHT_PX - 2 * LANE_CURVE_INSET_PX;
 
 interface LaneDrag {
   laneId: string;
@@ -99,43 +85,6 @@ interface LaneDrag {
 }
 
 const dotKey = (laneId: string, frame: number) => `${laneId}:${frame}`;
-
-/** Every keyframe track the clip carries, in a stable top-to-bottom order. */
-function lanesForClip(clip: Clip): LaneSpec[] {
-  const candidates: Array<LaneSpec | undefined> = [
-    clip.motionX && {
-      id: 'x', label: 'X', track: clip.motionX,
-      formatValue: (value) => `${Math.round(value)} px`,
-    },
-    clip.motionY && {
-      id: 'y', label: 'Y', track: clip.motionY,
-      formatValue: (value) => `${Math.round(value)} px`,
-    },
-    clip.motionRot && {
-      id: 'r', label: 'Rotation', track: clip.motionRot,
-      formatValue: (value) => `${Math.round(value * 10) / 10}°`,
-    },
-    clip.motionScaleX && {
-      id: 'sx', label: 'Scale X', track: clip.motionScaleX,
-      formatValue: (value) => `×${value.toFixed(2)}`,
-    },
-    clip.motionScaleY && {
-      id: 'sy', label: 'Scale Y', track: clip.motionScaleY,
-      formatValue: (value) => `×${value.toFixed(2)}`,
-    },
-    clip.opacityTrack && {
-      id: 'opacity', label: 'Opacity', track: clip.opacityTrack,
-      formatValue: (value) => `${Math.round(value * 100)}%`,
-    },
-    clip.volumeDb && {
-      id: 'volume', label: 'Volume', track: clip.volumeDb,
-      formatValue: (value) => `${value.toFixed(1)} dB`,
-    },
-  ];
-  return candidates.filter(
-    (lane): lane is LaneSpec => lane !== undefined && lane.track.length > 0,
-  );
-}
 
 export function KeyframeLanes({ clipId }: { clipId: string }) {
   const clip = useTimelineStore((s) =>
