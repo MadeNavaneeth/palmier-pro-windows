@@ -11,10 +11,16 @@ import { writeProjectFile } from '../services/project-writer';
 import os from 'os';
 import path from 'path';
 import { nanoid } from 'nanoid';
-import { getToolByName, MAX_REFERENCE_IMAGE_BYTES, REFERENCE_IMAGE_EXTENSIONS } from './tools';
+import {
+  getToolByName,
+  MAX_REFERENCE_IMAGE_BYTES,
+  REFERENCE_IMAGE_EXTENSIONS,
+  type ToolName,
+} from './tools';
 import { defaultSkillsDir, loadSkillBody } from './skills';
 import { clampFrame } from '../../shared/utils/safe-number';
 import type { TrimEdge } from '../../shared/editor/controller';
+import type { BlendMode } from '../../shared/types/blend-mode';
 import { detectSilenceForFile } from '../media/audio-envelope';
 import { loadSilenceSettings } from '../media/silence-settings';
 import {
@@ -33,7 +39,7 @@ import {
   runGeneration,
   validateGenerationDuration,
 } from '../generation/manager';
-import type { GenerationType } from '../generation/types';
+import type { GenerationProvider, GenerationType } from '../generation/types';
 
 /** Bounded wait for a provider render; video gens can be minutes. */
 const GENERATION_TIMEOUT_MS = 600_000;
@@ -170,6 +176,22 @@ export interface ToolResult {
   success: boolean;
   data?: unknown;
   error?: string;
+}
+
+/**
+ * Arguments a tool accepts, as validated by its Zod schema in `tools.ts`.
+ *
+ * `dispatch` switches on the tool name, which TypeScript cannot use to narrow
+ * an argument bag, so each case re-asserts its own schema's shape with
+ * `toolArgs` instead of reading it as `any`. The runtime guard is the `parse`
+ * in `execute`; these types only describe what it already proved.
+ */
+type ToolEntry<N extends ToolName> = Extract<NonNullable<ReturnType<typeof getToolByName>>, { name: N }>;
+type ToolArgsFor<N extends ToolName> = z.infer<ToolEntry<N>['parameters']>;
+type ToolArgsUnion = ToolArgsFor<ToolName>;
+
+function toolArgs<N extends ToolName>(_name: N, raw: ToolArgsUnion): ToolArgsFor<N> {
+  return raw as ToolArgsFor<N>;
 }
 
 /** Omitted detected spans grouped by reason, or null when none were omitted. */
@@ -490,11 +512,11 @@ export class ToolExecutor {
     try {
       const validated = tool.parameters.parse(args);
       return await this.dispatch(toolName, validated);
-    } catch (err: any) {
+    } catch (err) {
       if (err instanceof z.ZodError) {
         return { success: false, error: `Validation error: ${err.errors.map((e) => e.message).join(', ')}` };
       }
-      return { success: false, error: err.message };
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -683,10 +705,11 @@ export class ToolExecutor {
     };
   }
 
-  private async dispatch(name: string, args: any): Promise<ToolResult> {
+  private async dispatch(name: string, rawArgs: ToolArgsUnion): Promise<ToolResult> {
     switch (name) {
       // ── Read operations ───────────────────────────────────────────────────
       case 'get_timeline': {
+        const args = toolArgs('get_timeline', rawArgs);
         // The tool contract promises project settings alongside the timeline, and
         // set_project_settings is only useful if the agent can read the canvas
         // back (upstream #417).
@@ -731,6 +754,7 @@ export class ToolExecutor {
       }
 
       case 'get_clips': {
+        const args = toolArgs('get_clips', rawArgs);
         // Explicit scope only, like get_timeline: omitted means the main
         // timeline even if the UI has a nest open elsewhere.
         let scoped;
@@ -753,6 +777,7 @@ export class ToolExecutor {
         return { success: true, data: { presets: this.gradePresets.list() } };
 
       case 'update_plan': {
+        const args = toolArgs('update_plan', rawArgs);
         const steps = normalizePlan(args.steps);
         // Reported to the session, never persisted: no project change, no
         // undo entry, and an empty plan is a valid "clear".
@@ -764,6 +789,7 @@ export class ToolExecutor {
       }
 
       case 'load_skill': {
+        const args = toolArgs('load_skill', rawArgs);
         // L7: advisory text only. The body is returned as data; nothing in it
         // is interpreted, dispatched, or executed — a skill cannot invoke
         // tools or mutate state by itself. No project access, no undo entry.
@@ -780,6 +806,7 @@ export class ToolExecutor {
       }
 
       case 'verify_timeline': {
+        const args = toolArgs('verify_timeline', rawArgs);
         const project = this.editor.getProject();
         // The audit is pure; the executor supplies the one fact it cannot
         // know, whether each library file is still on disk.
@@ -808,6 +835,7 @@ export class ToolExecutor {
       }
 
       case 'manage_clip_links': {
+        const args = toolArgs('manage_clip_links', rawArgs);
         try {
           const receipt = args.action === 'link'
             ? this.editor.linkClips(args.clipIds)
@@ -822,6 +850,7 @@ export class ToolExecutor {
       }
 
       case 'swap_clip_media': {
+        const args = toolArgs('swap_clip_media', rawArgs);
         try {
           const receipt = this.editor.swapClipMedia(args.clipId, args.assetId);
           return { success: true, data: receipt };
@@ -834,6 +863,7 @@ export class ToolExecutor {
       }
 
       case 'normalize_audio': {
+        const args = toolArgs('normalize_audio', rawArgs);
         try {
           const clip = this.editor.getClips().find((c) => c.id === args.clipId);
           if (!clip) return { success: false, error: `Clip not found: ${args.clipId}` };
@@ -893,6 +923,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_speed': {
+        const args = toolArgs('set_clip_speed', rawArgs);
         try {
           const ok = this.editor.setClipSpeed(args.clipId, args.speed);
           return ok
@@ -907,6 +938,7 @@ export class ToolExecutor {
       }
 
       case 'add_texts': {
+        const args = toolArgs('add_texts', rawArgs);
         try {
           const results: Array<{ clipId: string; text: string }> = [];
           const errors: string[] = [];
@@ -1006,6 +1038,7 @@ export class ToolExecutor {
       }
 
       case 'import_srt': {
+        const args = toolArgs('import_srt', rawArgs);
         const track = this.editor.getTracks().find((t) => t.id === args.trackId);
         if (!track) {
           return { success: false, error: `No track "${args.trackId}" on this timeline.` };
@@ -1028,6 +1061,7 @@ export class ToolExecutor {
       }
 
       case 'import_vtt': {
+        const args = toolArgs('import_vtt', rawArgs);
         const vt = this.editor.getTracks().find((t) => t.id === args.trackId);
         if (!vt) {
           return { success: false, error: `No track "${args.trackId}" on this timeline.` };
@@ -1050,6 +1084,7 @@ export class ToolExecutor {
       }
 
       case 'set_title_text': {
+        const args = toolArgs('set_title_text', rawArgs);
         try {
           // Resolve and type-check before any mutation: a style-only call used
           // to reach the mutator with no guard, so a non-title clip was
@@ -1150,21 +1185,9 @@ export class ToolExecutor {
       }
 
       case 'add_shapes': {
+        const args = toolArgs('add_shapes', rawArgs);
         try {
-          const result = this.editor.addShapeClips(args.entries.map((entry: {
-            trackId: string;
-            startFrame: number;
-            durationFrames: number;
-            kind?: unknown;
-            x?: unknown;
-            y?: unknown;
-            width?: unknown;
-            height?: unknown;
-            strokeColor?: unknown;
-            strokeWidth?: unknown;
-            fillColor?: unknown;
-            preset?: unknown;
-          }) => ({
+          const result = this.editor.addShapeClips(args.entries.map((entry) => ({
             trackId: entry.trackId,
             startFrame: entry.startFrame,
             durationFrames: entry.durationFrames,
@@ -1191,6 +1214,7 @@ export class ToolExecutor {
       }
 
       case 'set_shape_style': {
+        const args = toolArgs('set_shape_style', rawArgs);
         try {
           const clip = this.editor.getClips().find((c) => c.id === args.clipId);
           if (!clip) return { success: false, error: 'Clip not found.' };
@@ -1275,7 +1299,9 @@ export class ToolExecutor {
         }
       }
 
-      case 'set_clip_pan': {        try {
+      case 'set_clip_pan': {
+        const args = toolArgs('set_clip_pan', rawArgs);
+        try {
           const ok = this.editor.setClipPan(args.clipId, args.pan);
           return ok
             ? { success: true, data: { clipId: args.clipId, pan: args.pan } }
@@ -1289,6 +1315,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_eq': {
+        const args = toolArgs('set_clip_eq', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'audio') {
@@ -1341,6 +1368,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_compressor': {
+        const args = toolArgs('set_clip_compressor', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'audio') {
@@ -1382,6 +1410,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_noise_reduction': {
+        const args = toolArgs('set_clip_noise_reduction', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'audio') {
@@ -1416,6 +1445,7 @@ export class ToolExecutor {
       }
 
       case 'manage_tracks': {
+        const args = toolArgs('manage_tracks', rawArgs);
         try {
           const receipt = this.editor.manageTracks({
             ...(args.reorder !== undefined ? { reorder: args.reorder } : {}),
@@ -1434,6 +1464,7 @@ export class ToolExecutor {
       }
 
       case 'copy_clip_settings': {
+        const args = toolArgs('copy_clip_settings', rawArgs);
         try {
           let targetClipIds: string[];
           let targetTrackSelection: Record<string, unknown> | undefined;
@@ -1457,7 +1488,7 @@ export class ToolExecutor {
             if (!source) {
               return { success: false, error: `Clip not found: ${String(args.sourceClipId)}` };
             }
-            const range = args.targetTrack.range;
+            const range = args.targetTrack!.range;
             const scoped = this.editor
               .getClips()
               .filter(
@@ -1500,6 +1531,7 @@ export class ToolExecutor {
       }
 
       case 'manage_markers': {
+        const args = toolArgs('manage_markers', rawArgs);
         try {
           if (args.action === 'create') {
             if (args.name === undefined || args.startFrame === undefined) {
@@ -1561,6 +1593,7 @@ export class ToolExecutor {
       }
 
       case 'manage_media_folders': {
+        const args = toolArgs('manage_media_folders', rawArgs);
         try {
           if (args.action === 'list') {
             const project = this.editor.getProject();
@@ -1625,6 +1658,7 @@ export class ToolExecutor {
 
       // ── Write operations ──────────────────────────────────────────────────
       case 'add_clip': {
+        const args = toolArgs('add_clip', rawArgs);
         if (args.mode !== undefined || args.source !== undefined) {
           const placed = this.editor.placeClipWithMode({
             assetId: args.assetId,
@@ -1665,6 +1699,7 @@ export class ToolExecutor {
       }
 
       case 'remove_clip': {
+        const args = toolArgs('remove_clip', rawArgs);
         const removed = this.editor.removeClip(args.clipId);
         return removed
           ? { success: true, data: { removed: args.clipId } }
@@ -1672,6 +1707,7 @@ export class ToolExecutor {
       }
 
       case 'ripple_delete_clips': {
+        const args = toolArgs('ripple_delete_clips', rawArgs);
         const report = this.editor.rippleDeleteClips(args.clipIds);
         return report
           ? { success: true, data: report }
@@ -1679,6 +1715,7 @@ export class ToolExecutor {
       }
 
       case 'ripple_delete_gap': {
+        const args = toolArgs('ripple_delete_gap', rawArgs);
         const report = this.editor.rippleDeleteGap(args.trackId, {
           start: clampFrame(args.startFrame),
           end: clampFrame(args.endFrame, 1),
@@ -1689,6 +1726,7 @@ export class ToolExecutor {
       }
 
       case 'ripple_delete_ranges': {
+        const args = toolArgs('ripple_delete_ranges', rawArgs);
         const report = this.editor.rippleDeleteRanges(
           args.trackId,
           args.ranges.map(([start, end]: [number, number]) => ({
@@ -1705,6 +1743,7 @@ export class ToolExecutor {
       }
 
       case 'ripple_trim_clip': {
+        const args = toolArgs('ripple_trim_clip', rawArgs);
         const report = this.editor.trimClipEdge(
           args.clipId,
           args.edge,
@@ -1716,18 +1755,25 @@ export class ToolExecutor {
           : { success: false, error: 'Ripple trim could not be applied.' };
       }
 
-      case 'trim_clips':
+      case 'trim_clips': {
+        const args = toolArgs('trim_clips', rawArgs);
         return this.trimClips(args);
+      }
 
-      case 'move_clip':
+      case 'move_clip': {
+        const args = toolArgs('move_clip', rawArgs);
         this.editor.moveClip(args.clipId, clampFrame(args.startFrame), args.trackId);
         return { success: true, data: { moved: args.clipId } };
+      }
 
-      case 'trim_clip':
+      case 'trim_clip': {
+        const args = toolArgs('trim_clip', rawArgs);
         this.editor.trimClip(args.clipId, clampFrame(args.inPoint), clampFrame(args.outPoint, 1));
         return { success: true, data: { trimmed: args.clipId } };
+      }
 
       case 'split_clip': {
+        const args = toolArgs('split_clip', rawArgs);
         const newClipId = this.editor.splitClip(args.clipId, clampFrame(args.atFrame));
         if (!newClipId) {
           return { success: false, error: 'Split failed — invalid frame or clip not found.' };
@@ -1736,6 +1782,7 @@ export class ToolExecutor {
       }
 
       case 'nest_clips': {
+        const args = toolArgs('nest_clips', rawArgs);
         try {
           const receipt = this.editor.nestClips(args.clipIds, { name: args.name, scopeTimelineId: args.scopeTimelineId ?? null });
           return { success: true, data: receipt };
@@ -1748,6 +1795,7 @@ export class ToolExecutor {
       }
 
       case 'flatten_compound': {
+        const args = toolArgs('flatten_compound', rawArgs);
         try {
           const receipt = this.editor.flattenCompound(args.clipId, { scopeTimelineId: args.scopeTimelineId ?? null });
           return { success: true, data: receipt };
@@ -1760,18 +1808,21 @@ export class ToolExecutor {
       }
 
       case 'add_track': {
+        const args = toolArgs('add_track', rawArgs);
         const trackId = this.editor.addTrack(args.type, args.name);
         return { success: true, data: { trackId } };
       }
 
       case 'set_playhead': {
+        const args = toolArgs('set_playhead', rawArgs);
         const frame = clampFrame(args.frame);
         this.editor.setPlayhead(frame);
         return { success: true, data: { frame } };
       }
 
       case 'set_clip_blend_mode': {
-        const applied = this.editor.setClipBlendMode(args.clipId, args.blendMode);
+        const args = toolArgs('set_clip_blend_mode', rawArgs);
+        const applied = this.editor.setClipBlendMode(args.clipId, args.blendMode as BlendMode);
         if (!applied) {
           return {
             success: false,
@@ -1782,6 +1833,7 @@ export class ToolExecutor {
       }
 
       case 'remove_silence': {
+        const args = toolArgs('remove_silence', rawArgs);
         const legacySingle = args.clipId !== undefined;
         const scoped = args.clipIds !== undefined;
         if (legacySingle && scoped) {
@@ -1826,7 +1878,7 @@ export class ToolExecutor {
             this.editor.getProject().settings.fps,
             ranges,
           );
-          const committed = this.editor.removeSilence(args.clipId, ranges);
+          const committed = this.editor.removeSilence(clip.id, ranges);
           const omitted = omissionCounts(mapping.omitted);
           return {
             success: true,
@@ -1836,12 +1888,13 @@ export class ToolExecutor {
               ...(omitted ? { notes: [omissionNote(committed > 0, omitted)] } : {}),
             },
           };
-        } catch (err: any) {
-          return { success: false, error: `Silence detection failed: ${err.message}` };
+        } catch (err) {
+          return { success: false, error: `Silence detection failed: ${err instanceof Error ? err.message : String(err)}` };
         }
       }
 
       case 'set_clip_fade': {
+        const args = toolArgs('set_clip_fade', rawArgs);
         const fps = this.editor.getProject().settings.fps;
         const fin = args.fadeInSeconds === undefined ? undefined : Math.round(args.fadeInSeconds * fps);
         const fout = args.fadeOutSeconds === undefined ? undefined : Math.round(args.fadeOutSeconds * fps);
@@ -1851,6 +1904,7 @@ export class ToolExecutor {
       }
 
       case 'cross_dissolve': {
+        const args = toolArgs('cross_dissolve', rawArgs);
         const fps = this.editor.getProject().settings.fps;
         const d = Math.round(args.durationSeconds * fps);
         const ok = this.editor.createCrossDissolve(args.firstClipId, args.secondClipId, d);
@@ -1864,6 +1918,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_transition': {
+        const args = toolArgs('set_clip_transition', rawArgs);
         const fps = this.editor.getProject().settings.fps;
         if (args.type === 'none') {
           const ok = this.editor.setClipTransition(args.clipId, null);
@@ -1884,11 +1939,12 @@ export class ToolExecutor {
       }
 
       case 'set_project_settings': {
+        const args = toolArgs('set_project_settings', rawArgs);
         let resolved: { fps?: number; width?: number; height?: number };
         try {
           resolved = resolveProjectSettings(args, this.editor.getProject().settings);
-        } catch (err: any) {
-          return { success: false, error: err.message };
+        } catch (err) {
+          return { success: false, error: err instanceof Error ? err.message : String(err) };
         }
 
         const report = this.editor.applyProjectSettings(resolved);
@@ -1932,6 +1988,7 @@ export class ToolExecutor {
       }
 
       case 'new_project': {
+        const args = toolArgs('new_project', rawArgs);
         try {
           const project = createEmptyProject(
             typeof args.name === 'string' && args.name.trim().length > 0
@@ -1953,6 +2010,7 @@ export class ToolExecutor {
       }
 
       case 'open_project': {
+        const args = toolArgs('open_project', rawArgs);
         if (typeof args.path !== 'string' || args.path.length === 0) {
           return { success: false, error: 'A project file path is required.' };
         }
@@ -1986,6 +2044,7 @@ export class ToolExecutor {
       }
 
       case 'save_project': {
+        const args = toolArgs('save_project', rawArgs);
         if (typeof args.path !== 'string' || args.path.length === 0) {
           return { success: false, error: 'A project file path is required.' };
         }
@@ -2004,6 +2063,7 @@ export class ToolExecutor {
       }
 
       case 'export_project': {
+        const args = toolArgs('export_project', rawArgs);
         const outputPath = typeof args.outputPath === 'string' ? args.outputPath : '';
         if (!path.isAbsolute(outputPath)) {
           return { success: false, error: 'outputPath must be an absolute path.' };
@@ -2074,6 +2134,7 @@ export class ToolExecutor {
       }
 
       case 'import_fcpxml': {
+        const args = toolArgs('import_fcpxml', rawArgs);
         const xml = await fs.readFile(args.path, 'utf8');
         const plan = parseFcpxml(xml);
         const projectFps = this.editor.getProject().settings.fps;
@@ -2200,6 +2261,7 @@ export class ToolExecutor {
       }
 
       case 'export_fcpxml': {
+        const args = toolArgs('export_fcpxml', rawArgs);
         const report = exportFcpxmlWithReport(this.editor.getProject());
         await fs.writeFile(args.path, report.xml, 'utf8');
         // Mirror import_fcpxml's unsupported list, truncated for context:
@@ -2219,6 +2281,7 @@ export class ToolExecutor {
       }
 
       case 'inspect_frame': {
+        const args = toolArgs('inspect_frame', rawArgs);
         const asset = this.editor.getMedia().find((m) => m.id === args.assetId);
         if (!asset) return { success: false, error: 'Asset not found.' };
         if (asset.type === 'audio') {
@@ -2275,6 +2338,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_motion': {
+        const args = toolArgs('set_clip_motion', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         // Titles animate text size only (#539): sx/sy reuse the ordinary
@@ -2334,6 +2398,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_opacity_keyframes': {
+        const args = toolArgs('set_clip_opacity_keyframes', rawArgs);
         const clip = this.editor.getClips().find((candidate) => candidate.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         // Match the Inspector's decoded-media eligibility: video, image, and
@@ -2386,6 +2451,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_volume_keyframes': {
+        const args = toolArgs('set_clip_volume_keyframes', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'audio') {
@@ -2416,6 +2482,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_crop': {
+        const args = toolArgs('set_clip_crop', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2438,6 +2505,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_edge_effects': {
+        const args = toolArgs('set_clip_edge_effects', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2481,6 +2549,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_chroma_key': {
+        const args = toolArgs('set_clip_chroma_key', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2520,6 +2589,7 @@ export class ToolExecutor {
       }
 
       case 'save_grade_preset': {
+        const args = toolArgs('save_grade_preset', rawArgs);
         const clip = this.editor.getClips().find((candidate) => candidate.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2539,6 +2609,7 @@ export class ToolExecutor {
       }
 
       case 'rename_grade_preset': {
+        const args = toolArgs('rename_grade_preset', rawArgs);
         const result = this.gradePresets.rename(args.presetId, args.name);
         if (!result.ok) return { success: false, error: result.error };
         return {
@@ -2552,6 +2623,7 @@ export class ToolExecutor {
       }
 
       case 'delete_grade_preset': {
+        const args = toolArgs('delete_grade_preset', rawArgs);
         const referencingClipIds = this.editor.getClips()
           .filter((clip) => clip.gradePresetId === args.presetId)
           .map((clip) => clip.id);
@@ -2569,6 +2641,7 @@ export class ToolExecutor {
       }
 
       case 'apply_grade_preset': {
+        const args = toolArgs('apply_grade_preset', rawArgs);
         const targetModes = [
           args.clipId !== undefined,
           args.clipIds !== undefined,
@@ -2635,6 +2708,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_color_grade': {
+        const args = toolArgs('set_clip_color_grade', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2926,6 +3000,7 @@ export class ToolExecutor {
       }
 
       case 'transcribe_audio': {
+        let args = toolArgs('transcribe_audio', rawArgs);
         const asset = this.editor.getMedia().find((m) => m.id === args.assetId);
         if (!asset) return { success: false, error: 'Asset not found.' };
 
@@ -3127,6 +3202,7 @@ export class ToolExecutor {
       }
 
       case 'apply_layout': {
+        const args = toolArgs('apply_layout', rawArgs);
         try {
           // Upstream PR #493 parity: every layout item must resolve before
           // anything mutates — an unknown id (including a nested timeline's
@@ -3165,15 +3241,17 @@ export class ToolExecutor {
         }
       }
 
-      case 'generate_media': {        const configured = configuredProvidersFor(args.type);
+      case 'generate_media': {
+        const args = toolArgs('generate_media', rawArgs);
+        const configured = configuredProvidersFor(args.type);
         if (configured.length === 0) {
           return {
             success: false,
             error: `No generation provider with an API key supports ${args.type}. Add a key under Settings → Generation (providers: ${listGenerationProviders().map((p) => p.id).join(', ')}).`,
           };
         }
-        const provider = (args.providerId && configured.find((p) => p.id === args.providerId))
-          ?? configured[0]!;
+        const provider = ((args.providerId && configured.find((p) => p.id === args.providerId))
+          ?? configured[0]!) as GenerationProvider;
         const modelId = args.modelId ?? provider.getModels(args.type)[0];
 
         // A duration the resolved model cannot honour (per the limits its
@@ -3264,6 +3342,7 @@ export class ToolExecutor {
       }
 
       case 'describe_media': {
+        const args = toolArgs('describe_media', rawArgs);
         const asset = this.editor.getMedia().find((m) => m.id === args.assetId);
         if (!asset) return { success: false, error: 'Asset not found.' };
         if (asset.type === 'audio') {
