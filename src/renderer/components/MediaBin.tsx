@@ -48,6 +48,7 @@ import {
   audioTrackSelectOptions,
   narrowAudioTracks,
   selectedAudioTrackIndex,
+  trackSelectionStillValid,
   type AudioTrackChoice,
 } from '../lib/audio-track-picker';
 
@@ -1388,6 +1389,23 @@ function CaptionsPanel() {
     setNotice(null);
     setRunProgress(null);
     try {
+      // A same-path remux can move a different stream into the selected
+      // position without changing the path, so the effect above never
+      // refreshes and main would accept the position as-is. Re-enumerate
+      // before transcribing and require a fresh choice if identity changed.
+      const trackIndex = selectedAudioTrackIndex(audioTrack);
+      if (trackIndex !== undefined) {
+        const freshRes = await window.palmier.media.listAudioTracks(activeAsset.path) as {
+          success?: boolean; tracks?: unknown;
+        };
+        const fresh = freshRes.success ? narrowAudioTracks(freshRes.tracks) : [];
+        if (!trackSelectionStillValid(audioTracks, fresh, trackIndex)) {
+          setAudioTracks(fresh);
+          setAudioTrack('');
+          setNotice({ kind: 'error', message: 'Audio tracks changed for this file - reselect the track.' });
+          return;
+        }
+      }
       // A custom server (#287) persists before the run so main routes there.
       if (showServer && serverUrl.trim()) {
         await window.palmier.media.setTranscribeConfig({
@@ -1395,7 +1413,6 @@ function CaptionsPanel() {
           ...(serverKey.trim() ? { apiKey: serverKey.trim() } : {}),
         });
       }
-      const trackIndex = selectedAudioTrackIndex(audioTrack);
       const res = await window.palmier.media.transcribe({
         path: activeAsset.path,
         ...(trackIndex !== undefined ? { trackIndex } : {}),
@@ -1448,7 +1465,7 @@ function CaptionsPanel() {
         setRunProgress(null);
       }
     }
-  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer, audioTrack]);
+  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer, audioTrack, audioTracks]);
 
   const cancelRun = useCallback(() => {
     prepQueueRef.current?.cancel();

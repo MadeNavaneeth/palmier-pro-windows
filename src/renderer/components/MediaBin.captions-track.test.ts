@@ -11,8 +11,8 @@ import { CaptionAudioTrackField } from './MediaBin';
 import type { AudioTrackChoice } from '../lib/audio-track-picker';
 
 const MULTI: AudioTrackChoice[] = [
-  { trackIndex: 0, codec: 'aac', channels: 2, language: 'en' },
-  { trackIndex: 1, codec: 'ac3', channels: 6 },
+  { trackIndex: 0, streamIndex: 1, streamId: '0x1', codec: 'aac', channels: 2, language: 'en' },
+  { trackIndex: 1, streamIndex: 3, streamId: '0x3', codec: 'ac3', channels: 6 },
 ];
 
 function render(
@@ -52,7 +52,7 @@ describe('CaptionAudioTrackField (#429)', () => {
   });
 
   it('hides the control for a single-stream asset', () => {
-    expect(render([{ trackIndex: 0, codec: 'aac', channels: 2 }])).toBe('');
+    expect(render([{ trackIndex: 0, streamIndex: 1, codec: 'aac', channels: 2 }])).toBe('');
   });
 
   it('hides the control when the probe found no audio', () => {

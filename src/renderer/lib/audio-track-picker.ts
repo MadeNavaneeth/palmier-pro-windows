@@ -15,6 +15,10 @@
 export interface AudioTrackChoice {
   /** 0-based position among the file's audio streams. */
   trackIndex: number;
+  /** Absolute ffprobe stream index - identity when the container has no id. */
+  streamIndex: number;
+  /** Container stream id (e.g. "0x2"), the stable identity when present. */
+  streamId?: string;
   codec?: string;
   channels?: number;
   language?: string;
@@ -35,8 +39,14 @@ export function narrowAudioTracks(value: unknown): AudioTrackChoice[] {
     const entry = raw as Record<string, unknown>;
     const index = entry.trackIndex;
     if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) continue;
+    // Without an absolute stream index there is no identity to revalidate a
+    // later selection against, so the entry is dropped rather than shown.
+    const streamIndex = entry.streamIndex;
+    if (typeof streamIndex !== 'number' || !Number.isInteger(streamIndex) || streamIndex < 0) continue;
     tracks.push({
       trackIndex: index,
+      streamIndex,
+      ...(typeof entry.streamId === 'string' && entry.streamId ? { streamId: entry.streamId } : {}),
       ...(typeof entry.codec === 'string' && entry.codec ? { codec: entry.codec } : {}),
       ...(typeof entry.channels === 'number' && Number.isFinite(entry.channels) && entry.channels > 0
         ? { channels: entry.channels }
@@ -70,6 +80,32 @@ export function audioTrackSelectOptions(
       label: formatAudioTrackLabel(track),
     })),
   ];
+}
+
+/** Stable identity of one enumerated stream within its file. */
+function audioTrackIdentity(track: AudioTrackChoice): string {
+  return track.streamId ?? `stream-${track.streamIndex}`;
+}
+
+/**
+ * Whether a picker selection still names the stream the user chose.
+ *
+ * The path is not a version: a file can be remuxed in place, so the effect
+ * that keys on the path does not refresh and position 1 can become another
+ * stream. Main re-enumerates and accepts whatever position it finds, so the
+ * renderer compares the stable identity at the selected position against a
+ * fresh enumeration before transcribing. A missing position on either side
+ * is stale by definition.
+ */
+export function trackSelectionStillValid(
+  previous: readonly AudioTrackChoice[],
+  fresh: readonly AudioTrackChoice[],
+  trackIndex: number,
+): boolean {
+  const before = previous.find((track) => track.trackIndex === trackIndex);
+  const after = fresh.find((track) => track.trackIndex === trackIndex);
+  if (!before || !after) return false;
+  return audioTrackIdentity(before) === audioTrackIdentity(after);
 }
 
 /**
