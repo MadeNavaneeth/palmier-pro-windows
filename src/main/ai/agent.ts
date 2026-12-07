@@ -160,7 +160,7 @@ export class PalmierAgent {
   private executor: ToolExecutor;
   private editor: EditorController;
   private config: AgentConfig | null = null;
-  private conversationHistory: any[] = [];
+  private conversationHistory: Anthropic.MessageParam[] = [];
   /** Skills root for the prompt index and `load_skill` (Track 2, L7). */
   private skillsDir: string | undefined;
   /** Non-null exactly while a turn is running (upstream #58). */
@@ -837,14 +837,14 @@ export class PalmierAgent {
         // turn while the following user turn answered only the first. Anthropic
         // rejects that outright, which meant any multi-tool response broke the
         // turn on its next round.
-        const assistantContent: any[] = [];
+        const assistantContent: Anthropic.ContentBlockParam[] = [];
         const toolResults: AnthropicToolResult[] = [];
         let cancelled = false;
 
         // Collected first, executed after: the assistant turn has to be recorded
         // verbatim and in order, and collecting lets the batch runner decide
         // which calls can overlap.
-        const pending: { block: any; cancelled: boolean }[] = [];
+        const pending: { block: Anthropic.ToolUseBlock; cancelled: boolean }[] = [];
         for (const block of response.content) {
           if (block.type === 'text') {
             fullResponse += block.text;
@@ -930,7 +930,7 @@ export class PalmierAgent {
 
       this.appendTranscript({ event: 'assistant', content: fullResponse });
       callbacks.onComplete(fullResponse);
-    } catch (err: any) {
+    } catch (err) {
       // The SDK surfaces an aborted request as APIUserAbortError; the signal is
       // the reliable discriminator across SDK versions.
       if (signal.aborted) {
@@ -938,7 +938,7 @@ export class PalmierAgent {
         callbacks.onCancelled(fullResponse);
         return;
       }
-      callbacks.onError(err.message || 'Unknown error during AI chat.');
+      callbacks.onError(err instanceof Error && err.message ? err.message : 'Unknown error during AI chat.');
     }
   }
 }
