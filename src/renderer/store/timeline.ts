@@ -1502,7 +1502,16 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
 
     syncFromController: () => {
-      set({ project: get().controller.getProject() });
+      // The whole view of the controller, not just the project: a silent
+      // adoption can close the timeline scope that was open (undoing a nest,
+      // say), and a stale activeTimelineId/timelinePath would then show the
+      // old breadcrumb while the project on screen is the root one.
+      const { controller } = get();
+      set({
+        project: controller.getProject(),
+        activeTimelineId: controller.getActiveTimelineId(),
+        timelinePath: controller.getTimelineBreadcrumbs(),
+      });
     },
   };
 });

@@ -774,6 +774,30 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('keeps a sibling edit that arrives while the undo is in flight', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Main accepted another window's edit after processing the undo, and that
+    // snapshot reaches this window before the undo reply does.
+    window.apply(JSON.stringify(createEmptyProject('Sibling edit')), {
+      source: 'renderer',
+      sequence: 9,
+    });
+    resolveReply!({ success: true, data: createEmptyProject('Post undo') });
+    await flushDelegation();
+
+    // The reply predates the sibling snapshot, so it must not replace it.
+    expect(controller().getProject().name).toBe('Sibling edit');
+    window.sync.dispose();
+  });
+
   it('does not raise a refusal for a step the document no longer holds', async () => {
     let resolveReply: ((reply: unknown) => void) | null = null;
     const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {

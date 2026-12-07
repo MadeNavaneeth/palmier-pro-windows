@@ -319,7 +319,12 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   let delegating: { direction: 'undo' | 'redo'; mainEntryId: number } | null = null;
   /** A second UI undo/redo pressed during the round trip, replayed after it. */
   let pendingHistoryAction: 'undo' | 'redo' | null = null;
-  const queuedMainPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
+  /**
+   * Inbound pushes held while a delegation is in flight, in arrival order.
+   * Both kinds: a main push would publish over the step the reply settles, and
+   * a sibling push would be replaced by the reply's older snapshot.
+   */
+  const queuedInboundPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
 
   function applyRendererSync(
     sequence: number,
@@ -473,6 +478,22 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       return;
     }
 
+    // A delegation owns the outcome while it is in flight, so BOTH kinds of
+    // inbound push are held. A main push would publish an entry on top of the
+    // one the reply settles; a sibling push would be silently replaced by the
+    // reply's older snapshot and then recorded as confirmed, leaving this
+    // window behind main while it believes it is in step. Replayed in arrival
+    // order once the reply is in, each keeps its own result.
+    if (delegating) {
+      queuedInboundPushes.push({ project, incoming, metadata });
+      return;
+    }
+
+    applyInbound(project, incoming, metadata);
+  });
+
+  /** Route one inbound push to the branch its tag selects. */
+  function applyInbound(project: unknown, incoming: string, metadata?: unknown): void {
     if (isRendererSyncMetadata(metadata)) {
       // Main assigns sequence numbers in acceptance order. Ignore an
       // older event that arrives after this window has accepted a newer
@@ -486,17 +507,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       return;
     }
 
-    // A delegation owns the outcome while it is in flight: applying this push
-    // now would publish an entry on top of the one the reply is about to
-    // settle. Held, then drained after the reply, where it is normally
-    // recognized as the echo of the state the delegation adopted.
-    if (delegating) {
-      queuedMainPushes.push({ project, incoming, metadata });
-      return;
-    }
-
     applyMainPush(project, incoming, metadata);
-  });
+  }
 
   // The UI's undo/redo reaches main through this module, which is the only
   // renderer half that knows the session and its mirror. Nothing is installed
@@ -736,7 +748,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // have been replaced by a later mount, so it must not apply the reply,
     // drain held pushes into the live store, or dispatch a queued press.
     if (disposed) {
-      queuedMainPushes.length = 0;
+      queuedInboundPushes.length = 0;
       pendingHistoryAction = null;
       return;
     }
@@ -748,12 +760,13 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // the position is dropped rather than applied over the settled project;
     // telling a stale edit push from a newer one needs an ordering key, which
     // is the follow-up sequence work.
-    for (const held of queuedMainPushes.splice(0)) {
-      if (isMainSyncMetadata(held.metadata) && held.metadata.kind === 'playhead'
+    for (const held of queuedInboundPushes.splice(0)) {
+      if (!isRendererSyncMetadata(held.metadata)
+        && isMainSyncMetadata(held.metadata) && held.metadata.kind === 'playhead'
         && !sameProjectExceptPlayhead(controller.getProject(), held.project as Project)) {
         continue;
       }
-      applyMainPush(held.project, held.incoming, held.metadata);
+      applyInbound(held.project, held.incoming, held.metadata);
     }
     if (pendingHistoryAction) {
       const next = pendingHistoryAction;
@@ -843,7 +856,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (pushTimer) clearTimeout(pushTimer);
       pushTimer = null;
       pendingHistoryAction = null;
-      queuedMainPushes.length = 0;
+      queuedInboundPushes.length = 0;
       // Only if it is still ours: a later mount in the same process owns the
       // delegate now, and tearing this one down must not disarm it.
       if (useTimelineStore.getState().delegateHistory === requestHistoryAction) {
