@@ -30,6 +30,15 @@
  * dots-view gesture: in curve view a click only selects the nearest keyframe.
  * The view mode is component-local (session only) and never touches project
  * schema. Vertical editing and dragging in curve view remain for later slices.
+ *
+ * Slice 4 adds keyframes from the lane. Double-clicking lane space adds a
+ * point at the snapped frame with the track's evaluated value there
+ * (`evaluateMotion`, including its clamp beyond the ends), so the curve passes
+ * through the same value it did before the click instead of jumping. Alt+click
+ * on a dot - or Delete/Backspace while it is focused - removes that point;
+ * Insert adds at the playhead for keyboard users. Each edit is ONE undo entry
+ * through the track's existing writer, and removing the last point deletes the
+ * track field (the opacity writer, which requires two points, clears instead).
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -40,16 +49,21 @@ import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
 import {
   KEYFRAME_GRAB_RADIUS_PX,
   LANE_ZOOM_STEPS,
+  addKeyframeToTrack,
   clampKeyframeFrame,
   dragKeyframeTargetFrame,
   frameToLaneFraction,
   grabKeyframeAtX,
   laneCurvePolyline,
   laneRange,
+  laneValueAtFrame,
   laneValueRange,
+  laneXToFrame,
   moveKeyframeInTrack,
+  nearestKeyframeFrame,
   nearestKeyframeToX,
   nextLaneZoom,
+  removeKeyframeFromTrack,
   stepKeyframeFrame,
   valueToLaneY,
 } from '../lib/keyframe-lane';
@@ -242,16 +256,43 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
   };
 
   /**
-   * Commit one drag through the track's existing writer, so the track type is
-   * preserved and the whole gesture is one undo entry: motion and volume go
-   * through `applyClipProperties` (one command per call), opacity through
-   * `setClipOpacityTrack` (which sanitizes and refuses no-ops).
+   * Double-click on lane space adds at the snapped frame. A dot stops its own
+   * double-click from bubbling, so this only fires on empty space (the exact
+   * frame is still re-checked by addKeyframeAt).
    */
-  const commitMove = (lane: LaneSpec, fromFrame: number, toFrame: number) => {
-    const next = moveKeyframeInTrack(lane.track, fromFrame, toFrame);
-    if (!next) return;
+  const onLaneDoubleClick = (event: React.MouseEvent<HTMLDivElement>, lane: LaneSpec) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    addKeyframeAt(lane, laneXToFrame(event.clientX - rect.left, range, rect.width));
+  };
+
+  /**
+   * Commit one track edit through the track's existing writer, so the track
+   * type is preserved and the whole edit is one undo entry: motion and volume
+   * go through `applyClipProperties` (one command per call), opacity through
+   * `setClipOpacityTrack` (which sanitizes and refuses no-ops).
+   *
+   * An empty track means "clear": motion/volume delete the field, while opacity
+   * submits [] because its writer refuses tracks shorter than two points. The
+   * one-point remainder after removing from a two-point opacity track clears
+   * for the same reason.
+   */
+  const commitTrack = (lane: LaneSpec, next: MotionTrack, label: string) => {
     if (lane.id === 'opacity') {
-      controller.setClipOpacityTrack(clipId, next);
+      controller.setClipOpacityTrack(clipId, next.length < 2 ? [] : next);
+      return;
+    }
+    if (next.length === 0) {
+      controller.applyClipProperties([clipId], label, (draft) => {
+        switch (lane.id) {
+          case 'x': delete draft.motionX; break;
+          case 'y': delete draft.motionY; break;
+          case 'r': delete draft.motionRot; break;
+          case 'sx': delete draft.motionScaleX; break;
+          case 'sy': delete draft.motionScaleY; break;
+          case 'volume': delete draft.volumeDb; break;
+        }
+        return true;
+      });
       return;
     }
     // The sanitizers are the same gate the agent-facing writers use. A
@@ -260,7 +301,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     const sanitized = lane.id === 'volume'
       ? sanitizeVolumeKeyframes(next) ?? next
       : sanitizeMotion(next) ?? next;
-    controller.applyClipProperties([clipId], `Move ${lane.label} keyframe`, (draft) => {
+    controller.applyClipProperties([clipId], label, (draft) => {
       switch (lane.id) {
         case 'x': draft.motionX = sanitized; break;
         case 'y': draft.motionY = sanitized; break;
@@ -273,12 +314,48 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     });
   };
 
+  const commitMove = (lane: LaneSpec, fromFrame: number, toFrame: number) => {
+    const next = moveKeyframeInTrack(lane.track, fromFrame, toFrame);
+    if (!next) return;
+    commitTrack(lane, next, `Move ${lane.label} keyframe`);
+  };
+
+  /** Select a surviving dot after an edit and put focus on it once it renders. */
+  const focusSelected = (laneId: string, frame: number | undefined) => {
+    if (frame === undefined) {
+      setSelected(null);
+      return;
+    }
+    setSelected({ laneId, frame });
+    pendingFocus.current = { laneId, frame };
+  };
+
+  /**
+   * Add a point at `frame` capturing the evaluated value, so the curve does
+   * not jump. An occupied frame is a no-op: double-clicking a dot must not
+   * silently rewrite its value or easing.
+   */
+  const addKeyframeAt = (lane: LaneSpec, frame: number) => {
+    if (lane.track.some((point) => point.frame === frame)) return;
+    const value = laneValueAtFrame(lane.track, frame);
+    commitTrack(lane, addKeyframeToTrack(lane.track, frame, value), `Add ${lane.label} keyframe`);
+    focusSelected(lane.id, frame);
+  };
+
+  /** Remove the point at `frame`, moving selection to the nearest survivor. */
+  const removeKeyframeAt = (lane: LaneSpec, frame: number) => {
+    const next = removeKeyframeFromTrack(lane.track, frame);
+    if (!next) return;
+    commitTrack(lane, next, `Remove ${lane.label} keyframe`);
+    focusSelected(lane.id, nearestKeyframeFrame(next, frame));
+  };
+
   const startDrag = (
     event: React.PointerEvent<HTMLElement>,
     lane: LaneSpec,
     frame: number,
   ) => {
-    if (event.button !== 0 || dragRef.current) return;
+    if (event.button !== 0 || event.altKey || dragRef.current) return;
     const dot = dotRefs.current.get(dotKey(lane.id, frame));
     if (!dot) return;
     // Keep the dot focused (and any text unselected): the default action of a
@@ -294,7 +371,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     event: React.PointerEvent<HTMLDivElement>,
     lane: LaneSpec,
   ) => {
-    if (event.button !== 0 || dragRef.current) return;
+    if (event.button !== 0 || event.altKey || dragRef.current) return;
     // Dragging is a dots-view gesture; the curve view is select-only in this
     // slice, so a pointerdown there must not start a move.
     if (laneView(lane.id) === 'curve') return;
@@ -354,6 +431,21 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     lane: LaneSpec,
     frame: number,
   ) => {
+    // Delete/Backspace mirror Alt+click; Insert is the keyboard add, at the
+    // playhead (clamped into the shared range) because a dot is the only
+    // focusable target and has no "clicked frame" of its own.
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      event.preventDefault();
+      event.stopPropagation();
+      removeKeyframeAt(lane, frame);
+      return;
+    }
+    if (event.key === 'Insert') {
+      event.preventDefault();
+      event.stopPropagation();
+      addKeyframeAt(lane, Math.min(range.end, Math.max(range.start, Math.round(playhead))));
+      return;
+    }
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault();
     // The timeline's window-level shortcut listener maps arrows to playhead
@@ -436,8 +528,14 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                     if (element) laneRefs.current.set(lane.id, element);
                     else laneRefs.current.delete(lane.id);
                   }}
+                  role="group"
+                  aria-label={`${lane.label} keyframe lane`}
+                  aria-description="Double-click empty lane space to add a keyframe at the clicked frame; Alt+click a keyframe dot to remove it."
+                  title="Double-click to add a keyframe at the clicked frame"
+                  data-lane-add-hint
                   className="relative h-5 flex-1 cursor-pointer select-none rounded-sm bg-surface-1"
                   onClick={(event) => onLaneClick(event, lane)}
+                  onDoubleClick={(event) => onLaneDoubleClick(event, lane)}
                   onPointerDown={(event) => onLanePointerDown(event, lane)}
                 >
                   {isCurve ? (
@@ -497,6 +595,13 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                         type="button"
                         onClick={(event) => {
                           event.stopPropagation();
+                          // Alt+click removes without dragging (the pointerdown
+                          // guard leaves the gesture alone when Alt is held).
+                          if (event.altKey) {
+                            event.preventDefault();
+                            removeKeyframeAt(lane, point.frame);
+                            return;
+                          }
                           // In dots view a drag's trailing click is not a
                           // selection: the pointerdown already selected the
                           // dot, and the dot may have moved since (keyboard
@@ -507,8 +612,13 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                           if (isCurve) selectKeyframe(lane.id, point.frame);
                           else setSelected({ laneId: lane.id, frame: point.frame });
                         }}
+                        onDoubleClick={(event) => {
+                          // Double-click is an add gesture for empty lane
+                          // space only; a dot must not bubble one to the lane.
+                          event.stopPropagation();
+                        }}
                         onPointerDown={(event) => {
-                          if (!isCurve) startDrag(event, lane, point.frame);
+                          if (!isCurve && !event.altKey) startDrag(event, lane, point.frame);
                         }}
                         onPointerMove={(event) => onDotPointerMove(event, lane)}
                         onPointerUp={(event) => finishDrag(event, lane, true)}
@@ -520,7 +630,9 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                         onKeyDown={(event) => onDotKeyDown(event, lane, point.frame)}
                         aria-label={`${lane.label} keyframe at frame ${point.frame}, ${value}`}
                         aria-pressed={isSelected}
-                        title={`Frame ${displayFrame}: ${value}`}
+                        aria-keyshortcuts="Delete Backspace"
+                        aria-description="Alt+click or press Delete to remove this keyframe."
+                        title={`Frame ${displayFrame}: ${value} - Alt+click or Delete to remove`}
                         data-keyframe-dot={`${lane.id}:${point.frame}`}
                         data-dragging={draggedFrame !== undefined ? 'true' : undefined}
                         className={`absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 touch-none rounded-full border transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
@@ -575,7 +687,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
         </div>
       ) : (
         <p className="text-[10px] text-text-muted">
-          Click a dot to select a keyframe; ←/→ steps between dots; drag moves in dots view.
+          Click a dot to select a keyframe; ←/→ steps between dots; drag moves in dots view; double-click a lane adds at that frame; Alt+click or Delete removes; Insert adds at the playhead.
         </p>
       )}
     </div>

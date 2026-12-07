@@ -22,7 +22,7 @@
  * arithmetic is pinned here instead of in the component.
  */
 
-import { easedProgress, type MotionTrack } from '../../shared/media/motion';
+import { easedProgress, evaluateMotion, type MotionTrack } from '../../shared/media/motion';
 
 export interface LaneRange {
   /** First frame visible in every lane (inclusive). */
@@ -227,6 +227,51 @@ export function moveKeyframeInTrack(
   return track
     .map((point, at) => (at === index ? { ...point, frame: toFrame } : point))
     .sort((a, b) => a.frame - b.frame);
+}
+
+/**
+ * Value a new keyframe would capture at `frame`: the track's evaluated value
+ * there, clamped outside the ends exactly like playback (`evaluateMotion`), or
+ * `fallback` when the track is absent/empty. Evaluating is what keeps an added
+ * point on the existing curve instead of jumping it.
+ */
+export function laneValueAtFrame(
+  track: MotionTrack | undefined,
+  frame: number,
+  fallback = 0,
+): number {
+  return evaluateMotion(track, frame) ?? fallback;
+}
+
+/**
+ * `track` with a keyframe added at `frame` carrying `value`, sorted by frame.
+ * An absent track becomes a one-point track. Duplicate frames are left to the
+ * track sanitizers, which collapse them last-wins; the component only adds on
+ * empty lane space, so a duplicate reaches this helper defensively rather than
+ * by design. The input is not mutated.
+ */
+export function addKeyframeToTrack(
+  track: MotionTrack | undefined,
+  frame: number,
+  value: number,
+): MotionTrack {
+  return [...(track ?? []), { frame, value }].sort((a, b) => a.frame - b.frame);
+}
+
+/**
+ * `track` without the point at `frame`, or undefined when there is nothing to
+ * remove (absent track or unknown frame). An empty array means "clear the
+ * track": the caller deletes the motion/volume field, or submits [] to the
+ * opacity writer. The opacity writer refuses tracks shorter than two points,
+ * so a caller removing from a two-point opacity track clears instead of
+ * submitting the one-point remainder. The input is not mutated.
+ */
+export function removeKeyframeFromTrack(
+  track: MotionTrack | undefined,
+  frame: number,
+): MotionTrack | undefined {
+  if (!track || !track.some((point) => point.frame === frame)) return undefined;
+  return track.filter((point) => point.frame !== frame);
 }
 
 /** Next zoom stop in `direction`, clamped at the ends. */
