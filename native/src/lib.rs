@@ -450,10 +450,13 @@ fn cpu_composite_from_buffers(
         }
         // A pixel centre sits at `index + 0.5`; one can only be covered inside
         // the box, and the exact half-open decision belongs to the uv test below.
+        // The max edge is rounded up rather than to the last centre strictly
+        // inside it: a reflected quad's far edge is its uv `0` edge, so a
+        // centre exactly on it is covered, and only the uv test may decide.
         let first_x = (bounds[0] - 0.5).floor().max(0.0) as u32;
         let first_y = (bounds[1] - 0.5).floor().max(0.0) as u32;
-        let past_x = ((bounds[2] - 0.5).ceil().max(0.0) as u32).min(output_width);
-        let past_y = ((bounds[3] - 0.5).ceil().max(0.0) as u32).min(output_height);
+        let past_x = (bounds[2].ceil().max(0.0) as u32).min(output_width);
+        let past_y = (bounds[3].ceil().max(0.0) as u32).min(output_height);
 
         for dst_y in first_y..past_y {
             for dst_x in first_x..past_x {
@@ -926,6 +929,51 @@ mod tests {
         let frame = cpu_composite_from_buffers(&[collapsed, broken], 4, 4).unwrap();
 
         assert_eq!(frame, vec![0u8; 4 * 4 * 4]);
+    }
+
+    /// A reflected quad's far corner sits exactly on a pixel centre, and there
+    /// the uv test is `0.0` -- inside the half-open range -- because reflection
+    /// maps the quad's far edge to the layer's near edge. The bounding-box loop
+    /// applied the half-open bound unconditionally, so it dropped that boundary
+    /// column before the uv test could keep it.
+    #[test]
+    fn the_cpu_fallback_keeps_the_boundary_column_of_a_reflected_quad() {
+        // The quad spans x = -0.5..3.5, so pixel 3's centre (3.5) is exactly on
+        // its left edge, which reflection maps to u = 0.
+        let mut layer = desc(4, 4).into_gpu_layer(located(4, 4));
+        (layer.x, layer.scale_x) = (3.5, -1.0);
+
+        let frame = cpu_composite_from_buffers(&[layer], 8, 8).unwrap();
+
+        // u = 0 samples the first texel exactly: both bilinear taps clamp to
+        // column 0. A dropped boundary column leaves all four rows transparent.
+        for row in 0..4u32 {
+            assert_eq!(
+                pixel(&frame, 8, 3, row)[0],
+                located_id(0, row, 4),
+                "boundary column at row {row}"
+            );
+        }
+        assert_eq!(pixel(&frame, 8, 4, 0), [0, 0, 0, 0], "outside the quad");
+    }
+
+    /// The same boundary on the vertical axis: a reflected layer's bottom row
+    /// lands on the centre of the last covered pixel row, where v = 0.
+    #[test]
+    fn the_cpu_fallback_keeps_the_boundary_row_of_a_reflected_quad() {
+        let mut layer = desc(4, 4).into_gpu_layer(located(4, 4));
+        (layer.y, layer.scale_y) = (3.5, -1.0);
+
+        let frame = cpu_composite_from_buffers(&[layer], 8, 8).unwrap();
+
+        for col in 0..4u32 {
+            assert_eq!(
+                pixel(&frame, 8, col, 3)[0],
+                located_id(col, 0, 4),
+                "boundary row at column {col}"
+            );
+        }
+        assert_eq!(pixel(&frame, 8, 0, 4), [0, 0, 0, 0], "outside the quad");
     }
 
     // ── Blend channels ───────────────────────────────────────────────────────
