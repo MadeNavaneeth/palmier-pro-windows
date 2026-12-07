@@ -267,6 +267,33 @@ describe('runLocalTranscription (stub binary)', () => {
     expect(convertToWav).not.toHaveBeenCalled();
   });
 
+  it('does not spawn the engine when aborted during wav conversion', async () => {
+    // Supersession can land while ffmpeg runs, before the child exists; the
+    // runner must not start whisper after that (upstream #372 prep).
+    await makeDirs();
+    const fake = new FakeProcess();
+    const controller = new AbortController();
+    const spawnFn = vi.fn(() => fake);
+    let wav: string | null = null;
+    const { deps } = runDeps(fake, {
+      spawnFn,
+      convertToWav: async (_src: string, dest: string) => {
+        wav = dest;
+        await fs.writeFile(dest, Buffer.alloc(16));
+        controller.abort();
+      },
+    });
+
+    await expect(runLocalTranscription(
+      { userDataDir: userData, audioPath, signal: controller.signal },
+      deps,
+    )).rejects.toThrow(/cancelled/);
+
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(wav).not.toBeNull();
+    await expect(fs.access(wav!)).rejects.toThrow();
+  });
+
   it('reports progress from streamed segment times', async () => {
     await makeDirs();
     const fake = new FakeProcess();
