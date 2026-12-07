@@ -199,4 +199,62 @@ describe('applyCaptionCues (#91/#39 wiring)', () => {
     expect(editor.redo()).toBe(true);
     expect(editor.getClips().filter((c) => c.trackId === result.trackId)).toHaveLength(3);
   });
+
+  it('commits a large placement as ONE project mutation, not one per clip', () => {
+    const editor = new EditorController();
+    let notifications = 0;
+    editor.subscribe(() => { notifications += 1; });
+
+    const result = applyCaptionCues(editor, [
+      { startSec: 0, endSec: 1, text: 'a' },
+      { startSec: 1, endSec: 2, text: 'b' },
+      { startSec: 2, endSec: 3, text: 'c' },
+      { startSec: 3, endSec: 4, text: 'd' },
+    ]);
+
+    expect(result.count).toBe(4);
+    // The track and all four clips publish together exactly once. Undo was
+    // already one entry before (the transaction grouped it), but every cue was
+    // still a separate full clips-array replacement and notification.
+    expect(notifications).toBe(1);
+  });
+
+  it('keeps a single cue identical to the per-clip path', () => {
+    const editor = new EditorController();
+    let notifications = 0;
+    editor.subscribe(() => { notifications += 1; });
+
+    const result = applyCaptionCues(editor, [{ startSec: 1, endSec: 2, text: 'Only cue' }]);
+
+    expect(result.count).toBe(1);
+    const clips = captionClips(editor, result.trackId);
+    expect(clips).toHaveLength(1);
+    expect(clips[0]).toMatchObject({
+      type: 'title',
+      text: 'Only cue',
+      label: 'Only cue',
+      startFrame: 30,
+      durationFrames: 30,
+    });
+    expect(notifications).toBe(1);
+  });
+
+  it('places nothing when no cue survives validation', () => {
+    const editor = new EditorController();
+    const tracksBefore = editor.getTracks().length;
+    let notifications = 0;
+    editor.subscribe(() => { notifications += 1; });
+
+    const result = applyCaptionCues(editor, [
+      { startSec: 0, endSec: 1, text: '   ' },
+      { startSec: 1, endSec: 2, text: '\u0000\u0007' },
+    ]);
+
+    // No stray empty track, no history entry, no partial assignment.
+    expect(result).toEqual({ trackId: '', count: 0 });
+    expect(editor.getTracks()).toHaveLength(tracksBefore);
+    expect(editor.getClips()).toHaveLength(0);
+    expect(editor.canUndo()).toBe(false);
+    expect(notifications).toBe(0);
+  });
 });
