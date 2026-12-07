@@ -125,10 +125,15 @@ function mainOriginOf(metadata: unknown): HistoryEntryOrigin | undefined {
   return { origin: 'main', mainEntryId: metadata.mainEntryId };
 }
 
-/** What `editor:undo` / `editor:redo` answer: a controller boolean, its project, and a refusal reason. */
+/**
+ * What `editor:undo` / `editor:redo` answer: a controller boolean, its
+ * project, the renderer sync sequence main had accepted when it applied the
+ * step, and a refusal reason.
+ */
 interface MainHistoryReply {
   success?: unknown;
   data?: unknown;
+  sequence?: unknown;
   error?: unknown;
 }
 
@@ -817,6 +822,17 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // that carries it be recognized as this window's own echo instead of
     // being adopted as a second undoable step.
     mirror.markConfirmed(JSON.stringify(reply.data));
+    // Main tells us how far its renderer-sync order had advanced when it
+    // applied this step. A held sibling snapshot at or below that sequence was
+    // accepted BEFORE the step and still carries the project as it was then;
+    // advancing the gate here makes its replay a no-op instead of restoring
+    // content main has already undone. A sibling edit accepted after the step
+    // carries a higher sequence and still applies.
+    if (typeof reply.sequence === 'number'
+      && Number.isSafeInteger(reply.sequence)
+      && reply.sequence >= 0) {
+      rendererSequence = Math.max(rendererSequence, reply.sequence);
+    }
     useProjectStore.getState().clearUndoRefusal();
   }
 

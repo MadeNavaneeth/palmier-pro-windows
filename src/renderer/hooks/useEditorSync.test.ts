@@ -798,6 +798,38 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('rejects a held sibling snapshot that predates the delegated step', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    // The mount push is acknowledged as sequence 1.
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // A sibling cursor snapshot main accepted BEFORE it processed the undo:
+    // it still carries the clip the undo removes.
+    window.apply(JSON.stringify(projectWithWork('Stale sibling')), {
+      source: 'renderer',
+      sequence: 2,
+    });
+    // Main had accepted up to sequence 5 when it applied the step.
+    resolveReply!({ success: true, data: createEmptyProject('Post undo'), sequence: 5 });
+    await flushDelegation();
+
+    expect(controller().getProject().name).toBe('Post undo');
+
+    // A sibling edit accepted AFTER the step is newer, and still applies.
+    window.apply(JSON.stringify(createEmptyProject('Newer sibling')), {
+      source: 'renderer',
+      sequence: 6,
+    });
+    expect(controller().getProject().name).toBe('Newer sibling');
+    window.sync.dispose();
+  });
+
   it('does not raise a refusal for a step the document no longer holds', async () => {
     let resolveReply: ((reply: unknown) => void) | null = null;
     const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {

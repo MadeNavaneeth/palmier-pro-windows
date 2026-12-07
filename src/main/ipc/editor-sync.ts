@@ -184,23 +184,41 @@ export function registerEditorSyncHandlers(
   // identically is the ambiguity this handler exists to avoid. `data` still
   // carries the unchanged project on both paths, and the success shape is
   // untouched.
+  // The reply also carries the renderer sync sequence main had reached when it
+  // processed the step. A window holds sibling snapshots during a delegation,
+  // and one accepted BEFORE this step carries the project as it was then; the
+  // sequence is what lets the window reject it on replay instead of restoring
+  // content main has already undone. Sibling pushes accepted after the step
+  // carry a higher sequence and still apply.
   ipcMain.handle('editor:undo', (event, expectedEntryId?: unknown) => {
-    const controller = controllerForSender(event.sender);
-    if (!controller) return { success: false, error: NO_SESSION_ERROR };
+    const session = getSessionForSender(event.sender);
+    if (!session) return { success: false, error: NO_SESSION_ERROR };
+    const controller = session.controller;
     const mismatch = historyStepRefusal(controller, 'undo', expectedEntryId);
     if (mismatch) return { success: false, data: controller.getProject(), error: mismatch };
     const success = controller.undo();
     const refusal = success ? null : controller.undoRefusalMessage('undo');
-    return { success, data: controller.getProject(), ...(refusal ? { error: refusal } : {}) };
+    return {
+      success,
+      data: controller.getProject(),
+      ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
+      ...(refusal ? { error: refusal } : {}),
+    };
   });
   ipcMain.handle('editor:redo', (event, expectedEntryId?: unknown) => {
-    const controller = controllerForSender(event.sender);
-    if (!controller) return { success: false, error: NO_SESSION_ERROR };
+    const session = getSessionForSender(event.sender);
+    if (!session) return { success: false, error: NO_SESSION_ERROR };
+    const controller = session.controller;
     const mismatch = historyStepRefusal(controller, 'redo', expectedEntryId);
     if (mismatch) return { success: false, data: controller.getProject(), error: mismatch };
     const success = controller.redo();
     const refusal = success ? null : controller.undoRefusalMessage('redo');
-    return { success, data: controller.getProject(), ...(refusal ? { error: refusal } : {}) };
+    return {
+      success,
+      data: controller.getProject(),
+      ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
+      ...(refusal ? { error: refusal } : {}),
+    };
   });
 
   // Renderer pushes its authoritative project to main (no history, no echo).
