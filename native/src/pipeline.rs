@@ -1531,6 +1531,34 @@ mod tests {
             false,
         ));
 
+        // Three small layers with disjoint boxes, so the third drawn pass
+        // reuses a target whose previous contents only survive outside its
+        // scissor -- exactly the invariant the scissor rests on. The two
+        // skipped layers between draws must not disturb the target rotation.
+        let mut first = test_layer(8, 6, gradient(8, 6));
+        (first.x, first.y) = (2.0, 3.0);
+        first.blend_mode = 1;
+        let mut third = test_layer(7, 9, gradient(7, 9));
+        (third.x, third.y) = (40.0, 30.0);
+        third.opacity = 0.7;
+        third.blend_mode = 2;
+        let mut fifth = test_layer(6, 6, gradient(6, 6));
+        (fifth.x, fifth.y) = (20.0, 5.0);
+        fifth.blend_mode = 10;
+        let skipped = || {
+            let mut layer = test_layer(5, 5, gradient(5, 5));
+            layer.opacity = 0.0;
+            layer
+        };
+        scenes.push((
+            "three separated small layers with skipped layers between draws".to_string(),
+            vec![first, skipped(), third, skipped(), fifth],
+            64,
+            48,
+            false,
+        ));
+
+
         for (name, layers, width, height, exact) in &scenes {
             let gpu = state
                 .pipeline
