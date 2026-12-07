@@ -37,6 +37,7 @@ import { ASSET_DND_MIME, getDroppedFilePath, setDraggingAsset } from '../lib/dnd
 import { GenerateDialog } from './GenerateDialog';
 import { applyFcpxmlPlan, type ApplyFcpxmlResult } from '../../shared/fcpxml/apply';
 import { applyCaptionCues } from '../../shared/captions/apply';
+import { CaptionPrepQueue } from '../../shared/captions/prep';
 import {
   CAPTION_PLAN_LIMITS,
   normalizeCaptionPlanOptions,
@@ -1308,8 +1309,20 @@ function CaptionsPanel() {
   const showServer = engine !== 'local';
   const activeModelStatus = sttStatus?.models.find((m) => m.id === localModel);
 
+  // Latest-wins caption prep (#372): starting a run or pressing Cancel
+  // invalidates the previous one, and its result is applied only while the
+  // project revision is unchanged since the run's snapshot was taken.
+  const prepQueueRef = useRef<CaptionPrepQueue | null>(null);
+  if (prepQueueRef.current === null) {
+    prepQueueRef.current = new CaptionPrepQueue({
+      currentRevision: () => useTimelineStore.getState().project.updatedAt,
+    });
+  }
+
   const run = useCallback(async () => {
     if (!activeAsset) return;
+    const queue = prepQueueRef.current!;
+    const prep = queue.begin({ revision: useTimelineStore.getState().project.updatedAt });
     setBusy(true);
     setNotice(null);
     setRunProgress(null);
@@ -1328,11 +1341,17 @@ function CaptionsPanel() {
         engine,
         plan,
       }) as {
-        success: boolean; error?: string; engine?: string;
+        success: boolean; error?: string; engine?: string; cancelled?: boolean;
         cues?: Array<{ startSec: number; endSec: number; text: string }>;
         words?: number;
       };
+      // A newer run (or Cancel) superseded this one while it was in flight:
+      // the newer owner of the panel state reports the outcome.
+      if (!queue.isCurrent(prep)) return;
       if (!res.success) {
+        // Supersession is reported as a cancellation; it is not an error the
+        // user needs to see from the request that lost.
+        if (res.cancelled) return;
         setNotice({ kind: 'error', message: res.error ?? 'Transcription failed.' });
         return;
       }
@@ -1340,21 +1359,36 @@ function CaptionsPanel() {
         setNotice({ kind: 'error', message: 'No speech detected in that asset.' });
         return;
       }
-      const applied = applyCaptionCues(controller, res.cues, { assetId: activeAsset.id });
+      // The revision captured at the start of the run is revalidated here,
+      // immediately before the cues are placed: an edit made while the
+      // transcription ran discards the stale plan instead of overwriting it.
+      const outcome = prep.commit(() => res.cues!);
+      if (outcome.status === 'stale') {
+        setNotice({ kind: 'error', message: 'The timeline changed while transcribing; captions were not placed.' });
+        return;
+      }
+      if (outcome.status === 'cancelled') return;
+      const applied = applyCaptionCues(controller, outcome.cues, { assetId: activeAsset.id });
       useProjectStore.getState().markDirty();
       setNotice({
         kind: 'ok',
         message: `Placed ${applied.count} caption clips on a new track${res.engine === 'local' ? ' (offline)' : ''}.`,
       });
     } catch (err) {
+      if (!queue.isCurrent(prep)) return;
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
-      setBusy(false);
-      setRunProgress(null);
+      // Only the newest run owns the busy/progress state; a superseded run
+      // must not clear the spinner of the run that replaced it.
+      if (queue.isCurrent(prep)) {
+        setBusy(false);
+        setRunProgress(null);
+      }
     }
   }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer]);
 
   const cancelRun = useCallback(() => {
+    prepQueueRef.current?.cancel();
     void window.palmier.media.cancelTranscribe().catch(() => {});
   }, []);
 
