@@ -57,14 +57,18 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useTimelineStore } from '../store/timeline';
-import { sanitizeMotion, type MotionTrack } from '../../shared/media/motion';
-import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
+import {
+  commitLaneTrack,
+  planAddLaneKeyframe,
+  planMoveLaneKeyframe,
+  planRemoveLaneKeyframe,
+  swallowDeleteRepeats,
+} from '../lib/keyframe-lane-edit';
 import {
   KEYFRAME_GRAB_RADIUS_PX,
   LANE_CURVE_HEIGHT_PX,
   LANE_CURVE_INSET_PX,
   LANE_ZOOM_STEPS,
-  addKeyframeToTrack,
   clampKeyframeFrame,
   dragCurveKeyframeTarget,
   dragKeyframeInTrack,
@@ -75,13 +79,9 @@ import {
   laneCurvePolyline,
   laneDragValueRange,
   laneRange,
-  laneValueAtFrame,
   laneXToFrame,
-  moveKeyframeInTrack,
-  nearestKeyframeFrame,
   nearestKeyframeToX,
   nextLaneZoom,
-  removeKeyframeFromTrack,
   stepKeyframeFrame,
   lanesForClip,
   valueToLaneY,
@@ -250,67 +250,10 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     addKeyframeAt(lane, laneXToFrame(event.clientX - rect.left, range, rect.width));
   };
 
-  /**
-   * Commit one track edit through the track's existing writer, so the track
-   * type is preserved and the whole edit is one undo entry: motion and volume
-   * go through `applyClipProperties` (one command per call), opacity through
-   * `setClipOpacityTrack` (which sanitizes and refuses no-ops).
-   *
-   * An empty track means "clear": motion/volume delete the field, while opacity
-   * submits [] because its writer refuses tracks shorter than two points. The
-   * one-point remainder after removing from a two-point opacity track clears
-   * for the same reason.
-   */
-  const commitTrack = (lane: LaneSpec, next: MotionTrack, label: string) => {
-    if (lane.id === 'opacity') {
-      controller.setClipOpacityTrack(clipId, effectiveTrack(lane, next));
-      return;
-    }
-    if (next.length === 0) {
-      controller.applyClipProperties([clipId], label, (draft) => {
-        switch (lane.id) {
-          case 'x': delete draft.motionX; break;
-          case 'y': delete draft.motionY; break;
-          case 'r': delete draft.motionRot; break;
-          case 'sx': delete draft.motionScaleX; break;
-          case 'sy': delete draft.motionScaleY; break;
-          case 'volume': delete draft.volumeDb; break;
-        }
-        return true;
-      });
-      return;
-    }
-    // The sanitizers are the same gate the agent-facing writers use. A
-    // one-point track is legal in the Inspector and the sanitizer refuses
-    // tracks shorter than two, so keep it in that case.
-    const sanitized = lane.id === 'volume'
-      ? sanitizeVolumeKeyframes(next) ?? next
-      : sanitizeMotion(next) ?? next;
-    controller.applyClipProperties([clipId], label, (draft) => {
-      switch (lane.id) {
-        case 'x': draft.motionX = sanitized; break;
-        case 'y': draft.motionY = sanitized; break;
-        case 'r': draft.motionRot = sanitized; break;
-        case 'sx': draft.motionScaleX = sanitized; break;
-        case 'sy': draft.motionScaleY = sanitized; break;
-        case 'volume': draft.volumeDb = sanitized; break;
-      }
-      return true;
-    });
-  };
-
-  /**
-   * The points a writer actually commits for `next`: the opacity writer clears
-   * anything shorter than two points, so selection has to follow the same rule
-   * or it would point at a dot the clear just removed.
-   */
-  const effectiveTrack = (lane: LaneSpec, next: MotionTrack): MotionTrack =>
-    lane.id === 'opacity' && next.length < 2 ? [] : next;
-
   const commitMove = (lane: LaneSpec, fromFrame: number, toFrame: number) => {
-    const next = moveKeyframeInTrack(lane.track, fromFrame, toFrame);
-    if (!next) return;
-    commitTrack(lane, next, `Move ${lane.label} keyframe`);
+    const plan = planMoveLaneKeyframe(lane, fromFrame, toFrame);
+    if (!plan) return;
+    commitLaneTrack(controller, clipId, lane, plan.next, plan.label);
   };
 
   /** Select a surviving dot after an edit and put focus on it once it renders. */
@@ -324,24 +267,18 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     pendingFocus.current = { laneId, frame };
   };
 
-  /**
-   * Add a point at `frame` capturing the evaluated value, so the curve does
-   * not jump. An occupied frame is a no-op: double-clicking a dot must not
-   * silently rewrite its value or easing.
-   */
   const addKeyframeAt = (lane: LaneSpec, frame: number) => {
-    if (lane.track.some((point) => point.frame === frame)) return;
-    const value = laneValueAtFrame(lane.track, frame);
-    commitTrack(lane, addKeyframeToTrack(lane.track, frame, value), `Add ${lane.label} keyframe`);
-    focusSelected(lane.id, frame);
+    const plan = planAddLaneKeyframe(lane, frame);
+    if (!plan) return;
+    commitLaneTrack(controller, clipId, lane, plan.next, plan.label);
+    focusSelected(lane.id, plan.selection);
   };
 
-  /** Remove the point at `frame`, moving selection to the nearest survivor. */
   const removeKeyframeAt = (lane: LaneSpec, frame: number) => {
-    const next = removeKeyframeFromTrack(lane.track, frame);
-    if (!next) return;
-    commitTrack(lane, next, `Remove ${lane.label} keyframe`);
-    focusSelected(lane.id, nearestKeyframeFrame(effectiveTrack(lane, next), frame));
+    const plan = planRemoveLaneKeyframe(lane, frame);
+    if (!plan) return;
+    commitLaneTrack(controller, clipId, lane, plan.next, plan.label);
+    focusSelected(lane.id, plan.selection);
   };
 
   const startDrag = (
@@ -481,7 +418,9 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
       const next = dragKeyframeInTrack(lane.track, current.fromFrame, toFrame, value);
       if (!next) return;
       suppressLaneClick.current = true;
-      commitTrack(
+      commitLaneTrack(
+        controller,
+        clipId,
         lane,
         next,
         toFrame === current.fromFrame
@@ -497,31 +436,6 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     commitMove(lane, current.fromFrame, toFrame);
     setSelected({ laneId: lane.id, frame: toFrame });
     pendingFocus.current = { laneId: lane.id, frame: toFrame };
-  };
-
-  /**
-   * Swallow the remaining Delete/Backspace key repeats until keyup after a dot
-   * removal. When the removal leaves no dot to focus, the focused button
-   * unmounts and the repeats would fall through to the window shortcut
-   * handler, which deletes the selected clip. Registered imperatively rather
-   * than in an effect because the worst case unmounts this whole component,
-   * so an effect cleanup would remove the guard exactly when it is needed.
-   */
-  const swallowDeleteRepeats = () => {
-    let active = true;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!active || (event.key !== 'Delete' && event.key !== 'Backspace')) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    };
-    const onKeyUp = (event: KeyboardEvent) => {
-      if (event.key !== 'Delete' && event.key !== 'Backspace') return;
-      active = false;
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('keyup', onKeyUp, true);
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('keyup', onKeyUp, true);
   };
 
   const onDotKeyDown = (
