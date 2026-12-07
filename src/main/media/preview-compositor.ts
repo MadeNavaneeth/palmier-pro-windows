@@ -36,7 +36,7 @@ import { applyEffectsToRgba, effectsOf } from '../../shared/editor/effects';
 import { applyEdgeEffectsToRgba, hasEdgeEffects } from '../../shared/editor/edge-effects';
 import { resolvePreviewLut } from './lut-loader';
 import { findNestedClip, resolveRenderTimeline } from '../../shared/editor/compound';
-import { loadNativeAddon } from '../ipc/system';
+import { loadNativeAddon, type NativeCompositorAddon } from '../ipc/system';
 import type { SessionSender } from '../sessions';
 
 /**
@@ -67,6 +67,13 @@ interface GpuLayerDesc {
   wipe_progress: number;
   wipe_softness: number;
 }
+
+/**
+ * The one napi export this compositor consumes. The full addon contract,
+ * `gpuInit` included, lives in ipc/system.ts as NativeCompositorAddon; the
+ * preview path only ever composes, and test doubles supply only that.
+ */
+type NativeCompositeAddon = Pick<NativeCompositorAddon, 'compositeFrameGpu'>;
 
 //  Preview Compositor 
 
@@ -131,7 +138,7 @@ export interface TitleRasterInput {
 
 export class PreviewCompositor {
   private project: Project | null = null;
-  private nativeAddon: any = null;
+  private nativeAddon: NativeCompositeAddon | null = null;
   /**
    * Set once the native composite call has thrown, so a broken addon costs one
    * failed call per session instead of one per frame. See composeNative.
@@ -182,7 +189,7 @@ export class PreviewCompositor {
     return id;
   }
 
-  setNativeAddon(addon: any): void {
+  setNativeAddon(addon: NativeCompositeAddon): void {
     this.nativeAddon = addon;
   }
 
@@ -482,8 +489,9 @@ export class PreviewCompositor {
     const concatenated = Buffer.concat(buffers);
 
     // Call native compositor
-    if (this.nativeAddon?.compositeFrameGpu && !this.nativeCompositeFailed) {
-      const composed = this.composeNative(layerDescs, concatenated, width, height);
+    const addon = this.nativeAddon;
+    if (addon?.compositeFrameGpu && !this.nativeCompositeFailed) {
+      const composed = this.composeNative(addon, layerDescs, concatenated, width, height);
       if (composed) return composed;
     }
     // Fallback: the bottom visible layer alone, on a correctly sized canvas.
@@ -513,13 +521,14 @@ export class PreviewCompositor {
    * fix itself per frame, and keeps the latch.
    */
   private composeNative(
+    addon: NativeCompositeAddon,
     layerDescs: GpuLayerDesc[],
     concatenated: Buffer,
     width: number,
     height: number,
   ): Buffer | null {
     try {
-      return this.nativeAddon.compositeFrameGpu(
+      return addon.compositeFrameGpu(
         JSON.stringify(layerDescs),
         concatenated,
         width,
@@ -694,7 +703,7 @@ export class PreviewCompositor {
 const sessionCompositors = new Map<string, PreviewCompositor>();
 
 /** The shared addon once the one process-wide load has settled. */
-let sharedNativeAddon: any = null;
+let sharedNativeAddon: NativeCompositeAddon | null = null;
 /** A load is in flight; the pass at settle time covers every live compositor. */
 let nativeAddonPending = false;
 
