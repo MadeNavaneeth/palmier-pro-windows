@@ -3023,14 +3023,24 @@ export class EditorController {  private project: Project;
 
     const start = clampFrame(params.startFrame ?? this.getPlayhead());
     const durationFrames = clampFrame(params.durationFrames ?? Math.round(this.project.settings.fps * 3), 1);
-    const clip: Clip = {
+    const clip = this.createTitleClip(params.trackId, text, start, durationFrames);
+    this.execute(new ReplaceClipsCommand(
+      [...this.scopedTimeline().clips, clip],
+      'Add title',
+      this.getActiveTimelineId(),
+    ));
+    return clip.id;
+  }
+
+  private createTitleClip(trackId: string, text: string, start: Frame, durationFrames: Frame): Clip {
+    return {
       ...this.createPlacedClip(
         {
           id: '__title__', path: '', filename: text, type: 'video',
           duration: durationFrames, fileSize: 0, addedAt: new Date().toISOString(),
         },
         'title',
-        params.trackId,
+        trackId,
         start,
         durationFrames,
       ),
@@ -3039,12 +3049,58 @@ export class EditorController {  private project: Project;
       titleSizeRatio: DEFAULT_TITLE_STYLE.sizeRatio,
       titleColor: DEFAULT_TITLE_STYLE.colorHex,
     };
-    this.execute(new ReplaceClipsCommand(
-      [...this.scopedTimeline().clips, clip],
-      'Add title',
+  }
+
+  /**
+   * Add a batch of title clips on ONE fresh video track as a single
+   * assignment (upstream #372: bulk caption placement).
+   *
+   * Every entry is sanitized and clamped before anything mutates, then the
+   * track and all surviving clips are committed by one
+   * `AddMediaAndClipsCommand`: one project mutation, one history entry, and
+   * one notification, instead of a track command plus one full clips-array
+   * replacement per cue. A batch with no usable entry creates nothing (no
+   * empty track, no history entry), so a refused placement cannot leave
+   * partial state behind.
+   *
+   * @returns The new track id and the ids of the clips that landed; both are
+   * empty when no entry survived.
+   */
+  addTitleClipsOnNewTrack(
+    entries: ReadonlyArray<{ text: string; startFrame: Frame; durationFrames: Frame }>,
+  ): { trackId: string; clipIds: string[] } {
+    const tracks = this.scopedTimeline().tracks;
+    const track: Track = {
+      id: nanoid(),
+      name: `Video ${tracks.filter((t) => t.type === 'video').length + 1}`,
+      type: 'video',
+      locked: false,
+      visible: true,
+      syncLocked: true,
+      order: tracks.length,
+    };
+
+    const clips: Clip[] = [];
+    for (const entry of entries) {
+      const text = sanitizeTitleText(entry.text);
+      if (!text) continue;
+      clips.push(this.createTitleClip(
+        track.id,
+        text,
+        clampFrame(entry.startFrame),
+        clampFrame(entry.durationFrames, 1),
+      ));
+    }
+    if (clips.length === 0) return { trackId: '', clipIds: [] };
+
+    this.execute(new AddMediaAndClipsCommand(
+      [],
+      clips,
+      clips.length === 1 ? 'Add caption' : `Add ${clips.length} captions`,
+      [track],
       this.getActiveTimelineId(),
     ));
-    return clip.id;
+    return { trackId: track.id, clipIds: clips.map((clip) => clip.id) };
   }
 
   /** Update a title clip's text. Returns false when refused (invalid text). */
