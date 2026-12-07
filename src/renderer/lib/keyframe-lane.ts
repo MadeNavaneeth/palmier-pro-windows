@@ -2,7 +2,7 @@
  * Geometry and hit-testing rules for the Inspector's keyframe lanes.
  *
  * The lanes are a compact visual summary of a clip's active keyframe tracks
- * (upstream #535-541 "visual lane editor", slice 1). All lanes of one clip
+ * (upstream #535-541 "visual lane editor", slices 1-2). All lanes of one clip
  * share a single frame range so the tracks line up vertically, and that range
  * is the clip's own span widened to include any keyframe that sits outside it
  * (tracks are absolute-timeline frames and survive trims, so a dot must never
@@ -127,6 +127,83 @@ export function stepKeyframeFrame(
   const frames = track.map((point) => point.frame).sort((a, b) => a - b);
   if (direction === 1) return frames.find((candidate) => candidate > frame);
   return [...frames].reverse().find((candidate) => candidate < frame);
+}
+
+/** Pointer grab radius around a dot, in CSS pixels. */
+export const KEYFRAME_GRAB_RADIUS_PX = 8;
+
+/**
+ * Nearest keyframe to `x` within `radiusPx`, or undefined when nothing is
+ * that close. Dots are 8 px wide, so demanding a direct hit would make a drag
+ * nearly impossible to start; this radius is the grab affordance. It is
+ * consulted only on pointerdown - click selection on empty lane space still
+ * uses `nearestKeyframeToX` with no radius, so the two gestures keep their
+ * existing meanings.
+ */
+export function grabKeyframeAtX(
+  track: MotionTrack | undefined,
+  x: number,
+  range: LaneRange,
+  widthPx: number,
+  radiusPx: number = KEYFRAME_GRAB_RADIUS_PX,
+): number | undefined {
+  if (!track || track.length === 0) return undefined;
+  let nearest: number | undefined;
+  let best = Infinity;
+  for (const point of track) {
+    const distance = Math.abs(frameToLaneX(point.frame, range, widthPx) - x);
+    if (distance <= radiusPx && distance < best) {
+      best = distance;
+      nearest = point.frame;
+    }
+  }
+  return nearest;
+}
+
+/**
+ * Frame a dragged keyframe lands on: the pointer's x snapped to a whole frame
+ * (`laneXToFrame`) and clamped to the shared range and between its neighbours.
+ *
+ * A keyframe keeps its identity and value while it moves, so it may never
+ * cross a neighbour - crossing would silently swap which point owns which
+ * value. Clamping is the ordering-preserving choice, and it also keeps the
+ * track sorted and duplicate-free, which is what the motion and opacity
+ * sanitizers accept.
+ */
+export function dragKeyframeTargetFrame(
+  track: MotionTrack,
+  fromFrame: number,
+  pointerX: number,
+  range: LaneRange,
+  widthPx: number,
+): number {
+  const wanted = laneXToFrame(pointerX, range, widthPx);
+  const index = track.findIndex((point) => point.frame === fromFrame);
+  if (index === -1) return wanted;
+  const previous = track[index - 1];
+  const next = track[index + 1];
+  const min = Math.max(range.start, previous ? previous.frame + 1 : range.start);
+  const max = Math.min(range.end, next ? next.frame - 1 : range.end);
+  return Math.min(max, Math.max(min, wanted));
+}
+
+/**
+ * `track` with the point at `fromFrame` moved to `toFrame`, or undefined when
+ * there is nothing to do: same frame, unknown source, or an occupied target.
+ * The moved point keeps its value and easing and the result is re-sorted, so
+ * it can be handed straight to the track writers. The input is not mutated.
+ */
+export function moveKeyframeInTrack(
+  track: MotionTrack,
+  fromFrame: number,
+  toFrame: number,
+): MotionTrack | undefined {
+  if (fromFrame === toFrame) return undefined;
+  const index = track.findIndex((point) => point.frame === fromFrame);
+  if (index === -1 || track.some((point) => point.frame === toFrame)) return undefined;
+  return track
+    .map((point, at) => (at === index ? { ...point, frame: toFrame } : point))
+    .sort((a, b) => a.frame - b.frame);
 }
 
 /** Next zoom stop in `direction`, clamped at the ends. */

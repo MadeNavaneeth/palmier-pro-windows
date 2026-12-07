@@ -9,12 +9,16 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  KEYFRAME_GRAB_RADIUS_PX,
   LANE_ZOOM_STEPS,
+  dragKeyframeTargetFrame,
   frameToLaneFraction,
   frameToLaneX,
+  grabKeyframeAtX,
   laneRange,
   laneSpan,
   laneXToFrame,
+  moveKeyframeInTrack,
   nearestKeyframeFrame,
   nearestKeyframeToX,
   nextLaneZoom,
@@ -145,6 +149,100 @@ describe('stepKeyframeFrame', () => {
   it('works from a frame that is not itself a keyframe', () => {
     expect(stepKeyframeFrame(TRACK, 45, 1)).toBe(60);
     expect(stepKeyframeFrame(TRACK, 45, -1)).toBe(30);
+  });
+});
+
+describe('grabKeyframeAtX', () => {
+  // 200px lane over 0..100: two pixels per frame.
+  const WIDTH = 200;
+
+  it('grabs the nearest dot within the radius', () => {
+    expect(grabKeyframeAtX(TRACK, 61, RANGE, WIDTH)).toBe(30);
+    expect(grabKeyframeAtX(TRACK, 119, RANGE, WIDTH)).toBe(60);
+    expect(grabKeyframeAtX(TRACK, 181, RANGE, WIDTH)).toBe(90);
+  });
+
+  it('returns nothing when the nearest dot is outside the radius', () => {
+    // Frame 30's dot sits at x=60; x=50 is ten pixels away.
+    expect(grabKeyframeAtX(TRACK, 50, RANGE, WIDTH)).toBeUndefined();
+    expect(grabKeyframeAtX(TRACK, 100, RANGE, WIDTH)).toBeUndefined();
+  });
+
+  it('keeps the earlier dot on a tie', () => {
+    const tied = [{ frame: 10, value: 0 }, { frame: 20, value: 1 }];
+    // Dots at x=20 and x=40; x=30 is equidistant, so the earlier frame wins.
+    expect(grabKeyframeAtX(tied, 30, RANGE, WIDTH, 12)).toBe(10);
+  });
+
+  it('has a grab radius wider than the 8px dot and no track hint', () => {
+    expect(KEYFRAME_GRAB_RADIUS_PX).toBeGreaterThanOrEqual(8);
+    expect(grabKeyframeAtX(undefined, 0, RANGE, WIDTH)).toBeUndefined();
+    expect(grabKeyframeAtX([], 0, RANGE, WIDTH)).toBeUndefined();
+  });
+});
+
+describe('dragKeyframeTargetFrame', () => {
+  const WIDTH = 200;
+
+  it('snaps the pointer to a whole frame', () => {
+    // x=90.8 is frame 45.4 at 2px/frame, which snaps to 45.
+    expect(dragKeyframeTargetFrame(TRACK, 30, 90.8, RANGE, WIDTH)).toBe(45);
+  });
+
+  it('clamps between the neighbours instead of crossing them', () => {
+    // Dragging 30 rightwards may not reach or pass 60.
+    expect(dragKeyframeTargetFrame(TRACK, 30, 190, RANGE, WIDTH)).toBe(59);
+    // Dragging 30 leftwards may not reach or pass 0.
+    expect(dragKeyframeTargetFrame(TRACK, 30, 0, RANGE, WIDTH)).toBe(1);
+  });
+
+  it('clamps to the shared range at the ends and without neighbours', () => {
+    expect(dragKeyframeTargetFrame(TRACK, 0, -50, RANGE, WIDTH)).toBe(0);
+    // The last point has no next neighbour, so the range end is the bound.
+    expect(dragKeyframeTargetFrame(TRACK, 90, 400, RANGE, WIDTH)).toBe(100);
+    // A one-point track has no neighbours, so only the range bounds it.
+    const single = [{ frame: 30, value: 0 }];
+    expect(dragKeyframeTargetFrame(single, 30, -50, RANGE, WIDTH)).toBe(0);
+    expect(dragKeyframeTargetFrame(single, 30, 400, RANGE, WIDTH)).toBe(100);
+  });
+
+  it('is a no-op at the frame the dot already occupies', () => {
+    expect(dragKeyframeTargetFrame(TRACK, 30, 60, RANGE, WIDTH)).toBe(30);
+  });
+
+  it('falls back to the pointer frame for an unknown source', () => {
+    expect(dragKeyframeTargetFrame(TRACK, 45, 120, RANGE, WIDTH)).toBe(60);
+  });
+});
+
+describe('moveKeyframeInTrack', () => {
+  it('moves one point and keeps its value and easing', () => {
+    const track = [
+      { frame: 0, value: 10 },
+      { frame: 30, value: 20, easing: 'easeIn' as const },
+      { frame: 60, value: 30 },
+    ];
+    const moved = moveKeyframeInTrack(track, 30, 45);
+    expect(moved).toEqual([
+      { frame: 0, value: 10 },
+      { frame: 45, value: 20, easing: 'easeIn' },
+      { frame: 60, value: 30 },
+    ]);
+    // The input track is untouched.
+    expect(track[1]!.frame).toBe(30);
+  });
+
+  it('returns nothing for a no-op, an unknown source or an occupied target', () => {
+    expect(moveKeyframeInTrack(TRACK, 30, 30)).toBeUndefined();
+    expect(moveKeyframeInTrack(TRACK, 45, 50)).toBeUndefined();
+    expect(moveKeyframeInTrack(TRACK, 30, 60)).toBeUndefined();
+  });
+
+  it('keeps the result sorted even if a caller crosses points', () => {
+    // The drag clamps before calling this, but the helper must never hand a
+    // track writer an unsorted track.
+    expect(moveKeyframeInTrack(TRACK, 60, 5)?.map((point) => point.frame))
+      .toEqual([0, 5, 30, 90]);
   });
 });
 
