@@ -64,6 +64,16 @@ interface LaneSpec {
 /** Per-lane presentation, session-local: dots are the default view. */
 type LaneView = 'dots' | 'curve';
 
+/**
+ * The lane row is h-5 (20 px) and a dot is h-2 (8 px). The curve and the dots
+ * are inset by half a dot so an extreme value cannot centre a dot on the row
+ * boundary, where the neighbouring lane's dot would cover it and steal clicks.
+ */
+const LANE_HEIGHT_PX = 20;
+const LANE_DOT_SIZE_PX = 8;
+const LANE_CURVE_INSET_PX = LANE_DOT_SIZE_PX / 2;
+const LANE_CURVE_HEIGHT_PX = LANE_HEIGHT_PX - 2 * LANE_CURVE_INSET_PX;
+
 interface LaneDrag {
   laneId: string;
   /** The pointer that owns the gesture; other pointers are ignored. */
@@ -196,11 +206,24 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
 
   const laneView = (laneId: string): LaneView => laneViews[laneId] ?? 'dots';
 
+  /** Drop an in-flight drag without committing it. */
+  const cancelDrag = (laneId: string) => {
+    const current = dragRef.current;
+    if (!current || current.laneId !== laneId) return;
+    const dot = dotRefs.current.get(dotKey(laneId, current.fromFrame));
+    if (dot?.hasPointerCapture(current.pointerId)) {
+      dot.releasePointerCapture(current.pointerId);
+    }
+    setDragState(null);
+  };
+
   const toggleLaneView = (laneId: string) => {
-    setLaneViews((current) => ({
-      ...current,
-      [laneId]: (current[laneId] ?? 'dots') === 'dots' ? 'curve' : 'dots',
-    }));
+    const next = laneView(laneId) === 'dots' ? 'curve' : 'dots';
+    // A drag is a dots-view gesture: switching the lane to curve mid-gesture
+    // would keep the preview moving and could commit on release in a view
+    // that cannot drag. Switching back to dots leaves the drag alone.
+    if (next === 'curve') cancelDrag(laneId);
+    setLaneViews((current) => ({ ...current, [laneId]: next }));
   };
 
   const onLaneClick = (event: React.MouseEvent<HTMLDivElement>, lane: LaneSpec) => {
@@ -427,7 +450,8 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                       data-lane-curve={lane.id}
                       viewBox="0 0 100 100"
                       preserveAspectRatio="none"
-                      className="pointer-events-none absolute inset-0 h-full w-full"
+                      className="pointer-events-none absolute inset-x-0 w-full"
+                      style={{ top: LANE_CURVE_INSET_PX, bottom: LANE_CURVE_INSET_PX }}
                     >
                       <polyline
                         points={laneCurvePolyline(lane.track, range, valueRange)}
@@ -507,9 +531,14 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                         style={{
                           left: `${frameToLaneFraction(displayFrame, range) * 100}%`,
                           // Dots sit on the centre line in dots view and on
-                          // their value in curve view (inline top overrides
-                          // the top-1/2 class).
-                          ...(valueRange ? { top: `${valueToLaneY(point.value, valueRange)}%` } : {}),
+                          // their value in curve view, inset like the curve
+                          // (inline top overrides the top-1/2 class).
+                          ...(valueRange
+                            ? {
+                                top: `${LANE_CURVE_INSET_PX
+                                  + valueToLaneY(point.value, valueRange, LANE_CURVE_HEIGHT_PX)}px`,
+                              }
+                            : {}),
                         }}
                       />
                     );
