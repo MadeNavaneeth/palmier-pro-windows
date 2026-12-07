@@ -56,29 +56,55 @@ export function droppedSyncNotice(conflict: DroppedSyncConflict): string | null 
       + 'they arrived, so they were discarded. Ask the agent to try again.';
 }
 
+/**
+ * The app-level amber notice slot.
+ *
+ * It renders the dropped-push conflict described above and, in the same fixed
+ * column, a main-history undo/redo this window delegated that main refused.
+ * Both are the same kind of message - something the user asked for did not
+ * happen and they are the last to know otherwise - so they share one live
+ * region rather than stacking two fixed elements on the same corner. The
+ * refusal text is main's own sentence, shown verbatim: it is the reason the
+ * handler returned, and a second wording here could tell the user something
+ * different from what the agent surface says.
+ */
 export function DroppedSyncNotice() {
   const conflict = useProjectStore((state) => state.droppedSync);
+  const undoRefusal = useProjectStore((state) => state.undoRefusal);
   const clearDroppedSync = useProjectStore((state) => state.clearDroppedSync);
-  if (!conflict) return null;
-  const notice = droppedSyncNotice(conflict);
-  if (!notice) return null;
+  const clearUndoRefusal = useProjectStore((state) => state.clearUndoRefusal);
+  const notice = conflict ? droppedSyncNotice(conflict) : null;
+  if (!notice && !undoRefusal) return null;
   return (
     // The live region is the container, not the button, so the button keeps its
     // own semantics: `role="status"` on the button itself would replace them and
     // leave a screen-reader user with something announced but not activatable.
     <div
       role="status"
-      className="pointer-events-none fixed bottom-4 right-4 z-50 w-[380px] max-w-[calc(100vw-2rem)]"
+      className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-[380px] max-w-[calc(100vw-2rem)] flex-col gap-2"
     >
-      <button
-        type="button"
-        data-dropped-sync-notice
-        onClick={clearDroppedSync}
-        title="Click to dismiss"
-        className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
-      >
-        {notice}
-      </button>
+      {notice ? (
+        <button
+          type="button"
+          data-dropped-sync-notice
+          onClick={clearDroppedSync}
+          title="Click to dismiss"
+          className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
+        >
+          {notice}
+        </button>
+      ) : null}
+      {undoRefusal ? (
+        <button
+          type="button"
+          data-undo-refusal-notice
+          onClick={clearUndoRefusal}
+          title="Click to dismiss"
+          className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
+        >
+          {undoRefusal}
+        </button>
+      ) : null}
     </div>
   );
 }

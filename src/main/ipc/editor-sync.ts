@@ -21,6 +21,11 @@
  *   { source: 'renderer', sequence }  a sibling window's write
  *   { source: 'main', kind }          a main-side (agent/MCP) notification
  *
+ * A main-side `edit` also carries `mainEntryId`, the id of the main history
+ * entry it published (see `CommandHistory`). The window tags the one undoable
+ * step it adopts with it, so a later UI undo can be handed back to the history
+ * that owns the command instead of reversing the adopted snapshot locally.
+ *
  * The main-side kind is the controller's own verdict, forwarded rather than
  * re-derived. The renderer already has `sameProjectExceptPlayhead` for the
  * sibling case, where no sender volunteered a verdict, but on the main-side
@@ -86,6 +91,40 @@ function controllerForSender(sender: SessionSender): EditorController | null {
 }
 
 /**
+ * Why a requested history step cannot be applied, or null when it can.
+ *
+ * `expectedEntryId` is the main history entry the window had on top when the
+ * user pressed undo/redo. Main's history can move between that display and the
+ * press - another window, the agent, or a push not yet delivered - and undoing
+ * whatever is on top then would reverse a step the user never saw while the
+ * window settled the step it did show. Refusing leaves both stacks untouched;
+ * without the check the two redo stacks end up naming different commands.
+ *
+ * An id that is not a positive integer cannot name an entry, so it is refused
+ * like a mismatch rather than silently ignored.
+ */
+function historyStepRefusal(
+  controller: EditorController,
+  direction: 'undo' | 'redo',
+  expectedEntryId: unknown,
+): string | null {
+  if (expectedEntryId === undefined) return null;
+  const top = direction === 'undo'
+    ? controller.getUndoEntryId()
+    : controller.getRedoEntryId();
+  if (typeof expectedEntryId === 'number'
+    && Number.isSafeInteger(expectedEntryId)
+    && expectedEntryId === top) {
+    return null;
+  }
+  return direction === 'undo'
+    ? 'Cannot undo: main\'s history moved since that step was shown, so undoing now '
+      + 'would reverse a different step.'
+    : 'Cannot redo: main\'s history moved since that step was shown, so redoing now '
+      + 'would replay a different step.';
+}
+
+/**
  * Send a renderer-originated snapshot to sibling windows in one session.
  * The source window is skipped: it already has the state it sent, and the
  * handler returns the sequence as its acknowledgement. The session's window
@@ -145,19 +184,41 @@ export function registerEditorSyncHandlers(
   // identically is the ambiguity this handler exists to avoid. `data` still
   // carries the unchanged project on both paths, and the success shape is
   // untouched.
-  ipcMain.handle('editor:undo', (event) => {
-    const controller = controllerForSender(event.sender);
-    if (!controller) return { success: false, error: NO_SESSION_ERROR };
+  // The reply also carries the renderer sync sequence main had reached when it
+  // processed the step. A window holds sibling snapshots during a delegation,
+  // and one accepted BEFORE this step carries the project as it was then; the
+  // sequence is what lets the window reject it on replay instead of restoring
+  // content main has already undone. Sibling pushes accepted after the step
+  // carry a higher sequence and still apply.
+  ipcMain.handle('editor:undo', (event, expectedEntryId?: unknown) => {
+    const session = getSessionForSender(event.sender);
+    if (!session) return { success: false, error: NO_SESSION_ERROR };
+    const controller = session.controller;
+    const mismatch = historyStepRefusal(controller, 'undo', expectedEntryId);
+    if (mismatch) return { success: false, data: controller.getProject(), error: mismatch };
     const success = controller.undo();
     const refusal = success ? null : controller.undoRefusalMessage('undo');
-    return { success, data: controller.getProject(), ...(refusal ? { error: refusal } : {}) };
+    return {
+      success,
+      data: controller.getProject(),
+      ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
+      ...(refusal ? { error: refusal } : {}),
+    };
   });
-  ipcMain.handle('editor:redo', (event) => {
-    const controller = controllerForSender(event.sender);
-    if (!controller) return { success: false, error: NO_SESSION_ERROR };
+  ipcMain.handle('editor:redo', (event, expectedEntryId?: unknown) => {
+    const session = getSessionForSender(event.sender);
+    if (!session) return { success: false, error: NO_SESSION_ERROR };
+    const controller = session.controller;
+    const mismatch = historyStepRefusal(controller, 'redo', expectedEntryId);
+    if (mismatch) return { success: false, data: controller.getProject(), error: mismatch };
     const success = controller.redo();
     const refusal = success ? null : controller.undoRefusalMessage('redo');
-    return { success, data: controller.getProject(), ...(refusal ? { error: refusal } : {}) };
+    return {
+      success,
+      data: controller.getProject(),
+      ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
+      ...(refusal ? { error: refusal } : {}),
+    };
   });
 
   // Renderer pushes its authoritative project to main (no history, no echo).
@@ -245,6 +306,10 @@ export function registerEditorSyncHandlers(
 export function attachSessionEditorPush(session: Session): void {
   let pushTimer: ReturnType<typeof setTimeout> | null = null;
   let collapsedKind: StateChangeKind = 'playhead';
+  // The history revision the last push carried. Diffed at send time to learn
+  // how many main steps this window collapsed: a notification fires AFTER its
+  // transition, so the window's start cannot be read when it opens.
+  let lastSentRevision = session.controller.getHistoryRevision();
   session.controller.subscribe((_project, kind) => {
     if (kind === 'edit') collapsedKind = 'edit';
     if (pushTimer) clearTimeout(pushTimer);
@@ -253,9 +318,26 @@ export function attachSessionEditorPush(session: Session): void {
       // Taken inside the timer, like the project below: a write that lands
       // inside the 30ms window is a change this push is the first to carry.
       const filePath = takeSessionProjectPathAnnouncement(session);
+      // The main history entry this push's edit stands for, read at send time
+      // like the project above: a window that adopts the snapshot can hand its
+      // undo back to the history that owns the command.
+      //
+      // Named only when the window carries exactly ONE history step. A window
+      // that grouped several commands is still one adopted entry in the
+      // renderer, and delegating a single main undo for it would reverse one
+      // command while dropping the entry that stood for them all - worse than
+      // the local snapshot undo it replaced. Until turn grouping lands, a
+      // batch keeps that local undo. A playhead push published no command and
+      // names none either.
+      const revision = session.controller.getHistoryRevision();
+      const mainEntryId = collapsedKind === 'edit' && revision - lastSentRevision === 1
+        ? session.controller.getUndoEntryId()
+        : null;
+      lastSentRevision = revision;
       const metadata = {
         source: MAIN_SYNC_SOURCE,
         kind: collapsedKind,
+        ...(mainEntryId === null ? {} : { mainEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
       };
       collapsedKind = 'playhead';

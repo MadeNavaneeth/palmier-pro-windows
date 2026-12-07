@@ -33,6 +33,7 @@ import { useProjectStore, type DroppedSyncConflict } from '../store/project';
 import { StateMirror } from '../../shared/editor/state-mirror';
 import { asMirroredProject } from '../../shared/ui/detached-panels';
 import { sameProjectExceptPlayhead, type EditorController } from '../../shared/editor/controller';
+import type { HistoryEntryOrigin } from '../../shared/editor/commands';
 import type { Project } from '../../shared/types/project';
 
 const PUSH_DEBOUNCE_MS = 300;
@@ -59,6 +60,12 @@ interface RendererSyncMetadata {
 interface MainSyncMetadata {
   source: 'main';
   kind: 'edit' | 'playhead';
+  /**
+   * The main history entry this `edit` carries. The adopted step is tagged
+   * with it, so a UI undo of that step can be delegated back to main instead
+   * of reversing the snapshot here.
+   */
+  mainEntryId?: number;
   filePath?: string | null;
 }
 
@@ -78,7 +85,12 @@ function isRendererSyncMetadata(value: unknown): value is RendererSyncMetadata {
 
 function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
   if (typeof value !== 'object' || value === null) return false;
-  const candidate = value as { source?: unknown; kind?: unknown; filePath?: unknown };
+  const candidate = value as {
+    source?: unknown;
+    kind?: unknown;
+    mainEntryId?: unknown;
+    filePath?: unknown;
+  };
   // A filePath that is neither a path nor absent is not a tag this window can
   // act on, so the whole tag is refused and the push falls back to the
   // conservative untagged default rather than adopting half of it.
@@ -87,8 +99,46 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
     && typeof candidate.filePath !== 'string') {
     return false;
   }
+  // Same rule for the entry id: a tag naming an entry this window cannot
+  // identify is refused whole, never adopted as a step with a broken origin.
+  if (candidate.mainEntryId !== undefined
+    && (typeof candidate.mainEntryId !== 'number'
+      || !Number.isSafeInteger(candidate.mainEntryId)
+      || candidate.mainEntryId < 1)) {
+    return false;
+  }
   return candidate.source === 'main'
     && (candidate.kind === 'edit' || candidate.kind === 'playhead');
+}
+
+/**
+ * The main-history origin a push's adopted step should carry, or undefined
+ * when the push names none.
+ *
+ * Only an `edit` can: a playhead push published no command, and an untagged
+ * push is adopted as the conservative undoable default it always was, with no
+ * entry to delegate to.
+ */
+function mainOriginOf(metadata: unknown): HistoryEntryOrigin | undefined {
+  if (!isMainSyncMetadata(metadata)) return undefined;
+  if (metadata.kind !== 'edit' || metadata.mainEntryId === undefined) return undefined;
+  return { origin: 'main', mainEntryId: metadata.mainEntryId };
+}
+
+/**
+ * What `editor:undo` / `editor:redo` answer: a controller boolean, its
+ * project, the renderer sync sequence main had accepted when it applied the
+ * step, and a refusal reason.
+ */
+interface MainHistoryReply {
+  success?: unknown;
+  data?: unknown;
+  sequence?: unknown;
+  error?: unknown;
+}
+
+function asMainHistoryReply(value: unknown): MainHistoryReply {
+  return typeof value === 'object' && value !== null ? value as MainHistoryReply : {};
 }
 
 /**
@@ -178,6 +228,16 @@ export interface EditorSyncOptions {
   onApply: (listener: (payload: unknown, metadata?: unknown) => void) => () => void;
   /** Report the renderer's project path to the session that owns the window. */
   reportSessionPath: (filePath: string | null) => Promise<unknown>;
+  /**
+   * Ask the session's main-process history to undo/redo one entry.
+   *
+   * Present only where a session is reachable. Without it an adopted AI step
+   * is undone on this window's local stack, exactly as before delegation.
+   */
+  requestMainHistory?: (
+    direction: 'undo' | 'redo',
+    mainEntryId: number,
+  ) => Promise<unknown>;
 }
 
 export interface EditorSync {
@@ -257,6 +317,19 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   let pendingLocal: PendingLocalSync | null = null;
   const queuedRendererSyncs = new Map<number, { project: unknown; incoming: string }>();
   const mirror = new StateMirror();
+  // The main-history step this window is delegating right now, if any. While
+  // set, inbound main pushes are held: they would otherwise publish a second
+  // entry on top of the one the delegation is about to settle, and the reply
+  // would then describe a project older than what the push already adopted.
+  let delegating: { direction: 'undo' | 'redo'; mainEntryId: number } | null = null;
+  /** A second UI undo/redo pressed during the round trip, replayed after it. */
+  let pendingHistoryAction: 'undo' | 'redo' | null = null;
+  /**
+   * Inbound pushes held while a delegation is in flight, in arrival order.
+   * Both kinds: a main push would publish over the step the reply settles, and
+   * a sibling push would be replaced by the reply's older snapshot.
+   */
+  const queuedInboundPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
 
   function applyRendererSync(
     sequence: number,
@@ -400,23 +473,65 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   // moves, so it is adopted as a view update; a tagged sibling update is
   // renderer-origin and takes the silent branch above.
   const offApply = onApply((payload: unknown, metadata?: unknown) => {
+    let project: unknown;
+    let incoming: string;
     try {
-      const project: unknown = JSON.parse(payload as string);
-      const incoming = JSON.stringify(project);
+      project = JSON.parse(payload as string);
+      incoming = JSON.stringify(project);
+    } catch {
+      /* ignore malformed payloads */
+      return;
+    }
 
-      if (isRendererSyncMetadata(metadata)) {
-        // Main assigns sequence numbers in acceptance order. Ignore an
-        // older event that arrives after this window has accepted a newer
-        // write; hold newer events while a local write is pending.
-        if (metadata.sequence <= rendererSequence) return;
-        if (pendingLocal) {
-          queuedRendererSyncs.set(metadata.sequence, { project, incoming });
-          return;
-        }
-        applyRendererSync(metadata.sequence, project, incoming);
+    // A delegation owns the outcome while it is in flight, so BOTH kinds of
+    // inbound push are held. A main push would publish an entry on top of the
+    // one the reply settles; a sibling push would be silently replaced by the
+    // reply's older snapshot and then recorded as confirmed, leaving this
+    // window behind main while it believes it is in step. Replayed in arrival
+    // order once the reply is in, each keeps its own result.
+    if (delegating) {
+      queuedInboundPushes.push({ project, incoming, metadata });
+      return;
+    }
+
+    applyInbound(project, incoming, metadata);
+  });
+
+  /** Route one inbound push to the branch its tag selects. */
+  function applyInbound(project: unknown, incoming: string, metadata?: unknown): void {
+    if (isRendererSyncMetadata(metadata)) {
+      // Main assigns sequence numbers in acceptance order. Ignore an
+      // older event that arrives after this window has accepted a newer
+      // write; hold newer events while a local write is pending.
+      if (metadata.sequence <= rendererSequence) return;
+      if (pendingLocal) {
+        queuedRendererSyncs.set(metadata.sequence, { project, incoming });
         return;
       }
+      applyRendererSync(metadata.sequence, project, incoming);
+      return;
+    }
 
+    applyMainPush(project, incoming, metadata);
+  }
+
+  // The UI's undo/redo reaches main through this module, which is the only
+  // renderer half that knows the session and its mirror. Nothing is installed
+  // when no request channel was provided, and the local stack answers then
+  // exactly as it always did.
+  if (options.requestMainHistory) {
+    useTimelineStore.setState({ delegateHistory: requestHistoryAction });
+  }
+
+  /**
+   * Take one main-side push: the project, its serialized form (already parsed
+   * by the caller) and the tag main sent with it.
+   *
+   * Split out of the listener so a push held during a delegation is applied by
+   * exactly the same rules as one that arrives when nothing is in flight.
+   */
+  function applyMainPush(project: unknown, incoming: string, metadata?: unknown): void {
+    try {
       // This window's own state, echoed back. Checked before the pending-local
       // guard below, because an echo is not a change from another editor: main
       // demonstrably already holds it, so refusing it costs nothing whatever
@@ -496,11 +611,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       }
 
       adopting = true;
-      adoptIntoStore(project);
+      adoptIntoStore(project, mainOriginOf(metadata));
     } catch {
       /* ignore malformed payloads */
     }
-  });
+  }
 
   /**
    * Decide whether this freshly mounted window owes main a snapshot.
@@ -586,6 +701,159 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     });
   });
 
+  /** The origin of the step a UI undo/redo would apply, or null. */
+  function peekOrigin(direction: 'undo' | 'redo'): HistoryEntryOrigin | null {
+    return direction === 'undo' ? controller.undoOrigin() : controller.redoOrigin();
+  }
+
+  /** Apply an undo/redo on this window's own stack. */
+  function localHistory(direction: 'undo' | 'redo'): void {
+    if (direction === 'undo') controller.undo();
+    else controller.redo();
+  }
+
+  /**
+   * Hand one UI undo/redo of an adopted main-origin step back to the session's
+   * history, and adopt the result without publishing a step of this window's
+   * own.
+   *
+   * The adopted AI step is only a snapshot of main's command here: reversing
+   * it locally would take the whole snapshot back, while main's history holds
+   * the actual command and its captured inverse state. So the press is
+   * forwarded over `editor:undo` / `editor:redo`, and on success the step is
+   * moved across the stacks untouched and main's project adopted silently.
+   *
+   * A refusal is main's to explain and is shown as returned: undoing a stale
+   * entry would overwrite work done since, and the notice says so instead of
+   * the press looking like a no-op. Both stacks stay where they are.
+   */
+  async function delegateHistoryAction(direction: 'undo' | 'redo'): Promise<void> {
+    const origin = peekOrigin(direction);
+    if (!origin) {
+      // A press replayed after its delegation finished can land on an entry
+      // this window authored, and a fresh press would have taken the local
+      // path for it.
+      localHistory(direction);
+      return;
+    }
+    delegating = { direction, mainEntryId: origin.mainEntryId };
+    let reply: MainHistoryReply | null = null;
+    try {
+      reply = asMainHistoryReply(
+        await options.requestMainHistory!(direction, origin.mainEntryId),
+      );
+    } catch (error) {
+      console.warn(
+        '[useEditorSync] Could not reach the main process to undo/redo the adopted step.',
+        error,
+      );
+    }
+    delegating = null;
+    // A disposed instance owns nothing any more: its controller may already
+    // have been replaced by a later mount, so it must not apply the reply,
+    // drain held pushes into the live store, or dispatch a queued press.
+    if (disposed) {
+      queuedInboundPushes.length = 0;
+      pendingHistoryAction = null;
+      return;
+    }
+    if (reply) applyMainHistoryReply(direction, origin, reply);
+    // Held pushes are normally the echo of the state just adopted, and are
+    // dropped by the mirror. A held CURSOR push is the one that can be older
+    // than the reply: it may have been sent before main processed the step, and
+    // its snapshot then carries the pre-step content. A cursor is not work, so
+    // the position is dropped rather than applied over the settled project;
+    // telling a stale edit push from a newer one needs an ordering key, which
+    // is the follow-up sequence work.
+    for (const held of queuedInboundPushes.splice(0)) {
+      if (!isRendererSyncMetadata(held.metadata)
+        && isMainSyncMetadata(held.metadata) && held.metadata.kind === 'playhead'
+        && !sameProjectExceptPlayhead(controller.getProject(), held.project as Project)) {
+        continue;
+      }
+      applyInbound(held.project, held.incoming, held.metadata);
+    }
+    if (pendingHistoryAction) {
+      const next = pendingHistoryAction;
+      pendingHistoryAction = null;
+      requestHistoryAction(next);
+    }
+  }
+
+  /**
+   * Adopt one delegated undo/redo reply, if it is still the step it was issued
+   * for.
+   *
+   * The top entry can change during the round trip (a local edit publishes over
+   * it), and applying an older main snapshot then would discard that edit. A
+   * reply that no longer matches is dropped: the newer entry wins, exactly the
+   * priority a local write has over an inbound push.
+   */
+  function applyMainHistoryReply(
+    direction: 'undo' | 'redo',
+    origin: HistoryEntryOrigin,
+    reply: MainHistoryReply,
+  ): void {
+    // The step this reply is about must still be the top of its stack. It can
+    // change during the round trip (a local edit publishes over it, or the
+    // document is replaced), and both halves of the reply are then about a
+    // step this window no longer holds: a success would adopt an older main
+    // snapshot over newer work, and a refusal would raise a notice in a
+    // document that never asked. A newer step wins either way, exactly the
+    // priority a local write has over an inbound push.
+    const current = peekOrigin(direction);
+    if (!current || current.mainEntryId !== origin.mainEntryId) return;
+    if (reply.success !== true) {
+      const message = typeof reply.error === 'string' ? reply.error : null;
+      if (message) useProjectStore.getState().recordUndoRefusal(message);
+      return;
+    }
+    if (typeof reply.data !== 'object' || reply.data === null) return;
+    if (direction === 'undo') controller.settleDelegatedUndo();
+    else controller.settleDelegatedRedo();
+    controller.setProjectSilent(reply.data as never);
+    useTimelineStore.getState().syncFromController();
+    // The adopted step is unsaved work like any other: without this the title
+    // bar keeps reporting "saved" after an undo of a saved AI edit. Recovery
+    // scheduling rides the next controller notification; a silent adoption has
+    // never armed it (see adoptRendererState, the sibling path).
+    useProjectStore.getState().markDirty();
+    // Main already holds this state; recording it here is what lets the push
+    // that carries it be recognized as this window's own echo instead of
+    // being adopted as a second undoable step.
+    mirror.markConfirmed(JSON.stringify(reply.data));
+    // Main tells us how far its renderer-sync order had advanced when it
+    // applied this step. A held sibling snapshot at or below that sequence was
+    // accepted BEFORE the step and still carries the project as it was then;
+    // advancing the gate here makes its replay a no-op instead of restoring
+    // content main has already undone. A sibling edit accepted after the step
+    // carries a higher sequence and still applies.
+    if (typeof reply.sequence === 'number'
+      && Number.isSafeInteger(reply.sequence)
+      && reply.sequence >= 0) {
+      rendererSequence = Math.max(rendererSequence, reply.sequence);
+    }
+    useProjectStore.getState().clearUndoRefusal();
+  }
+
+  /**
+   * The store's entry point. A second press during the round trip is replayed
+   * after it rather than dropped, so holding Ctrl+Z still walks the stack.
+   */
+  function requestHistoryAction(direction: 'undo' | 'redo'): void {
+    if (delegating) {
+      pendingHistoryAction = direction;
+      return;
+    }
+    // Nothing of main's on top: the local stack answers, synchronously, exactly
+    // as the store's own fallback did before the delegate existed.
+    if (!peekOrigin(direction)) {
+      localHistory(direction);
+      return;
+    }
+    void delegateHistoryAction(direction);
+  }
+
   const ready = (async () => {
     if (disposed || !(await ownsTheProject())) return;
     const initialJson = controller.serialize();
@@ -603,6 +871,13 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       disposed = true;
       if (pushTimer) clearTimeout(pushTimer);
       pushTimer = null;
+      pendingHistoryAction = null;
+      queuedInboundPushes.length = 0;
+      // Only if it is still ours: a later mount in the same process owns the
+      // delegate now, and tearing this one down must not disarm it.
+      if (useTimelineStore.getState().delegateHistory === requestHistoryAction) {
+        useTimelineStore.setState({ delegateHistory: null });
+      }
       offPathReport();
       unsubscribe();
       offApply();
@@ -618,6 +893,9 @@ export function useEditorSync() {
     pushSnapshot: (payload, filePath) => window.palmier.editor.syncState(payload, filePath),
     onApply: (listener) => window.palmier.on('editor:apply-from-main', listener),
     reportSessionPath: (filePath) => window.palmier.project.setSessionPath(filePath),
+    requestMainHistory: (direction, mainEntryId) => direction === 'undo'
+      ? window.palmier.editor.undo(mainEntryId)
+      : window.palmier.editor.redo(mainEntryId),
   }).dispose, [controller]);
 }
 
@@ -661,7 +939,7 @@ function adoptSessionProject(project: Project, filePath: string | null): void {
 }
 
 /** Adopt a project into the live store + controller as the main-side path. */
-function adoptIntoStore(project: unknown): void {
+function adoptIntoStore(project: unknown, origin?: HistoryEntryOrigin): void {
   const { controller } = useTimelineStore.getState();
-  controller.adoptProject(project as never, 'AI edit');
+  controller.adoptProject(project as never, 'AI edit', origin);
 }

@@ -385,6 +385,12 @@ export interface TimelineState {
   goToOutPoint: () => void;
 
   // Undo/Redo
+  /**
+   * Hands a UI undo/redo of an adopted main-origin step back to the session's
+   * main-process history. Installed by useEditorSync while a session mirror is
+   * mounted; null means no session is reachable and the local stack answers.
+   */
+  delegateHistory: ((direction: 'undo' | 'redo') => void) | null;
   undo: () => void;
   redo: () => void;
 
@@ -1306,8 +1312,30 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
 
     // ──── Undo / Redo ────────────────────────────────────────────────────────────────────────────────────────
-    undo: () => get().controller.undo(),
-    redo: () => get().controller.redo(),
+    delegateHistory: null,
+    // A step adopted from main's history is only a snapshot here, so its undo
+    // is delegated to the history that holds the command. Both directions go
+    // through the delegate while one is installed, even when the target is a
+    // local step: a delegated operation may be in flight, and the delegate is
+    // the only party that can queue the press behind it instead of letting a
+    // local redo run underneath a pending main undo. With no delegate the
+    // local stack answers byte for byte as before.
+    undo: () => {
+      const { controller, delegateHistory } = get();
+      if (delegateHistory) {
+        delegateHistory('undo');
+        return;
+      }
+      controller.undo();
+    },
+    redo: () => {
+      const { controller, delegateHistory } = get();
+      if (delegateHistory) {
+        delegateHistory('redo');
+        return;
+      }
+      controller.redo();
+    },
 
     // ──── Viewport ─────────────────────────────────────────────────────────────────────────────────────────────
     zoomIn: () => {
@@ -1485,7 +1513,16 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
 
     syncFromController: () => {
-      set({ project: get().controller.getProject() });
+      // The whole view of the controller, not just the project: a silent
+      // adoption can close the timeline scope that was open (undoing a nest,
+      // say), and a stale activeTimelineId/timelinePath would then show the
+      // old breadcrumb while the project on screen is the root one.
+      const { controller } = get();
+      set({
+        project: controller.getProject(),
+        activeTimelineId: controller.getActiveTimelineId(),
+        timelinePath: controller.getTimelineBreadcrumbs(),
+      });
     },
   };
 });
