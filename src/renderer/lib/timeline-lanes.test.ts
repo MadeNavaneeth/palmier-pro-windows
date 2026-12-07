@@ -18,7 +18,9 @@ import {
 import {
   KEYFRAME_LANE_ROW_HEIGHT,
   TRACK_ROW_HEIGHT,
+  timelineLaneDragSourceExists,
   timelineLaneRect,
+  timelineLaneRowKey,
   timelineLaneRowsForTrack,
   timelineTrackBlocks,
   trackIndexAtY,
@@ -142,6 +144,37 @@ describe('timeline lane interaction mapping', () => {
     // A pointer over the dot's own pixel is a no-op.
     const ownX = frameToLaneFraction(40, laneRow.range) * width;
     expect(dragKeyframeTargetFrame(laneRow.lane.track, 40, ownX, laneRow.range, width)).toBe(40);
+  });
+});
+
+describe('timelineLaneDragSourceExists', () => {
+  const rows = () => timelineLaneRowsForTrack(
+    [clipWith({ motionX: [{ frame: 0, value: 0 }, { frame: 10, value: 1 }] })],
+    new Set(['clip-1']),
+  );
+
+  it('keeps a drag while its row still carries the grabbed frame', () => {
+    const [row] = rows();
+    expect(timelineLaneRowKey(row!)).toBe('clip-1:x');
+    expect(timelineLaneDragSourceExists(rows(), 'clip-1:x', 10)).toBe(true);
+  });
+
+  it('drops a drag whose dot or row disappeared', () => {
+    expect(timelineLaneDragSourceExists(rows(), 'clip-1:x', 20)).toBe(false);
+    expect(timelineLaneDragSourceExists(rows(), 'clip-1:y', 10)).toBe(false);
+    expect(timelineLaneDragSourceExists([], 'clip-1:x', 10)).toBe(false);
+  });
+
+  it('ignores neighbour changes: only the source frame keeps the drag', () => {
+    const changed = timelineLaneRowsForTrack(
+      [clipWith({ motionX: [
+        { frame: 0, value: 0 },
+        { frame: 10, value: 1 },
+        { frame: 20, value: 2 },
+      ] })],
+      new Set(['clip-1']),
+    );
+    expect(timelineLaneDragSourceExists(changed, 'clip-1:x', 10)).toBe(true);
   });
 });
 

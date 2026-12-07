@@ -43,9 +43,13 @@ function clipWith(overrides: Partial<Clip>): Clip {
 
 const rowsFor = (clip: Clip) => timelineLaneRowsForTrack([clip], new Set([clip.id]));
 
-const renderLanes = (clip: Clip): string =>
+const renderLanes = (clip: Clip, locked = false): string =>
   renderToStaticMarkup(
-    React.createElement(TimelineKeyframeLanes, { rows: rowsFor(clip), viewport: VIEWPORT }),
+    React.createElement(TimelineKeyframeLanes, {
+      rows: rowsFor(clip),
+      viewport: VIEWPORT,
+      locked,
+    }),
   );
 
 describe('TimelineKeyframeLanes', () => {
@@ -83,6 +87,23 @@ describe('TimelineKeyframeLanes', () => {
     expect(html).toContain('Alt+click or press Delete to remove this keyframe');
     expect(html).toContain('Alt+click or Delete to remove');
     expect(html).not.toContain('data-dragging');
+  });
+
+  it('keeps a locked track readable but inert', () => {
+    const clip = clipWith({
+      motionX: [{ frame: 10, value: 0 }, { frame: 60, value: 100 }],
+    });
+    const html = renderLanes(clip, true);
+
+    // The lane and its dots still render and announce, but no gesture may
+    // write: the track lock is enforced here, not only on the clip row.
+    expect(html).toContain('data-timeline-lane="clip-1:x"');
+    expect(html).toContain('data-timeline-lane-dot="x:10"');
+    expect(html).toContain('aria-disabled="true"');
+    expect(html).toContain('opacity-50');
+    expect(html).toContain('Track locked');
+    // Unlocked markup carries no inert marker.
+    expect(renderLanes(clip)).not.toContain('aria-disabled');
   });
 
   it('aligns the lane to the clip range in timeline pixels', () => {

@@ -46,7 +46,12 @@ import {
   planRemoveLaneKeyframe,
   swallowDeleteRepeats,
 } from '../../lib/keyframe-lane-edit';
-import { timelineLaneRect, type TimelineLaneRow } from '../../lib/timeline-lanes';
+import {
+  timelineLaneDragSourceExists,
+  timelineLaneRect,
+  timelineLaneRowKey,
+  type TimelineLaneRow,
+} from '../../lib/timeline-lanes';
 
 /** The timeline viewport slice the lane x mapping needs. */
 export interface TimelineLaneViewport {
@@ -54,7 +59,6 @@ export interface TimelineLaneViewport {
   pixelsPerFrame: number;
 }
 
-const rowKey = (row: TimelineLaneRow) => `${row.clipId}:${row.lane.id}`;
 const dotKey = (key: string, frame: number) => `${key}:${frame}`;
 
 interface LaneDrag {
@@ -75,9 +79,12 @@ interface LaneDrag {
 export function TimelineKeyframeLanes({
   rows,
   viewport,
+  locked = false,
 }: {
   rows: readonly TimelineLaneRow[];
   viewport: TimelineLaneViewport;
+  /** The owning track is locked: the lanes stay readable but no gesture writes. */
+  locked?: boolean;
 }) {
   const controller = useTimelineStore((s) => s.controller);
   const [selected, setSelected] = useState<{ rowKey: string; frame: number } | null>(null);
@@ -124,6 +131,18 @@ export function TimelineKeyframeLanes({
     dotRefs.current.get(dotKey(target.rowKey, target.frame))?.focus();
   });
 
+  // A drag whose source dot disappeared (undo, an agent edit, a changed
+  // selection) has no pointer capture left to release: the unmounted button
+  // never delivers a terminal pointer event, so the stale drag would block
+  // every later gesture until Escape. Neighbour-only changes keep it alive.
+  useEffect(() => {
+    const current = dragRef.current;
+    if (!current) return;
+    if (timelineLaneDragSourceExists(rows, current.rowKey, current.fromFrame)) return;
+    dragRef.current = null;
+    setDrag(null);
+  }, [rows]);
+
   if (rows.length === 0) return null;
 
   const selectDot = (key: string, frame: number) => {
@@ -146,14 +165,14 @@ export function TimelineKeyframeLanes({
     const plan = planAddLaneKeyframe(row.lane, frame);
     if (!plan) return;
     commitLaneTrack(controller, row.clipId, row.lane, plan.next, plan.label);
-    focusSelected(rowKey(row), plan.selection);
+    focusSelected(timelineLaneRowKey(row), plan.selection);
   };
 
   const removeKeyframeAt = (row: TimelineLaneRow, frame: number) => {
     const plan = planRemoveLaneKeyframe(row.lane, frame);
     if (!plan) return;
     commitLaneTrack(controller, row.clipId, row.lane, plan.next, plan.label);
-    focusSelected(rowKey(row), plan.selection);
+    focusSelected(timelineLaneRowKey(row), plan.selection);
   };
 
   const startDrag = (
@@ -161,8 +180,8 @@ export function TimelineKeyframeLanes({
     row: TimelineLaneRow,
     frame: number,
   ) => {
-    if (event.button !== 0 || event.altKey || dragRef.current) return;
-    const key = rowKey(row);
+    if (locked || event.button !== 0 || event.altKey || dragRef.current) return;
+    const key = timelineLaneRowKey(row);
     const dot = dotRefs.current.get(dotKey(key, frame));
     if (!dot) return;
     // Keep the dot focused (and any text unselected): the default action of a
@@ -183,7 +202,7 @@ export function TimelineKeyframeLanes({
     event: React.PointerEvent<HTMLDivElement>,
     row: TimelineLaneRow,
   ) => {
-    if (event.button !== 0 || event.altKey || dragRef.current) return;
+    if (locked || event.button !== 0 || event.altKey || dragRef.current) return;
     const rect = event.currentTarget.getBoundingClientRect();
     const frame = grabKeyframeAtX(
       row.lane.track,
@@ -200,7 +219,7 @@ export function TimelineKeyframeLanes({
     row: TimelineLaneRow,
   ) => {
     const current = dragRef.current;
-    const key = rowKey(row);
+    const key = timelineLaneRowKey(row);
     if (!current || current.rowKey !== key || current.pointerId !== event.pointerId) return;
     const rect = laneRefs.current.get(key)?.getBoundingClientRect();
     if (!rect) return;
@@ -220,7 +239,7 @@ export function TimelineKeyframeLanes({
     commit: boolean,
   ) => {
     const current = dragRef.current;
-    const key = rowKey(row);
+    const key = timelineLaneRowKey(row);
     if (!current || current.rowKey !== key || current.pointerId !== event.pointerId) return;
     setDragState(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
@@ -230,7 +249,8 @@ export function TimelineKeyframeLanes({
     // destination against the neighbours as they stand now so a commit can
     // never cross them.
     const toFrame = clampKeyframeFrame(row.lane.track, current.fromFrame, current.toFrame, row.range);
-    if (!commit) return;
+    // A lock applied mid-gesture must also stop the commit.
+    if (!commit || locked) return;
     if (toFrame === current.fromFrame) return;
     suppressLaneClick.current = true;
     const plan = planMoveLaneKeyframe(row.lane, current.fromFrame, toFrame);
@@ -244,6 +264,7 @@ export function TimelineKeyframeLanes({
     row: TimelineLaneRow,
     frame: number,
   ) => {
+    if (locked) return;
     // Delete/Backspace mirror Alt+click.
     if (event.key === 'Delete' || event.key === 'Backspace') {
       event.preventDefault();
@@ -251,7 +272,7 @@ export function TimelineKeyframeLanes({
       // A dragged dot can be deleted mid-gesture; it unmounts, so its
       // onLostPointerCapture never runs and the drag would stay set.
       const current = dragRef.current;
-      if (current && current.rowKey === rowKey(row) && current.fromFrame === frame) {
+      if (current && current.rowKey === timelineLaneRowKey(row) && current.fromFrame === frame) {
         setDragState(null);
       }
       swallowDeleteRepeats();
@@ -269,10 +290,11 @@ export function TimelineKeyframeLanes({
       frame,
       event.key === 'ArrowRight' ? 1 : -1,
     );
-    if (next !== undefined) selectDot(rowKey(row), next);
+    if (next !== undefined) selectDot(timelineLaneRowKey(row), next);
   };
 
   const onLaneClick = (event: React.MouseEvent<HTMLDivElement>, row: TimelineLaneRow) => {
+    if (locked) return;
     if (suppressLaneClick.current) {
       suppressLaneClick.current = false;
       return;
@@ -284,7 +306,7 @@ export function TimelineKeyframeLanes({
       row.range,
       rect.width,
     );
-    if (frame !== undefined) selectDot(rowKey(row), frame);
+    if (frame !== undefined) selectDot(timelineLaneRowKey(row), frame);
   };
 
   /**
@@ -293,6 +315,7 @@ export function TimelineKeyframeLanes({
    * frame is still re-checked by the plan).
    */
   const onLaneDoubleClick = (event: React.MouseEvent<HTMLDivElement>, row: TimelineLaneRow) => {
+    if (locked) return;
     const rect = event.currentTarget.getBoundingClientRect();
     addKeyframeAt(row, laneXToFrame(event.clientX - rect.left, row.range, rect.width));
   };
@@ -300,7 +323,7 @@ export function TimelineKeyframeLanes({
   return (
     <div data-timeline-keyframe-lanes className="select-none">
       {rows.map((row) => {
-        const key = rowKey(row);
+        const key = timelineLaneRowKey(row);
         const rect = timelineLaneRect(row.range, viewport.scrollFrame, viewport.pixelsPerFrame);
         const valueRange = laneValueRange(row.lane.track);
         const first = frameToLaneFraction(row.lane.track[0]!.frame, row.range);
@@ -316,7 +339,7 @@ export function TimelineKeyframeLanes({
             aria-label={`${row.lane.label} keyframe lane for ${row.clipLabel}`}
             aria-description="Click a keyframe dot to select it; drag moves it; double-click empty lane space adds a keyframe; Alt+click or Delete removes it."
             data-timeline-lane={key}
-            className="relative h-5 overflow-hidden bg-surface-0/40"
+            className={`relative h-5 overflow-hidden bg-surface-0/40 ${locked ? 'opacity-50' : ''}`}
           >
             <div
               ref={(element) => {
@@ -324,8 +347,8 @@ export function TimelineKeyframeLanes({
                 else laneRefs.current.delete(key);
               }}
               data-lane-add-hint
-              title="Double-click to add a keyframe at the clicked frame"
-              className="absolute inset-y-0 cursor-pointer select-none rounded-sm bg-surface-1"
+              title={locked ? 'Track locked' : 'Double-click to add a keyframe at the clicked frame'}
+              className={`absolute inset-y-0 select-none rounded-sm bg-surface-1 ${locked ? 'cursor-not-allowed' : 'cursor-pointer'}`}
               style={{ left: `${rect.left}px`, width: `${rect.width}px` }}
               onClick={(event) => onLaneClick(event, row)}
               onDoubleClick={(event) => onLaneDoubleClick(event, row)}
@@ -351,6 +374,7 @@ export function TimelineKeyframeLanes({
                     type="button"
                     onClick={(event) => {
                       event.stopPropagation();
+                      if (locked) return;
                       // Alt+click removes without dragging (the pointerdown
                       // guard leaves the gesture alone when Alt is held).
                       if (event.altKey) {
@@ -385,6 +409,7 @@ export function TimelineKeyframeLanes({
                     onKeyDown={(event) => onDotKeyDown(event, row, point.frame)}
                     aria-label={`${row.lane.label} keyframe at frame ${point.frame}, ${value}`}
                     aria-pressed={isSelected}
+                    aria-disabled={locked ? 'true' : undefined}
                     aria-keyshortcuts="Delete Backspace"
                     aria-description="Alt+click or press Delete to remove this keyframe."
                     title={`Frame ${displayFrame}: ${row.lane.formatValue(point.value)} - Alt+click or Delete to remove`}
@@ -423,9 +448,9 @@ export function TimelineLaneLabels({ rows }: { rows: readonly TimelineLaneRow[] 
     <div data-timeline-lane-labels>
       {rows.map((row) => (
         <div
-          key={rowKey(row)}
+          key={timelineLaneRowKey(row)}
           title={`${row.clipLabel} · ${row.lane.label}`}
-          data-timeline-lane-label={rowKey(row)}
+          data-timeline-lane-label={timelineLaneRowKey(row)}
           className="flex h-5 items-center bg-surface-2 px-1.5"
         >
           <span className="w-full truncate text-[9px] text-text-muted">{row.lane.label}</span>
