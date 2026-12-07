@@ -303,6 +303,14 @@ function mergedRedoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
   if (redoTip === null) return { kind: 'none' };
 
   for (const [windowId, report] of ledger.windows) {
+    const live = session.windows.has(windowId);
+    const hasLocal = report.undo.some((entry) => entry.kind === 'local')
+      || report.redo.some((entry) => entry.kind === 'local');
+    // A closed window with no local entries has nothing outstanding: its
+    // adopted steps are main's own and its undone steps are not applied. Its
+    // report is frozen, so it must not fail a prefix check forever - the same
+    // rule the undo path applies to closed history-only reports.
+    if (!live && !hasLocal) continue;
     // Same prefix rule as undo: a window that still shows a step main has
     // undone cannot be ordered against main's redo either.
     if (!reportLinesUpWithMain(session, report)) {
@@ -312,14 +320,12 @@ function mergedRedoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
     const shadowsRedoTip = report.redo.some((entry) => (
       entry.kind === 'main' && entry.mainEntryId === redoTip
     ));
-    if (!session.windows.has(windowId)) {
+    if (!live) {
       // A closed window can publish no more, but the local steps it left
       // behind may have discarded main's redo continuation. If it still
       // holds that continuation anywhere on redo, the order is intact;
       // otherwise refuse rather than revive a discarded branch.
-      const hasLocal = report.undo.some((entry) => entry.kind === 'local')
-        || report.redo.some((entry) => entry.kind === 'local');
-      if (hasLocal && !shadowsRedoTip) {
+      if (!shadowsRedoTip) {
         return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
       }
       continue;

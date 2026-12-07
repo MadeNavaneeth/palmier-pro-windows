@@ -406,6 +406,24 @@ describe('redo coordination through the merged order', () => {
     expect(session.controller.canRedo()).toBe(false);
   });
 
+  it('allows a redo after a history-only window closes', () => {
+    const session = setup([1, 2]);
+    const first = mainSideEdit(session, 'First');
+    const second = mainSideEdit(session, 'Second');
+    report(2, registration([
+      { kind: 'main', mainEntryId: first },
+      { kind: 'main', mainEntryId: second },
+    ], { instanceId: 'window-2' }));
+    // The window closes holding nothing of its own.
+    session.windows.delete(2);
+
+    expect(session.controller.undo()).toBe(true);
+    // Its report is frozen at [first, second], but it has no local step to
+    // protect: the redo of the second step must not be vetoed forever.
+    expect(session.controller.redo()).toBe(true);
+    expect(session.controller.canRedo()).toBe(false);
+  });
+
   it('keeps main redo refused after a window that discarded the continuation closes', () => {
     const session = setup([1]);
     const first = mainSideEdit(session, 'First');
