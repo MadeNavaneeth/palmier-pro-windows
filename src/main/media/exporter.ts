@@ -17,6 +17,7 @@ import fs from 'fs/promises';
 import fsSync from 'fs';
 import type { Clip, Project } from '../../shared/types/project';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
+import { timelineExtent } from '../../shared/editor/edit-points';
 import { selectExportClips } from '../../shared/media/export-eligibility';
 import { offlineExportBlockers, formatOfflineNames } from '../../shared/media/offline';
 import { buildVtt } from '../../shared/editor/vtt';
@@ -168,9 +169,7 @@ export class Exporter {
     const clips = selectExportClips(view);
     const totalFrames = options.range
       ? options.range.end - options.range.start
-      : clips.length > 0
-        ? Math.max(...clips.map((c) => c.startFrame + c.durationFrames))
-        : 0;
+      : timelineExtent(clips);
 
     if (totalFrames === 0) {
       sink.send('export:error', 'No clips on timeline');

@@ -19,7 +19,7 @@ import type { GridLayoutPreset } from '../../shared/editor/grid-layout';
 import type { ShapeKind } from '../../shared/editor/shape';
 import type { SilenceConfig } from '../../shared/audio/silence-detector';
 import { mapSilenceRangesToTimeline, type OmittedSilenceRange } from '../../shared/editor/silence-scoping';
-import { nextEditPoint, previousEditPoint, timelineContentEnd } from '../../shared/editor/edit-points';
+import { nextEditPoint, previousEditPoint, timelineContentEnd, timelineExtent } from '../../shared/editor/edit-points';
 
 // ──── Types ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -568,11 +568,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
      * what it reads as state.
      */
     isGestureFrameStaged: () => get().drag.frameAfter !== undefined,
-    getProjectDuration: () => {
-      const clips = get().project.timeline.clips;
-      if (clips.length === 0) return 300; // default 10s at 30fps
-      return Math.max(...clips.map((c) => c.startFrame + c.durationFrames)) + 90;
-    },
+    getProjectDuration: () =>
+      // 90 frames of drop room past the material; 10s at 30fps before the first clip.
+      timelineExtent(get().project.timeline.clips, { pad: 90, empty: 300 }),
     canUndo: () => get().controller.canUndo(),
     canRedo: () => get().controller.canRedo(),
 
