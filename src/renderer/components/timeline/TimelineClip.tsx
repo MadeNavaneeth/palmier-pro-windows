@@ -13,6 +13,7 @@ import {
   resolveClipHitZone,
   showsTrimHandles,
 } from '../../lib/timeline-clip-hit';
+import { visibleClipDetail } from '../../lib/timeline-clip-detail';
 import { clipTrimSeconds } from '../../../shared/media/source-time';
 import { slicePeaks } from '../../../shared/audio/waveform';
 import { getWaveformPeaks } from '../../lib/waveform-cache';
@@ -312,6 +313,9 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   // Position and size
   const left = (clip.startFrame - viewport.scrollFrame) * viewport.pixelsPerFrame;
   const width = clip.durationFrames * viewport.pixelsPerFrame;
+  // Text and overlays inside the clip body are width-gated; the clip rect,
+  // selection and hit-testing are not (#372).
+  const detail = visibleClipDetail(width);
 
   /** Visible filmstrip slots for the clip's trimmed window. */
   const stripSlots = useMemo(() => {
@@ -507,7 +511,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       )}
 
       {/* Fade-in ramp */}
-      {fadeInPx > 0 && (
+      {detail.fades && fadeInPx > 0 && (
         <div
           className="absolute left-0 top-0 bottom-0 pointer-events-none"
           style={{
@@ -526,7 +530,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       )}
 
       {/* Fade-out ramp */}
-      {fadeOutPx > 0 && (
+      {detail.fades && fadeOutPx > 0 && (
         <div
           className="absolute right-0 top-0 bottom-0 pointer-events-none"
           style={{
@@ -621,7 +625,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       ))}
 
       {/* Edit-state badges: speed, pan, color grade visible at a glance */}
-      {(clip.speed !== undefined && clip.speed !== 1
+      {detail.badges && (clip.speed !== undefined && clip.speed !== 1
         || (clip.pan !== undefined && clip.pan !== 0)
         || clip.brightness !== undefined || clip.contrast !== undefined
         || clip.saturation !== undefined || clip.hueRotation !== undefined) && (
@@ -670,7 +674,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
           />
         ) : (
           <>
-            {width > 40 && (
+            {detail.label && (
               <span
                 className="block truncate text-2xs font-medium text-white/90"
                 onDoubleClick={
@@ -685,7 +689,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 {clip.type === 'title' ? (clip.text || clip.assetId) : (clip.label || clip.assetId)}
               </span>
             )}
-            {width > 80 && (
+            {detail.timecode && (
               <span className="block truncate text-2xs text-white/50">
                 {frameToTimecode(clip.durationFrames, fps)}
               </span>
