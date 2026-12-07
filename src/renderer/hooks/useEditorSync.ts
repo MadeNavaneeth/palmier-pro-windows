@@ -861,6 +861,13 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       return;
     }
     delegating = { direction, mainEntryId: origin?.mainEntryId ?? null };
+    // What the stacks were when the press was issued, for a reply that has no
+    // entry to verify itself against (the empty-redo press): a local edit or a
+    // document switch during the round trip makes the reply stale.
+    const generation = {
+      revision: controller.getHistoryRevision(),
+      epoch: controller.getHistoryEpoch(),
+    };
     let reply: MainHistoryReply | null = null;
     try {
       reply = asMainHistoryReply(
@@ -881,7 +888,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       pendingHistoryAction = null;
       return;
     }
-    if (reply) applyMainHistoryReply(direction, origin, reply);
+    if (reply) applyMainHistoryReply(direction, origin, reply, generation);
     // Held pushes are normally the echo of the state just adopted, and are
     // dropped by the mirror. A held CURSOR push is the one that can be older
     // than the reply: it may have been sent before main processed the step, and
@@ -913,6 +920,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     direction: 'undo' | 'redo',
     origin: HistoryEntryOrigin | null,
     reply: MainHistoryReply,
+    generation: { revision: number; epoch: number },
   ): void {
     // The step this reply is about must still be the top of its stack. It can
     // change during the round trip (a local edit publishes over it, or the
@@ -928,6 +936,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     const current = peekOrigin(direction);
     if (origin === null) {
       if (current || controller.canRedo()) return;
+      if (generation.epoch !== controller.getHistoryEpoch()
+        || generation.revision !== controller.getHistoryRevision()) {
+        return;
+      }
     } else if (!current || current.mainEntryId !== origin.mainEntryId) {
       return;
     }

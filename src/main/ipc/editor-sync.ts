@@ -298,22 +298,47 @@ function mainRedoIds(session: Session): number[] {
  */
 function mergedRedoTip(session: Session, ledger: SessionHistoryLedger): MergedTip {
   if (ledger.diverged !== null) return { kind: 'refused', reason: ledger.diverged };
-  const undo = mergedUndoTip(session, ledger);
-  if (undo.kind === 'refused') return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
-  if (undo.kind === 'renderer') return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
-
   const redoIds = mainRedoIds(session);
   const redoTip = redoIds[redoIds.length - 1] ?? null;
   if (redoTip === null) return { kind: 'none' };
 
   for (const [windowId, report] of ledger.windows) {
-    // A closed window has no next redo: its undone steps are not applied, and
-    // nothing it held on redo is reachable from its stack any more.
-    if (!session.windows.has(windowId)) continue;
-    const top = report.redo[report.redo.length - 1];
-    if (!top) continue;
-    if (top.kind === 'local') return { kind: 'refused', reason: MERGED_REDO_LOCAL };
-    if (top.mainEntryId !== redoTip) return { kind: 'refused', reason: MERGED_REDO_MOVED };
+    // Same prefix rule as undo: a window that still shows a step main has
+    // undone cannot be ordered against main's redo either.
+    if (!reportLinesUpWithMain(session, report)) {
+      return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
+    }
+    const redoTop = report.redo[report.redo.length - 1];
+    const shadowsRedoTip = report.redo.some((entry) => (
+      entry.kind === 'main' && entry.mainEntryId === redoTip
+    ));
+    if (!session.windows.has(windowId)) {
+      // A closed window can publish no more, but the local steps it left
+      // behind may have discarded main's redo continuation. If it still
+      // holds that continuation anywhere on redo, the order is intact;
+      // otherwise refuse rather than revive a discarded branch.
+      const hasLocal = report.undo.some((entry) => entry.kind === 'local')
+        || report.redo.some((entry) => entry.kind === 'local');
+      if (hasLocal && !shadowsRedoTip) {
+        return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
+      }
+      continue;
+    }
+    if (redoTop) {
+      if (redoTop.kind === 'local') return { kind: 'refused', reason: MERGED_REDO_LOCAL };
+      if (redoTop.mainEntryId !== redoTip) {
+        return { kind: 'refused', reason: MERGED_REDO_MOVED };
+      }
+      // The window's next redo is this very step, so any local entry below it
+      // on the undo stack predates it and does not truncate the continuation.
+      continue;
+    }
+    // No redo shadow: a local step on top may postdate the undone step (new
+    // work), and only the redo stack could tell us which. Refuse to guess.
+    const undoTop = report.undo[report.undo.length - 1];
+    if (undoTop && undoTop.kind === 'local') {
+      return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
+    }
   }
   return { kind: 'main', mainEntryId: redoTip };
 }

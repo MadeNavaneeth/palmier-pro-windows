@@ -384,6 +384,47 @@ describe('redo coordination through the merged order', () => {
     expect(session.controller.getRedoEntryId()).toBeNull();
   });
 
+  it('allows a redo when a window branch predates the undone step', () => {
+    const session = setup([1]);
+    const first = mainSideEdit(session, 'First');
+    const second = mainSideEdit(session, 'Second');
+    report(1, registration([
+      { kind: 'main', mainEntryId: first },
+      { kind: 'main', mainEntryId: second },
+    ]));
+    expect(session.controller.undo()).toBe(true);
+
+    // The window has a local edit BELOW the undone step, and still shadows
+    // the redo on top: the branch predates the step, so it does not truncate
+    // the continuation.
+    report(1, registration([
+      { kind: 'main', mainEntryId: first },
+      { kind: 'local', id: 10, name: 'moveClip' },
+    ], { redo: [{ kind: 'main', mainEntryId: second }] }));
+
+    expect(session.controller.redo()).toBe(true);
+    expect(session.controller.canRedo()).toBe(false);
+  });
+
+  it('keeps main redo refused after a window that discarded the continuation closes', () => {
+    const session = setup([1]);
+    const first = mainSideEdit(session, 'First');
+    report(1, registration([{ kind: 'main', mainEntryId: first }]));
+    expect(session.controller.undo()).toBe(true);
+    report(1, registration([], { redo: [{ kind: 'main', mainEntryId: first }] }));
+
+    // The window publishes a local edit: new work truncates the redo tail.
+    report(1, registration([{ kind: 'local', id: 10, name: 'moveClip' }]));
+    // It undoes that edit and closes; the discarded continuation must not
+    // come back just because the window is gone.
+    report(1, registration([], { redo: [{ kind: 'local', id: 10, name: 'moveClip' }] }));
+    session.windows.delete(1);
+
+    expect(session.controller.redo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.getRedoEntryId()).toBe(first);
+  });
+
   it('does not prove a redo while the window report still shows the undone step', () => {
     const session = setup([1]);
     const first = mainSideEdit(session, 'First');

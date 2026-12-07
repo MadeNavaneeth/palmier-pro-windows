@@ -928,6 +928,34 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('rejects an empty-redo reply after a newer local edit', async () => {
+    const replies: Array<(reply: unknown) => void> = [];
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      replies.push(resolve);
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    const before = controller().getTracks().length;
+
+    // Nothing local to redo, so the press asks main.
+    useTimelineStore.getState().redo();
+    expect(requestMainHistory).toHaveBeenCalledTimes(1);
+
+    // The user edits while main is answering: the reply describes a state
+    // this window has already left.
+    controller().addTrack('video', 'Local edit');
+    replies[0]({ success: true, data: createEmptyProject('Redone by main'), entryId: 9 });
+    await flushDelegation();
+
+    expect(controller().getProject().name).not.toBe('Redone by main');
+    expect(controller().getTracks()).toHaveLength(before + 1);
+    // No main step was appended from the stale reply.
+    expect(controller().getHistorySnapshot()).toEqual([
+      expect.objectContaining({ kind: 'local' }),
+    ]);
+    window.sync.dispose();
+  });
+
   it('redoes a local entry locally, without asking main', async () => {
     const requestMainHistory = vi.fn(async () => ({
       success: true,

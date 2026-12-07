@@ -102,12 +102,12 @@ describe('reconciling a main-side transition into a shadow stack', () => {
 
   it('refuses to move a main entry under a local step', () => {
     const history = new CommandHistory();
-    let project = history.execute(
+    const first = history.execute(
       new ReplaceProjectCommand(createEmptyProject('A'), 'AI A'),
       createEmptyProject('P'),
       { origin: 'main', mainEntryId: 7 },
     );
-    project = history.execute(track('t1'), project);
+    history.execute(track('t1'), first);
 
     const result = history.reconcileMainEntry(7);
     expect(result).toMatchObject({ kind: 'blocked' });
