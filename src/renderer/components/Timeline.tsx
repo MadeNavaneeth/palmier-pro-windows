@@ -78,6 +78,12 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
   marqueeRef.current = marquee;
   const marqueeGeometry = useRef({ pixelsPerFrame: viewport.pixelsPerFrame, scrollFrame: viewport.scrollFrame });
   marqueeGeometry.current = { pixelsPerFrame: viewport.pixelsPerFrame, scrollFrame: viewport.scrollFrame };
+  // The band's own selection changes which clips are selected, and an expanded
+  // track's lane count follows that selection, so row heights can change while
+  // the drag is live. Map y through the latest layout, not the one captured
+  // when the drag began (the same reason horizontal scale reads the ref).
+  const trackBlocksRef = useRef(trackBlocks);
+  trackBlocksRef.current = trackBlocks;
 
   const handleLaneMouseDown = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -94,12 +100,15 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
           Math.max(0, Math.round((clientX - container.left) / pixelsPerFrame) + scrollFrame);
         const startFrame = Math.min(frameOf(m.x0), frameOf(m.x1));
         const endFrame = Math.max(frameOf(m.x0), frameOf(m.x1));
+        // One block snapshot per move, so the index and the slice it feeds
+        // can never disagree after a mid-drag layout change.
+        const blocks = trackBlocksRef.current;
         const rowIndex = (clientY: number) =>
-          trackIndexAtY(trackBlocks, clientY - container.top);
+          trackIndexAtY(blocks, clientY - container.top);
         const from = Math.min(rowIndex(m.y0), rowIndex(m.y1));
         const to = Math.max(rowIndex(m.y0), rowIndex(m.y1));
         const trackIds = new Set(
-          trackBlocks.slice(from, to + 1).map((block) => block.trackId),
+          blocks.slice(from, to + 1).map((block) => block.trackId),
         );
         applyMarqueeRegion(startFrame, Math.max(startFrame + 1, endFrame), trackIds);
       };
@@ -123,7 +132,7 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
       window.addEventListener('mouseup', finish);
       window.addEventListener('blur', finish);
     },
-    [beginMarquee, applyMarqueeRegion, endMarquee, trackBlocks],
+    [beginMarquee, applyMarqueeRegion, endMarquee],
   );
 
   // Activate global hooks
