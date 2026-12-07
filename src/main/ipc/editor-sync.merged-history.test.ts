@@ -230,14 +230,24 @@ describe('a renderer branch on top of main history', () => {
     expect(session.controller.undoRefusalMessage('undo')).toContain('closed');
   });
 
-  it('keeps ordering after a window with no branch closes', () => {
-    const session = setup([1]);
-    const agentId = mainSideEdit(session, 'Agent rename');
-    report(1, registration([{ kind: 'main', mainEntryId: agentId }]));
-
-    session.windows.clear();
+  it('keeps ordering after a branch-free window closes, across two undos', () => {
+    const session = setup([1, 2]);
+    const first = mainSideEdit(session, 'First');
+    const second = mainSideEdit(session, 'Second');
+    // Window 2 mirrors both steps and holds nothing of its own, then closes.
+    report(2, registration([
+      { kind: 'main', mainEntryId: first },
+      { kind: 'main', mainEntryId: second },
+    ], { instanceId: 'window-2' }));
+    session.windows.delete(2);
 
     expect(session.controller.undo()).toBe(true);
+    // The live window settled the undone step; the closed window's frozen
+    // report still names it, and must not fail the prefix check forever.
+    report(1, registration([{ kind: 'main', mainEntryId: first }]));
+
+    expect(session.controller.undo()).toBe(true);
+    expect(session.controller.canUndo()).toBe(false);
   });
 });
 
@@ -349,5 +359,35 @@ describe('what the undo proof may and may not assume', () => {
     expect(session.controller.undo()).toBe(false);
     expect(session.controller.getUndoRefusal()).toBe('stale');
     expect(session.controller.getUndoEntryId()).toBe(agentId);
+  });
+
+  it('keeps the unhistoryed-write barrier after its window closes', () => {
+    const session = setup([1]);
+    const agentId = mainSideEdit(session, 'Agent rename');
+    const withImport = registration(
+      [{ kind: 'main', mainEntryId: agentId }],
+      { unhistoryedWrites: 1 },
+    );
+    sync(1, { ...session.controller.getProject(), name: 'After import' }, withImport);
+
+    // Closing the window does not reverse the asset addition, so the barrier
+    // outlives it.
+    session.windows.clear();
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('stale');
+  });
+
+  it('refuses after a reload that had unhistoryed writes, even with empty stacks', () => {
+    const session = setup([1]);
+    mainSideEdit(session, 'Agent rename');
+    // A window seeded with main's project has empty stacks, but imported
+    // media since; a reload would otherwise look clean and forget the import.
+    report(1, registration([], { unhistoryedWrites: 1 }));
+    report(1, registration([], { instanceId: 'reloaded' }));
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('reloaded');
   });
 });

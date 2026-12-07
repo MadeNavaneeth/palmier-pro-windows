@@ -205,6 +205,14 @@ function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
 
   const branches: Array<{ windowId: number; entryId: number }> = [];
   for (const [windowId, report] of ledger.windows) {
+    // A closed window with no local entries has nothing outstanding: its
+    // adopted steps are main's own, and main's stack already orders them. Its
+    // report is frozen, so letting it fail the prefix check would block every
+    // later undo forever for a branch that never existed.
+    if (!session.windows.has(windowId)
+      && !report.undo.some((entry) => entry.kind === 'local')) {
+      continue;
+    }
     const adopted = report.undo
       .filter((entry) => entry.kind === 'main')
       .map((entry) => entry.mainEntryId);
@@ -237,9 +245,10 @@ function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
  * be undone by any stack, so an undo below them would silently keep or drop
  * them depending on the command - refuse the proof, not the ordinary undo.
  */
-function hasUnhistoryedWrites(session: Session, ledger: SessionHistoryLedger): boolean {
-  for (const [windowId, report] of ledger.windows) {
-    if (!session.windows.has(windowId)) continue;
+function hasUnhistoryedWrites(ledger: SessionHistoryLedger): boolean {
+  // Closed windows included: the assets a window imported are still in the
+  // document after it closes, and only a document switch clears the ledger.
+  for (const report of ledger.windows.values()) {
     if (report.unhistoryedWrites > 0) return true;
   }
   return false;
@@ -272,7 +281,7 @@ function installHistoryGuard(session: Session): void {
     // neither can be part of a proof. The counter keeps its veto; the ordinary
     // version check still decides.
     if (ledger.unregisteredWrites > 0) return null;
-    if (hasUnhistoryedWrites(session, ledger)) return null;
+    if (hasUnhistoryedWrites(ledger)) return null;
     if (tip.kind === 'main' && tip.mainEntryId === entryId) return 'allow';
     return null;
   });
@@ -295,7 +304,11 @@ function registerWindowHistory(
     // steps are gone from its history but their work is still in the session
     // project, so an undo of an older main step could revert them. Refuse
     // until the document changes rather than guess which entries survived.
-    if (previous.undo.length > 0 || previous.redo.length > 0) {
+    // Unhistoryed writes count as retained work too: a window seeded with
+    // main's project has empty stacks but may have imported media since.
+    if (previous.undo.length > 0
+      || previous.redo.length > 0
+      || previous.unhistoryedWrites > 0) {
       ledger.diverged = MERGED_HISTORY_RELOADED;
     }
     ledger.windows.set(windowId, registration);

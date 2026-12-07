@@ -253,9 +253,18 @@ describe('history reports', () => {
       { kind: 'main', mainEntryId: 8 },
     ]);
 
+    // Crash recovery only listens for controller notifications, so the
+    // reconciled adoption must announce itself even though it publishes no
+    // command.
+    let notifications = 0;
+    const off = controller().subscribe(() => {
+      notifications += 1;
+    });
     // The agent undoes B; main pushes A again, tagged with A. Appending it
     // would give [A, B, A] against main's [A], which no prefix check can fix.
     window.apply(JSON.stringify(a), { source: 'main', kind: 'edit', mainEntryId: 7 });
+    off();
+    expect(notifications).toBe(1);
 
     expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 7 }]);
     expect(controller().getHistoryRedoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 8 }]);

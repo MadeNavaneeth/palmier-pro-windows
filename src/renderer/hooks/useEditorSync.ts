@@ -713,13 +713,19 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           return;
         }
         if (reconciliation.kind !== 'published') {
-          controller.setProjectSilent(project as never);
+          // Announced, not silent: the stacks were settled without a command,
+          // but the project DID change, and crash recovery only listens for
+          // notifications. The adopting flag makes the sync handler treat the
+          // notification as an adoption - mark dirty, report the stacks, and
+          // never echo the project back to main.
+          adopting = true;
+          try {
+            controller.setProjectAnnounced(project as never);
+          } finally {
+            adopting = false;
+          }
           useTimelineStore.getState().syncFromController();
-          // The project changed again, so the title bar must not keep saying
-          // saved; and the stacks moved silently, so the session is told here.
-          useProjectStore.getState().markDirty();
           mirror.markConfirmed(incoming);
-          reportHistory();
           return;
         }
       }

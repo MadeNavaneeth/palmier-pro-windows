@@ -4891,6 +4891,21 @@ export class EditorController {  private project: Project;
   }
 
   /**
+   * Replace the project WITHOUT touching history, but notify subscribers.
+   *
+   * The announced counterpart of `setProjectSilent`: for a change this window
+   * took from another history - a main undo reconciled into its shadow stack -
+   * where listeners that only react to notifications, crash recovery above
+   * all, must still learn the project moved. It publishes no command, so it
+   * adds no undo entry; a caller whose sync handler must not echo the write
+   * guards it the same way it guards an adoption.
+   */
+  setProjectAnnounced(project: Project): void {
+    this.adoptSilently(project);
+    this.notify();
+  }
+
+  /**
    * Adopt the RENDERER's authoritative project as a mirror write — the
    * renderer -> main direction, so the agent and MCP read what the user sees.
    *
