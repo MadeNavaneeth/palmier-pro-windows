@@ -95,6 +95,23 @@ describe('Inspector keyframe lanes', () => {
     expect(html).toContain('aria-label="Volume keyframe at frame 0, -6.0 dB"');
   });
 
+  it('shows a title clip\'s scale tracks as sx/sy lanes', () => {
+    // Titles animate text size through the ordinary scale tracks, so the
+    // lanes must list them like any other clip's - a type filter here would
+    // hide the only tracks a title can carry.
+    state.clip = clipWith({
+      type: 'title',
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 45, value: 2 }],
+      motionScaleY: [{ frame: 0, value: 1 }, { frame: 45, value: 2 }],
+    });
+    const html = render();
+
+    expect(countLanes(html)).toBe(2);
+    expect(html).toContain('data-keyframe-lane="sx"');
+    expect(html).toContain('data-keyframe-lane="sy"');
+    expect(html).toContain('aria-label="Scale X keyframe at frame 45, ×2.00"');
+  });
+
   it('widens the shared range to keep keyframes outside the clip span visible', () => {
     state.clip = clipWith({
       startFrame: 20,
