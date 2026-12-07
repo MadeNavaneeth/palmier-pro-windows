@@ -9,7 +9,7 @@
  * its one-undo-step write are pinned in `lib/title-size-track.test.ts`.
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { Clip } from '../../shared/types/project';
@@ -52,6 +52,10 @@ const render = () =>
 const chipCount = (html: string) => (html.match(/data-title-size-chip="/g) ?? []).length;
 
 describe('Inspector title size keyframes', () => {
+  beforeEach(() => {
+    state.playhead = 45;
+  });
+
   it('renders nothing without a clip', () => {
     state.clip = undefined;
     expect(render()).toBe('');
@@ -98,7 +102,7 @@ describe('Inspector title size keyframes', () => {
     expect(html).toContain('aria-label="Title size keyframe easing"');
   });
 
-  it('shows the effective size at the playhead in the number field', () => {
+  it('shows the effective size factor at the playhead in the number field', () => {
     state.playhead = 60;
     state.clip = clipWith({
       motionScaleX: [{ frame: 0, value: 1 }, { frame: 60, value: 4 }],
@@ -106,5 +110,19 @@ describe('Inspector title size keyframes', () => {
     });
     // The smaller axis, matching titleTextScaleAt's minimum over ratios.
     expect(render()).toContain('value="2"');
+  });
+
+  it('shows the factor, not the raw axis value, when the static axes differ', () => {
+    state.playhead = 60;
+    state.clip = clipWith({
+      scaleX: 1,
+      scaleY: 2,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 60, value: 2 }],
+      motionScaleY: [{ frame: 0, value: 2 }, { frame: 60, value: 4 }],
+    });
+    const html = render();
+    // Both axes are at 2x their static size; the Y track stores 4.
+    expect(html).toContain('value="2"');
+    expect(html).not.toContain('value="4"');
   });
 });

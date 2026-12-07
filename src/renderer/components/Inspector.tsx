@@ -7,7 +7,7 @@
  * operation (upstream PR #419).
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/shallow';
 import { Pipette } from 'lucide-react';
 import { useTimelineStore, type SilenceRemovalOutcome } from '../store/timeline';
@@ -94,7 +94,6 @@ import {
   titleSizeEasing,
   titleSizeFrames,
   titleSizeTracksOf,
-  titleSizeValueAtFrame,
   withTitleSizeEasing,
   withTitleSizeKeyframe,
   withoutTitleSizeKeyframe,
@@ -1747,13 +1746,15 @@ function TitleVariationControls({
  *
  * Upstream animates text size as ONE scalar; this model stores scale per axis
  * and the title renderer takes the minimum ratio over the animated axes
- * (`titleTextScaleAt`). The Size control therefore writes the same value to
- * `motionScaleX` and `motionScaleY` in one `applyClipProperties` call - one
- * visible size, one undo step - and lists the union of both axes' frames as
+ * (`titleTextScaleAt`). The Size control shows that factor (1 = the static
+ * size) and writes it to BOTH axes in one `applyClipProperties` call - each
+ * axis stores the factor times its own static scale, so the first keyframe
+ * never changes the rendered size even when the static axes differ. One
+ * visible size, one undo step, and the union of both axes' frames listed as
  * removable chips. MotionControls keeps its independent per-axis chips for
  * non-title clips. The number field commits on Enter/blur rather than per
  * keystroke: every committed write is a history entry, so a half-typed value
- * must not become one.
+ * must not become one, and Escape discards it.
  */
 export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
   const clip = useTimelineStore((s) =>
@@ -1761,6 +1762,10 @@ export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
   const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
   const controller = useTimelineStore((s) => s.controller);
   const [draft, setDraft] = useState<string | null>(null);
+  // Set by Escape before it blurs the field: onBlur still sees the last
+  // render's draft, so the cancellation has to be recorded out-of-band or
+  // Escape would commit the typed value it was meant to discard.
+  const cancelled = useRef(false);
 
   // The field edits the keyframe at the playhead, so a moved playhead (or a
   // new clip) must drop a half-typed value and show that frame's size again.
@@ -1782,7 +1787,7 @@ export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
     writeTitleSizeEdit(
       controller,
       clipId,
-      withTitleSizeKeyframe(tracks, playhead, value),
+      withTitleSizeKeyframe(tracks, playhead, value, clip.scaleX, clip.scaleY),
       'Set title size keyframe',
     );
   };
@@ -1794,7 +1799,7 @@ export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
           <span className="text-[10px] font-medium text-text-secondary">Size</span>
           <div className="flex items-center gap-1">
             {frames.map((frame) => {
-              const value = titleSizeValueAtFrame(tracks, frame) ?? current;
+              const value = titleSizeAt(tracks, clip.scaleX, clip.scaleY, frame);
               return (
                 <button
                   key={frame}
@@ -1829,6 +1834,10 @@ export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
           value={draft ?? format(current)}
           onChange={(event) => setDraft(event.target.value)}
           onBlur={() => {
+            if (cancelled.current) {
+              cancelled.current = false;
+              return;
+            }
             if (draft === null) return;
             setValue(parseFloat(draft));
             setDraft(null);
@@ -1836,6 +1845,7 @@ export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
           onKeyDown={(event) => {
             if (event.key === 'Enter') event.currentTarget.blur();
             if (event.key === 'Escape') {
+              cancelled.current = true;
               setDraft(null);
               event.currentTarget.blur();
             }
