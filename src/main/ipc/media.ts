@@ -88,8 +88,8 @@ export function registerMediaHandlers(): void {
     try {
       const info = await probeMedia(filePath);
       return { success: true, info };
-    } catch (err: any) {
-      return { success: false, error: err.message };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 
@@ -98,8 +98,8 @@ export function registerMediaHandlers(): void {
     try {
       const thumbPath = await generateThumbnail(filePath, outputDir, timestamp);
       return { success: true, path: thumbPath };
-    } catch (err: any) {
-      return { success: false, error: err.message };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 
