@@ -18,25 +18,36 @@ import { createEmptyProject } from '../../shared/types/project';
 import type { Clip, Project } from '../../shared/types/project';
 import { Exporter, registerExportHandlers } from './exporter';
 
+type MockChildProcess = {
+  killed: number;
+  kill: () => void;
+  stderr: { on: (event: string, cb: (...args: unknown[]) => void) => MockChildProcess['stderr'] };
+  on: (event: string, cb: (...args: unknown[]) => void) => void;
+  emit: (event: string, ...args: unknown[]) => void;
+};
+
+/** The `ipcMain.handle` listener shape the registrar stores. */
+type IpcHandler = (...args: unknown[]) => unknown;
+
 const { spawned, ipcHandlers, fromWebContents, spawn } = vi.hoisted(() => {
-  const spawned: any[] = [];
-  const ipcHandlers = new Map<string, (...args: any[]) => any>();
+  const spawned: MockChildProcess[] = [];
+  const ipcHandlers = new Map<string, IpcHandler>();
   const fromWebContents = vi.fn();
   // Stand-in ChildProcess: registration only — close is emitted by tests.
   const spawn = () => {
-    const handlers = new Map<string, Array<(...args: any[]) => void>>();
-    const proc: any = {
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const proc: MockChildProcess = {
       killed: 0,
       kill: () => {
         proc.killed += 1;
       },
       stderr: { on: () => proc.stderr },
-      on: (event: string, cb: (...args: any[]) => void) => {
+      on: (event: string, cb: (...args: unknown[]) => void) => {
         const list = handlers.get(event) ?? [];
         list.push(cb);
         handlers.set(event, list);
       },
-      emit: (event: string, ...args: any[]) => {
+      emit: (event: string, ...args: unknown[]) => {
         for (const cb of handlers.get(event) ?? []) cb(...args);
       },
     };
@@ -49,7 +60,7 @@ const { spawned, ipcHandlers, fromWebContents, spawn } = vi.hoisted(() => {
 vi.mock('child_process', () => ({ spawn }));
 vi.mock('electron', () => ({
   ipcMain: {
-    handle: (channel: string, listener: (...args: any[]) => any) => {
+    handle: (channel: string, listener: IpcHandler) => {
       ipcHandlers.set(channel, listener);
     },
   },
