@@ -2145,9 +2145,9 @@ function MotionControls({ clipId }: { clipId: string }) {
     const motionField = axis === 'x' ? 'motionX' : axis === 'y' ? 'motionY' : axis === 'sx' ? 'motionScaleX' : axis === 'sy' ? 'motionScaleY' : 'motionRot';
     applyClipProperties([clipId], `Motion ${axis.toUpperCase()}`, (draft) => {
       if (points) {
-        (draft as any)[motionField] = points;
+        draft[motionField] = points;
       } else {
-        delete (draft as any)[motionField];
+        delete draft[motionField];
       }
       return true;
     });
