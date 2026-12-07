@@ -451,7 +451,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                       viewBox="0 0 100 100"
                       preserveAspectRatio="none"
                       className="pointer-events-none absolute inset-x-0 w-full"
-                      style={{ top: LANE_CURVE_INSET_PX, bottom: LANE_CURVE_INSET_PX }}
+                      style={{ top: LANE_CURVE_INSET_PX, height: LANE_CURVE_HEIGHT_PX }}
                     >
                       <polyline
                         points={laneCurvePolyline(lane.track, range, valueRange)}
