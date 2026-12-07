@@ -104,4 +104,16 @@ describe('marquee selection (R1)', () => {
     expect(store.getState().selectedMarkerIds.size).toBe(0);
     expect(store.getState().selectedGap).toBeNull();
   });
+
+  // Last: resetProject clears the shared store for the tests above.
+  it('drops the marquee anchor when the project is replaced', () => {
+    const { store } = storeWithRegion();
+    store.getState().beginMarquee(false);
+    expect(store.getState().marqueeAnchorIds).not.toBeNull();
+
+    store.getState().resetProject();
+
+    expect(store.getState().marqueeAnchorIds).toBeNull();
+    expect(store.getState().marqueeBaseIds).toBeNull();
+  });
 });

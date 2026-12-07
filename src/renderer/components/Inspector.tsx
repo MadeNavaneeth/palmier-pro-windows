@@ -2490,6 +2490,11 @@ function MultiClipInspector() {
   const setSelectedClipsFade = useTimelineStore((s) => s.setSelectedClipsFade);
   const controller = useTimelineStore((s) => s.controller);
   const fps = useTimelineStore((s) => s.project.settings.fps);
+  // A marquee drag freezes this panel on the pre-drag selection while the band
+  // keeps updating the live one. The bulk setters below read that live set, so
+  // they would write to clips the panel does not show; keep them inert until
+  // the drag ends and the two selections agree again.
+  const marqueeActive = useTimelineStore((s) => s.marqueeAnchorIds !== null);
 
   const clips = useTimelineStore(useShallow(selectedRegion));
   const visualClips = clips.filter((item) => item.type !== 'audio');
@@ -2517,6 +2522,7 @@ function MultiClipInspector() {
               <label className="text-2xs text-text-muted uppercase tracking-wide">Blend Mode</label>
               <select
                 value={sharedBlendMode ?? 'mixed'}
+                disabled={marqueeActive}
                 onChange={(e) => {
                   if (e.target.value !== 'mixed') {
                     setSelectedClipsBlendMode(e.target.value as BlendMode);
@@ -2547,6 +2553,7 @@ function MultiClipInspector() {
                 min={0}
                 max={100}
                 value={sharedOpacity === undefined ? 100 : Math.round(sharedOpacity * 100)}
+                disabled={marqueeActive}
                 onChange={(e) => setSelectedClipsOpacity(parseInt(e.target.value, 10) / 100)}
                 aria-label="Opacity for the selected clips"
                 className="w-full accent-accent"
@@ -2613,6 +2620,7 @@ function MultiClipInspector() {
                 min={0}
                 step={0.1}
                 value={sharedFadeIn === undefined ? '' : (sharedFadeIn / fps).toFixed(1)}
+                disabled={marqueeActive}
                 onChange={(e) =>
                   setSelectedClipsFade(Math.round(parseFloat(e.target.value || '0') * fps), undefined)
                 }
@@ -2627,6 +2635,7 @@ function MultiClipInspector() {
                 min={0}
                 step={0.1}
                 value={sharedFadeOut === undefined ? '' : (sharedFadeOut / fps).toFixed(1)}
+                disabled={marqueeActive}
                 onChange={(e) =>
                   setSelectedClipsFade(undefined, Math.round(parseFloat(e.target.value || '0') * fps))
                 }

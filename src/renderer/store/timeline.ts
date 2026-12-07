@@ -1464,6 +1464,10 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         selectedClipIds: new Set(),
         selectedGap: null,
         selectedMarkerIds: new Set(),
+        // A drag cannot survive the project it was measuring; leaving the
+        // marquee fields behind would freeze the Inspector on a stale anchor.
+        marqueeBaseIds: null,
+        marqueeAnchorIds: null,
         isPlaying: false,
       });
     },
@@ -1474,6 +1478,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         selectedClipIds: new Set(),
         selectedGap: null,
         selectedMarkerIds: new Set(),
+        marqueeBaseIds: null,
+        marqueeAnchorIds: null,
         isPlaying: false,
       });
     },
