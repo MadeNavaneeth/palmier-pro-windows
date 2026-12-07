@@ -104,13 +104,16 @@ describe('GenerateDialog model grouping', () => {
     ]);
   });
 
-  it('reads omitted input as text-only, and unlisted models as Other', () => {
+  it('keeps an omitted input list unknown and reserves Text only for an explicit one', () => {
     expect(groupModelsByCapability(
-      ['described-only', 'undocumented'],
-      { 'described-only': { description: 'No input list published.' } },
+      ['described-only', 'undocumented', 'text-only'],
+      {
+        'described-only': { description: 'No input list published.' },
+        'text-only': { input: ['text'] },
+      },
     )).toEqual([
-      { label: 'Text only', models: ['described-only'] },
-      { label: 'Other', models: ['undocumented'] },
+      { label: 'Other', models: ['described-only', 'undocumented'] },
+      { label: 'Text only', models: ['text-only'] },
     ]);
   });
 });

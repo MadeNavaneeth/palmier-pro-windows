@@ -7,6 +7,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import type {
   GenerationExecutionContext,
+  GenerationModelCapabilities,
   GenerationProvider,
   GenerationRequest,
   GenerationResult,
@@ -390,25 +391,38 @@ describe('per-model capability metadata', () => {
     });
   });
 
-  it('merges a model listed under several types instead of overwriting it', () => {
+  it('merges a model listed under several types by unioning inputs and outputs', () => {
+    const declarations: GenerationModelCapabilities[] = [
+      { input: ['text', 'image'], output: ['image'], description: 'First.' },
+      { input: ['text'], output: ['video'], description: 'Second.' },
+    ];
+    let next = 0;
     const provider = fakeProvider({
       getModels: (type) => type === 'image' || type === 'video' ? ['shared'] : [],
-      getModelCapabilities: (model) => model === 'shared'
-        ? { input: ['text'], output: ['image'], description: 'Shared.' }
-        : undefined,
-    });
-    // Same declaration is read once per listing; output unions and the
-    // description survives.
-    expect(modelCapabilitiesFor(provider)).toEqual({
-      shared: { input: ['text'], output: ['image'], description: 'Shared.' },
+      getModelCapabilities: () => declarations[next++],
     });
 
-    const split = fakeProvider({
-      getModels: (type) => type === 'image' || type === 'video' ? ['shared'] : [],
-      getModelCapabilities: () => ({ input: ['text', 'image'], output: ['video'] }),
+    // Input and output union (deduplicated) and the first description wins.
+    expect(modelCapabilitiesFor(provider)).toEqual({
+      shared: {
+        input: ['text', 'image'],
+        output: ['image', 'video'],
+        description: 'First.',
+      },
     });
-    expect(modelCapabilitiesFor(split)).toEqual({
-      shared: { input: ['text', 'image'], output: ['video'] },
+
+    const laterDescription: GenerationModelCapabilities[] = [
+      { input: ['text'], output: ['image'] },
+      { input: ['text'], output: ['image'], description: 'Second.' },
+    ];
+    next = 0;
+    const fillsIn = fakeProvider({
+      getModels: (type) => type === 'image' || type === 'video' ? ['shared'] : [],
+      getModelCapabilities: () => laterDescription[next++],
+    });
+    // A later description still fills in when the first declaration omitted it.
+    expect(modelCapabilitiesFor(fillsIn)).toEqual({
+      shared: { input: ['text'], output: ['image'], description: 'Second.' },
     });
   });
 

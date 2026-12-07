@@ -100,15 +100,17 @@ export function modelCapabilitiesFor(
       const declared = provider.getModelCapabilities(model);
       if (!declared) continue;
       const existing = capabilities[model];
+      const input = [...new Set([...(existing?.input ?? []), ...(declared.input ?? [])])];
+      const output = [...new Set([...(existing?.output ?? []), ...(declared.output ?? [])])];
       const merged: GenerationModelCapabilities = {
         ...existing,
         ...declared,
-        input: declared.input ?? existing?.input,
-        output: [...new Set([...(existing?.output ?? []), ...(declared.output ?? [])])],
-        description: declared.description ?? existing?.description,
+        ...(input.length > 0 ? { input } : {}),
+        ...(output.length > 0 ? { output } : {}),
+        description: existing?.description ?? declared.description,
       };
       if (merged.input === undefined) delete merged.input;
-      if (merged.output?.length === 0) delete merged.output;
+      if (merged.output === undefined) delete merged.output;
       if (merged.description === undefined) delete merged.description;
       capabilities[model] = merged;
     }

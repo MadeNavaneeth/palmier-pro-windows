@@ -42,10 +42,11 @@ export interface ModelGroup {
  * Group one type's model ids by the input capability their provider
  * documents, for the model picker.
  *
- * Providers without metadata (older adapters, fakes) and models the provider
- * left undocumented keep the existing flat list: an absent entry is unknown,
- * never assumed to be text-only. Order is preserved inside a group and groups
- * follow first occurrence, so the catalog head stays the default selection.
+ * An absent entry is unknown, never assumed to be text-only: providers
+ * without metadata (older adapters, fakes) keep the existing flat list, and a
+ * declaration that omits `input` is grouped as Other. Order is preserved
+ * inside a group and groups follow first occurrence, so the catalog head
+ * stays the default selection.
  */
 export function groupModelsByCapability(
   models: string[],
@@ -66,7 +67,9 @@ export function groupModelsByCapability(
 }
 
 function inputCapabilityLabel(capabilities: GenerationModelCapabilities): string {
-  const extraInputs = (capabilities.input ?? ['text']).filter((input) => input !== 'text');
+  // Omitted input is unpublished information, not an implied text-only model.
+  if (!capabilities.input) return 'Other';
+  const extraInputs = capabilities.input.filter((input) => input !== 'text');
   return extraInputs.length === 0 ? 'Text only' : `Text + ${extraInputs.join(' + ')}`;
 }
 
