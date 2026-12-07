@@ -7,6 +7,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { useTimelineStore } from './timeline';
+import { deferredSelectionIds, selectedRegion } from '../lib/selection';
 
 function storeWithRegion() {
   const store = useTimelineStore;
@@ -65,6 +66,33 @@ describe('marquee selection (R1)', () => {
     expect(store.getState().selectedClipIds.has(ids.b)).toBe(false);
   });
 
+  it('defers the Inspector to the pre-drag selection until the band ends (#372)', () => {
+    const { store, ids } = storeWithRegion();
+    store.getState().selectClip(ids.a);
+    const anchored = store.getState().selectedClipIds;
+
+    store.getState().beginMarquee(false);
+    expect(store.getState().marqueeAnchorIds).toBe(anchored);
+    const regionBefore = selectedRegion(store.getState());
+
+    store.getState().applyMarqueeRegion(290, 400, new Set(['v1']));
+    // The timeline overlay follows the band...
+    expect(store.getState().selectedClipIds.has(ids.b)).toBe(true);
+    // ...and a move that changes nothing publishes nothing, so clips do not
+    // re-render for an unchanged band.
+    const live = store.getState().selectedClipIds;
+    store.getState().applyMarqueeRegion(290, 400, new Set(['v1']));
+    expect(store.getState().selectedClipIds).toBe(live);
+    // ...while the Inspector keeps the pre-drag selection, without re-resolving.
+    expect(deferredSelectionIds(store.getState())).toBe(anchored);
+    expect(selectedRegion(store.getState())).toBe(regionBefore);
+
+    store.getState().endMarquee();
+    expect(store.getState().marqueeAnchorIds).toBeNull();
+    expect(deferredSelectionIds(store.getState())).toBe(store.getState().selectedClipIds);
+    expect(store.getState().selectedClipIds.has(ids.b)).toBe(true);
+  });
+
   it('clears gap and marker selections while banding', () => {
     const { store, controller } = storeWithRegion();
     controller.changeTimelineMarkers({ creates: [{ name: 'M', startFrame: 500 }] });
@@ -75,5 +103,17 @@ describe('marquee selection (R1)', () => {
     store.getState().beginMarquee(false);
     expect(store.getState().selectedMarkerIds.size).toBe(0);
     expect(store.getState().selectedGap).toBeNull();
+  });
+
+  // Last: resetProject clears the shared store for the tests above.
+  it('drops the marquee anchor when the project is replaced', () => {
+    const { store } = storeWithRegion();
+    store.getState().beginMarquee(false);
+    expect(store.getState().marqueeAnchorIds).not.toBeNull();
+
+    store.getState().resetProject();
+
+    expect(store.getState().marqueeAnchorIds).toBeNull();
+    expect(store.getState().marqueeBaseIds).toBeNull();
   });
 });

@@ -8,8 +8,11 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { useShallow } from 'zustand/shallow';
 import { Pipette } from 'lucide-react';
 import { useTimelineStore, type SilenceRemovalOutcome } from '../store/timeline';
+import { deferredSelectionIds, primarySelectedClip, selectedRegion } from '../lib/selection';
+import { timelineExtent } from '../../shared/editor/edit-points';
 import { useProjectStore } from '../store/project';
 import { BLEND_MODES, BLEND_MODE_LABELS, type BlendMode } from '../../shared/types/blend-mode';
 import { DEFAULT_SILENCE_CONFIG, SILENCE_LIMITS } from '../../shared/audio/silence-detector';
@@ -124,10 +127,13 @@ import {
 } from '../../shared/project/aspect-ratio';
 
 export function Inspector() {
-  // Re-render on project changes so the controls reflect the selected clip.
-  useTimelineStore((s) => s.project);
-  const selectedClipIds = useTimelineStore((s) => s.selectedClipIds);
-  const getSelectedClip = useTimelineStore((s) => s.getSelectedClip);
+  // Region-limited: re-render when the selected clips change, not on every
+  // project edit. The region is compared shallowly, so a change to an
+  // unrelated clip leaves its clip objects untouched and this panel alone.
+  // While a marquee drag is live it follows the pre-drag selection, so the
+  // panel syncs once at drag end instead of on every mousemove.
+  const selectedClips = useTimelineStore(useShallow(selectedRegion));
+  const selectedClipIds = useTimelineStore(deferredSelectionIds);
   const setClipBlendMode = useTimelineStore((s) => s.setClipBlendMode);
   const setClipOpacity = useTimelineStore((s) => s.setClipOpacity);
   const setClipFade = useTimelineStore((s) => s.setClipFade);
@@ -135,13 +141,17 @@ export function Inspector() {
   const removeSilenceForClip = useTimelineStore((s) => s.removeSilenceForClip);
   const controller = useTimelineStore((s) => s.controller);
   const fps = useTimelineStore((s) => s.project.settings.fps);
-  const project = useTimelineStore((s) => s.project);
+  // The empty-selection branch's duration; -1 (never displayed) with a
+  // selection, so unrelated edits do not re-render that case either.
+  const projectDurationFrames = useTimelineStore((s) =>
+    selectedRegion(s).length === 0 ? timelineExtent(s.project.timeline.clips) : -1,
+  );
   const projectName = useProjectStore((s) => s.name);
 
   const [silenceStatus, setSilenceStatus] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
 
-  const clip = getSelectedClip();
+  const clip = primarySelectedClip(selectedClips);
 
   const handleBlendChange = useCallback(
     (e: React.ChangeEvent<HTMLSelectElement>) => {
@@ -199,10 +209,7 @@ export function Inspector() {
     if (selectedClipIds.size > 1) {
       return <MultiClipInspector />;
     }
-    const totalFrames = project.timeline.clips.reduce(
-      (maximum, item) => Math.max(maximum, item.startFrame + item.durationFrames),
-      0,
-    );
+
     return (
       <div className="flex flex-1 flex-col overflow-y-auto">
         <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
@@ -212,7 +219,7 @@ export function Inspector() {
           <InspectorValue label="Name" value={projectName} />
           <InspectorValue
             label="Duration"
-            value={`${(totalFrames / project.settings.fps).toFixed(1)} s`}
+            value={`${(projectDurationFrames / fps).toFixed(1)} s`}
           />
         </InspectorSection>
         <ProjectSettingsSection />
@@ -2478,14 +2485,18 @@ function SilenceSlider({
  * upstream's multi-select behaviour rather than pretending one clip is authoritative.
  */
 function MultiClipInspector() {
-  const getSelectedClips = useTimelineStore((s) => s.getSelectedClips);
   const setSelectedClipsBlendMode = useTimelineStore((s) => s.setSelectedClipsBlendMode);
   const setSelectedClipsOpacity = useTimelineStore((s) => s.setSelectedClipsOpacity);
   const setSelectedClipsFade = useTimelineStore((s) => s.setSelectedClipsFade);
   const controller = useTimelineStore((s) => s.controller);
   const fps = useTimelineStore((s) => s.project.settings.fps);
+  // A marquee drag freezes this panel on the pre-drag selection while the band
+  // keeps updating the live one. The bulk setters below read that live set, so
+  // they would write to clips the panel does not show; keep them inert until
+  // the drag ends and the two selections agree again.
+  const marqueeActive = useTimelineStore((s) => s.marqueeAnchorIds !== null);
 
-  const clips = getSelectedClips();
+  const clips = useTimelineStore(useShallow(selectedRegion));
   const visualClips = clips.filter((item) => item.type !== 'audio');
   const userPresets = useGradePresetsStore((state) => state.presets);
   const sharedBlendMode = sharedValue(visualClips.map((item) => item.blendMode ?? 'normal'));
@@ -2511,6 +2522,7 @@ function MultiClipInspector() {
               <label className="text-2xs text-text-muted uppercase tracking-wide">Blend Mode</label>
               <select
                 value={sharedBlendMode ?? 'mixed'}
+                disabled={marqueeActive}
                 onChange={(e) => {
                   if (e.target.value !== 'mixed') {
                     setSelectedClipsBlendMode(e.target.value as BlendMode);
@@ -2541,6 +2553,7 @@ function MultiClipInspector() {
                 min={0}
                 max={100}
                 value={sharedOpacity === undefined ? 100 : Math.round(sharedOpacity * 100)}
+                disabled={marqueeActive}
                 onChange={(e) => setSelectedClipsOpacity(parseInt(e.target.value, 10) / 100)}
                 aria-label="Opacity for the selected clips"
                 className="w-full accent-accent"
@@ -2607,6 +2620,7 @@ function MultiClipInspector() {
                 min={0}
                 step={0.1}
                 value={sharedFadeIn === undefined ? '' : (sharedFadeIn / fps).toFixed(1)}
+                disabled={marqueeActive}
                 onChange={(e) =>
                   setSelectedClipsFade(Math.round(parseFloat(e.target.value || '0') * fps), undefined)
                 }
@@ -2621,6 +2635,7 @@ function MultiClipInspector() {
                 min={0}
                 step={0.1}
                 value={sharedFadeOut === undefined ? '' : (sharedFadeOut / fps).toFixed(1)}
+                disabled={marqueeActive}
                 onChange={(e) =>
                   setSelectedClipsFade(undefined, Math.round(parseFloat(e.target.value || '0') * fps))
                 }

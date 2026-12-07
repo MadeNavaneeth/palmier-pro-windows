@@ -20,6 +20,7 @@ import type { ShapeKind } from '../../shared/editor/shape';
 import type { SilenceConfig } from '../../shared/audio/silence-detector';
 import { mapSilenceRangesToTimeline, type OmittedSilenceRange } from '../../shared/editor/silence-scoping';
 import { nextEditPoint, previousEditPoint, timelineContentEnd, timelineExtent } from '../../shared/editor/edit-points';
+import { primarySelectedClip, resolveSelectedClips } from '../lib/selection';
 
 // ──── Types ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -273,6 +274,13 @@ export interface TimelineState {
   // Marquee (R1 selection model)
   /** Additive base captured when a rubber band starts; null when idle. */
   marqueeBaseIds: ReadonlySet<string> | null;
+  /**
+   * Selection held for the Inspector while a rubber band is live; null when
+   * idle. The band keeps publishing to `selectedClipIds` so the timeline
+   * overlay stays live, while the Inspector follows this pre-drag set and
+   * syncs once at drag end instead of on every mousemove.
+   */
+  marqueeAnchorIds: ReadonlySet<string> | null;
   /** Snapshot the current selection as the additive base for a rubber band. */
   beginMarquee: (additive: boolean) => void;
   /**
@@ -334,7 +342,7 @@ export interface TimelineState {
   setSelectedClipsOpacity: (opacity: number) => void;
   setSelectedClipsFade: (fadeInFrames?: Frame, fadeOutFrames?: Frame) => void;
   /** Clips backing the current selection, in timeline order. */
-  getSelectedClips: () => Clip[];
+  getSelectedClips: () => readonly Clip[];
   setClipTransition: (clipId: string, transition: ClipTransition | null) => void;
   /**
    * Detect and ripple-remove silence in one clip.
@@ -526,6 +534,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     selectedMarkerIds: new Set(),
     rippleMarkers: true,
     marqueeBaseIds: null,
+    marqueeAnchorIds: null,
     offlinePaths: new Set(),
 
     isPlaying: false,
@@ -962,28 +971,34 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
   beginMarquee: (additive) => {
     set((state) => ({
       marqueeBaseIds: additive ? state.selectedClipIds : new Set<string>(),
+      // The Inspector keeps showing what was selected when the band started.
+      marqueeAnchorIds: state.selectedClipIds,
       selectedGap: null,
       selectedMarkerIds: new Set(),
     }));
   },
 
   applyMarqueeRegion: (startFrame, endFrame, trackIds) => {
-    set((state) => {
-      const next = new Set(state.marqueeBaseIds ?? new Set<string>());
-      for (const clip of state.getClips()) {
-        if (
-          trackIds.has(clip.trackId)
-          && clip.startFrame < endFrame
-          && clip.startFrame + clip.durationFrames > startFrame
-        ) {
-          next.add(clip.id);
-        }
+    const state = get();
+    const next = new Set(state.marqueeBaseIds ?? new Set<string>());
+    for (const clip of state.getClips()) {
+      if (
+        trackIds.has(clip.trackId)
+        && clip.startFrame < endFrame
+        && clip.startFrame + clip.durationFrames > startFrame
+      ) {
+        next.add(clip.id);
       }
-      return { selectedClipIds: next };
-    });
+    }
+    // A band move that selects the same set publishes nothing: every clip
+    // reads the live set, so a fresh Set would re-render them all for no
+    // visual change.
+    const current = state.selectedClipIds;
+    if (next.size === current.size && [...next].every((clipId) => current.has(clipId))) return;
+    set({ selectedClipIds: next });
   },
 
-  endMarquee: () => set({ marqueeBaseIds: null }),
+  endMarquee: () => set({ marqueeBaseIds: null, marqueeAnchorIds: null }),
 
   // ──── Offline media (R0/R1) ────────────────────────────────────────────────────────────────────────
   refreshOfflineStatus: async () => {
@@ -1200,10 +1215,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       controller.setClipsFade(selectedClipIds, fadeInFrames, fadeOutFrames);
     },
 
-    getSelectedClips: () => {
-      const { selectedClipIds } = get();
-      return get().getScopeTimeline().clips.filter((clip) => selectedClipIds.has(clip.id));
-    },
+    getSelectedClips: () =>
+      resolveSelectedClips(get().getScopeTimeline().clips, get().selectedClipIds),
 
     removeSilenceForClip: async (clipId, overrides) => {
       const clip = get().getClips().find((c) => c.id === clipId);
@@ -1238,16 +1251,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       }
     },
 
-    getSelectedClip: () => {
-      const { selectedClipIds } = get();
-      const selected = get().getScopeTimeline().clips.filter((clip) => selectedClipIds.has(clip.id));
-      if (selected.length === 1) return selected[0];
-      if (selected.length === 0) return null;
-
-      const linkGroupId = selected[0].linkGroupId;
-      if (!linkGroupId || selected.some((clip) => clip.linkGroupId !== linkGroupId)) return null;
-      return selected.find((clip) => clip.type !== 'audio') || selected[0];
-    },
+    getSelectedClip: () =>
+      primarySelectedClip(resolveSelectedClips(get().getScopeTimeline().clips, get().selectedClipIds)),
 
     // ──── Playback ─────────────────────────────────────────────────────────────────────────────────────────────
     setPlayhead: (frame, scopeId?: string | null) => {
@@ -1459,6 +1464,10 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         selectedClipIds: new Set(),
         selectedGap: null,
         selectedMarkerIds: new Set(),
+        // A drag cannot survive the project it was measuring; leaving the
+        // marquee fields behind would freeze the Inspector on a stale anchor.
+        marqueeBaseIds: null,
+        marqueeAnchorIds: null,
         isPlaying: false,
       });
     },
@@ -1469,6 +1478,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         selectedClipIds: new Set(),
         selectedGap: null,
         selectedMarkerIds: new Set(),
+        marqueeBaseIds: null,
+        marqueeAnchorIds: null,
         isPlaying: false,
       });
     },

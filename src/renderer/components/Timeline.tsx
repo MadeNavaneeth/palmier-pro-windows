@@ -82,14 +82,19 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
         setMarquee(next);
         applyRegion(next);
       };
-      const onUp = () => {
+      // Ends the band and drops its Inspector anchor. Blur is a finish, not a
+      // revert: a window that loses focus mid-drag never delivers mouseup, and
+      // the current band selection is what the user last saw.
+      const finish = () => {
         window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('mouseup', finish);
+        window.removeEventListener('blur', finish);
         endMarquee();
         setMarquee(null);
       };
       window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      window.addEventListener('mouseup', finish);
+      window.addEventListener('blur', finish);
     },
     [beginMarquee, applyMarqueeRegion, endMarquee, sortedTracks],
   );
