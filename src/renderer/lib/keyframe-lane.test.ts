@@ -9,6 +9,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { evaluateMotion, sanitizeMotion } from '../../shared/media/motion';
+import type { Clip } from '../../shared/types/project';
 import {
   KEYFRAME_GRAB_RADIUS_PX,
   addKeyframeToTrack,
@@ -28,6 +29,7 @@ import {
   laneCurvePolyline,
   laneDragValueRange,
   laneRange,
+  lanesForClip,
   laneSpan,
   laneValueAtFrame,
   laneValueRange,
@@ -564,36 +566,97 @@ describe('laneDragValueRange', () => {
       .toEqual({ min: 0, max: 1 });
     expect(laneDragValueRange([{ frame: 0, value: -60 }], { min: -60, max: 15 }))
       .toEqual({ min: -60, max: -59 });
+    // A one-sided domain: title text size has only a positive floor.
+    expect(laneDragValueRange([{ frame: 0, value: 1 }], { min: 0.01 }))
+      .toEqual({ min: 0.01, max: 2 });
+  });
+});
+
+describe('lanesForClip value bounds', () => {
+  const clip = (overrides: Record<string, unknown>) => ({
+    id: 'clip-1',
+    startFrame: 0,
+    durationFrames: 30,
+    ...overrides,
+  }) as unknown as Clip;
+
+  it("floors a title's scale lanes above zero but leaves media scale signed", () => {
+    const scale = [{ frame: 0, value: 1 }, { frame: 10, value: 2 }];
+    const title = lanesForClip(clip({ type: 'title', motionScaleX: scale }));
+    expect(title.find((lane) => lane.id === 'sx')?.valueBounds).toEqual({ min: 0.01 });
+    // A negative media scale is a flip, so it keeps its sign.
+    const media = lanesForClip(clip({ type: 'video', motionScaleX: scale }));
+    expect(media.find((lane) => lane.id === 'sx')?.valueBounds).toBeUndefined();
+  });
+
+  it('gives opacity and volume their domains', () => {
+    const lanes = lanesForClip(clip({
+      opacityTrack: [{ frame: 0, value: 0 }, { frame: 10, value: 1 }],
+      volumeDb: [{ frame: 0, value: -6 }, { frame: 10, value: 0 }],
+    }));
+    expect(lanes.find((lane) => lane.id === 'opacity')?.valueBounds).toEqual({ min: 0, max: 1 });
+    expect(lanes.find((lane) => lane.id === 'volume')?.valueBounds).toEqual({ min: -60, max: 15 });
   });
 });
 
 describe('dragCurveKeyframeTarget', () => {
   const WIDTH = 200;
   const VALUE_RANGE = { min: 10, max: 40 };
+  const origin = (overrides: Partial<{ frame: number; value: number; y: number }> = {}) => ({
+    frame: 30,
+    value: 20,
+    y: 6,
+    ...overrides,
+  });
 
   it('plans frame and value together', () => {
-    // x=90 is frame 45 at 2px/frame; y=6 is halfway down the 12px curve box.
-    const target = dragCurveKeyframeTarget(TRACK, 30, 90, 6, RANGE, WIDTH, VALUE_RANGE);
+    // x=90 is frame 45 at 2px/frame; from the middle (y=6) to the top (y=0)
+    // is half the 12px box: +15 across the 30-wide range.
+    const target = dragCurveKeyframeTarget(TRACK, origin(), 90, 0, RANGE, WIDTH, VALUE_RANGE);
     expect(target?.frame).toBe(45);
-    expect(target?.value).toBe(25);
+    expect(target?.value).toBe(35);
+  });
+
+  it('keeps the grabbed value on a horizontal-only drag, without quantizing it', () => {
+    // 0.123456 has more decimals than the drag precision; a press that never
+    // moved vertically must not round it into an edit.
+    const target = dragCurveKeyframeTarget(
+      TRACK, origin({ value: 0.123456, y: 4 }), 90, 4, RANGE, WIDTH, { min: 0, max: 1 },
+    );
+    expect(target?.value).toBe(0.123456);
+  });
+
+  it('keeps an off-centre grab offset instead of snapping to the pointer', () => {
+    // Grabbed 4px above the dot: holding that y leaves the value alone, and
+    // moving down maps the delta from there, not the absolute pointer y.
+    expect(dragCurveKeyframeTarget(TRACK, origin({ y: 2 }), 60, 2, RANGE, WIDTH, VALUE_RANGE)?.value)
+      .toBe(20);
+    expect(dragCurveKeyframeTarget(TRACK, origin({ y: 2 }), 60, 5, RANGE, WIDTH, VALUE_RANGE)?.value)
+      .toBe(12.5);
   });
 
   it('clamps the frame between neighbours and the value to the range', () => {
     // Dragging 30 rightwards may not reach or pass 60.
-    const target = dragCurveKeyframeTarget(TRACK, 30, 190, -100, RANGE, WIDTH, VALUE_RANGE);
+    const target = dragCurveKeyframeTarget(TRACK, origin(), 190, -100, RANGE, WIDTH, VALUE_RANGE);
     expect(target?.frame).toBe(59);
-    // y above the box clamps to the maximum value.
+    // y above the box clamps to the maximum value, y below to the minimum.
     expect(target?.value).toBe(40);
+    expect(dragCurveKeyframeTarget(TRACK, origin(), 60, 500, RANGE, WIDTH, VALUE_RANGE)?.value)
+      .toBe(10);
   });
 
-  it('quantizes the value to four decimals', () => {
-    const target = dragCurveKeyframeTarget(TRACK, 30, 60, 7.3, RANGE, WIDTH, { min: 0, max: 1 });
-    // 7.3/12 down from the top: 1 - 0.608333... = 0.391666..., rounded.
+  it('quantizes a moved value to four decimals', () => {
+    const target = dragCurveKeyframeTarget(
+      TRACK, origin({ value: 0.5, y: 6 }), 60, 7.3, RANGE, WIDTH, { min: 0, max: 1 },
+    );
+    // 1.3px down of the 12px box over a unit span: 0.5 - 0.108333... = 0.39166...
     expect(String(target?.value)).toBe('0.3917');
   });
 
   it('is undefined when the source point is gone', () => {
-    expect(dragCurveKeyframeTarget(TRACK, 45, 90, 8, RANGE, WIDTH, VALUE_RANGE)).toBeUndefined();
+    expect(dragCurveKeyframeTarget(
+      TRACK, origin({ frame: 45 }), 90, 8, RANGE, WIDTH, VALUE_RANGE,
+    )).toBeUndefined();
   });
 });
 

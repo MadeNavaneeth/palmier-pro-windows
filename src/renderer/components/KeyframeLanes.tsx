@@ -43,9 +43,12 @@
  * view. Horizontal movement follows the dots-view rules exactly (snap to
  * whole frames, clamp between neighbours and the shared range, never swap);
  * vertical movement edits the grabbed point's value by inverting the curve's
- * y mapping, quantized to four decimals. The value range is captured at drag
- * start so the lane cannot re-normalize under the pointer, intersected with
- * the lane's domain when it has one (opacity 0..1, volume dB range); the curve
+ * y mapping from the pointer's delta since pointerdown - grabbing a dot
+ * off-centre keeps that offset, and a horizontal-only drag leaves the value
+ * exactly as it was - quantized to four decimals. The value range is the same
+ * one the resting curve draws with, captured at drag start so the lane cannot
+ * re-normalize under the pointer, and intersected with the lane's domain
+ * (opacity 0..1, volume dB range, positive title text size); the curve
  * rescales from the committed values on release. The preview is local (dot and
  * curve only), Escape or pointercancel drops it, and pointerup commits frame
  * and value as ONE undo entry through the track's existing writer.
@@ -72,7 +75,6 @@ import {
   laneDragValueRange,
   laneRange,
   laneValueAtFrame,
-  laneValueRange,
   laneXToFrame,
   moveKeyframeInTrack,
   nearestKeyframeFrame,
@@ -96,6 +98,14 @@ interface LaneDrag {
   pointerId: number;
   /** Frame the grabbed dot had when the drag started; its identity. */
   fromFrame: number;
+  /** Value the grabbed dot had when the drag started. */
+  fromValue: number;
+  /**
+   * Pointer y inside the curve box at pointerdown. Vertical movement is
+   * mapped from the delta against this, so grabbing a dot off-centre does
+   * not snap its value. Unused (0) in dots view.
+   */
+  originY: number;
   /** Frame the pointer is over now, after snapping and clamping. */
   toFrame: number;
   /** Value the pointer is over now; equals the grabbed value in dots view. */
@@ -340,6 +350,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     const dot = dotRefs.current.get(dotKey(lane.id, frame));
     const value = lane.track.find((point) => point.frame === frame)?.value;
     if (!dot || value === undefined) return;
+    const laneRect = valueRange ? laneRefs.current.get(lane.id)?.getBoundingClientRect() : undefined;
     // Keep the dot focused (and any text unselected): the default action of a
     // pointerdown on the lane would blur it, and Escape/arrows need it.
     event.preventDefault();
@@ -347,6 +358,8 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
       laneId: lane.id,
       pointerId: event.pointerId,
       fromFrame: frame,
+      fromValue: value,
+      originY: laneRect ? event.clientY - laneRect.top - LANE_CURVE_INSET_PX : 0,
       toFrame: frame,
       toValue: value,
       valueRange,
@@ -401,9 +414,9 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     if (current.valueRange) {
       const target = dragCurveKeyframeTarget(
         lane.track,
-        current.fromFrame,
+        { frame: current.fromFrame, value: current.fromValue, y: current.originY },
         pointerX,
-        // The inverse mapping lives in the curve box, inset inside the row.
+        // The mapping lives in the curve box, inset inside the row.
         event.clientY - rect.top - LANE_CURVE_INSET_PX,
         range,
         rect.width,
@@ -585,7 +598,12 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
             const last = frameToLaneFraction(lane.track[lane.track.length - 1]!.frame, range);
             const view = laneView(lane.id);
             const isCurve = view === 'curve';
-            const valueRange = isCurve ? laneValueRange(lane.track) : undefined;
+            // The resting curve uses the SAME mapping a drag captures: a flat
+            // track has no span to normalize against, and widening only on
+            // pointerdown would move the dot the moment the drag starts.
+            const valueRange = isCurve
+              ? laneDragValueRange(lane.track, lane.valueBounds)
+              : undefined;
             // A live drag owns the lane's mapping: the range captured at drag
             // start (not the one just recomputed from the unmoved track) keeps
             // the dot under the pointer, and the previewed track redraws the
@@ -708,12 +726,25 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                         }}
                         onPointerDown={(event) => {
                           if (event.altKey) return;
-                          startDrag(
-                            event,
-                            lane,
-                            point.frame,
-                            isCurve ? laneDragValueRange(lane.track, lane.valueBounds) : null,
-                          );
+                          if (!isCurve) {
+                            startDrag(event, lane, point.frame, null);
+                            return;
+                          }
+                          // Overlapping curve dots stack in track order, so the
+                          // button under the pointer may not be the nearest dot;
+                          // re-run the same 2D hit test the lane uses.
+                          const rect = laneRefs.current.get(lane.id)?.getBoundingClientRect();
+                          if (!rect) return;
+                          const valueRange = laneDragValueRange(lane.track, lane.valueBounds);
+                          const frame = grabCurveKeyframeAt(
+                            lane.track,
+                            event.clientX - rect.left,
+                            event.clientY - rect.top,
+                            range,
+                            rect.width,
+                            valueRange,
+                          ) ?? point.frame;
+                          startDrag(event, lane, frame, valueRange);
                         }}
                         onPointerMove={(event) => onDotPointerMove(event, lane)}
                         onPointerUp={(event) => finishDrag(event, lane, true)}

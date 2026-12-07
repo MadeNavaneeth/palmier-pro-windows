@@ -57,10 +57,11 @@ export interface LaneSpec {
   formatValue: (value: number) => string;
   /**
    * Domain the track's values must stay inside, when it has one: opacity is
-   * 0..1 and volume is the dB floor/ceiling. A curve drag clamps to it, so a
-   * previewed value can never be one the track writer would drop at commit.
+   * 0..1, volume is the dB floor/ceiling, and a title's text-size scale must
+   * stay positive. A curve drag clamps to it, so a previewed value can never
+   * be one the track writer would refuse or drop at commit.
    */
-  valueBounds?: LaneValueRange;
+  valueBounds?: Partial<LaneValueRange>;
 }
 
 /** Every keyframe track the clip carries, in a stable top-to-bottom order. */
@@ -81,10 +82,15 @@ export function lanesForClip(clip: Clip): LaneSpec[] {
     clip.motionScaleX && {
       id: 'sx', label: 'Scale X', track: clip.motionScaleX,
       formatValue: (value) => `×${value.toFixed(2)}`,
+      // Titles animate text size through the scale tracks and refuse
+      // non-positive factors (the Inspector's own size input floors at 0.01);
+      // media scale keeps its sign because a negative factor flips the picture.
+      ...(clip.type === 'title' ? { valueBounds: { min: 0.01 } } : {}),
     },
     clip.motionScaleY && {
       id: 'sy', label: 'Scale Y', track: clip.motionScaleY,
       formatValue: (value) => `×${value.toFixed(2)}`,
+      ...(clip.type === 'title' ? { valueBounds: { min: 0.01 } } : {}),
     },
     clip.opacityTrack && {
       id: 'opacity', label: 'Opacity', track: clip.opacityTrack,
@@ -284,17 +290,31 @@ export interface LaneDragTarget {
   value: number;
 }
 
+/** Pointerdown state a curve drag maps its vertical movement from. */
+export interface LaneDragOrigin {
+  frame: number;
+  value: number;
+  /** Pointer y inside the curve box when the drag started. */
+  y: number;
+}
+
 /**
  * Frame and value a curve-view drag lands on. x follows the dots-view rules
- * exactly (snap to whole frames, clamp between neighbours and the range), y
- * inverts valueToLaneY inside the curve box and is quantized to
- * LANE_DRAG_VALUE_DECIMALS. `pointerY` is relative to the curve box, not the
- * lane row. Undefined when the dragged point no longer exists - the track can
- * change under a held pointer.
+ * exactly (snap to whole frames, clamp between neighbours and the range).
+ *
+ * The value maps the pointer's vertical DELTA since pointerdown through the
+ * captured range rather than its absolute y: grabbing a dot a few pixels
+ * off-centre keeps that offset instead of snapping the value to the pointer,
+ * and a horizontal-only drag (zero delta) returns the source value exactly -
+ * no quantization - so selecting a dot can never rewrite its value. Non-zero
+ * deltas are quantized to LANE_DRAG_VALUE_DECIMALS and clamped to the range.
+ * `pointerY` and `origin.y` are relative to the curve box, not the lane row.
+ * Undefined when the dragged point no longer exists - the track can change
+ * under a held pointer.
  */
 export function dragCurveKeyframeTarget(
   track: MotionTrack,
-  fromFrame: number,
+  origin: LaneDragOrigin,
   pointerX: number,
   pointerY: number,
   range: LaneRange,
@@ -302,10 +322,15 @@ export function dragCurveKeyframeTarget(
   valueRange: LaneValueRange,
   heightPx: number = LANE_CURVE_HEIGHT_PX,
 ): LaneDragTarget | undefined {
-  if (!track.some((point) => point.frame === fromFrame)) return undefined;
+  if (!track.some((point) => point.frame === origin.frame)) return undefined;
+  const span = valueRange.max - valueRange.min;
+  const delta = heightPx > 0 ? ((origin.y - pointerY) / heightPx) * span : 0;
+  const value = quantizeLaneValue(delta) === 0
+    ? origin.value
+    : quantizeLaneValue(origin.value + delta);
   return {
-    frame: dragKeyframeTargetFrame(track, fromFrame, pointerX, range, widthPx),
-    value: quantizeLaneValue(laneYToValue(pointerY, valueRange, heightPx)),
+    frame: dragKeyframeTargetFrame(track, origin.frame, pointerX, range, widthPx),
+    value: Math.min(valueRange.max, Math.max(valueRange.min, value)),
   };
 }
 
@@ -514,22 +539,18 @@ export function quantizeLaneValue(
  */
 export function laneDragValueRange(
   track: MotionTrack,
-  bounds?: LaneValueRange,
+  bounds?: Partial<LaneValueRange>,
 ): LaneValueRange {
   const range = laneValueRange(track);
   let min = range.min;
   let max = range.max;
-  if (bounds) {
-    min = Math.max(bounds.min, min);
-    max = Math.min(bounds.max, max);
-  }
+  if (bounds?.min !== undefined) min = Math.max(bounds.min, min);
+  if (bounds?.max !== undefined) max = Math.min(bounds.max, max);
   if (max > min) return { min, max };
   min = range.min - 1;
   max = range.min + 1;
-  if (bounds) {
-    min = Math.max(bounds.min, min);
-    max = Math.min(bounds.max, max);
-  }
+  if (bounds?.min !== undefined) min = Math.max(bounds.min, min);
+  if (bounds?.max !== undefined) max = Math.min(bounds.max, max);
   return max > min ? { min, max } : { min: range.min, max: range.min };
 }
 
