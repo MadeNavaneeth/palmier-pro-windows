@@ -131,6 +131,13 @@ export class CommandHistory {
    * still names, or a stale tag would delegate to the wrong command.
    */
   private nextEntryId = 1;
+  /**
+   * Counts history transitions that changed what undo/redo can reach: a
+   * publish, an applied undo or redo, and a clear. A caller watching a window
+   * of activity can diff it to learn how many steps that window contains,
+   * which is what tells a single-command push from a collapsed batch.
+   */
+  private revision = 0;
   /** Why the most recent undo/redo produced nothing, or null if it succeeded. */
   private lastRefusal: UndoRefusal | null = null;
 
@@ -215,6 +222,7 @@ export class CommandHistory {
 
   /** Publish one committed history entry, clearing redo and trimming the cap. */
   private publish(entry: Command, origin?: HistoryEntryOrigin): void {
+    this.revision += 1;
     this.undoStack.push({
       id: this.nextEntryId++,
       command: entry,
@@ -266,6 +274,7 @@ export class CommandHistory {
     }
     this.undoStack.pop();
     this.redoStack.push(entry);
+    this.revision += 1;
     this.lastRefusal = null;
     return entry.command.undo(project);
   }
@@ -282,6 +291,7 @@ export class CommandHistory {
     }
     this.redoStack.pop();
     this.undoStack.push(entry);
+    this.revision += 1;
     this.lastRefusal = null;
     return entry.command.execute(project);
   }
@@ -344,9 +354,15 @@ export class CommandHistory {
   clear(): void {
     this.undoStack = [];
     this.redoStack = [];
+    this.revision += 1;
     // Dropping the stacks is what makes a cleared history safe, but the counter
     // only ever moves forward so an entry can never match a pre-clear version.
     this.foreignWrites += 1;
+  }
+
+  /** Monotonic count of history transitions; see the field. */
+  getRevision(): number {
+    return this.revision;
   }
 }
 

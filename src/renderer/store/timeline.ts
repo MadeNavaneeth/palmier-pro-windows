@@ -1309,11 +1309,15 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     // ──── Undo / Redo ────────────────────────────────────────────────────────────────────────────────────────
     delegateHistory: null,
     // A step adopted from main's history is only a snapshot here, so its undo
-    // is delegated to the history that holds the command. Everything else
-    // stays on this window's stack, byte for byte as before.
+    // is delegated to the history that holds the command. Both directions go
+    // through the delegate while one is installed, even when the target is a
+    // local step: a delegated operation may be in flight, and the delegate is
+    // the only party that can queue the press behind it instead of letting a
+    // local redo run underneath a pending main undo. With no delegate the
+    // local stack answers byte for byte as before.
     undo: () => {
       const { controller, delegateHistory } = get();
-      if (delegateHistory && controller.undoOrigin()) {
+      if (delegateHistory) {
         delegateHistory('undo');
         return;
       }
@@ -1321,7 +1325,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
     redo: () => {
       const { controller, delegateHistory } = get();
-      if (delegateHistory && controller.redoOrigin()) {
+      if (delegateHistory) {
         delegateHistory('redo');
         return;
       }

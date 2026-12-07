@@ -190,8 +190,10 @@ const api = {
   editor: {
     execute: (commandName: string, args: Record<string, unknown>) =>
       ipcRenderer.invoke('editor:execute', commandName, args),
-    undo: () => ipcRenderer.invoke('editor:undo'),
-    redo: () => ipcRenderer.invoke('editor:redo'),
+    // `entryId` is the main history entry the window is showing; main refuses
+    // if its own top is no longer that entry.
+    undo: (entryId?: number) => ipcRenderer.invoke('editor:undo', entryId),
+    redo: (entryId?: number) => ipcRenderer.invoke('editor:redo', entryId),
     getState: () => ipcRenderer.invoke('editor:get-state'),
     syncState: (projectJson: string, filePath?: string | null) =>
       ipcRenderer.invoke('editor:sync-from-renderer', projectJson, filePath),

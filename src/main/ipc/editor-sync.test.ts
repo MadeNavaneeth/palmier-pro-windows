@@ -185,6 +185,11 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 
     expect(main.sent).toHaveLength(1);
     expect(JSON.parse(main.sent[0].payload as string).name).toBe('Three');
+    // Three commands collapsed into one push. The window adopts them as ONE
+    // entry, so naming only the last would let one UI undo reverse one command
+    // and drop the entry that stood for all three; the batch keeps the local
+    // snapshot undo until turn grouping lands.
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit' });
   });
 
   it('skips destroyed windows and leaves other sessions silent', async () => {
@@ -339,14 +344,14 @@ describe('sender → controller resolution (handler half)', () => {
  * invoking undo/redo, so Agent/MCP undo reported success and changed nothing.
  */
 describe('editor:undo / editor:redo', () => {
-  function invoke(channel: 'editor:undo' | 'editor:redo', windowId: number): {
+  function invoke(channel: 'editor:undo' | 'editor:redo', windowId: number, entryId?: number): {
     success: boolean;
     data: { name: string };
     error?: string;
   } {
     const handler = electronMocks.handlers.get(channel);
     if (!handler) throw new Error(`${channel} handler was not registered`);
-    return handler({ sender: { id: windowId } }) as {
+    return handler({ sender: { id: windowId } }, entryId) as {
       success: boolean;
       data: { name: string };
       error?: string;
@@ -417,6 +422,31 @@ describe('editor:undo / editor:redo', () => {
     expect(undo).toHaveBeenCalledTimes(1);
     expect(response.success).toBe(false);
     expect(response.data.name).toBe('Agent rename');
+  });
+
+  it('refuses a step that is no longer main’s top, naming why', () => {
+    const session = createSession();
+    addWindow(session.id, fakeWindow(1));
+    mainSideEdit(session.controller, 'First');
+    const firstId = session.controller.getUndoEntryId();
+    mainSideEdit(session.controller, 'Second');
+    const secondId = session.controller.getUndoEntryId();
+    expect(firstId).not.toBe(secondId);
+
+    // The window still shows the first step, but main's top is the second.
+    const refused = invoke('editor:undo', 1, firstId!);
+    expect(refused.success).toBe(false);
+    expect(refused.error).toContain('history moved');
+    // Neither stack moved, and the project is untouched.
+    expect(session.controller.getProject().name).toBe('Second');
+    expect(session.controller.getUndoEntryId()).toBe(secondId);
+    expect(session.controller.canRedo()).toBe(false);
+
+    // The step main actually holds still goes through...
+    expect(invoke('editor:undo', 1, secondId!).success).toBe(true);
+    // ...and an id that cannot name any entry is refused the same way.
+    expect(invoke('editor:undo', 1, -1).success).toBe(false);
+    expect(invoke('editor:redo', 1, 999).success).toBe(false);
   });
 
   it('undoes only the sender’s session, leaving the other project untouched', () => {

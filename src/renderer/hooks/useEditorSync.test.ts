@@ -575,12 +575,18 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
 
     pushAgentEdit(window, after, 7);
     expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 7 });
+    // Saved by the user since the agent edit; the delegated undo changes the
+    // project again, so it must not keep reporting "saved".
+    useProjectStore.setState({ hasUnsavedChanges: false });
 
     useTimelineStore.getState().undo();
     await flushDelegation();
 
-    expect(requestMainHistory).toHaveBeenCalledWith('undo');
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', 7);
     expect(controller().getProject().name).toBe('Before agent');
+    // The adoption is silent for the push channel but not for the dirty flag:
+    // the project changed again, so the title bar must not keep saying saved.
+    expect(useProjectStore.getState().hasUnsavedChanges).toBe(true);
     // The step moved to redo rather than being consumed, so the UI's redo can
     // hand the same step back to main...
     expect(controller().canUndo()).toBe(false);
@@ -592,7 +598,7 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     useTimelineStore.getState().redo();
     await flushDelegation();
 
-    expect(requestMainHistory).toHaveBeenLastCalledWith('redo');
+    expect(requestMainHistory).toHaveBeenLastCalledWith('redo', 7);
     expect(controller().getProject().name).toBe('After agent');
     expect(controller().canUndo()).toBe(true);
     expect(controller().canRedo()).toBe(false);
@@ -613,7 +619,7 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     useTimelineStore.getState().undo();
     await flushDelegation();
 
-    expect(requestMainHistory).toHaveBeenCalledWith('undo');
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', 7);
     // Nothing was applied or moved: the refusal consumes nothing.
     expect(controller().getProject()).toEqual(after);
     expect(controller().canUndo()).toBe(true);
@@ -679,7 +685,7 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     useTimelineStore.getState().undo();
     await flushDelegation();
 
-    expect(requestMainHistory).toHaveBeenCalledWith('undo');
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', agentEntryId);
     expect(main.getUndoRefusal()).toBe('stale');
     expect(useProjectStore.getState().undoRefusal).toBe(main.undoRefusalMessage('undo'));
     // The pre-agent project was NOT adopted over the live one...
@@ -687,6 +693,108 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     expect(controller().getProject().name).not.toBe(preAgent.name);
     // ...and the step is still there, unconsumed.
     expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: agentEntryId });
+    window.sync.dispose();
+  });
+
+  it('applies nothing when the window is disposed during the round trip', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Torn down while main is still answering: the reply must not reach the
+    // store, whose controller may already belong to a later mount.
+    window.sync.dispose();
+    resolveReply!({ success: true, data: createEmptyProject('Never adopted') });
+    await flushDelegation();
+
+    expect(controller().getProject().name).toBe('After agent');
+    expect(controller().canUndo()).toBe(true);
+  });
+
+  it('queues a second press behind the delegated one instead of running it locally', async () => {
+    const replies: Array<(reply: unknown) => void> = [];
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      replies.push(resolve);
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // A local step sits on redo, so a naive redo press would reapply it while
+    // the delegated undo is still in flight.
+    controller().addTrack('video', 'Local redoable');
+    controller().undo();
+    const localRedoTop = controller().getProject();
+    expect(controller().canRedo()).toBe(true);
+
+    useTimelineStore.getState().undo();
+    useTimelineStore.getState().redo();
+    replies[0]({ success: true, data: createEmptyProject('After delegated undo') });
+    await flushDelegation();
+
+    // The AI step moved to redo, and the queued press delegated it rather than
+    // replaying the local step underneath.
+    expect(requestMainHistory).toHaveBeenCalledTimes(2);
+    expect(requestMainHistory).toHaveBeenNthCalledWith(1, 'undo', 7);
+    expect(requestMainHistory).toHaveBeenNthCalledWith(2, 'redo', 7);
+    expect(controller().getProject()).not.toEqual(localRedoTop);
+
+    replies[1]({ success: true, data: projectWithWork('After agent') });
+    await flushDelegation();
+    expect(controller().getProject().name).toBe('After agent');
+    window.sync.dispose();
+  });
+
+  it('does not let a held cursor push restore content older than the settled undo', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Sent before main processed the undo: it carries the pre-undo document
+    // plus a cursor, and it is held until the reply.
+    const stale = new EditorController(controller().getProject());
+    stale.setPlayhead(45);
+    window.apply(JSON.stringify(stale.getProject()), { source: 'main', kind: 'playhead' });
+    resolveReply!({ success: true, data: createEmptyProject('Settled') });
+    await flushDelegation();
+
+    // A cursor is not work: the older document it came with is dropped, and
+    // only the settled project stands.
+    expect(controller().getProject().name).toBe('Settled');
+    window.sync.dispose();
+  });
+
+  it('does not raise a refusal for a step the document no longer holds', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // The user opens another project while the press is in flight.
+    controller().loadProject(createEmptyProject('Other document'));
+    resolveReply!({
+      success: false,
+      data: projectWithWork('After agent'),
+      error: 'Cannot undo: the project changed since that step was applied.',
+    });
+    await flushDelegation();
+
+    // The refusal belongs to the document that was replaced, not this one.
+    expect(useProjectStore.getState().undoRefusal).toBeNull();
     window.sync.dispose();
   });
 });

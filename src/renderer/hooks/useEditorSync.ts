@@ -229,7 +229,10 @@ export interface EditorSyncOptions {
    * Present only where a session is reachable. Without it an adopted AI step
    * is undone on this window's local stack, exactly as before delegation.
    */
-  requestMainHistory?: (direction: 'undo' | 'redo') => Promise<unknown>;
+  requestMainHistory?: (
+    direction: 'undo' | 'redo',
+    mainEntryId: number,
+  ) => Promise<unknown>;
 }
 
 export interface EditorSync {
@@ -719,7 +722,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     delegating = { direction, mainEntryId: origin.mainEntryId };
     let reply: MainHistoryReply | null = null;
     try {
-      reply = asMainHistoryReply(await options.requestMainHistory!(direction));
+      reply = asMainHistoryReply(
+        await options.requestMainHistory!(direction, origin.mainEntryId),
+      );
     } catch (error) {
       console.warn(
         '[useEditorSync] Could not reach the main process to undo/redo the adopted step.',
@@ -727,17 +732,33 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       );
     }
     delegating = null;
-    if (!disposed && reply) applyMainHistoryReply(direction, origin, reply);
+    // A disposed instance owns nothing any more: its controller may already
+    // have been replaced by a later mount, so it must not apply the reply,
+    // drain held pushes into the live store, or dispatch a queued press.
+    if (disposed) {
+      queuedMainPushes.length = 0;
+      pendingHistoryAction = null;
+      return;
+    }
+    if (reply) applyMainHistoryReply(direction, origin, reply);
     // Held pushes are normally the echo of the state just adopted, and are
-    // dropped by the mirror; anything newer applies by the ordinary rules.
+    // dropped by the mirror. A held CURSOR push is the one that can be older
+    // than the reply: it may have been sent before main processed the step, and
+    // its snapshot then carries the pre-step content. A cursor is not work, so
+    // the position is dropped rather than applied over the settled project;
+    // telling a stale edit push from a newer one needs an ordering key, which
+    // is the follow-up sequence work.
     for (const held of queuedMainPushes.splice(0)) {
+      if (isMainSyncMetadata(held.metadata) && held.metadata.kind === 'playhead'
+        && !sameProjectExceptPlayhead(controller.getProject(), held.project as Project)) {
+        continue;
+      }
       applyMainPush(held.project, held.incoming, held.metadata);
     }
     if (pendingHistoryAction) {
       const next = pendingHistoryAction;
       pendingHistoryAction = null;
-      if (peekOrigin(next)) void delegateHistoryAction(next);
-      else localHistory(next);
+      requestHistoryAction(next);
     }
   }
 
@@ -755,18 +776,30 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     origin: HistoryEntryOrigin,
     reply: MainHistoryReply,
   ): void {
+    // The step this reply is about must still be the top of its stack. It can
+    // change during the round trip (a local edit publishes over it, or the
+    // document is replaced), and both halves of the reply are then about a
+    // step this window no longer holds: a success would adopt an older main
+    // snapshot over newer work, and a refusal would raise a notice in a
+    // document that never asked. A newer step wins either way, exactly the
+    // priority a local write has over an inbound push.
+    const current = peekOrigin(direction);
+    if (!current || current.mainEntryId !== origin.mainEntryId) return;
     if (reply.success !== true) {
       const message = typeof reply.error === 'string' ? reply.error : null;
       if (message) useProjectStore.getState().recordUndoRefusal(message);
       return;
     }
     if (typeof reply.data !== 'object' || reply.data === null) return;
-    const current = peekOrigin(direction);
-    if (!current || current.mainEntryId !== origin.mainEntryId) return;
     if (direction === 'undo') controller.settleDelegatedUndo();
     else controller.settleDelegatedRedo();
     controller.setProjectSilent(reply.data as never);
     useTimelineStore.getState().syncFromController();
+    // The adopted step is unsaved work like any other: without this the title
+    // bar keeps reporting "saved" after an undo of a saved AI edit. Recovery
+    // scheduling rides the next controller notification; a silent adoption has
+    // never armed it (see adoptRendererState, the sibling path).
+    useProjectStore.getState().markDirty();
     // Main already holds this state; recording it here is what lets the push
     // that carries it be recognized as this window's own echo instead of
     // being adopted as a second undoable step.
@@ -781,6 +814,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   function requestHistoryAction(direction: 'undo' | 'redo'): void {
     if (delegating) {
       pendingHistoryAction = direction;
+      return;
+    }
+    // Nothing of main's on top: the local stack answers, synchronously, exactly
+    // as the store's own fallback did before the delegate existed.
+    if (!peekOrigin(direction)) {
+      localHistory(direction);
       return;
     }
     void delegateHistoryAction(direction);
@@ -803,6 +842,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       disposed = true;
       if (pushTimer) clearTimeout(pushTimer);
       pushTimer = null;
+      pendingHistoryAction = null;
+      queuedMainPushes.length = 0;
       // Only if it is still ours: a later mount in the same process owns the
       // delegate now, and tearing this one down must not disarm it.
       if (useTimelineStore.getState().delegateHistory === requestHistoryAction) {
@@ -823,9 +864,9 @@ export function useEditorSync() {
     pushSnapshot: (payload, filePath) => window.palmier.editor.syncState(payload, filePath),
     onApply: (listener) => window.palmier.on('editor:apply-from-main', listener),
     reportSessionPath: (filePath) => window.palmier.project.setSessionPath(filePath),
-    requestMainHistory: (direction) => direction === 'undo'
-      ? window.palmier.editor.undo()
-      : window.palmier.editor.redo(),
+    requestMainHistory: (direction, mainEntryId) => direction === 'undo'
+      ? window.palmier.editor.undo(mainEntryId)
+      : window.palmier.editor.redo(mainEntryId),
   }).dispose, [controller]);
 }
 

@@ -1247,6 +1247,19 @@ export class EditorController {  private project: Project;
     return this.history.undoEntryId();
   }
 
+  /** The id of the entry a redo would apply, or null. */
+  getRedoEntryId(): number | null {
+    return this.history.redoEntryId();
+  }
+
+  /**
+   * Monotonic count of history transitions on this controller. A push window
+   * diffs it to tell a single-command edit from a collapsed batch.
+   */
+  getHistoryRevision(): number {
+    return this.history.getRevision();
+  }
+
   /**
    * Why the most recent `undo()`/`redo()` produced no change, or null when it
    * applied. `stale` means the project was written by something this controller's
