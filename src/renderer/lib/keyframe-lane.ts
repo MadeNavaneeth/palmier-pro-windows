@@ -293,7 +293,6 @@ export interface LaneDragTarget {
 /** Pointerdown state a curve drag maps its vertical movement from. */
 export interface LaneDragOrigin {
   frame: number;
-  value: number;
   /** Pointer y inside the curve box when the drag started. */
   y: number;
 }
@@ -322,15 +321,22 @@ export function dragCurveKeyframeTarget(
   valueRange: LaneValueRange,
   heightPx: number = LANE_CURVE_HEIGHT_PX,
 ): LaneDragTarget | undefined {
-  if (!track.some((point) => point.frame === origin.frame)) return undefined;
+  const source = track.find((point) => point.frame === origin.frame);
+  if (!source) return undefined;
+  const frame = dragKeyframeTargetFrame(track, origin.frame, pointerX, range, widthPx);
   const span = valueRange.max - valueRange.min;
   const delta = heightPx > 0 ? ((origin.y - pointerY) / heightPx) * span : 0;
-  const value = quantizeLaneValue(delta) === 0
-    ? origin.value
-    : quantizeLaneValue(origin.value + delta);
+  // A zero vertical delta is not an edit: return the point's CURRENT value
+  // unquantized and unclamped. It can change under the pointer (undo), and a
+  // stored value may legitimately sit outside the captured window (a title
+  // scale below the flat-track floor), so neither may be rewritten here.
+  if (quantizeLaneValue(delta) === 0) return { frame, value: source.value };
   return {
-    frame: dragKeyframeTargetFrame(track, origin.frame, pointerX, range, widthPx),
-    value: Math.min(valueRange.max, Math.max(valueRange.min, value)),
+    frame,
+    value: Math.min(
+      valueRange.max,
+      Math.max(valueRange.min, quantizeLaneValue(source.value + delta)),
+    ),
   };
 }
 
@@ -531,24 +537,22 @@ export function quantizeLaneValue(
 /**
  * Value range a curve drag maps against, captured once at drag start so the
  * lane cannot re-normalize under the pointer (the curve rescales on the next
- * render after the commit). The track's own span when it has one; a flat
- * track (one point, or every value equal) gets a +/-1 window around its value
- * so vertical dragging has something to move through. `bounds` - the lane's
- * domain, when it has one - is intersected in, so a drag can never preview
- * opacity above 1 or volume outside its dB range.
+ * render after the commit). The track's own span when it has one - `bounds`
+ * never rewrites stored values, so a title scale of 0.005 survives a
+ * frame-only drag even though the Size input floors at 0.01. A flat track
+ * (one point, or every value equal) gets a +/-1 window around its value so
+ * vertical dragging has something to move through, with `bounds` - the
+ * lane's domain, when it has one - keeping that window inside opacity 0..1,
+ * the volume dB range, or above zero for a title's text size.
  */
 export function laneDragValueRange(
   track: MotionTrack,
   bounds?: Partial<LaneValueRange>,
 ): LaneValueRange {
   const range = laneValueRange(track);
-  let min = range.min;
-  let max = range.max;
-  if (bounds?.min !== undefined) min = Math.max(bounds.min, min);
-  if (bounds?.max !== undefined) max = Math.min(bounds.max, max);
-  if (max > min) return { min, max };
-  min = range.min - 1;
-  max = range.min + 1;
+  if (range.max > range.min) return range;
+  let min = range.min - 1;
+  let max = range.min + 1;
   if (bounds?.min !== undefined) min = Math.max(bounds.min, min);
   if (bounds?.max !== undefined) max = Math.min(bounds.max, max);
   return max > min ? { min, max } : { min: range.min, max: range.min };

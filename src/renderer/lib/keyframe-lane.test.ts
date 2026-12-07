@@ -570,6 +570,15 @@ describe('laneDragValueRange', () => {
     expect(laneDragValueRange([{ frame: 0, value: 1 }], { min: 0.01 }))
       .toEqual({ min: 0.01, max: 2 });
   });
+
+  it('never rewrites an existing span with the lane bounds', () => {
+    // A title scale of 0.005 is below the Size input's 0.01 floor but valid in
+    // a stored track; a frame-only drag must be able to keep it.
+    expect(laneDragValueRange(
+      [{ frame: 0, value: 0.005 }, { frame: 10, value: 1 }],
+      { min: 0.01 },
+    )).toEqual({ min: 0.005, max: 1 });
+  });
 });
 
 describe('lanesForClip value bounds', () => {
@@ -602,27 +611,34 @@ describe('lanesForClip value bounds', () => {
 describe('dragCurveKeyframeTarget', () => {
   const WIDTH = 200;
   const VALUE_RANGE = { min: 10, max: 40 };
-  const origin = (overrides: Partial<{ frame: number; value: number; y: number }> = {}) => ({
+  const origin = (overrides: Partial<{ frame: number; y: number }> = {}) => ({
     frame: 30,
-    value: 20,
     y: 6,
     ...overrides,
   });
 
   it('plans frame and value together', () => {
     // x=90 is frame 45 at 2px/frame; from the middle (y=6) to the top (y=0)
-    // is half the 12px box: +15 across the 30-wide range.
+    // is half the 12px box: +15 across the 30-wide range on top of the
+    // point's value, 20.
     const target = dragCurveKeyframeTarget(TRACK, origin(), 90, 0, RANGE, WIDTH, VALUE_RANGE);
     expect(target?.frame).toBe(45);
     expect(target?.value).toBe(35);
   });
 
-  it('keeps the grabbed value on a horizontal-only drag, without quantizing it', () => {
+  it('keeps the current value on a horizontal-only drag, without quantizing it', () => {
     // 0.123456 has more decimals than the drag precision; a press that never
-    // moved vertically must not round it into an edit.
+    // moved vertically must not round it into an edit, and a value changed
+    // under the pointer (undo) is what a frame-only move must keep.
+    const track = [
+      { frame: 0, value: 0 },
+      { frame: 30, value: 0.123456 },
+      { frame: 60, value: 1 },
+    ];
     const target = dragCurveKeyframeTarget(
-      TRACK, origin({ value: 0.123456, y: 4 }), 90, 4, RANGE, WIDTH, { min: 0, max: 1 },
+      track, origin({ y: 4 }), 90, 4, RANGE, WIDTH, { min: 0, max: 1 },
     );
+    expect(target?.frame).toBe(45);
     expect(target?.value).toBe(0.123456);
   });
 
@@ -635,7 +651,7 @@ describe('dragCurveKeyframeTarget', () => {
       .toBe(12.5);
   });
 
-  it('clamps the frame between neighbours and the value to the range', () => {
+  it('clamps the frame between neighbours and a moved value to the range', () => {
     // Dragging 30 rightwards may not reach or pass 60.
     const target = dragCurveKeyframeTarget(TRACK, origin(), 190, -100, RANGE, WIDTH, VALUE_RANGE);
     expect(target?.frame).toBe(59);
@@ -646,8 +662,13 @@ describe('dragCurveKeyframeTarget', () => {
   });
 
   it('quantizes a moved value to four decimals', () => {
+    const track = [
+      { frame: 0, value: 0 },
+      { frame: 30, value: 0.5 },
+      { frame: 60, value: 1 },
+    ];
     const target = dragCurveKeyframeTarget(
-      TRACK, origin({ value: 0.5, y: 6 }), 60, 7.3, RANGE, WIDTH, { min: 0, max: 1 },
+      track, origin({ y: 6 }), 60, 7.3, RANGE, WIDTH, { min: 0, max: 1 },
     );
     // 1.3px down of the 12px box over a unit span: 0.5 - 0.108333... = 0.39166...
     expect(String(target?.value)).toBe('0.3917');

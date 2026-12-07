@@ -47,9 +47,10 @@
  * off-centre keeps that offset, and a horizontal-only drag leaves the value
  * exactly as it was - quantized to four decimals. The value range is the same
  * one the resting curve draws with, captured at drag start so the lane cannot
- * re-normalize under the pointer, and intersected with the lane's domain
- * (opacity 0..1, volume dB range, positive title text size); the curve
- * rescales from the committed values on release. The preview is local (dot and
+ * re-normalize under the pointer, with a flat track's window kept inside the
+ * lane's domain (opacity 0..1, volume dB range, positive title text size); a
+ * frame-only move keeps the point's current value, and the curve rescales from
+ * the committed values on release. The preview is local (dot and
  * curve only), Escape or pointercancel drops it, and pointerup commits frame
  * and value as ONE undo entry through the track's existing writer.
  */
@@ -80,7 +81,6 @@ import {
   nearestKeyframeFrame,
   nearestKeyframeToX,
   nextLaneZoom,
-  quantizeLaneValue,
   removeKeyframeFromTrack,
   stepKeyframeFrame,
   lanesForClip,
@@ -414,7 +414,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     if (current.valueRange) {
       const target = dragCurveKeyframeTarget(
         lane.track,
-        { frame: current.fromFrame, value: current.fromValue, y: current.originY },
+        { frame: current.fromFrame, y: current.originY },
         pointerX,
         // The mapping lives in the curve box, inset inside the row.
         event.clientY - rect.top - LANE_CURVE_INSET_PX,
@@ -455,13 +455,15 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     const toFrame = clampKeyframeFrame(lane.track, current.fromFrame, current.toFrame, range);
     if (!commit) return;
     if (current.valueRange) {
-      // Curve drag: the value is re-clamped against the range captured at
-      // drag start (the lane's domain was already intersected into it) and
-      // re-quantized. A point removed mid-drag has nothing to commit.
-      if (!lane.track.some((point) => point.frame === current.fromFrame)) return;
-      const value = quantizeLaneValue(
-        Math.min(current.valueRange.max, Math.max(current.valueRange.min, current.toValue)),
-      );
+      // Curve drag: the preview value is already quantized and clamped by the
+      // drag mapping, so it is committed as-is. With no vertical movement,
+      // keep the point's CURRENT value: it can change under a held pointer
+      // (undo), and a frame-only move must never restore the pointerdown
+      // value or re-clamp a valid stored one. A point removed mid-drag has
+      // nothing to commit.
+      const source = lane.track.find((point) => point.frame === current.fromFrame);
+      if (!source) return;
+      const value = current.toValue === current.fromValue ? source.value : current.toValue;
       const next = dragKeyframeInTrack(lane.track, current.fromFrame, toFrame, value);
       if (!next) return;
       suppressLaneClick.current = true;
