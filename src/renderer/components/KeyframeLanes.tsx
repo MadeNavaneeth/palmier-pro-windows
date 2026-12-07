@@ -278,7 +278,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
    */
   const commitTrack = (lane: LaneSpec, next: MotionTrack, label: string) => {
     if (lane.id === 'opacity') {
-      controller.setClipOpacityTrack(clipId, next.length < 2 ? [] : next);
+      controller.setClipOpacityTrack(clipId, effectiveTrack(lane, next));
       return;
     }
     if (next.length === 0) {
@@ -314,6 +314,14 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     });
   };
 
+  /**
+   * The points a writer actually commits for `next`: the opacity writer clears
+   * anything shorter than two points, so selection has to follow the same rule
+   * or it would point at a dot the clear just removed.
+   */
+  const effectiveTrack = (lane: LaneSpec, next: MotionTrack): MotionTrack =>
+    lane.id === 'opacity' && next.length < 2 ? [] : next;
+
   const commitMove = (lane: LaneSpec, fromFrame: number, toFrame: number) => {
     const next = moveKeyframeInTrack(lane.track, fromFrame, toFrame);
     if (!next) return;
@@ -323,6 +331,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
   /** Select a surviving dot after an edit and put focus on it once it renders. */
   const focusSelected = (laneId: string, frame: number | undefined) => {
     if (frame === undefined) {
+      pendingFocus.current = null;
       setSelected(null);
       return;
     }
@@ -347,7 +356,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     const next = removeKeyframeFromTrack(lane.track, frame);
     if (!next) return;
     commitTrack(lane, next, `Remove ${lane.label} keyframe`);
-    focusSelected(lane.id, nearestKeyframeFrame(next, frame));
+    focusSelected(lane.id, nearestKeyframeFrame(effectiveTrack(lane, next), frame));
   };
 
   const startDrag = (
@@ -426,6 +435,31 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     pendingFocus.current = { laneId: lane.id, frame: toFrame };
   };
 
+  /**
+   * Swallow the remaining Delete/Backspace key repeats until keyup after a dot
+   * removal. When the removal leaves no dot to focus, the focused button
+   * unmounts and the repeats would fall through to the window shortcut
+   * handler, which deletes the selected clip. Registered imperatively rather
+   * than in an effect because the worst case unmounts this whole component,
+   * so an effect cleanup would remove the guard exactly when it is needed.
+   */
+  const swallowDeleteRepeats = () => {
+    let active = true;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!active || (event.key !== 'Delete' && event.key !== 'Backspace')) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key !== 'Delete' && event.key !== 'Backspace') return;
+      active = false;
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+  };
+
   const onDotKeyDown = (
     event: React.KeyboardEvent<HTMLButtonElement>,
     lane: LaneSpec,
@@ -437,6 +471,13 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     if (event.key === 'Delete' || event.key === 'Backspace') {
       event.preventDefault();
       event.stopPropagation();
+      // A dragged dot can be deleted mid-gesture; it unmounts, so its
+      // onLostPointerCapture never runs and the drag would stay set.
+      const current = dragRef.current;
+      if (current && current.laneId === lane.id && current.fromFrame === frame) {
+        setDragState(null);
+      }
+      swallowDeleteRepeats();
       removeKeyframeAt(lane, frame);
       return;
     }
