@@ -32,6 +32,93 @@ export interface MediaProbeResult {
   startTimecode?: string;
 }
 
+/** Subset of one ffprobe stream entry that this module reads. */
+interface FfprobeStream {
+  codec_type?: string;
+  codec_name?: string;
+  width?: number;
+  height?: number;
+  r_frame_rate?: string;
+  sample_rate?: string;
+  channels?: number;
+  tags?: Record<string, string>;
+}
+
+/** Subset of ffprobe's container-level `format` object that this module reads. */
+interface FfprobeFormat {
+  duration?: string;
+  tags?: Record<string, string>;
+}
+
+/** Subset of ffprobe's JSON document that this module reads. */
+interface FfprobeOutput {
+  streams?: FfprobeStream[];
+  format?: FfprobeFormat;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function asTags(value: unknown): Record<string, string> | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const tags: Record<string, string> = {};
+  for (const [key, tag] of Object.entries(record)) {
+    if (typeof tag === 'string') tags[key] = tag;
+  }
+  return tags;
+}
+
+function asStream(value: unknown): FfprobeStream {
+  const stream = asRecord(value) ?? {};
+  return {
+    codec_type: asString(stream.codec_type),
+    codec_name: asString(stream.codec_name),
+    width: asNumber(stream.width),
+    height: asNumber(stream.height),
+    r_frame_rate: asString(stream.r_frame_rate),
+    sample_rate: asString(stream.sample_rate),
+    channels: asNumber(stream.channels),
+    tags: asTags(stream.tags),
+  };
+}
+
+/** parseInt over a JSON field ffprobe may omit; a missing field stays NaN. */
+function parseInteger(value: string | number | undefined): number {
+  return parseInt(String(value));
+}
+
+/**
+ * Narrow parsed ffprobe JSON to the fields this module reads.
+ *
+ * ffprobe's output crosses a process boundary and is parsed as unknown JSON,
+ * so every consumed field is checked here. Absent or wrongly-typed fields read
+ * as undefined, which is how ffprobe already reports fields it has no value
+ * for, and callers treat them as optional.
+ */
+export function parseFfprobeOutput(value: unknown): FfprobeOutput {
+  const data = asRecord(value);
+  if (!data) return {};
+  const format = asRecord(data.format);
+  return {
+    streams: Array.isArray(data.streams) ? data.streams.map(asStream) : undefined,
+    format: format
+      ? { duration: asString(format.duration), tags: asTags(format.tags) }
+      : undefined,
+  };
+}
+
 export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
   const { stdout } = await execFileAsync('ffprobe', [
     '-v', 'quiet',
@@ -41,10 +128,10 @@ export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
     filePath,
   ]);
 
-  const data = JSON.parse(stdout);
+  const data = parseFfprobeOutput(JSON.parse(stdout));
   const format = data.format;
-  const videoStream = data.streams?.find((s: any) => s.codec_type === 'video');
-  const audioStream = data.streams?.find((s: any) => s.codec_type === 'audio');
+  const videoStream = data.streams?.find((s) => s.codec_type === 'video');
+  const audioStream = data.streams?.find((s) => s.codec_type === 'audio');
 
   const ext = path.extname(filePath).toLowerCase();
   const imageExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'];
@@ -64,13 +151,13 @@ export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
   return {
     path: filePath,
     filename: path.basename(filePath),
-    duration: parseFloat(format.duration) || 0,
-    width: videoStream ? parseInt(videoStream.width) : undefined,
-    height: videoStream ? parseInt(videoStream.height) : undefined,
+    duration: parseFloat(format?.duration ?? '') || 0,
+    width: videoStream ? parseInteger(videoStream.width) : undefined,
+    height: videoStream ? parseInteger(videoStream.height) : undefined,
     fps: fps > 0 ? Math.round(fps * 100) / 100 : undefined,
     codec: videoStream?.codec_name,
     audioCodec: audioStream?.codec_name,
-    sampleRate: audioStream ? parseInt(audioStream.sample_rate) :
+    sampleRate: audioStream ? parseInteger(audioStream.sample_rate) :
       undefined,
     channels: audioStream?.channels,
     fileSize: stat.size,
