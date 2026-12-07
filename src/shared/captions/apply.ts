@@ -21,7 +21,8 @@
  *    not survive is skipped, exactly as the importer skips it; a skipped cue
  *    is not counted.
  *
- * The whole placement — the new track and every cue — is ONE undo step.
+ * The whole placement — the new track and every cue — is ONE assignment:
+ * one project mutation and one undo step, never a per-clip add.
  */
 
 import type { EditorController } from '../editor/controller';
@@ -31,6 +32,7 @@ import { clampFrame, MAX_FRAME } from '../utils/safe-number';
 import type { CaptionCue } from './planner';
 
 export interface AppliedCaptions {
+  /** The new track, or '' when no cue survived validation and nothing landed. */
   trackId: string;
   /** Clips actually created; a cue refused by sanitization is not counted. */
   count: number;
@@ -99,19 +101,14 @@ export function applyCaptionCues(
   const fps = editor.getProject().settings.fps;
   const base = captionBaseFrame(editor, options.assetId);
 
-  return editor.transaction(cues.length === 1 ? 'Add caption' : `Add ${cues.length} captions`, (): AppliedCaptions => {
-    const trackId = editor.addTrack('video');
-    let placed = 0;
+  // Resolve every cue BEFORE mutating, then hand the whole placement to one
+  // controller assignment: the fresh track and every clip land together or
+  // not at all (#372 bulk placement). No per-clip add can leave partial state,
+  // and the reported count is exactly what the assignment created.
+  const placements = cues
+    .filter((cue) => sanitizeTitleText(cue.text) !== '')
+    .map((cue) => ({ text: cue.text, ...placeCaptionCue(base, cue, fps) }));
 
-    for (const cue of cues) {
-      const text = sanitizeTitleText(cue.text);
-      if (!text) continue;
-      const { startFrame, durationFrames } = placeCaptionCue(base, cue, fps);
-      // addTitleClip re-validates; count only what it actually created, so the
-      // reported total can never claim a clip that is not on the timeline.
-      if (editor.addTitleClip({ trackId, text, startFrame, durationFrames })) placed += 1;
-    }
-
-    return { trackId, count: placed };
-  });
+  const { trackId, clipIds } = editor.addTitleClipsOnNewTrack(placements);
+  return { trackId, count: clipIds.length };
 }

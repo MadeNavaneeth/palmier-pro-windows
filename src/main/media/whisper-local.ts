@@ -489,6 +489,15 @@ export async function runLocalTranscription(
     );
   }
 
+  // The abort can land during WAV conversion (the long await above), before
+  // the child exists to attach a listener to: check once more so a
+  // superseded run never spawns the engine, and clean the temp WAV like the
+  // spawn-failure path does.
+  if (opts.signal?.aborted) {
+    await fs.rm(wavPath, { force: true });
+    throw new Error('Local transcription was cancelled — partial output discarded.');
+  }
+
   const label = `model "${entry.id}", language "${lang}"`;
   const timeoutMs = opts.timeoutMs ?? LOCAL_TRANSCRIBE_TIMEOUT_MS;
   let child: SpawnedProcess;
