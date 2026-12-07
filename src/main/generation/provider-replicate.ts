@@ -37,6 +37,55 @@ const REPLICATE_API = 'https://api.replicate.com/v1';
  */
 const MINIMAX_VIDEO_01 = 'minimax/video-01';
 
+/** Subset of a Replicate prediction document that this module reads. */
+interface ReplicatePrediction {
+  /** Prediction id, returned by the create call. */
+  id?: string;
+  /** Poll status: starting | processing | succeeded | failed | canceled. */
+  status?: string;
+  /** Failure detail, returned when the prediction fails. */
+  error?: string;
+  /** First output URL: Replicate returns a URL or an array of URLs. */
+  output?: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function firstOutputUrl(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return asString(value[0]);
+  return undefined;
+}
+
+/**
+ * Narrow parsed Replicate JSON to the fields this module reads.
+ *
+ * Replicate's prediction API crosses the network boundary and is parsed as
+ * unknown JSON, so every consumed field is checked here. Absent or
+ * wrongly-typed fields read as undefined, which is how Replicate already
+ * reports fields it has no value for.
+ */
+function parsePrediction(value: unknown): ReplicatePrediction | null {
+  // A null document is not a prediction: it stays null so callers fail fast
+  // instead of mistaking it for one that is still processing.
+  if (value === null || value === undefined) return null;
+  const record = asRecord(value) ?? {};
+  return {
+    id: asString(record.id),
+    status: asString(record.status),
+    error: asString(record.error),
+    output: firstOutputUrl(record.output),
+  };
+}
+
 export class ReplicateProvider implements GenerationProvider {
   readonly id = 'replicate';
   readonly name = 'Replicate';
@@ -115,15 +164,15 @@ export class ReplicateProvider implements GenerationProvider {
         throw new Error(`Replicate create failed (${createResponse.status}): ${err}`);
       }
 
-      const prediction = await createResponse.json();
-      const predictionId = prediction.id;
+      const prediction = parsePrediction(await createResponse.json());
+      const predictionId = prediction?.id;
       if (typeof predictionId !== 'string' || predictionId.length === 0) {
         throw new Error('Replicate create response did not include a prediction id');
       }
       execution?.onProviderRequest(predictionId);
 
       // Poll for completion
-      let result: any = null;
+      let result: ReplicatePrediction | null = null;
       let attempts = 0;
       const maxAttempts = 600; // 10 min
 
@@ -137,7 +186,8 @@ export class ReplicateProvider implements GenerationProvider {
         });
 
         if (!pollResponse.ok) continue;
-        const pollData = await pollResponse.json();
+        const pollData = parsePrediction(await pollResponse.json());
+        if (!pollData) throw new Error('Replicate poll response was not a prediction document');
 
         if (pollData.status === 'succeeded') {
           result = pollData;
@@ -176,11 +226,11 @@ export class ReplicateProvider implements GenerationProvider {
         elapsedMs: Date.now() - startTime,
         metadata: { model, provider: 'replicate', predictionId },
       };
-    } catch (err: any) {
+    } catch (err) {
       return {
         id: request.id,
         status: 'failed',
-        error: err.message,
+        error: err instanceof Error ? err.message : String(err),
         elapsedMs: Date.now() - startTime,
       };
     }
@@ -222,10 +272,7 @@ export class ReplicateProvider implements GenerationProvider {
     return input;
   }
 
-  private extractOutput(result: any): string | null {
-    const output = result.output;
-    if (typeof output === 'string') return output;
-    if (Array.isArray(output) && output.length > 0) return output[0];
-    return null;
+  private extractOutput(result: ReplicatePrediction): string | null {
+    return result.output ?? null;
   }
 }
