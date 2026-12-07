@@ -24,6 +24,7 @@ import {
   type AudioTrackInfo,
 } from '../media/probe';
 import { getTranscribeConfig, setTranscribeConfig } from '../media/transcribe-config';
+import { CaptionPrepQueue, type CaptionPrepStatus } from '../../shared/captions/prep';
 import {
   DEFAULT_LOCAL_MODEL,
   deleteLocalModel,
@@ -292,11 +293,29 @@ export function registerMediaHandlers(): void {
     return { success: true, config: setTranscribeConfig((patch ?? {}) as Record<string, string>) };
   });
 
-  // Active local transcription runs + model/binary downloads, keyed by the
+  // Active transcription runs + model/binary downloads, keyed by the
   // requesting window — the same registry shape as the generation manager's
   // activeGenerations (start registers, settle unregisters, cancel aborts).
-  const activeLocalRuns = new Map<number, AbortController>();
+  // Every engine's run is registered (local child process or cloud fetch), so
+  // a newer request and the Cancel button can abort either one.
+  const activeTranscribeRuns = new Map<number, AbortController>();
   const activeLocalDownloads = new Map<number, AbortController>();
+  // Latest-wins caption prep per window: a newer media:transcribe request
+  // invalidates the older one (aborting its engine) and its late result can
+  // never be returned as success.
+  const captionPrepQueues = new Map<number, CaptionPrepQueue>();
+
+  function captionPrepRefusal(status: Exclude<CaptionPrepStatus, 'current'>): {
+    success: false; cancelled: true; error: string;
+  } {
+    return {
+      success: false,
+      cancelled: true,
+      error: status === 'stale'
+        ? 'The timeline changed while captions were being prepared; nothing was placed.'
+        : 'Caption preparation was superseded by a newer request; nothing was placed.',
+    };
+  }
 
   function sendSafe(
     sender: { isDestroyed(): boolean; send(channel: string, ...args: unknown[]): void },
@@ -307,6 +326,23 @@ export function registerMediaHandlers(): void {
       if (!sender.isDestroyed()) sender.send(channel, payload);
     } catch { /* window closed mid-run */ }
   }
+
+  // Embedded audio streams for the Captions track picker (#429). Read-only
+  // probe; media:transcribe validates whatever positional index it receives.
+  ipcMain.handle('media:list-audio-tracks', async (_event, filePath: unknown) => {
+    if (typeof filePath !== 'string' || filePath.length === 0) {
+      return { success: false, error: 'No asset selected.', tracks: [] };
+    }
+    try {
+      return { success: true, tracks: await probeAudioTracks(filePath) };
+    } catch (err: unknown) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : String(err),
+        tracks: [],
+      };
+    }
+  });
 
   // Electron-bound runtime resolution (decrypted AI provider keys) + the
   // pure transports + planner run here; the returned cue plan is materialized
@@ -323,6 +359,15 @@ export function registerMediaHandlers(): void {
     if (typeof req.path !== 'string' || req.path.length === 0) {
       return { success: false, error: 'No asset selected.' };
     }
+    // Latest-wins prep (#372): beginning a request cancels the previous one
+    // for this window, which aborts its engine through the hook below. The
+    // older handler still resolves, but its result cannot be committed.
+    let prepQueue = captionPrepQueues.get(event.sender.id);
+    if (!prepQueue) {
+      prepQueue = new CaptionPrepQueue();
+      captionPrepQueues.set(event.sender.id, prepQueue);
+    }
+    const prep = prepQueue.begin();
     // Audio-track selection (#429), mirroring the transcribe_audio tool:
     // validate the positional index once against ffprobe's audio streams
     // and resolve it to the stream's stable identity before any engine
@@ -389,8 +434,11 @@ export function registerMediaHandlers(): void {
     );
 
     if (resolution.kind === 'local') {
+      // Superseded while the request was being prepared: do not start.
+      if (prep.cancelled) return captionPrepRefusal('cancelled');
       const controller = new AbortController();
-      activeLocalRuns.set(event.sender.id, controller);
+      prep.onCancel(() => controller.abort());
+      activeTranscribeRuns.set(event.sender.id, controller);
       try {
         const { runLocalTranscription } = await import('../media/whisper-local');
         const transcription = await runLocalTranscription({
@@ -403,11 +451,15 @@ export function registerMediaHandlers(): void {
           onProgress: (p) => sendSafe(event.sender, 'transcribe:progress', { engine: 'local', ...p }),
           signal: controller.signal,
         });
-        const cues = planCaptions(transcription.words, planOptions);
+        // Immutable snapshot: these words and narrowed options were captured
+        // before the commit; planning happens here, and the result is
+        // discarded unless this request is still the newest one.
+        const prepared = prep.commit(() => planCaptions(transcription.words, planOptions));
+        if (prepared.status !== 'current') return captionPrepRefusal(prepared.status);
         return {
           success: true,
           engine: 'local',
-          cues,
+          cues: prepared.cues,
           words: transcription.words.length,
           text: transcription.text,
           model: transcription.model,
@@ -415,10 +467,11 @@ export function registerMediaHandlers(): void {
           ...trackReceipt,
         };
       } catch (err: unknown) {
+        if (prep.cancelled) return captionPrepRefusal('cancelled');
         return { success: false, error: err instanceof Error ? err.message : String(err) };
       } finally {
-        if (activeLocalRuns.get(event.sender.id) === controller) {
-          activeLocalRuns.delete(event.sender.id);
+        if (activeTranscribeRuns.get(event.sender.id) === controller) {
+          activeTranscribeRuns.delete(event.sender.id);
         }
       }
     }
@@ -441,17 +494,31 @@ export function registerMediaHandlers(): void {
         return { success: false, error: 'Could not extract audio track ' + selectedTrack.trackIndex + ' (' + audioTrackStableId(selectedTrack) + ') from "' + path.basename(req.path) + '": ' + (err instanceof Error ? err.message : String(err)) };
       }
     }
+    // Superseded while the request was being prepared: do not start, and do
+    // not leave the extracted temp WAV behind (the try/finally below has not
+    // been entered yet).
+    if (prep.cancelled) {
+      if (extractedPath) await fs.rm(extractedPath, { force: true }).catch(() => undefined);
+      return captionPrepRefusal('cancelled');
+    }
+    const cloudController = new AbortController();
+    prep.onCancel(() => cloudController.abort());
+    activeTranscribeRuns.set(event.sender.id, cloudController);
     try {
       const { transcribeAudio } = await import('../ai/transcribe');
       const transcription = await transcribeAudio(runtime, extractedPath ?? req.path, {
         model: model ?? (override ? config.model : undefined),
         language: typeof req.language === 'string' && req.language.trim() ? req.language.trim() : undefined,
+        // Supersession and Cancel abort the upload/response, not just the
+        // eventual commit, so a newer request does not race a stale one.
+        signal: cloudController.signal,
       });
-      const cues = planCaptions(transcription.words, planOptions);
+      const prepared = prep.commit(() => planCaptions(transcription.words, planOptions));
+      if (prepared.status !== 'current') return captionPrepRefusal(prepared.status);
       return {
         success: true,
         engine: override ? 'custom' : 'cloud',
-        cues,
+        cues: prepared.cues,
         words: transcription.words.length,
         text: transcription.text,
         model: transcription.model,
@@ -459,19 +526,31 @@ export function registerMediaHandlers(): void {
         ...trackReceipt,
       };
     } catch (err: unknown) {
+      if (prep.cancelled) return captionPrepRefusal('cancelled');
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     } finally {
+      if (activeTranscribeRuns.get(event.sender.id) === cloudController) {
+        activeTranscribeRuns.delete(event.sender.id);
+      }
       if (extractedPath) await fs.rm(extractedPath, { force: true }).catch(() => undefined);
     }
   });
 
-  // Cancel the window's in-flight local transcription (kills the engine
-  // process; partial output is discarded, never placed).
+  // Cancel the window's in-flight transcription (kills the local engine
+  // process or aborts the cloud request; partial output is discarded, never
+  // placed) and cancel its prep handle so a late result cannot commit.
   ipcMain.handle('media:transcribe-cancel', (event) => {
-    const controller = activeLocalRuns.get(event.sender.id);
-    if (!controller) return { success: false, error: 'No local transcription is running.' };
-    controller.abort();
-    return { success: true };
+    // Cancel the prep handle first: during track probing or extraction no
+    // engine controller exists yet, and the request must still be marked
+    // cancelled so it cannot start an upload after the Cancel click.
+    const cancelledPrep = captionPrepQueues.get(event.sender.id)?.cancel() ?? false;
+    const controller = activeTranscribeRuns.get(event.sender.id);
+    if (controller) {
+      controller.abort();
+      return { success: true };
+    }
+    if (cancelledPrep) return { success: true };
+    return { success: false, error: 'No transcription is running.' };
   });
 
   // ─── Local STT setup (#39): status, on-demand downloads, removal ─────────

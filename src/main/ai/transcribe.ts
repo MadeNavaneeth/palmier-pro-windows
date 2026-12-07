@@ -23,6 +23,11 @@ export interface TranscribeOptions {
   model?: string;
   /** ISO-639-1 hint, e.g. "en". Omit for auto-detect. */
   language?: string;
+  /**
+   * Aborts the upload/response when caption prep is superseded or cancelled
+   * (upstream #372). Omitted by callers with no cancellation source.
+   */
+  signal?: AbortSignal;
 }
 
 export interface TranscriptionResult {
@@ -68,6 +73,7 @@ export async function transcribeAudio(
     method: 'POST',
     headers: { Authorization: `Bearer ${runtime.apiKey}` },
     body: form,
+    ...(options.signal ? { signal: options.signal } : {}),
   });
 
   if (!response.ok) {
