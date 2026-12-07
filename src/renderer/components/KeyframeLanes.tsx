@@ -1,5 +1,5 @@
 /**
- * Keyframe lanes (upstream #535-541 "visual lane editor", slice 1).
+ * Keyframe lanes (upstream #535-541 "visual lane editor", slices 1-2).
  *
  * A compact, Inspector-local view of the selected clip's active keyframe
  * tracks: one mini-lane per non-empty track (motion axes, opacity, volume),
@@ -7,25 +7,36 @@
  * and a marker for the playhead. The strip is horizontally scrollable and
  * zoomable; at 1x it fits the clip's range to the available width.
  *
- * This slice is read+select only. Keyframe edits stay in the chips/controls
- * each lane summarizes, so there is exactly one writer per track and no new
- * drag gesture. Clicking a dot selects it (highlight plus a frame/value
- * readout) and arrow keys step selection between a lane's dots.
- *
+ * Slice 1 is read+select: clicking a dot selects it (highlight plus a
+ * frame/value readout) and arrow keys step selection between a lane's dots.
  * Clicking empty lane space selects the nearest keyframe rather than seeking:
  * the Inspector's neighbouring controls do not seek on click, and the lane
  * must not quietly introduce a playhead gesture the rest of the panel does not
  * have. Seeking stays with the timeline ruler, which already owns it.
+ *
+ * Slice 2 adds horizontal drag. Pointerdown grabs the nearest dot within a
+ * small radius, the dot follows the pointer (snapped to whole frames, clamped
+ * between its neighbours and the shared range), and pointerup commits the move
+ * as ONE undo step through the track's existing writer. The preview is local
+ * state rather than a staged project edit - only the dot moves - so Escape or
+ * pointercancel simply drops it and no preview frame can be left on the
+ * project. Values are untouched: vertical editing is not part of this slice.
  */
 
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTimelineStore } from '../store/timeline';
 import type { Clip } from '../../shared/types/project';
-import type { MotionTrack } from '../../shared/media/motion';
+import { sanitizeMotion, type MotionTrack } from '../../shared/media/motion';
+import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
 import {
+  KEYFRAME_GRAB_RADIUS_PX,
   LANE_ZOOM_STEPS,
+  clampKeyframeFrame,
+  dragKeyframeTargetFrame,
   frameToLaneFraction,
+  grabKeyframeAtX,
   laneRange,
+  moveKeyframeInTrack,
   nearestKeyframeToX,
   nextLaneZoom,
   stepKeyframeFrame,
@@ -37,6 +48,18 @@ interface LaneSpec {
   track: MotionTrack;
   formatValue: (value: number) => string;
 }
+
+interface LaneDrag {
+  laneId: string;
+  /** The pointer that owns the gesture; other pointers are ignored. */
+  pointerId: number;
+  /** Frame the grabbed dot had when the drag started; its identity. */
+  fromFrame: number;
+  /** Frame the pointer is over now, after snapping and clamping. */
+  toFrame: number;
+}
+
+const dotKey = (laneId: string, frame: number) => `${laneId}:${frame}`;
 
 /** Every keyframe track the clip carries, in a stable top-to-bottom order. */
 function lanesForClip(clip: Clip): LaneSpec[] {
@@ -79,9 +102,53 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
   const clip = useTimelineStore((s) =>
     s.getScopeTimeline().clips.find((candidate) => candidate.id === clipId));
   const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
+  // The controller object, not an extracted method: controller methods are
+  // prototype methods and lose `this` when called detached.
+  const controller = useTimelineStore((s) => s.controller);
   const [zoom, setZoom] = useState(1);
   const [selected, setSelected] = useState<{ laneId: string; frame: number } | null>(null);
+  const [drag, setDrag] = useState<LaneDrag | null>(null);
   const dotRefs = useRef(new Map<string, HTMLButtonElement>());
+  const laneRefs = useRef(new Map<string, HTMLDivElement>());
+  // Pointer handlers run between renders, so the live drag is mirrored in a
+  // ref: a fast move+up must commit the frame the pointer actually reached,
+  // not the one React last rendered.
+  const dragRef = useRef<LaneDrag | null>(null);
+  const pendingFocus = useRef<{ laneId: string; frame: number } | null>(null);
+  const suppressLaneClick = useRef(false);
+
+  const setDragState = (next: LaneDrag | null) => {
+    dragRef.current = next;
+    setDrag(next);
+  };
+
+  // Escape cancels a live drag wherever focus is: the pointer is captured by
+  // the dot, but the key press is not guaranteed to reach it. Capture phase
+  // because the app-wide shortcut listener (also on window) maps Escape to
+  // deselectAll and was registered first; a bubble listener would run after
+  // it, when the Inspector is already being torn down.
+  const dragging = drag !== null;
+  useEffect(() => {
+    if (!dragging) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      dragRef.current = null;
+      setDrag(null);
+    };
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
+  }, [dragging]);
+
+  // A committed move unmounts the dot at the old frame; put focus back on the
+  // moved one so arrow-key stepping continues from where the drag left it.
+  useEffect(() => {
+    const target = pendingFocus.current;
+    if (!target) return;
+    pendingFocus.current = null;
+    dotRefs.current.get(dotKey(target.laneId, target.frame))?.focus();
+  });
 
   if (!clip) return null;
 
@@ -95,8 +162,13 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
   );
   const playheadVisible = playhead >= range.start && playhead <= range.end;
 
-  const dotKey = (laneId: string, frame: number) => `${laneId}:${frame}`;
   const selectedLane = selected ? lanes.find((lane) => lane.id === selected.laneId) : undefined;
+  // During a drag the readout follows the preview frame while still showing
+  // the dragged point's value (values do not move in this slice).
+  const previewFrame = selected && drag && drag.laneId === selected.laneId
+    && drag.fromFrame === selected.frame
+    ? drag.toFrame
+    : selected?.frame;
   const selectedPoint = selected
     ? selectedLane?.track.find((point) => point.frame === selected.frame)
     : undefined;
@@ -107,6 +179,10 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
   };
 
   const onLaneClick = (event: React.MouseEvent<HTMLDivElement>, lane: LaneSpec) => {
+    if (suppressLaneClick.current) {
+      suppressLaneClick.current = false;
+      return;
+    }
     const rect = event.currentTarget.getBoundingClientRect();
     const frame = nearestKeyframeToX(
       lane.track,
@@ -115,6 +191,111 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
       rect.width,
     );
     if (frame !== undefined) selectKeyframe(lane.id, frame);
+  };
+
+  /**
+   * Commit one drag through the track's existing writer, so the track type is
+   * preserved and the whole gesture is one undo entry: motion and volume go
+   * through `applyClipProperties` (one command per call), opacity through
+   * `setClipOpacityTrack` (which sanitizes and refuses no-ops).
+   */
+  const commitMove = (lane: LaneSpec, fromFrame: number, toFrame: number) => {
+    const next = moveKeyframeInTrack(lane.track, fromFrame, toFrame);
+    if (!next) return;
+    if (lane.id === 'opacity') {
+      controller.setClipOpacityTrack(clipId, next);
+      return;
+    }
+    // The sanitizers are the same gate the agent-facing writers use. A
+    // one-point track is legal in the Inspector and the sanitizer refuses
+    // tracks shorter than two, so keep it in that case.
+    const sanitized = lane.id === 'volume'
+      ? sanitizeVolumeKeyframes(next) ?? next
+      : sanitizeMotion(next) ?? next;
+    controller.applyClipProperties([clipId], `Move ${lane.label} keyframe`, (draft) => {
+      switch (lane.id) {
+        case 'x': draft.motionX = sanitized; break;
+        case 'y': draft.motionY = sanitized; break;
+        case 'r': draft.motionRot = sanitized; break;
+        case 'sx': draft.motionScaleX = sanitized; break;
+        case 'sy': draft.motionScaleY = sanitized; break;
+        case 'volume': draft.volumeDb = sanitized; break;
+      }
+      return true;
+    });
+  };
+
+  const startDrag = (
+    event: React.PointerEvent<HTMLElement>,
+    lane: LaneSpec,
+    frame: number,
+  ) => {
+    if (event.button !== 0 || dragRef.current) return;
+    const dot = dotRefs.current.get(dotKey(lane.id, frame));
+    if (!dot) return;
+    // Keep the dot focused (and any text unselected): the default action of a
+    // pointerdown on the lane would blur it, and Escape/arrows need it.
+    event.preventDefault();
+    setDragState({ laneId: lane.id, pointerId: event.pointerId, fromFrame: frame, toFrame: frame });
+    setSelected({ laneId: lane.id, frame });
+    dot.focus();
+    dot.setPointerCapture(event.pointerId);
+  };
+
+  const onLanePointerDown = (
+    event: React.PointerEvent<HTMLDivElement>,
+    lane: LaneSpec,
+  ) => {
+    if (event.button !== 0 || dragRef.current) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const frame = grabKeyframeAtX(
+      lane.track,
+      event.clientX - rect.left,
+      range,
+      rect.width,
+      KEYFRAME_GRAB_RADIUS_PX,
+    );
+    if (frame !== undefined) startDrag(event, lane, frame);
+  };
+
+  const onDotPointerMove = (
+    event: React.PointerEvent<HTMLButtonElement>,
+    lane: LaneSpec,
+  ) => {
+    const current = dragRef.current;
+    if (!current || current.laneId !== lane.id || current.pointerId !== event.pointerId) return;
+    const rect = laneRefs.current.get(lane.id)?.getBoundingClientRect();
+    if (!rect) return;
+    const toFrame = dragKeyframeTargetFrame(
+      lane.track,
+      current.fromFrame,
+      event.clientX - rect.left,
+      range,
+      rect.width,
+    );
+    if (toFrame !== current.toFrame) setDragState({ ...current, toFrame });
+  };
+
+  const finishDrag = (
+    event: React.PointerEvent<HTMLButtonElement>,
+    lane: LaneSpec,
+    commit: boolean,
+  ) => {
+    const current = dragRef.current;
+    if (!current || current.laneId !== lane.id || current.pointerId !== event.pointerId) return;
+    setDragState(null);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    // The track can change under a held pointer; re-clamp the stored
+    // destination against the neighbours as they stand now so a commit can
+    // never cross them.
+    const toFrame = clampKeyframeFrame(lane.track, current.fromFrame, current.toFrame, range);
+    if (!commit || toFrame === current.fromFrame) return;
+    suppressLaneClick.current = true;
+    commitMove(lane, current.fromFrame, toFrame);
+    setSelected({ laneId: lane.id, frame: toFrame });
+    pendingFocus.current = { laneId: lane.id, frame: toFrame };
   };
 
   const onDotKeyDown = (
@@ -189,8 +370,13 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                   {lane.label}
                 </span>
                 <div
-                  className="relative h-5 flex-1 cursor-pointer rounded-sm bg-surface-1"
+                  ref={(element) => {
+                    if (element) laneRefs.current.set(lane.id, element);
+                    else laneRefs.current.delete(lane.id);
+                  }}
+                  className="relative h-5 flex-1 cursor-pointer select-none rounded-sm bg-surface-1"
                   onClick={(event) => onLaneClick(event, lane)}
+                  onPointerDown={(event) => onLanePointerDown(event, lane)}
                 >
                   {/* Segment spine between the first and last keyframe. */}
                   <div
@@ -210,6 +396,10 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                   {lane.track.map((point) => {
                     const isSelected = selected?.laneId === lane.id && selected.frame === point.frame;
                     const value = lane.formatValue(point.value);
+                    const draggedFrame = drag && drag.laneId === lane.id && drag.fromFrame === point.frame
+                      ? drag.toFrame
+                      : undefined;
+                    const displayFrame = draggedFrame ?? point.frame;
                     return (
                       <button
                         key={point.frame}
@@ -220,19 +410,34 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                         type="button"
                         onClick={(event) => {
                           event.stopPropagation();
+                          // A drag's trailing click is not a selection: the
+                          // pointerdown already selected the dot, and the dot
+                          // may have moved since. Keyboard activation
+                          // (detail 0) still selects here.
+                          suppressLaneClick.current = false;
+                          if (event.detail > 0) return;
                           setSelected({ laneId: lane.id, frame: point.frame });
+                        }}
+                        onPointerDown={(event) => startDrag(event, lane, point.frame)}
+                        onPointerMove={(event) => onDotPointerMove(event, lane)}
+                        onPointerUp={(event) => finishDrag(event, lane, true)}
+                        onPointerCancel={(event) => finishDrag(event, lane, false)}
+                        onLostPointerCapture={(event) => {
+                          const current = dragRef.current;
+                          if (current && current.pointerId === event.pointerId) setDragState(null);
                         }}
                         onKeyDown={(event) => onDotKeyDown(event, lane, point.frame)}
                         aria-label={`${lane.label} keyframe at frame ${point.frame}, ${value}`}
                         aria-pressed={isSelected}
-                        title={`Frame ${point.frame}: ${value}`}
+                        title={`Frame ${displayFrame}: ${value}`}
                         data-keyframe-dot={`${lane.id}:${point.frame}`}
-                        className={`absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full border transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                        data-dragging={draggedFrame !== undefined ? 'true' : undefined}
+                        className={`absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 touch-none rounded-full border transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                           isSelected
                             ? 'border-accent bg-accent ring-1 ring-accent/50'
                             : 'border-surface-4 bg-accent-muted hover:bg-accent'
                         }`}
-                        style={{ left: `${frameToLaneFraction(point.frame, range) * 100}%` }}
+                        style={{ left: `${frameToLaneFraction(displayFrame, range) * 100}%` }}
                       />
                     );
                   })}
@@ -249,12 +454,12 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
           data-lane-selection
         >
           <span className="text-text-muted">{selectedLane.label}</span>
-          <span>frame {selectedPoint.frame}</span>
+          <span>frame {previewFrame ?? selectedPoint.frame}</span>
           <span>{selectedLane.formatValue(selectedPoint.value)}</span>
         </div>
       ) : (
         <p className="text-[10px] text-text-muted">
-          Click a dot to select a keyframe; ←/→ steps between dots.
+          Click a dot to select a keyframe; ←/→ steps between dots; drag to move.
         </p>
       )}
     </div>
