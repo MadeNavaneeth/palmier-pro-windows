@@ -73,7 +73,10 @@ function firstOutputUrl(value: unknown): string | undefined {
  * wrongly-typed fields read as undefined, which is how Replicate already
  * reports fields it has no value for.
  */
-function parsePrediction(value: unknown): ReplicatePrediction {
+function parsePrediction(value: unknown): ReplicatePrediction | null {
+  // A null document is not a prediction: it stays null so callers fail fast
+  // instead of mistaking it for one that is still processing.
+  if (value === null || value === undefined) return null;
   const record = asRecord(value) ?? {};
   return {
     id: asString(record.id),
@@ -162,7 +165,7 @@ export class ReplicateProvider implements GenerationProvider {
       }
 
       const prediction = parsePrediction(await createResponse.json());
-      const predictionId = prediction.id;
+      const predictionId = prediction?.id;
       if (typeof predictionId !== 'string' || predictionId.length === 0) {
         throw new Error('Replicate create response did not include a prediction id');
       }
@@ -184,6 +187,7 @@ export class ReplicateProvider implements GenerationProvider {
 
         if (!pollResponse.ok) continue;
         const pollData = parsePrediction(await pollResponse.json());
+        if (!pollData) throw new Error('Replicate poll response was not a prediction document');
 
         if (pollData.status === 'succeeded') {
           result = pollData;
