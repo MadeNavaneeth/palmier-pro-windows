@@ -9,26 +9,37 @@
 
 import { describe, expect, it } from 'vitest';
 import { evaluateMotion, sanitizeMotion } from '../../shared/media/motion';
+import type { Clip } from '../../shared/types/project';
 import {
   KEYFRAME_GRAB_RADIUS_PX,
   addKeyframeToTrack,
+  LANE_CURVE_HEIGHT_PX,
+  LANE_CURVE_INSET_PX,
   LANE_CURVE_SAMPLES_PER_SEGMENT,
+  LANE_DRAG_VALUE_DECIMALS,
   LANE_ZOOM_STEPS,
   clampKeyframeFrame,
+  dragCurveKeyframeTarget,
+  dragKeyframeInTrack,
   dragKeyframeTargetFrame,
   frameToLaneFraction,
   frameToLaneX,
+  grabCurveKeyframeAt,
   grabKeyframeAtX,
   laneCurvePolyline,
+  laneDragValueRange,
   laneRange,
+  lanesForClip,
   laneSpan,
   laneValueAtFrame,
   laneValueRange,
   laneXToFrame,
+  laneYToValue,
   moveKeyframeInTrack,
   nearestKeyframeFrame,
   nearestKeyframeToX,
   nextLaneZoom,
+  quantizeLaneValue,
   removeKeyframeFromTrack,
   sampleLaneCurve,
   stepKeyframeFrame,
@@ -493,6 +504,253 @@ describe('laneCurvePolyline', () => {
       .split(' ')
       .map((pair) => Number(pair.split(',')[0]));
     expect(xs).toEqual([0, 50, 100].map((frame) => frameToLaneFraction(frame, RANGE) * 100));
+  });
+});
+
+describe('laneYToValue', () => {
+  it('inverts valueToLaneY at the same fraction', () => {
+    const range = { min: 10, max: 20 };
+    for (const value of [10, 12.5, 15, 20]) {
+      expect(laneYToValue(valueToLaneY(value, range), range)).toBeCloseTo(value, 6);
+      expect(laneYToValue(valueToLaneY(value, range, 20), range, 20)).toBeCloseTo(value, 6);
+    }
+  });
+
+  it('clamps y outside the box instead of returning values outside the range', () => {
+    const range = { min: 0, max: 100 };
+    // Above the top is the maximum: y is inverted.
+    expect(laneYToValue(-50, range)).toBe(100);
+    expect(laneYToValue(500, range)).toBe(0);
+  });
+
+  it('returns the single value of a degenerate range and handles a zero height', () => {
+    expect(laneYToValue(0, { min: 5, max: 5 })).toBe(5);
+    expect(laneYToValue(50, { min: 5, max: 5 }, 20)).toBe(5);
+    expect(laneYToValue(5, { min: 0, max: 10 }, 0)).toBe(0);
+    expect(laneYToValue(Number.NaN, { min: 0, max: 10 })).toBe(0);
+  });
+});
+
+describe('quantizeLaneValue', () => {
+  it('rounds to four decimals by default', () => {
+    expect(LANE_DRAG_VALUE_DECIMALS).toBe(4);
+    expect(quantizeLaneValue(0.123456)).toBe(0.1235);
+    expect(quantizeLaneValue(-2.000049)).toBe(-2);
+    expect(quantizeLaneValue(10)).toBe(10);
+  });
+
+  it('accepts a custom precision and never returns NaN', () => {
+    expect(quantizeLaneValue(1.23456, 2)).toBe(1.23);
+    expect(quantizeLaneValue(Number.NaN)).toBe(0);
+    expect(quantizeLaneValue(Number.POSITIVE_INFINITY)).toBe(0);
+  });
+});
+
+describe('laneDragValueRange', () => {
+  it('uses the track span when it has one', () => {
+    expect(laneDragValueRange(TRACK)).toEqual({ min: 10, max: 40 });
+  });
+
+  it('expands a flat track so vertical dragging has height', () => {
+    expect(laneDragValueRange([{ frame: 0, value: 42 }])).toEqual({ min: 41, max: 43 });
+    expect(laneDragValueRange([{ frame: 0, value: 5 }, { frame: 10, value: 5 }]))
+      .toEqual({ min: 4, max: 6 });
+  });
+
+  it('stays inside the lane domain when it has one', () => {
+    // One opacity point at 0.5: a +/-1 window would overshoot 0..1.
+    expect(laneDragValueRange([{ frame: 0, value: 0.5 }], { min: 0, max: 1 }))
+      .toEqual({ min: 0, max: 1 });
+    // At a domain edge the window is one-sided rather than empty.
+    expect(laneDragValueRange([{ frame: 0, value: 1 }], { min: 0, max: 1 }))
+      .toEqual({ min: 0, max: 1 });
+    expect(laneDragValueRange([{ frame: 0, value: -60 }], { min: -60, max: 15 }))
+      .toEqual({ min: -60, max: -59 });
+    // A one-sided domain: title text size has only a positive floor.
+    expect(laneDragValueRange([{ frame: 0, value: 1 }], { min: 0.01 }))
+      .toEqual({ min: 0.01, max: 2 });
+  });
+
+  it('never rewrites an existing span with the lane bounds', () => {
+    // A title scale of 0.005 is below the Size input's 0.01 floor but valid in
+    // a stored track; a frame-only drag must be able to keep it.
+    expect(laneDragValueRange(
+      [{ frame: 0, value: 0.005 }, { frame: 10, value: 1 }],
+      { min: 0.01 },
+    )).toEqual({ min: 0.005, max: 1 });
+  });
+});
+
+describe('lanesForClip value bounds', () => {
+  const clip = (overrides: Record<string, unknown>) => ({
+    id: 'clip-1',
+    startFrame: 0,
+    durationFrames: 30,
+    ...overrides,
+  }) as unknown as Clip;
+
+  it("floors a title's scale lanes above zero but leaves media scale signed", () => {
+    const scale = [{ frame: 0, value: 1 }, { frame: 10, value: 2 }];
+    const title = lanesForClip(clip({ type: 'title', motionScaleX: scale }));
+    expect(title.find((lane) => lane.id === 'sx')?.valueBounds).toEqual({ min: 0.01 });
+    // A negative media scale is a flip, so it keeps its sign.
+    const media = lanesForClip(clip({ type: 'video', motionScaleX: scale }));
+    expect(media.find((lane) => lane.id === 'sx')?.valueBounds).toBeUndefined();
+  });
+
+  it('gives opacity and volume their domains', () => {
+    const lanes = lanesForClip(clip({
+      opacityTrack: [{ frame: 0, value: 0 }, { frame: 10, value: 1 }],
+      volumeDb: [{ frame: 0, value: -6 }, { frame: 10, value: 0 }],
+    }));
+    expect(lanes.find((lane) => lane.id === 'opacity')?.valueBounds).toEqual({ min: 0, max: 1 });
+    expect(lanes.find((lane) => lane.id === 'volume')?.valueBounds).toEqual({ min: -60, max: 15 });
+  });
+});
+
+describe('dragCurveKeyframeTarget', () => {
+  const WIDTH = 200;
+  const VALUE_RANGE = { min: 10, max: 40 };
+  const origin = (overrides: Partial<{ frame: number; y: number }> = {}) => ({
+    frame: 30,
+    y: 6,
+    ...overrides,
+  });
+
+  it('plans frame and value together', () => {
+    // x=90 is frame 45 at 2px/frame; from the middle (y=6) to the top (y=0)
+    // is half the 12px box: +15 across the 30-wide range on top of the
+    // point's value, 20.
+    const target = dragCurveKeyframeTarget(TRACK, origin(), 90, 0, RANGE, WIDTH, VALUE_RANGE);
+    expect(target?.frame).toBe(45);
+    expect(target?.value).toBe(35);
+    expect(target?.valueMoved).toBe(true);
+  });
+
+  it('keeps the current value on a horizontal-only drag, without quantizing it', () => {
+    // 0.123456 has more decimals than the drag precision; a press that never
+    // moved vertically must not round it into an edit, and a value changed
+    // under the pointer (undo) is what a frame-only move must keep.
+    const track = [
+      { frame: 0, value: 0 },
+      { frame: 30, value: 0.123456 },
+      { frame: 60, value: 1 },
+    ];
+    const target = dragCurveKeyframeTarget(
+      track, origin({ y: 4 }), 90, 4, RANGE, WIDTH, { min: 0, max: 1 },
+    );
+    expect(target?.frame).toBe(45);
+    expect(target?.value).toBe(0.123456);
+    // The sticky flag, not value equality, is what the commit keys off.
+    expect(target?.valueMoved).toBe(false);
+  });
+
+  it('keeps an off-centre grab offset instead of snapping to the pointer', () => {
+    // Grabbed 4px above the dot: holding that y leaves the value alone, and
+    // moving down maps the delta from there, not the absolute pointer y.
+    expect(dragCurveKeyframeTarget(TRACK, origin({ y: 2 }), 60, 2, RANGE, WIDTH, VALUE_RANGE)?.value)
+      .toBe(20);
+    expect(dragCurveKeyframeTarget(TRACK, origin({ y: 2 }), 60, 5, RANGE, WIDTH, VALUE_RANGE)?.value)
+      .toBe(12.5);
+  });
+
+  it('clamps the frame between neighbours and a moved value to the range', () => {
+    // Dragging 30 rightwards may not reach or pass 60.
+    const target = dragCurveKeyframeTarget(TRACK, origin(), 190, -100, RANGE, WIDTH, VALUE_RANGE);
+    expect(target?.frame).toBe(59);
+    // y above the box clamps to the maximum value, y below to the minimum.
+    expect(target?.value).toBe(40);
+    expect(dragCurveKeyframeTarget(TRACK, origin(), 60, 500, RANGE, WIDTH, VALUE_RANGE)?.value)
+      .toBe(10);
+  });
+
+  it('quantizes a moved value to four decimals', () => {
+    const track = [
+      { frame: 0, value: 0 },
+      { frame: 30, value: 0.5 },
+      { frame: 60, value: 1 },
+    ];
+    const target = dragCurveKeyframeTarget(
+      track, origin({ y: 6 }), 60, 7.3, RANGE, WIDTH, { min: 0, max: 1 },
+    );
+    // 1.3px down of the 12px box over a unit span: 0.5 - 0.108333... = 0.39166...
+    expect(String(target?.value)).toBe('0.3917');
+  });
+
+  it('is undefined when the source point is gone', () => {
+    expect(dragCurveKeyframeTarget(
+      TRACK, origin({ frame: 45 }), 90, 8, RANGE, WIDTH, VALUE_RANGE,
+    )).toBeUndefined();
+  });
+});
+
+describe('grabCurveKeyframeAt', () => {
+  const WIDTH = 200;
+  const VALUE_RANGE = { min: 10, max: 40 };
+  const dotY = (value: number, valueRange: { min: number; max: number } = VALUE_RANGE) =>
+    LANE_CURVE_INSET_PX + valueToLaneY(value, valueRange, LANE_CURVE_HEIGHT_PX);
+
+  it('grabs the nearest dot in both axes', () => {
+    expect(grabCurveKeyframeAt(TRACK, 61, dotY(20), RANGE, WIDTH, VALUE_RANGE)).toBe(30);
+    expect(grabCurveKeyframeAt(TRACK, 119, dotY(30), RANGE, WIDTH, VALUE_RANGE)).toBe(60);
+  });
+
+  it('does not grab a dot whose value is far away even when the frame is close', () => {
+    // Frame 0's dot is at x=0, value 10 at the bottom of the 12px box; the
+    // pointer is at x=0 but at the maximum's y, 12px away - past the radius.
+    expect(grabCurveKeyframeAt(TRACK, 0, dotY(40), RANGE, WIDTH, VALUE_RANGE)).toBeUndefined();
+  });
+
+  it('respects the radius and keeps the earlier dot on a tie', () => {
+    expect(grabCurveKeyframeAt(TRACK, 80, dotY(20), RANGE, WIDTH, VALUE_RANGE)).toBeUndefined();
+    const tied = [{ frame: 10, value: 10 }, { frame: 20, value: 10 }];
+    // Dots at x=20 and x=40; x=30 is equidistant, so the earlier frame wins.
+    expect(grabCurveKeyframeAt(
+      tied, 30, dotY(10, { min: 0, max: 20 }), RANGE, WIDTH, { min: 0, max: 20 },
+      LANE_CURVE_HEIGHT_PX, 12,
+    )).toBe(10);
+  });
+
+  it('is undefined without a track', () => {
+    expect(grabCurveKeyframeAt(undefined, 0, 0, RANGE, WIDTH, VALUE_RANGE)).toBeUndefined();
+    expect(grabCurveKeyframeAt([], 0, 0, RANGE, WIDTH, VALUE_RANGE)).toBeUndefined();
+  });
+});
+
+describe('dragKeyframeInTrack', () => {
+  it('moves a point and edits its value in one step, keeping easing', () => {
+    const track = [
+      { frame: 0, value: 10 },
+      { frame: 30, value: 20, easing: 'easeIn' as const },
+      { frame: 60, value: 30 },
+    ];
+    expect(dragKeyframeInTrack(track, 30, 45, 25)).toEqual([
+      { frame: 0, value: 10 },
+      { frame: 45, value: 25, easing: 'easeIn' },
+      { frame: 60, value: 30 },
+    ]);
+    // The input track is untouched.
+    expect(track[1]).toEqual({ frame: 30, value: 20, easing: 'easeIn' });
+  });
+
+  it('edits the value in place when the frame did not change', () => {
+    expect(dragKeyframeInTrack(TRACK, 30, 30, 21)).toEqual([
+      { frame: 0, value: 10 },
+      { frame: 30, value: 21 },
+      { frame: 60, value: 30 },
+      { frame: 90, value: 40 },
+    ]);
+  });
+
+  it('returns nothing for a no-op, an unknown source or an occupied target', () => {
+    expect(dragKeyframeInTrack(TRACK, 30, 30, 20)).toBeUndefined();
+    expect(dragKeyframeInTrack(TRACK, 45, 45, 1)).toBeUndefined();
+    expect(dragKeyframeInTrack(TRACK, 30, 60, 99)).toBeUndefined();
+  });
+
+  it('keeps the result sorted even if a caller crosses points', () => {
+    expect(dragKeyframeInTrack(TRACK, 60, 5, 99)?.map((point) => point.frame))
+      .toEqual([0, 5, 30, 90]);
   });
 });
 

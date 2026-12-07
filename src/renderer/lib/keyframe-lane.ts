@@ -22,6 +22,7 @@
  * arithmetic is pinned here instead of in the component.
  */
 
+import { VOLUME_DB_CEILING, VOLUME_DB_FLOOR } from '../../shared/audio/volume-keyframes';
 import { easedProgress, evaluateMotion, type MotionTrack } from '../../shared/media/motion';
 import type { Clip } from '../../shared/types/project';
 
@@ -54,6 +55,13 @@ export interface LaneSpec {
   label: string;
   track: MotionTrack;
   formatValue: (value: number) => string;
+  /**
+   * Domain the track's values must stay inside, when it has one: opacity is
+   * 0..1, volume is the dB floor/ceiling, and a title's text-size scale must
+   * stay positive. A curve drag clamps to it, so a previewed value can never
+   * be one the track writer would refuse or drop at commit.
+   */
+  valueBounds?: Partial<LaneValueRange>;
 }
 
 /** Every keyframe track the clip carries, in a stable top-to-bottom order. */
@@ -74,18 +82,25 @@ export function lanesForClip(clip: Clip): LaneSpec[] {
     clip.motionScaleX && {
       id: 'sx', label: 'Scale X', track: clip.motionScaleX,
       formatValue: (value) => `×${value.toFixed(2)}`,
+      // Titles animate text size through the scale tracks and refuse
+      // non-positive factors (the Inspector's own size input floors at 0.01);
+      // media scale keeps its sign because a negative factor flips the picture.
+      ...(clip.type === 'title' ? { valueBounds: { min: 0.01 } } : {}),
     },
     clip.motionScaleY && {
       id: 'sy', label: 'Scale Y', track: clip.motionScaleY,
       formatValue: (value) => `×${value.toFixed(2)}`,
+      ...(clip.type === 'title' ? { valueBounds: { min: 0.01 } } : {}),
     },
     clip.opacityTrack && {
       id: 'opacity', label: 'Opacity', track: clip.opacityTrack,
       formatValue: (value) => `${Math.round(value * 100)}%`,
+      valueBounds: { min: 0, max: 1 },
     },
     clip.volumeDb && {
       id: 'volume', label: 'Volume', track: clip.volumeDb,
       formatValue: (value) => `${value.toFixed(1)} dB`,
+      valueBounds: { min: VOLUME_DB_FLOOR, max: VOLUME_DB_CEILING },
     },
   ];
   return candidates.filter(
@@ -269,6 +284,101 @@ export function dragKeyframeTargetFrame(
   return clampKeyframeFrame(track, fromFrame, laneXToFrame(pointerX, range, widthPx), range);
 }
 
+/** Where a curve-view drag currently puts a keyframe. */
+export interface LaneDragTarget {
+  frame: number;
+  value: number;
+  /**
+   * Whether the vertical axis produced a value change. The component keeps
+   * this sticky for the gesture: comparing values instead would misread a
+   * drag that returns to the pointerdown value after an undo.
+   */
+  valueMoved: boolean;
+}
+
+/** Pointerdown state a curve drag maps its vertical movement from. */
+export interface LaneDragOrigin {
+  frame: number;
+  /** Pointer y inside the curve box when the drag started. */
+  y: number;
+}
+
+/**
+ * Frame and value a curve-view drag lands on. x follows the dots-view rules
+ * exactly (snap to whole frames, clamp between neighbours and the range).
+ *
+ * The value maps the pointer's vertical DELTA since pointerdown through the
+ * captured range rather than its absolute y: grabbing a dot a few pixels
+ * off-centre keeps that offset instead of snapping the value to the pointer,
+ * and a horizontal-only drag (zero delta) returns the source value exactly -
+ * no quantization - so selecting a dot can never rewrite its value. Non-zero
+ * deltas are quantized to LANE_DRAG_VALUE_DECIMALS and clamped to the range.
+ * `pointerY` and `origin.y` are relative to the curve box, not the lane row.
+ * Undefined when the dragged point no longer exists - the track can change
+ * under a held pointer.
+ */
+export function dragCurveKeyframeTarget(
+  track: MotionTrack,
+  origin: LaneDragOrigin,
+  pointerX: number,
+  pointerY: number,
+  range: LaneRange,
+  widthPx: number,
+  valueRange: LaneValueRange,
+  heightPx: number = LANE_CURVE_HEIGHT_PX,
+): LaneDragTarget | undefined {
+  const source = track.find((point) => point.frame === origin.frame);
+  if (!source) return undefined;
+  const frame = dragKeyframeTargetFrame(track, origin.frame, pointerX, range, widthPx);
+  const span = valueRange.max - valueRange.min;
+  const delta = heightPx > 0 ? ((origin.y - pointerY) / heightPx) * span : 0;
+  // A zero vertical delta is not an edit: return the point's CURRENT value
+  // unquantized and unclamped. It can change under the pointer (undo), and a
+  // stored value may legitimately sit outside the captured window (a title
+  // scale below the flat-track floor), so neither may be rewritten here.
+  if (quantizeLaneValue(delta) === 0) return { frame, value: source.value, valueMoved: false };
+  return {
+    frame,
+    value: Math.min(
+      valueRange.max,
+      Math.max(valueRange.min, quantizeLaneValue(source.value + delta)),
+    ),
+    valueMoved: true,
+  };
+}
+
+/**
+ * Nearest curve-view dot to a pointer within `radiusPx`, or undefined. Dots
+ * on the curve sit at (frame -> x, value -> y), so the distance is 2D: a point
+ * whose frame is close but whose value is far is not a grab. `y` is relative
+ * to the lane row (the curve inset is applied here). Ties keep the earlier
+ * frame, matching grabKeyframeAtX.
+ */
+export function grabCurveKeyframeAt(
+  track: MotionTrack | undefined,
+  x: number,
+  y: number,
+  range: LaneRange,
+  widthPx: number,
+  valueRange: LaneValueRange,
+  heightPx: number = LANE_CURVE_HEIGHT_PX,
+  radiusPx: number = KEYFRAME_GRAB_RADIUS_PX,
+): number | undefined {
+  if (!track || track.length === 0) return undefined;
+  let nearest: number | undefined;
+  let best = Infinity;
+  for (const point of track) {
+    const dx = frameToLaneX(point.frame, range, widthPx) - x;
+    const dy = LANE_CURVE_INSET_PX + valueToLaneY(point.value, valueRange, heightPx) - y;
+    const distance = Math.hypot(dx, dy);
+    if (distance <= radiusPx && distance < best) {
+      best = distance;
+      nearest = point.frame;
+    }
+  }
+  return nearest;
+}
+
 /**
  * `track` with the point at `fromFrame` moved to `toFrame`, or undefined when
  * there is nothing to do: same frame, unknown source, or an occupied target.
@@ -285,6 +395,30 @@ export function moveKeyframeInTrack(
   if (index === -1 || track.some((point) => point.frame === toFrame)) return undefined;
   return track
     .map((point, at) => (at === index ? { ...point, frame: toFrame } : point))
+    .sort((a, b) => a.frame - b.frame);
+}
+
+/**
+ * `track` with the point at `fromFrame` moved to `toFrame` and its value set
+ * to `value` - the curve-view drag commit combines both axes. Follows
+ * moveKeyframeInTrack's rules (the point keeps its easing, an occupied target
+ * is refused, the result is sorted) and also edits the value in place when the
+ * frame did not change. Undefined when nothing would change. The input is not
+ * mutated.
+ */
+export function dragKeyframeInTrack(
+  track: MotionTrack,
+  fromFrame: number,
+  toFrame: number,
+  value: number,
+): MotionTrack | undefined {
+  const index = track.findIndex((point) => point.frame === fromFrame);
+  if (index === -1) return undefined;
+  const source = track[index]!;
+  if (toFrame !== fromFrame && track.some((point) => point.frame === toFrame)) return undefined;
+  if (toFrame === fromFrame && source.value === value) return undefined;
+  return track
+    .map((point, at) => (at === index ? { ...point, frame: toFrame, value } : point))
     .sort((a, b) => a.frame - b.frame);
 }
 
@@ -375,6 +509,60 @@ export function valueToLaneFraction(value: number, range: LaneValueRange): numbe
 /** SVG y for `value` in a `height`-tall box: the maximum value is at the top. */
 export function valueToLaneY(value: number, range: LaneValueRange, height = 100): number {
   return (1 - valueToLaneFraction(value, range)) * Math.max(0, height);
+}
+
+/**
+ * Inverse of valueToLaneY: the value at SVG y in a `height`-tall box, clamped
+ * to the range. A degenerate range has no height to invert against, so it
+ * returns its single value - the one valueToLaneY draws on the middle line.
+ */
+export function laneYToValue(y: number, range: LaneValueRange, height = 100): number {
+  const span = range.max - range.min;
+  if (!(span > 0) || !(height > 0) || !Number.isFinite(y)) return range.min;
+  const fraction = 1 - Math.min(1, Math.max(0, y / height));
+  return range.min + fraction * span;
+}
+
+/**
+ * Decimal places for values edited by dragging in curve view. The track
+ * sanitizers keep finite values as given, so this is a presentation-scale
+ * precision: 4 decimals is finer than a lane pixel can resolve and keeps the
+ * stored track readable.
+ */
+export const LANE_DRAG_VALUE_DECIMALS = 4;
+
+/** Round a dragged lane value to the stored precision. */
+export function quantizeLaneValue(
+  value: number,
+  decimals: number = LANE_DRAG_VALUE_DECIMALS,
+): number {
+  if (!Number.isFinite(value)) return 0;
+  const factor = 10 ** Math.max(0, Math.round(decimals));
+  return Math.round(value * factor) / factor;
+}
+
+/**
+ * Value range a curve drag maps against, captured once at drag start so the
+ * lane cannot re-normalize under the pointer (the curve rescales on the next
+ * render after the commit). The track's own span when it has one - `bounds`
+ * never rewrites stored values, so a title scale of 0.005 survives a
+ * frame-only drag even though the Size input floors at 0.01. A flat track
+ * (one point, or every value equal) gets a +/-1 window around its value so
+ * vertical dragging has something to move through, with `bounds` - the
+ * lane's domain, when it has one - keeping that window inside opacity 0..1,
+ * the volume dB range, or above zero for a title's text size.
+ */
+export function laneDragValueRange(
+  track: MotionTrack,
+  bounds?: Partial<LaneValueRange>,
+): LaneValueRange {
+  const range = laneValueRange(track);
+  if (range.max > range.min) return range;
+  let min = range.min - 1;
+  let max = range.min + 1;
+  if (bounds?.min !== undefined) min = Math.max(bounds.min, min);
+  if (bounds?.max !== undefined) max = Math.min(bounds.max, max);
+  return max > min ? { min, max } : { min: range.min, max: range.min };
 }
 
 /** Samples per eased segment in the curve view polyline. */
