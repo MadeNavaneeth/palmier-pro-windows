@@ -1252,8 +1252,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
             ? { omitted: countOmissions(mapping.omitted) }
             : {}),
         };
-      } catch (err: any) {
-        return { removed: 0, error: err.message };
+      } catch (err) {
+        return { removed: 0, error: err instanceof Error ? err.message : String(err) };
       }
     },
 
