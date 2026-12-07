@@ -115,8 +115,8 @@ export function registerAudioHandlers(): void {
         const resolved = resolveSilenceConfig(loadSilenceSettings(), config);
         const ranges = await detectSilenceForFile(filePath, resolved);
         return { success: true, ranges };
-      } catch (err: any) {
-        return { success: false, error: err.message };
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
       }
     },
   );
@@ -138,8 +138,8 @@ export function registerAudioHandlers(): void {
     try {
       const { envelope } = await extractRmsEnvelope(filePath);
       return { success: true, peaks: bucketPeaks(envelope, count) };
-    } catch (err: any) {
-      return { success: false, error: err.message };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 
@@ -165,8 +165,8 @@ export function registerAudioHandlers(): void {
         maxVolumeDb: parseFloat(maxMatch[1]),
         meanVolumeDb: meanMatch ? parseFloat(meanMatch[1]) : null,
       };
-    } catch (err: any) {
-      const message = err?.message ?? 'Volume analysis failed.';
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Volume analysis failed.';
       return { success: false, error: message };
     }
   });
