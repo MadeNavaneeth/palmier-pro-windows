@@ -264,7 +264,21 @@ export function TimelineKeyframeLanes({
     row: TimelineLaneRow,
     frame: number,
   ) => {
-    if (locked) return;
+    if (locked) {
+      // Inert, but the editing keys must not fall through to the window
+      // shortcuts (delete clip / step playhead) while a locked dot is focused.
+      if (
+        event.key === 'Delete'
+        || event.key === 'Backspace'
+        || event.key === 'ArrowLeft'
+        || event.key === 'ArrowRight'
+        || event.key === 'Insert'
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      return;
+    }
     // Delete/Backspace mirror Alt+click.
     if (event.key === 'Delete' || event.key === 'Backspace') {
       event.preventDefault();
