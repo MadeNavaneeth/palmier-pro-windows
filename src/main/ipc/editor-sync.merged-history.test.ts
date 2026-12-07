@@ -268,9 +268,33 @@ describe('reports that no longer describe this session', () => {
 
     expect(session.controller.undo()).toBe(false);
     expect(session.controller.getUndoRefusal()).toBe('blocked');
-    // The report contradicts main's accepted history, so the refusal is the
-    // recorded divergence, not a transient view of it.
-    expect(session.controller.undoRefusalMessage('undo')).toContain('already undone');
+    // No project write came with this report, so the mismatch is a temporary
+    // ordering veto, not a recorded divergence.
+    expect(session.controller.undoRefusalMessage('undo')).toContain('older history step');
+  });
+
+  it('does not record divergence for a late history report', () => {
+    const session = setup([1]);
+    const first = mainSideEdit(session, 'First');
+    const second = mainSideEdit(session, 'Second');
+    report(1, registration([{ kind: 'main', mainEntryId: first }]));
+
+    // The agent undoes the second step.
+    expect(session.controller.undo()).toBe(true);
+
+    // The window had adopted it, but its report arrives after the undo. A
+    // report replaces no project, so this is lag, not a conflict.
+    report(1, registration([
+      { kind: 'main', mainEntryId: first },
+      { kind: 'main', mainEntryId: second },
+    ]));
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.undoRefusalMessage('undo')).toContain('older history step');
+
+    // The undo push reconciles the window, whose clean report clears the
+    // temporary refusal - no document change needed.
+    report(1, registration([{ kind: 'main', mainEntryId: first }]));
+    expect(session.controller.undo()).toBe(true);
   });
 
   it('drops main’s history when a window reports a cleared one', () => {

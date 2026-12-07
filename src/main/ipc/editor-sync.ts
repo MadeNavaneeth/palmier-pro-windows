@@ -340,7 +340,6 @@ function registerWindowHistory(
       ledger.diverged = MERGED_HISTORY_RELOADED;
     }
     ledger.windows.set(windowId, registration);
-    noteRegistrationConflict(session, ledger, registration);
     return;
   }
   if (previous && previous.epoch !== registration.epoch) {
@@ -355,19 +354,25 @@ function registerWindowHistory(
     ledger.mainEpoch = session.controller.getHistoryEpoch();
   }
   ledger.windows.set(windowId, registration);
-  noteRegistrationConflict(session, ledger, registration);
 }
 
 /**
- * Record when an accepted registration contradicts main's history.
+ * Record when an accepted project write came with a registration that
+ * contradicts main's history.
  *
- * A report naming main steps main has already undone is not a stale view to
- * wait out: the project it arrived with was ACCEPTED (the window is
- * authoritative for its session), so the document now holds work main's
- * history says is undone. Nothing in the stacks can repair that, and the
- * report may be the last this window ever sends - a window that closes takes
- * it out of the merged-order walk. Recording the divergence here, where the
- * write is accepted, keeps the refusal after the report is gone.
+ * A registration naming main steps main has already undone is not a stale
+ * view to wait out when the PROJECT it describes was ACCEPTED (the window is
+ * authoritative for its session): the document now holds work main's history
+ * says is undone. Nothing in the stacks can repair that, and the report may
+ * be the last this window ever sends - a window that closes takes it out of
+ * the merged-order walk. Recording the divergence keeps the refusal after the
+ * report is gone.
+ *
+ * Called only from the project-write path. A bare history report
+ * (`editor:report-history`) changes no project: a late report naming a step
+ * main has undone is lag, not conflict, and it reconciles when the window
+ * adopts that undo and reports again. Its mismatch stays a temporary veto in
+ * `mergedUndoTip`, which a clean report clears.
  *
  * It is deliberately not set for a report that merely lags: a window that has
  * not caught up with main's later undos still starts with main's stack, and
@@ -544,7 +549,12 @@ export function registerEditorSyncHandlers(
       // step really is the top.
       session.controller.setProjectFromMirror(parsed);
       if (registration) {
-        registerWindowHistory(session, currentLedger(session), event.sender.id, registration);
+        const ledger = currentLedger(session);
+        registerWindowHistory(session, ledger, event.sender.id, registration);
+        // The project was accepted, so a registration that contradicts main
+        // is a real divergence, not a lagging view: record it while the write
+        // is here, and keep it after the window and its report are gone.
+        noteRegistrationConflict(session, ledger, registration);
       } else if (carriesAuthoredChange(before, parsed)) {
         currentLedger(session).unregisteredWrites += 1;
       }
