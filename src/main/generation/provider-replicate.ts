@@ -17,6 +17,7 @@
 import type {
   GenerationDurationLimits,
   GenerationExecutionContext,
+  GenerationModelCapabilities,
   GenerationProvider,
   GenerationRequest,
   GenerationResult,
@@ -127,6 +128,30 @@ export class ReplicateProvider implements GenerationProvider {
     // Provisional, from the model-page prose above: no duration input in
     // the schema, so there is no minimum to enforce — only the ceiling.
     return model === MINIMAX_VIDEO_01 ? { kind: 'range', maxSeconds: 6 } : undefined;
+  }
+
+  /**
+   * Conservative capabilities from what buildInput actually sends: only an
+   * image-type request can carry a reference (encodeReferenceImage refuses
+   * one for video and audio), so every video/audio model reads text only.
+   * Output types are exactly the getModels sections listing the model. The
+   * one description is the model-page fact already cited above.
+   */
+  getModelCapabilities(model: string): GenerationModelCapabilities | undefined {
+    if (this.getModels('image').includes(model)) {
+      return { input: ['text', 'image'], output: ['image'] };
+    }
+    if (model === MINIMAX_VIDEO_01) {
+      return {
+        input: ['text'],
+        output: ['video'],
+        description: 'Text-to-video; 6-second clips.',
+      };
+    }
+    if (this.getModels('audio').includes(model)) {
+      return { input: ['text'], output: ['audio'] };
+    }
+    return undefined;
   }
 
   async generate(

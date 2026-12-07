@@ -17,6 +17,7 @@
 import type {
   GenerationDurationLimits,
   GenerationExecutionContext,
+  GenerationModelCapabilities,
   GenerationProvider,
   GenerationRequest,
   GenerationResult,
@@ -149,6 +150,43 @@ export class FalProvider implements GenerationProvider {
     // string enum "5" | "10". No other catalogued fal model publishes
     // a duration limit here, so none is encoded for them.
     return model === KLING_V1_TEXT_TO_VIDEO ? { kind: 'enum', values: [5, 10] } : undefined;
+  }
+
+  /**
+   * Conservative capabilities from what buildPayload actually sends:
+   * image-type requests can carry image_url (except recraft, whose live
+   * schema has no such input), while a video request refuses any reference
+   * in encodeReferenceImage before submission, so its models read text only.
+   * Output types are exactly the getModels sections listing the model.
+   * Descriptions appear only where this adapter's own documentation states
+   * the fact.
+   */
+  getModelCapabilities(model: string): GenerationModelCapabilities | undefined {
+    if (model === RECRAFT_V3_TEXT_TO_IMAGE) {
+      return {
+        input: ['text'],
+        output: ['image'],
+        description: 'Text-to-image; no reference image input.',
+      };
+    }
+    if (this.getModels('image').includes(model)) {
+      return { input: ['text', 'image'], output: ['image'] };
+    }
+    if (model === KLING_V1_TEXT_TO_VIDEO) {
+      return {
+        input: ['text'],
+        output: ['video'],
+        description: 'Text-to-video; 5s or 10s duration.',
+      };
+    }
+    if (model === MINIMAX_VIDEO_01) {
+      return {
+        input: ['text'],
+        output: ['video'],
+        description: 'Text-to-video; prompt only.',
+      };
+    }
+    return undefined;
   }
 
   async generate(

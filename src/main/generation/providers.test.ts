@@ -183,6 +183,51 @@ describe('generation provider cancellation contracts', () => {
     for (const id of dead) expect(live, `${id} must not be catalogued`).not.toContain(id);
   });
 
+  it('publishes capability metadata only where the payload behavior supports it', () => {
+    const fal = new FalProvider();
+    // Image requests carry image_url for these; video requests refuse any
+    // reference before submission.
+    expect(fal.getModelCapabilities('fal-ai/flux/dev')).toEqual({
+      input: ['text', 'image'], output: ['image'],
+    });
+    expect(fal.getModelCapabilities('fal-ai/kling-video/v1/standard/text-to-video')).toEqual({
+      input: ['text'], output: ['video'], description: 'Text-to-video; 5s or 10s duration.',
+    });
+    expect(fal.getModelCapabilities('fal-ai/minimax/video-01')).toEqual({
+      input: ['text'], output: ['video'], description: 'Text-to-video; prompt only.',
+    });
+    // Recraft's live schema has no image_url, so it is not advertised as
+    // accepting one.
+    expect(fal.getModelCapabilities('fal-ai/recraft/v3/text-to-image')).toEqual({
+      input: ['text'], output: ['image'], description: 'Text-to-image; no reference image input.',
+    });
+
+    const replicate = new ReplicateProvider();
+    expect(replicate.getModelCapabilities('stability-ai/sdxl:latest')).toEqual({
+      input: ['text', 'image'], output: ['image'],
+    });
+    expect(replicate.getModelCapabilities('minimax/video-01')).toEqual({
+      input: ['text'], output: ['video'], description: 'Text-to-video; 6-second clips.',
+    });
+    expect(replicate.getModelCapabilities('meta/musicgen:latest')).toEqual({
+      input: ['text'], output: ['audio'],
+    });
+  });
+
+  it('has metadata for every catalogued model and none for an unknown one', () => {
+    const providers = [new FalProvider(), new ReplicateProvider()];
+    for (const provider of providers) {
+      for (const type of ['image', 'video', 'audio'] as const) {
+        for (const model of provider.getModels(type)) {
+          const capabilities = provider.getModelCapabilities(model);
+          expect(capabilities, `${provider.id} ${model}`).toBeDefined();
+          expect(capabilities?.output, `${provider.id} ${model} output`).toContain(type);
+        }
+      }
+      expect(provider.getModelCapabilities('not-a-model')).toBeUndefined();
+    }
+  });
+
   it('sends the recraft successor only supported keys (no negative_prompt)', async () => {
     const bodies: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
