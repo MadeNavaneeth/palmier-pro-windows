@@ -1237,7 +1237,12 @@ export class EditorController {  private project: Project;
   }
 
   redo(): boolean {
-    const result = this.history.redo(this.project);
+    const verdict = this.historyGuard?.('redo', this.history.redoEntryId()) ?? null;
+    if (typeof verdict === 'string' && verdict !== 'allow') {
+      this.history.noteBlocked(verdict);
+      return false;
+    }
+    const result = this.history.redo(this.project, verdict === 'allow');
     if (result) {
       this.project = result;
       this.coerceScope();

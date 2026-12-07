@@ -88,14 +88,22 @@ function sync(
   );
 }
 
-function undo(windowId: number, entryId?: number): {
+interface HistoryReply {
   success: boolean;
   error?: string;
-} {
-  return handler('editor:undo')({ sender: { id: windowId } }, entryId) as {
-    success: boolean;
-    error?: string;
-  };
+  entryId?: number;
+}
+
+function historyIpc(
+  channel: 'editor:undo' | 'editor:redo',
+  windowId: number,
+  entryId?: number,
+): HistoryReply {
+  return handler(channel)({ sender: { id: windowId } }, entryId) as HistoryReply;
+}
+
+function undo(windowId: number, entryId?: number): HistoryReply {
+  return historyIpc('editor:undo', windowId, entryId);
 }
 
 /** A main-side (agent/MCP) edit: one undoable history entry. */
@@ -323,6 +331,75 @@ describe('reports that no longer describe this session', () => {
     expect(session.controller.undo()).toBe(false);
     expect(session.controller.getUndoRefusal()).toBe('blocked');
     expect(session.controller.undoRefusalMessage('undo')).toContain('reloaded');
+  });
+});
+
+describe('redo coordination through the merged order', () => {
+  it('refuses a main redo once a window branch has truncated the redo tail', () => {
+    const session = setup([1]);
+    const first = mainSideEdit(session, 'First');
+    report(1, registration([{ kind: 'main', mainEntryId: first }]));
+    expect(session.controller.undo()).toBe(true);
+
+    // The user edits after the undo: new work, so main's redo tail is gone.
+    report(1, registration([{ kind: 'local', id: 10, name: 'moveClip' }]));
+
+    expect(session.controller.redo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('redo')).toContain('newer edits');
+    // The redo entry is untouched, so the stacks still agree.
+    expect(session.controller.getRedoEntryId()).toBe(first);
+  });
+
+  it('refuses a main redo under a window’s newer undone local step', () => {
+    const session = setup([1]);
+    const first = mainSideEdit(session, 'First');
+    report(1, registration([{ kind: 'main', mainEntryId: first }]));
+    // The window delegated the undo of the agent step...
+    expect(session.controller.undo()).toBe(true);
+    report(1, registration([], { redo: [{ kind: 'main', mainEntryId: first }] }));
+    // ...then made a local edit and undid it, so its redo top is the local step.
+    report(1, registration([], {
+      redo: [{ kind: 'main', mainEntryId: first }, { kind: 'local', id: 10, name: 'moveClip' }],
+    }));
+
+    expect(session.controller.redo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('redo')).toContain('newer undone edit');
+  });
+
+  it('allows a proven main redo and names the replayed entry', () => {
+    const session = setup([1]);
+    const first = mainSideEdit(session, 'First');
+    report(1, registration([{ kind: 'main', mainEntryId: first }]));
+    expect(session.controller.undo()).toBe(true);
+    const redoReport = registration([], { redo: [{ kind: 'main', mainEntryId: first }] });
+    report(1, redoReport);
+    // A registered push advanced the stale counter after the undo.
+    sync(1, { ...session.controller.getProject(), name: 'User edit' }, redoReport);
+
+    const redone = historyIpc('editor:redo', 1);
+    expect(redone.success).toBe(true);
+    expect(redone.entryId).toBe(first);
+    expect(session.controller.getRedoEntryId()).toBeNull();
+  });
+
+  it('does not prove a redo while the window report still shows the undone step', () => {
+    const session = setup([1]);
+    const first = mainSideEdit(session, 'First');
+    report(1, registration([{ kind: 'main', mainEntryId: first }]));
+    expect(session.controller.undo()).toBe(true);
+
+    // The window has not reconciled the undo push yet: its report still shows
+    // the step applied, which cannot be a prefix of main's stack. The redo is
+    // refused rather than guessed.
+    expect(session.controller.redo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('redo')).toContain('newer edits');
+
+    // Once the push reconciles the window, both histories name the same redo.
+    report(1, registration([], { redo: [{ kind: 'main', mainEntryId: first }] }));
+    expect(session.controller.redo()).toBe(true);
   });
 });
 

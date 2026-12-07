@@ -156,6 +156,8 @@ interface MainHistoryReply {
   success?: unknown;
   data?: unknown;
   sequence?: unknown;
+  /** The main entry a successful redo replayed, when the handler names it. */
+  entryId?: unknown;
   error?: unknown;
 }
 
@@ -273,7 +275,7 @@ export interface EditorSyncOptions {
    */
   requestMainHistory?: (
     direction: 'undo' | 'redo',
-    mainEntryId: number,
+    mainEntryId?: number,
   ) => Promise<unknown>;
 }
 
@@ -358,7 +360,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // set, inbound main pushes are held: they would otherwise publish a second
   // entry on top of the one the delegation is about to settle, and the reply
   // would then describe a project older than what the push already adopted.
-  let delegating: { direction: 'undo' | 'redo'; mainEntryId: number } | null = null;
+  let delegating: { direction: 'undo' | 'redo'; mainEntryId: number | null } | null = null;
   /** A second UI undo/redo pressed during the round trip, replayed after it. */
   let pendingHistoryAction: 'undo' | 'redo' | null = null;
   /**
@@ -496,6 +498,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     if (pendingLocal === pending && pending.json === json) {
       pendingLocal = null;
       drainQueuedRendererSyncs();
+      dispatchQueuedHistoryAction();
     }
   }
 
@@ -551,6 +554,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         if (pendingLocal === pending) {
           pendingLocal = null;
           drainQueuedRendererSyncs();
+          dispatchQueuedHistoryAction();
         }
         return;
       }
@@ -849,18 +853,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    */
   async function delegateHistoryAction(direction: 'undo' | 'redo'): Promise<void> {
     const origin = peekOrigin(direction);
-    if (!origin) {
+    if (!origin && !(direction === 'redo' && !controller.canRedo())) {
       // A press replayed after its delegation finished can land on an entry
       // this window authored, and a fresh press would have taken the local
       // path for it.
       localHistory(direction);
       return;
     }
-    delegating = { direction, mainEntryId: origin.mainEntryId };
+    delegating = { direction, mainEntryId: origin?.mainEntryId ?? null };
     let reply: MainHistoryReply | null = null;
     try {
       reply = asMainHistoryReply(
-        await options.requestMainHistory!(direction, origin.mainEntryId),
+        await options.requestMainHistory!(direction, origin?.mainEntryId),
       );
     } catch (error) {
       console.warn(
@@ -893,11 +897,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       }
       applyInbound(held.project, held.incoming, held.metadata);
     }
-    if (pendingHistoryAction) {
-      const next = pendingHistoryAction;
-      pendingHistoryAction = null;
-      requestHistoryAction(next);
-    }
+    dispatchQueuedHistoryAction();
   }
 
   /**
@@ -911,7 +911,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    */
   function applyMainHistoryReply(
     direction: 'undo' | 'redo',
-    origin: HistoryEntryOrigin,
+    origin: HistoryEntryOrigin | null,
     reply: MainHistoryReply,
   ): void {
     // The step this reply is about must still be the top of its stack. It can
@@ -921,14 +921,26 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // snapshot over newer work, and a refusal would raise a notice in a
     // document that never asked. A newer step wins either way, exactly the
     // priority a local write has over an inbound push.
+    //
+    // A reply issued with no shadow (`origin` null: the empty-redo press) has
+    // to find the same situation again - nothing local left to redo - or it is
+    // as stale as one whose entry moved.
     const current = peekOrigin(direction);
-    if (!current || current.mainEntryId !== origin.mainEntryId) return;
+    if (origin === null) {
+      if (current || controller.canRedo()) return;
+    } else if (!current || current.mainEntryId !== origin.mainEntryId) {
+      return;
+    }
     if (reply.success !== true) {
       const message = typeof reply.error === 'string' ? reply.error : null;
       if (message) useProjectStore.getState().recordUndoRefusal(message);
       return;
     }
     if (typeof reply.data !== 'object' || reply.data === null) return;
+    if (origin === null) {
+      adoptMainRedo(reply, direction);
+      return;
+    }
     if (direction === 'undo') controller.settleDelegatedUndo();
     else controller.settleDelegatedRedo();
     controller.setProjectSilent(reply.data as never);
@@ -945,18 +957,65 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // The settle moved the step to the other stack without notifying, so the
     // session would otherwise keep ordering against the pre-undo snapshot.
     reportHistory();
-    // Main tells us how far its renderer-sync order had advanced when it
-    // applied this step. A held sibling snapshot at or below that sequence was
-    // accepted BEFORE the step and still carries the project as it was then;
-    // advancing the gate here makes its replay a no-op instead of restoring
-    // content main has already undone. A sibling edit accepted after the step
-    // carries a higher sequence and still applies.
+    gateRendererSequence(reply);
+    useProjectStore.getState().clearUndoRefusal();
+  }
+
+  /**
+   * Adopt a redo main replayed for a window that had no shadow of it.
+   *
+   * There is no local step to settle: main moved a step it owns, and this
+   * window takes it as the shadow entry a tagged push would have created - or,
+   * if it already shadows it, reconciles the stacks instead of duplicating it.
+   */
+  function adoptMainRedo(reply: MainHistoryReply, direction: 'undo' | 'redo'): void {
+    if (direction !== 'redo') return;
+    const entryId = typeof reply.entryId === 'number'
+      && Number.isSafeInteger(reply.entryId)
+      && reply.entryId >= 1
+      ? reply.entryId
+      : null;
+    if (entryId === null) return;
+    const reconciliation = controller.reconcileMainEntry(entryId);
+    if (reconciliation.kind === 'blocked') {
+      reportDroppedSync('edit');
+      return;
+    }
+    if (reconciliation.kind === 'published') {
+      adopting = true;
+      adoptIntoStore(reply.data, { origin: 'main', mainEntryId: entryId });
+    } else {
+      adopting = true;
+      try {
+        controller.setProjectAnnounced(reply.data as never);
+      } finally {
+        adopting = false;
+      }
+      useTimelineStore.getState().syncFromController();
+      useProjectStore.getState().markDirty();
+      reportHistory();
+    }
+    mirror.markConfirmed(JSON.stringify(reply.data));
+    gateRendererSequence(reply);
+    useProjectStore.getState().clearUndoRefusal();
+  }
+
+  /**
+   * Advance the sibling-sequence gate by the reply's sequence.
+   *
+   * Main tells us how far its renderer-sync order had advanced when it applied
+   * the step. A held sibling snapshot at or below that sequence was accepted
+   * BEFORE the step and still carries the project as it was then; advancing
+   * the gate makes its replay a no-op instead of restoring content main has
+   * already undone. A sibling edit accepted after the step carries a higher
+   * sequence and still applies.
+   */
+  function gateRendererSequence(reply: MainHistoryReply): void {
     if (typeof reply.sequence === 'number'
       && Number.isSafeInteger(reply.sequence)
       && reply.sequence >= 0) {
       rendererSequence = Math.max(rendererSequence, reply.sequence);
     }
-    useProjectStore.getState().clearUndoRefusal();
   }
 
   /**
@@ -968,13 +1027,43 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       pendingHistoryAction = direction;
       return;
     }
-    // Nothing of main's on top: the local stack answers, synchronously, exactly
-    // as the store's own fallback did before the delegate existed.
+    const canDelegateRedo = direction === 'redo'
+      && options.requestMainHistory !== undefined
+      && !controller.canRedo();
+    const wantsMain = peekOrigin(direction) !== null || canDelegateRedo;
+    // A local write is outstanding, so the stacks the session would order
+    // against are about to change. Queue the press behind the push instead of
+    // racing it with a snapshot main has not accepted yet.
+    if (wantsMain && pendingLocal) {
+      pendingHistoryAction = direction;
+      return;
+    }
     if (!peekOrigin(direction)) {
+      // An empty local redo is still worth one question: main owns the merged
+      // redo, and may hold a step this window never shadowed - or refuse
+      // because newer work has made that step unreachable, which the amber
+      // notice then explains.
+      if (canDelegateRedo) {
+        void delegateHistoryAction(direction);
+        return;
+      }
       localHistory(direction);
       return;
     }
     void delegateHistoryAction(direction);
+  }
+
+  /**
+   * Run the press that was queued behind a delegation or a pending push.
+   *
+   * Cleared before the call so the replayed press queues itself again if it
+   * still cannot run, instead of recursing forever.
+   */
+  function dispatchQueuedHistoryAction(): void {
+    if (!pendingHistoryAction) return;
+    const next = pendingHistoryAction;
+    pendingHistoryAction = null;
+    requestHistoryAction(next);
   }
 
   const ready = (async () => {

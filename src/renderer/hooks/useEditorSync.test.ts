@@ -32,7 +32,7 @@ interface MountOptions {
   /** Main's reply to a renderer push. */
   reply?: (payload: string) => Promise<unknown>;
   /** Installs the main-history delegation the real hook wires to the IPC. */
-  requestMainHistory?: (direction: 'undo' | 'redo') => Promise<unknown>;
+  requestMainHistory?: (direction: 'undo' | 'redo', entryId?: number) => Promise<unknown>;
 }
 
 interface Mounted {
@@ -731,6 +731,8 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     controller().undo();
     const localRedoTop = controller().getProject();
     expect(controller().canRedo()).toBe(true);
+    // Let the local push settle: the press waits for it by design.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
 
     useTimelineStore.getState().undo();
     useTimelineStore.getState().redo();
@@ -851,6 +853,96 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
 
     // The refusal belongs to the document that was replaced, not this one.
     expect(useProjectStore.getState().undoRefusal).toBeNull();
+    window.sync.dispose();
+  });
+
+  it('restores a delegated agent step exactly once on redo', async () => {
+    const main = new EditorController(createEmptyProject('Main'));
+    main.adoptProject({ ...main.getProject(), name: 'Agent edit' });
+    const agentState = main.getProject();
+    const agentEntryId = main.getUndoEntryId()!;
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => {
+      const success = direction === 'undo' ? main.undo() : main.redo();
+      const refusal = success ? null : main.undoRefusalMessage(direction);
+      return {
+        success,
+        data: main.getProject(),
+        entryId: success ? main.getUndoEntryId() : undefined,
+        ...(refusal ? { error: refusal } : {}),
+      };
+    });
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, agentState, agentEntryId);
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    useTimelineStore.getState().redo();
+    await flushDelegation();
+
+    expect(requestMainHistory).toHaveBeenNthCalledWith(1, 'undo', agentEntryId);
+    expect(requestMainHistory).toHaveBeenNthCalledWith(2, 'redo', agentEntryId);
+    expect(controller().getProject()).toEqual(main.getProject());
+    // One shadow entry, not a duplicate appended by the redo.
+    expect(controller().getHistorySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: agentEntryId },
+    ]);
+    window.sync.dispose();
+  });
+
+  it('queues an empty-stack redo behind the pending push and surfaces main’s refusal', async () => {
+    const reason = 'Cannot redo: newer edits or undone steps are in the way.';
+    let calls = 0;
+    const requestMainHistory = vi.fn(async (
+      direction: 'undo' | 'redo',
+      entryId?: number,
+    ) => {
+      calls += 1;
+      if (calls === 1) return { success: true, data: createEmptyProject('After delegated undo') };
+      expect(direction).toBe('redo');
+      expect(entryId).toBeUndefined();
+      return { success: false, data: controller().getProject(), error: reason };
+    });
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledTimes(1);
+
+    // A local edit clears this window's redo, but main still holds the step.
+    controller().addTrack('video', 'Local edit');
+    useTimelineStore.getState().redo();
+    // The push is still pending, so the press waits for it instead of racing it.
+    expect(requestMainHistory).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    await flushDelegation();
+
+    expect(requestMainHistory).toHaveBeenCalledTimes(2);
+    expect(requestMainHistory).toHaveBeenNthCalledWith(2, 'redo', undefined);
+    // Main's reason reaches the app-level notice, and nothing moved locally.
+    expect(useProjectStore.getState().undoRefusal).toBe(reason);
+    expect(controller().canUndo()).toBe(true);
+    expect(controller().canRedo()).toBe(false);
+    window.sync.dispose();
+  });
+
+  it('redoes a local entry locally, without asking main', async () => {
+    const requestMainHistory = vi.fn(async () => ({
+      success: true,
+      data: createEmptyProject('Never adopted'),
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    const before = controller().getTracks().length;
+
+    controller().addTrack('video', 'Local edit');
+    controller().undo();
+    useTimelineStore.getState().redo();
+
+    expect(requestMainHistory).not.toHaveBeenCalled();
+    expect(controller().getTracks()).toHaveLength(before + 1);
     window.sync.dispose();
   });
 });

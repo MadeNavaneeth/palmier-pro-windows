@@ -189,6 +189,14 @@ const MERGED_HISTORY_CONFLICT =
   'Cannot undo: a window sent a project built on a history step the main process had already '
   + 'undone, so the two histories no longer describe the same document. Save and reopen the '
   + 'project to continue undoing across windows.';
+const MERGED_REDO_BLOCKED =
+  'Cannot redo: newer edits or undone steps are in the way, so this step can no longer be '
+  + 'replayed in order. Finish the history in the window first.';
+const MERGED_REDO_LOCAL =
+  'Cannot redo: a window has a newer undone edit that has to be redone first.';
+const MERGED_REDO_MOVED =
+  'Cannot redo: a window expects a different step next, so replaying this one would put the '
+  + 'two histories out of order.';
 
 /** Main's undo stack as identity, oldest first. */
 function mainUndoIds(session: Session): number[] {
@@ -267,6 +275,49 @@ function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
   return { kind: 'main', mainEntryId: mainTip };
 }
 
+/** Main's redo stack as identity, bottom first (the top is the last). */
+function mainRedoIds(session: Session): number[] {
+  return session.controller.getHistoryRedoSnapshot().map((entry) => (
+    entry.kind === 'local' ? entry.id : entry.mainEntryId
+  ));
+}
+
+/**
+ * Which step a redo would replay next in the merged history.
+ *
+ * Redo walks the same one sequence back forward, so it is only meaningful when
+ * the undo side is settled at main's tip: a window branch is new work, and new
+ * work truncates the redo tail (main's own history clears its redo on publish,
+ * a window's does too, but the two stacks are separate).
+ *
+ * Given that, main's redo top is next UNLESS a window's redo stack disagrees:
+ * a local step on a window's redo top was undone more recently than anything
+ * main holds, and a main step there must be the very entry main would replay.
+ * Any other answer would replay a step out of order or duplicate one the
+ * window already shadows.
+ */
+function mergedRedoTip(session: Session, ledger: SessionHistoryLedger): MergedTip {
+  if (ledger.diverged !== null) return { kind: 'refused', reason: ledger.diverged };
+  const undo = mergedUndoTip(session, ledger);
+  if (undo.kind === 'refused') return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
+  if (undo.kind === 'renderer') return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
+
+  const redoIds = mainRedoIds(session);
+  const redoTip = redoIds[redoIds.length - 1] ?? null;
+  if (redoTip === null) return { kind: 'none' };
+
+  for (const [windowId, report] of ledger.windows) {
+    // A closed window has no next redo: its undone steps are not applied, and
+    // nothing it held on redo is reachable from its stack any more.
+    if (!session.windows.has(windowId)) continue;
+    const top = report.redo[report.redo.length - 1];
+    if (!top) continue;
+    if (top.kind === 'local') return { kind: 'refused', reason: MERGED_REDO_LOCAL };
+    if (top.mainEntryId !== redoTip) return { kind: 'refused', reason: MERGED_REDO_MOVED };
+  }
+  return { kind: 'main', mainEntryId: redoTip };
+}
+
 /**
  * Whether any live window holds authored mutations that no history entry
  * covers (a media import adds assets without a command). Their effect cannot
@@ -285,23 +336,24 @@ function hasUnhistoryedWrites(ledger: SessionHistoryLedger): boolean {
 /**
  * Install the merged-order veto on the session's controller.
  *
- * Only UNDO is gated in phase 2a: redo coordination is phase 2b, and the stale
- * counter still guards it. The veto returns `'allow'` only for the one case it
- * can prove - the entry is the merged top - which is what lets a legitimate
- * undo survive after "edit, then undo the edit" (the counter cannot see that
- * the edit was undone, the ledger can). With no trustworthy report it stays
- * out of the way, and the counter decides exactly as before.
+ * Both directions are gated now: undo by `mergedUndoTip`, redo by
+ * `mergedRedoTip`. The veto returns `'allow'` only for the one case it can
+ * prove - the entry is next in the merged order - which is what lets a
+ * legitimate step survive after "edit, then undo the edit" (the stale counter
+ * cannot see that the edit was undone, the ledger can). With no trustworthy
+ * report it stays out of the way, and the counter decides exactly as before.
  */
 function installHistoryGuard(session: Session): void {
   session.controller.setHistoryGuard((direction, entryId) => {
-    if (direction !== 'undo') return null;
     // Nothing to order against: let the history report the empty stack itself.
     if (entryId === null) return null;
     const ledger = currentLedger(session);
     // Vetoes always apply: a window branch above main's top makes ANY main
-    // undo unsafe, whatever else the session has seen. Only the override below
+    // step unsafe, whatever else the session has seen. Only the override below
     // needs a clean ledger, because it is a proof.
-    const tip = mergedUndoTip(session, ledger);
+    const tip = direction === 'undo'
+      ? mergedUndoTip(session, ledger)
+      : mergedRedoTip(session, ledger);
     if (tip.kind === 'refused') return tip.reason;
     if (tip.kind === 'renderer') return MERGED_HISTORY_MOVED;
     // An unregistered push may have written the project behind the history's
@@ -511,10 +563,14 @@ export function registerEditorSyncHandlers(
     if (mismatch) return { success: false, data: controller.getProject(), error: mismatch };
     const success = controller.redo();
     const refusal = success ? null : controller.undoRefusalMessage('redo');
+    const entryId = success ? controller.getUndoEntryId() : null;
     return {
       success,
       data: controller.getProject(),
       ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
+      // Which main step was replayed, so a window that had no shadow of it can
+      // reconcile instead of appending a second copy.
+      ...(entryId === null ? {} : { entryId }),
       ...(refusal ? { error: refusal } : {}),
     };
   });
