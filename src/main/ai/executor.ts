@@ -523,7 +523,7 @@ export class ToolExecutor {
       return await this.dispatch(toolName, validated);
     } catch (err) {
       if (err instanceof z.ZodError) {
-        return { success: false, error: `Validation error: ${err.errors.map((e) => e.message).join(', ')}` };
+        return { success: false, error: `Validation error: ${err.issues.map((e) => e.message).join(', ')}` };
       }
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
