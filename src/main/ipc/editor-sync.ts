@@ -19,7 +19,12 @@
  * came from, in two shapes the receiving side tells apart:
  *
  *   { source: 'renderer', sequence }  a sibling window's write
- *   { source: 'main', kind }          a main-side (agent/MCP) notification
+ *   { source: 'main', kind, sequence }  a main-side (agent/MCP) notification
+ *
+ * Both shapes draw their sequence from the one per-session counter below:
+ * renderer broadcasts, main broadcasts and the undo/redo reply watermark are
+ * points on a single order, so a window can tell a snapshot broadcast before
+ * a delegated step from one broadcast after it, whichever direction sent it.
  *
  * A main-side `edit` also carries `mainEntryId`, the id of the main history
  * entry it published (see `CommandHistory`). The window tags the one undoable
@@ -76,9 +81,14 @@ const RENDERER_SYNC_SOURCE = 'renderer';
 const MAIN_SYNC_SOURCE = 'main';
 
 /**
- * Main-process order for renderer snapshots. The sender is acknowledged with
- * the same sequence, so it can reject an older sibling event that arrives
- * after its own concurrent snapshot has already won the session.
+ * The session's one sequence counter, shared by every direction. A renderer
+ * sender is acknowledged with the value its broadcast drew, so it can reject
+ * an older sibling event that arrives after its own concurrent snapshot has
+ * already won the session; a main-side broadcast draws the next value and
+ * stamps it on its tag, so a window holding that push during a delegation can
+ * tell whether it predates the delegated step the reply settles (at or below
+ * the reply's watermark) or followed it (above it). The undo/redo replies
+ * report the counter's current value without drawing a new one.
  */
 const rendererSyncSequences = new WeakMap<Session, number>();
 
@@ -565,12 +575,12 @@ export function registerEditorSyncHandlers(
   // identically is the ambiguity this handler exists to avoid. `data` still
   // carries the unchanged project on both paths, and the success shape is
   // untouched.
-  // The reply also carries the renderer sync sequence main had reached when it
-  // processed the step. A window holds sibling snapshots during a delegation,
-  // and one accepted BEFORE this step carries the project as it was then; the
+  // The reply also carries the session sequence main had reached when it
+  // processed the step. A window holds inbound snapshots during a delegation,
+  // and one broadcast BEFORE this step carries the project as it was then; the
   // sequence is what lets the window reject it on replay instead of restoring
-  // content main has already undone. Sibling pushes accepted after the step
-  // carry a higher sequence and still apply.
+  // content main has already undone. Pushes broadcast after the step carry a
+  // higher sequence and still apply.
   ipcMain.handle('editor:undo', (event, expectedEntryId?: unknown) => {
     const session = getSessionForSender(event.sender);
     if (!session) return { success: false, error: NO_SESSION_ERROR };
@@ -765,9 +775,16 @@ export function attachSessionEditorPush(session: Session): void {
         ? session.controller.getUndoEntryId()
         : null;
       lastSentRevision = revision;
+      // One sequence per broadcast, drawn here inside the timer like the
+      // payload: a burst collapsed into this push draws exactly one, every
+      // window of the session gets that same value, and it interleaves with
+      // the values renderer broadcasts draw from the same counter.
+      const sequence = (rendererSyncSequences.get(session) ?? 0) + 1;
+      rendererSyncSequences.set(session, sequence);
       const metadata = {
         source: MAIN_SYNC_SOURCE,
         kind: collapsedKind,
+        sequence,
         ...(mainEntryId === null ? {} : { mainEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
       };

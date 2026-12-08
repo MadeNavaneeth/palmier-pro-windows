@@ -211,6 +211,25 @@ describe('a refused push is reported', () => {
 
     window.sync.dispose();
   });
+
+  it('still discards and records a sequenced push while a local write is outstanding', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    edit();
+    // Fresh on the session order (the mount push was acknowledged as
+    // sequence 1), so the sequence gate passes it and the pending-local
+    // refusal is what drops it: discarded, and recorded as the loss it is.
+    window.apply(agentEdit(baseline, 300), { source: 'main', kind: 'edit', sequence: 2 });
+
+    expect(conflict()).toEqual({ kind: 'edit', dropped: 1 });
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(JSON.parse(window.pushes[0]).timeline.clips[0].startFrame).toBe(30);
+
+    window.sync.dispose();
+  });
 });
 
 describe('the ordinary cases stay silent', () => {

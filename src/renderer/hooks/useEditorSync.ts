@@ -89,6 +89,13 @@ interface MainSyncMetadata {
    */
   mainEntryId?: number;
   filePath?: string | null;
+  /**
+   * The session sequence this broadcast drew from main's one counter. The
+   * same counter renderer broadcasts and the undo/redo reply watermark draw
+   * from, so a held push at or below the watermark predates the settled step
+   * and one above it followed it.
+   */
+  sequence?: number;
 }
 
 interface PendingLocalSync {
@@ -112,6 +119,7 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
     kind?: unknown;
     mainEntryId?: unknown;
     filePath?: unknown;
+    sequence?: unknown;
   };
   // A filePath that is neither a path nor absent is not a tag this window can
   // act on, so the whole tag is refused and the push falls back to the
@@ -129,8 +137,27 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
       || candidate.mainEntryId < 1)) {
     return false;
   }
+  // The sequence is different: an invalid one is treated as absent (see
+  // `mainPushSequence`), never as a reason to refuse the whole tag. Refusing
+  // it would downgrade a tagged edit to the untagged default over a field this
+  // window can simply do without, while the kind and entry id are still sound.
   return candidate.source === 'main'
     && (candidate.kind === 'edit' || candidate.kind === 'playhead');
+}
+
+/**
+ * The sequence a main push carries, or undefined when it carries none this
+ * window can act on: untagged pushes, and tags whose sequence is not a safe
+ * non-negative integer, are seq-absent and keep the legacy behaviour.
+ */
+function mainPushSequence(metadata: unknown): number | undefined {
+  if (!isMainSyncMetadata(metadata)) return undefined;
+  const sequence = metadata.sequence;
+  return typeof sequence === 'number'
+    && Number.isSafeInteger(sequence)
+    && sequence >= 0
+    ? sequence
+    : undefined;
 }
 
 /**
@@ -627,6 +654,16 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    */
   function applyMainPush(project: unknown, incoming: string, metadata?: unknown): void {
     try {
+      // A sequenced main push at or below the gate this window has already
+      // accepted (or been settled past, by a delegation reply) is stale: main
+      // broadcast the state it now holds after this snapshot, so adopting it
+      // would restore content that has already been superseded. This is the
+      // same gate sibling renderer pushes are held to, now fed by main's own
+      // broadcasts because both draw from the one session counter. A push
+      // with no usable sequence is seq-absent and passes, as it always did.
+      const sequence = mainPushSequence(metadata);
+      if (sequence !== undefined && sequence <= rendererSequence) return;
+
       // This window's own state, echoed back. Checked before the pending-local
       // guard below, because an echo is not a change from another editor: main
       // demonstrably already holds it, so refusing it costs nothing whatever
@@ -639,6 +676,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // announcement on applying the push, and skipping it here left the path
       // riding every later push for the life of the session.
       if (mirror.isEcho(incoming)) {
+        // An echo is still a broadcast on the session order: consume its
+        // sequence, or a later replay of a snapshot broadcast before it could
+        // be taken for newer than the state main demonstrably holds.
+        if (sequence !== undefined) {
+          rendererSequence = Math.max(rendererSequence, sequence);
+        }
         if (isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
           adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
         }
@@ -673,6 +716,13 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (pendingLocal) {
         reportDroppedSync(isMainSyncMetadata(metadata) ? metadata.kind : 'edit');
         return;
+      }
+
+      // Taken in from here: consume the sequence, so a replay of any snapshot
+      // broadcast before this one is gated out above instead of being adopted
+      // a second time over the state it preceded.
+      if (sequence !== undefined) {
+        rendererSequence = Math.max(rendererSequence, sequence);
       }
 
       // Main demonstrably holds this state, so it need not be echoed back.
@@ -890,14 +940,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     }
     if (reply) applyMainHistoryReply(direction, origin, reply, generation);
     // Held pushes are normally the echo of the state just adopted, and are
-    // dropped by the mirror. A held CURSOR push is the one that can be older
-    // than the reply: it may have been sent before main processed the step, and
-    // its snapshot then carries the pre-step content. A cursor is not work, so
-    // the position is dropped rather than applied over the settled project;
-    // telling a stale edit push from a newer one needs an ordering key, which
-    // is the follow-up sequence work.
+    // dropped by the mirror. A held sequenced push needs no content guess:
+    // the reply advanced the gate to main's sequence when it processed the
+    // step, so a held main push at or below it predates the step and is gated
+    // out in applyMainPush, and one above it followed the step and applies.
+    // The content heuristic below is the legacy fallback for seq-absent
+    // pushes only: a held CURSOR push with no sequence may have been sent
+    // before main processed the step, and its snapshot then carries the
+    // pre-step content. A cursor is not work, so the position is dropped
+    // rather than applied over the settled project.
     for (const held of queuedInboundPushes.splice(0)) {
       if (!isRendererSyncMetadata(held.metadata)
+        && mainPushSequence(held.metadata) === undefined
         && isMainSyncMetadata(held.metadata) && held.metadata.kind === 'playhead'
         && !sameProjectExceptPlayhead(controller.getProject(), held.project as Project)) {
         continue;
@@ -1013,13 +1067,14 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   /**
-   * Advance the sibling-sequence gate by the reply's sequence.
+   * Advance the session-sequence gate by the reply's sequence.
    *
-   * Main tells us how far its renderer-sync order had advanced when it applied
-   * the step. A held sibling snapshot at or below that sequence was accepted
+   * Main tells us how far its one session order had advanced when it applied
+   * the step. A held snapshot — a sibling's, or main's own broadcast, both of
+   * which draw from that order — at or below that sequence was broadcast
    * BEFORE the step and still carries the project as it was then; advancing
    * the gate makes its replay a no-op instead of restoring content main has
-   * already undone. A sibling edit accepted after the step carries a higher
+   * already undone. A push broadcast after the step carries a higher
    * sequence and still applies.
    */
   function gateRendererSequence(reply: MainHistoryReply): void {

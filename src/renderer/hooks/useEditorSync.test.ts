@@ -763,7 +763,8 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
 
     useTimelineStore.getState().undo();
     // Sent before main processed the undo: it carries the pre-undo document
-    // plus a cursor, and it is held until the reply.
+    // plus a cursor, and it is held until the reply. It carries no sequence,
+    // so the legacy seq-absent content heuristic is what drops it.
     const stale = new EditorController(controller().getProject());
     stale.setPlayhead(45);
     window.apply(JSON.stringify(stale.getProject()), { source: 'main', kind: 'playhead' });
@@ -773,6 +774,59 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     // A cursor is not work: the older document it came with is dropped, and
     // only the settled project stands.
     expect(controller().getProject().name).toBe('Settled');
+    window.sync.dispose();
+  });
+
+  it('does not apply a held main edit at or below the reply sequence', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Broadcast before main processed the undo, so it carries the pre-step
+    // document in an edit snapshot, held until the reply. Its sequence is the
+    // reply's own watermark: at the gate, therefore stale.
+    window.apply(JSON.stringify(projectWithWork('Stale held edit')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+    });
+    resolveReply!({ success: true, data: createEmptyProject('Settled'), sequence: 5 });
+    await flushDelegation();
+
+    // Only the settled project stands, and the held edit left no undo step.
+    expect(controller().getProject().name).toBe('Settled');
+    expect(controller().canUndo()).toBe(false);
+    expect(controller().canRedo()).toBe(true);
+    window.sync.dispose();
+  });
+
+  it('applies a held main edit above the reply sequence', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Broadcast after main processed the step, so it is newer than the reply
+    // and must survive the drain even though it arrived during the flight.
+    window.apply(JSON.stringify(projectWithWork('Newer held edit')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 6,
+    });
+    resolveReply!({ success: true, data: createEmptyProject('Settled'), sequence: 5 });
+    await flushDelegation();
+
+    expect(controller().getProject().name).toBe('Newer held edit');
+    expect(controller().canUndo()).toBe(true);
     window.sync.dispose();
   });
 
