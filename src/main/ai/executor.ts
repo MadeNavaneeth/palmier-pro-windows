@@ -2009,6 +2009,15 @@ export class ToolExecutor {
           // overwrites the project the agent just discarded.
           this.rememberSessionPath(null);
           this.editor.adoptProject(project, 'New project');
+          // Drop the switch entry itself, here, rather than waiting for a
+          // window's cleared-history report: until that report lands, an
+          // agent/MCP undo in main would pass the history guard (no window
+          // branch is on record yet) and restore the replaced document --
+          // which every window would then adopt as an ordinary edit of the
+          // new document, resurrecting it. Clearing at the switch makes
+          // undo-of-the-switch impossible from the moment it completes;
+          // the window report later forgets again, harmlessly.
+          this.editor.forgetHistory();
           return {
             success: true,
             data: { name: project.name, tracks: project.timeline.tracks.length, clips: 0, media: 0 },
@@ -2034,6 +2043,9 @@ export class ToolExecutor {
           // a caller passing an id it could get wrong.
           this.rememberSessionPath(args.path);
           this.editor.adoptProject(project, 'Open project');
+          // As in new_project: the switch entry must not survive for an
+          // undo issued before a window reports the switch.
+          this.editor.forgetHistory();
           return {
             success: true,
             data: {

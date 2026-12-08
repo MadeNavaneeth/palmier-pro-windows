@@ -359,6 +359,11 @@ describe('a main-initiated switch clears both histories', () => {
     expect(useProjectStore.getState().filePath).toBeNull();
 
     expect(await agent('new_project', { name: 'Agent Scratch' })).toMatchObject({ success: true });
+    // Before any window could report the switch (the push has not even been
+    // broadcast yet), main already holds nothing to undo: an agent undo
+    // issued in the gap must fail, not restore the replaced document.
+    expect(main.controller.canUndo()).toBe(false);
+    expect(await agent('undo', {})).toMatchObject({ success: false });
     await settle();
 
     // The window took the new document entry-free: its local entry went

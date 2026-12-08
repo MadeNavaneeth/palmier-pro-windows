@@ -1182,8 +1182,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * history epoch), and the transient selection/playing state of the old
    * document goes with it. The adopting flag makes the sync subscriber treat
    * the notification as an adoption — mark dirty, report the cleared
-   * history with its new epoch (which is what drops main's history for the
-   * replaced document), and never echo the project back. No
+   * history with its new epoch (main already dropped the switch entry
+   * itself in the executor; the report drops anything main recorded for
+   * the replaced document since), and never echo the project back. No
    * ReplaceProjectCommand entry is published and no mainEntryId shadow is
    * reconciled: there is no step to undo back across a document identity
    * change. The epoch is recorded only after the load lands, so a malformed
