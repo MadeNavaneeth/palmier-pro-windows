@@ -88,6 +88,11 @@ interface MainSyncMetadata {
    * of reversing the snapshot here.
    */
   mainEntryId?: number;
+  /**
+   * Every main entry a collapsed burst published, oldest first, when this
+   * edit stands for a grouped turn. mainEntryId then names the top one.
+   */
+  mainEntryIds?: number[];
   filePath?: string | null;
   /**
    * The session's document epoch: how many main-initiated document switches
@@ -129,6 +134,7 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
     source?: unknown;
     kind?: unknown;
     mainEntryId?: unknown;
+    mainEntryIds?: unknown;
     filePath?: unknown;
     sequence?: unknown;
   };
@@ -147,6 +153,20 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
       || !Number.isSafeInteger(candidate.mainEntryId)
       || candidate.mainEntryId < 1)) {
     return false;
+  }
+  // Same whole-tag rule for a grouped turn: a group that cannot be enumerated
+  // as at least two distinct safe ids is not a tag this window can adopt as a
+  // delegable step, so the push falls back to the untagged default whole.
+  if (candidate.mainEntryIds !== undefined) {
+    const group = candidate.mainEntryIds;
+    if (!Array.isArray(group)
+      || group.length < 2
+      || !group.every((id) => typeof id === 'number'
+        && Number.isSafeInteger(id)
+        && id >= 1)
+      || new Set(group).size !== group.length) {
+      return false;
+    }
   }
   // The sequence is different: an invalid one is treated as absent (see
   // `mainPushSequence`), never as a reason to refuse the whole tag. Refusing
@@ -197,7 +217,15 @@ function mainPushDocumentEpoch(metadata: unknown): number | undefined {
  */
 function mainOriginOf(metadata: unknown): HistoryEntryOrigin | undefined {
   if (!isMainSyncMetadata(metadata)) return undefined;
-  if (metadata.kind !== 'edit' || metadata.mainEntryId === undefined) return undefined;
+  if (metadata.kind !== 'edit') return undefined;
+  if (metadata.mainEntryIds && metadata.mainEntryIds.length >= 2) {
+    return {
+      origin: 'main',
+      mainEntryId: metadata.mainEntryIds[metadata.mainEntryIds.length - 1],
+      mainEntryIds: [...metadata.mainEntryIds],
+    };
+  }
+  if (metadata.mainEntryId === undefined) return undefined;
   return { origin: 'main', mainEntryId: metadata.mainEntryId };
 }
 
@@ -540,6 +568,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   let lastReportedRevision = -1;
   let lastReportedEpoch = -1;
   let lastReportedSignature = '';
+  let historyReportInFlight: Promise<boolean> | null = null;
 
   /** This window's history as identity; what the session ledger orders. */
   function historyRegistration(): HistoryRegistration {
@@ -560,24 +589,76 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * last report. Deduped by revision and epoch so a playhead notification (the
    * common case) costs nothing.
    */
-  function reportHistory(): void {
-    if (disposed || !options.reportHistory) return;
+  /**
+   * Report now and await the delivery: a grouped delegation must know the
+   * session ledger holds the singles before its first delegated call, and
+   * after each settle before the next. Ordinary transitions keep the
+   * fire-and-forget wrapper below.
+   */
+  function reportHistoryNow(): Promise<boolean> {
+    const report = options.reportHistory;
+    if (disposed || !report) return Promise.resolve(true);
     const revision = controller.getHistoryRevision();
     const epoch = controller.getHistoryEpoch();
-    if (revision === lastReportedRevision && epoch === lastReportedEpoch) return;
+    if (revision === lastReportedRevision && epoch === lastReportedEpoch) {
+      return historyReportInFlight ?? Promise.resolve(true);
+    }
     const registration = historyRegistration();
     const signature = JSON.stringify(registration);
+    if (signature === lastReportedSignature) {
+      return historyReportInFlight ?? Promise.resolve(true);
+    }
+    const previous = {
+      revision: lastReportedRevision,
+      epoch: lastReportedEpoch,
+      signature: lastReportedSignature,
+    };
     lastReportedRevision = revision;
     lastReportedEpoch = epoch;
-    if (signature === lastReportedSignature) return;
     lastReportedSignature = signature;
-    void options.reportHistory(registration).catch((error: unknown) => {
-      console.warn(
-        '[useEditorSync] Could not report this window\'s history to the main process; '
-        + 'cross-process undo order may be stale until the next report.',
-        error,
-      );
-    });
+    historyReportInFlight = (async (): Promise<boolean> => {
+      try {
+        const response: unknown = await report(registration);
+        if (typeof response === 'object' && response !== null
+          && (response as { success?: unknown }).success === false) {
+          throw new Error('The main process rejected the history report.');
+        }
+        return true;
+      } catch (error) {
+        console.warn(
+          '[useEditorSync] Could not report this window\'s history to the main process; '
+          + 'cross-process undo order may be stale until the next report.',
+          error,
+        );
+        // Roll the attempt markers back: this registration was never
+        // delivered, so the next report must resend it instead of deduping
+        // it away as though main already held it.
+        if (lastReportedRevision === revision && lastReportedEpoch === epoch
+          && lastReportedSignature === signature) {
+          lastReportedRevision = previous.revision;
+          lastReportedEpoch = previous.epoch;
+          lastReportedSignature = previous.signature;
+        }
+        return false;
+      }
+    })();
+    return historyReportInFlight;
+  }
+
+  /**
+   * Report until main accepts it (bounded immediate retries; a failure
+   * rolls the dedup markers back, so each retry really resends). Returns
+   * whether the session ledger now holds this window's stacks. A grouped
+   * delegation must not issue a member undo until this is true, both for
+   * the initial split report and between settled members.
+   */
+  async function reportHistoryWithRetry(): Promise<boolean> {
+    if (await reportHistoryNow()) return true;
+    if (await reportHistoryNow()) return true;
+    return reportHistoryNow();
+  }
+  function reportHistory(): void {
+    void reportHistoryNow();
   }
 
   function applyRendererSync(
@@ -1379,8 +1460,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // shadow. Appending it again would leave `[A, B, A]` against main's
       // `[A]` and no later undo could be ordered. Settle the shadow instead.
       if (isMainSyncMetadata(metadata) && metadata.kind === 'edit'
-        && metadata.mainEntryId !== undefined) {
-        const reconciliation = controller.reconcileMainEntry(metadata.mainEntryId);
+        && (metadata.mainEntryId !== undefined || metadata.mainEntryIds !== undefined)) {
+        const reconciliation = controller.reconcileMainEntry(
+          metadata.mainEntryId
+            ?? metadata.mainEntryIds![metadata.mainEntryIds!.length - 1],
+        );
         if (reconciliation.kind === 'blocked') {
           reportDroppedSync('edit');
           return;
@@ -1537,6 +1621,241 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   /**
+   * Replay what a delegation held back, once its reply is settled.
+   *
+   * A reconcile deferred while the delegation was in flight starts first:
+   * if main does not yet hold the latest local snapshot it is pushed and the
+   * replay queues behind that push, releasing on its settle in sequence
+   * order. Held pushes are normally the echo of the state just adopted and
+   * are dropped by the mirror; a held sequenced push at or below the reply
+   * watermark predates the step and is gated out, one above it followed the
+   * step and applies. The seq-absent cursor fallback drops a held cursor
+   * snapshot carrying pre-step content rather than applying it over the
+   * settled project.
+   */
+  function finishDelegation(): void {
+    pushLatestLocalSnapshotIfNeeded();
+    for (const held of queuedInboundPushes.splice(0)) {
+      if (!isRendererSyncMetadata(held.metadata)
+        && mainPushSequence(held.metadata) === undefined
+        && isMainSyncMetadata(held.metadata) && held.metadata.kind === 'playhead'
+        && !sameProjectExceptPlayhead(controller.getProject(), held.project as Project)) {
+        continue;
+      }
+      applyInbound(held.project, held.incoming, held.metadata);
+    }
+    drainQueuedMainPushes();
+    if (!pendingLocal && outstandingTransmissions === 0) {
+      dispatchQueuedHistoryAction();
+    }
+  }
+
+  /**
+   * Undo or redo a grouped agent turn whole, never part of it.
+   *
+   * The group entry is first expanded into single-id entries and that report
+   * is awaited, so the session ledger no longer shows a group on top: its
+   * mid-group refusal is what stops a main-side undo of one member, and it
+   * must not fire at the window own delegated steps. Each member is then
+   * delegated in order through the same reply path a single step takes, and
+   * each success settles only that member. Every call carries its expected
+   * entry id, so main refuses rather than reverses a different step if its
+   * stack moved; inbound pushes stay held behind the whole sequence.
+   *
+   * A refusal mid-group stops the sequence. The members already settled stay
+   * settled and the rest stay on the stack, which is exactly the prefix main
+   * still holds. When the refusal is a mismatch (an intervening main entry
+   * landed between members), the reply names the entry its project sits on
+   * and that shadow is reconciled before the snapshot is confirmed, so the
+   * intervening push cannot be suppressed as an echo; otherwise the last
+   * settled project already describes main and is left as it stands. The
+   * refusal reaches the amber notice: main sentence when it sent one, a
+   * grouped-turn sentence when it sent none. A history report that main
+   * never accepts stops the sequence before any further member is sent.
+   */
+  async function delegateGroupHistoryAction(
+    direction: 'undo' | 'redo',
+    origin: HistoryEntryOrigin,
+  ): Promise<void> {
+    delegating = { direction, mainEntryId: origin.mainEntryId };
+    const expectedIds = controller.splitTopMainGroup(direction);
+    if (!expectedIds) {
+      delegating = null;
+      localHistory(direction);
+      return;
+    }
+    const splitDelivered = await reportHistoryWithRetry();
+    if (disposed) {
+      delegating = null;
+      queuedInboundPushes.length = 0;
+      pendingHistoryAction = null;
+      return;
+    }
+    if (!splitDelivered) {
+      // Main never saw the split and no member was delegated: fold the group
+      // back whole (the ledger still shows it) instead of leaving singles
+      // main would refuse, and say so rather than sending an undo bound to
+      // be refused as a mid-group step.
+      controller.restoreTopMainGroup(direction, [...origin.mainEntryIds!]);
+      delegating = null;
+      useProjectStore.getState().recordUndoRefusal(
+        direction === 'undo'
+          ? 'Cannot undo: this window could not confirm its history with the main process, so the grouped step was left unchanged.'
+          : 'Cannot redo: this window could not confirm its history with the main process, so the grouped step was left unchanged.',
+      );
+      finishDelegation();
+      return;
+    }
+    let completed = true;
+    for (const expectedId of expectedIds) {
+      const current = peekOrigin(direction);
+      if (!current || current.mainEntryIds || current.mainEntryId !== expectedId) {
+        completed = false;
+        break;
+      }
+      const generation = {
+        revision: controller.getHistoryRevision(),
+        epoch: controller.getHistoryEpoch(),
+      };
+      let reply: MainHistoryReply | null = null;
+      try {
+        reply = asMainHistoryReply(
+          await options.requestMainHistory!(direction, expectedId),
+        );
+      } catch (error) {
+        console.warn(
+          '[useEditorSync] Could not reach the main process to undo/redo the grouped step.',
+          error,
+        );
+      }
+      if (disposed) {
+        delegating = null;
+        queuedInboundPushes.length = 0;
+        pendingHistoryAction = null;
+        return;
+      }
+      if (!reply) {
+        completed = false;
+        break;
+      }
+      if (reply.success !== true) {
+        applyMainHistoryReply(direction, current, reply, generation);
+        const still = peekOrigin(direction);
+        const stillExpected = still !== null
+          && !still.mainEntryIds
+          && still.mainEntryId === expectedId;
+        if (!stillExpected) {
+          completed = false;
+          break;
+        }
+        if (typeof reply.error !== 'string') {
+          useProjectStore.getState().recordUndoRefusal(
+            direction === 'undo'
+              ? 'Cannot undo: the grouped agent turn could not be undone in full in the main process.'
+              : 'Cannot redo: the grouped agent turn could not be redone in full in the main process.',
+          );
+        }
+        // A mismatch refusal carries the entry main's returned project sits
+        // on (an intervening publish or undo landed between members).
+        // Reconcile the shadow to it BEFORE confirming the snapshot:
+        // adopting the project and marking it confirmed without registering
+        // that entry would make its matching push arrive as an echo, leaving
+        // this window showing the intervening project while its stacks still
+        // name the refused member. With no intervening identity the returned
+        // project is the last settled one (or its push will register it on
+        // replay), so neither adopting nor confirming it here: the settled
+        // project and partitioned stacks already describe main exactly.
+        const interveningId = typeof reply.entryId === 'number'
+          && Number.isSafeInteger(reply.entryId)
+          && reply.entryId >= 1
+          && reply.entryId !== expectedId
+          ? reply.entryId
+          : null;
+        if (interveningId !== null && typeof reply.data === 'object' && reply.data !== null) {
+          const reconciliation = controller.reconcileMainEntry(interveningId);
+          if (reconciliation.kind === 'published') {
+            adopting = true;
+            try {
+              adoptIntoStore(reply.data, { origin: 'main', mainEntryId: interveningId });
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+          } else if (reconciliation.kind !== 'blocked') {
+            adopting = true;
+            try {
+              controller.setProjectAnnounced(reply.data as never);
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+          }
+          if (reconciliation.kind === 'blocked') {
+            reportDroppedSync('edit');
+          } else {
+            useProjectStore.getState().markDirty();
+            mirror.markConfirmed(JSON.stringify(reply.data));
+            noteDelegatedReplySnapshot();
+            gateRendererSequence(reply);
+            reportHistory();
+          }
+        }
+        completed = false;
+        break;
+      }
+      applyMainHistoryReply(direction, current, reply, generation);
+      // The settle just reported the singles; the next member call must not
+      // race that report, or the guard would order it against the pre-settle
+      // stack and refuse a step main is holding correctly.
+      let settleDelivered = await historyReportInFlight;
+      if (!settleDelivered) settleDelivered = await reportHistoryWithRetry();
+      if (disposed) {
+        delegating = null;
+        queuedInboundPushes.length = 0;
+        pendingHistoryAction = null;
+        return;
+      }
+      if (!settleDelivered) {
+        // Progress stands (settled members stay settled), but the next member
+        // must not be delegated against a ledger that still shows the
+        // pre-settle stack. Stop here; a later press resends the report
+        // (failure rolled the dedup markers back) and continues.
+        useProjectStore.getState().recordUndoRefusal(
+          direction === 'undo'
+            ? 'Cannot undo: the grouped agent turn was only partly undone; this window could not confirm its updated history with the main process.'
+            : 'Cannot redo: the grouped agent turn was only partly redone; this window could not confirm its updated history with the main process.',
+        );
+        completed = false;
+        break;
+      }
+      const after = peekOrigin(direction);
+      if (after && !after.mainEntryIds && after.mainEntryId === expectedId) {
+        completed = false;
+        break;
+      }
+    }
+    if (completed && !disposed) {
+      // Every member settled: fold the singles back into one group on the
+      // stack they landed on, so the reverse press is one whole-group step
+      // again instead of one press per member. A refusal above leaves the
+      // singles partitioned exactly where main stopped, and no fold happens.
+      const ascendingIds = direction === 'undo' ? [...expectedIds].reverse() : expectedIds;
+      controller.collapseTopMainGroup(direction, ascendingIds);
+      if (!(await reportHistoryWithRetry())) {
+        // The ledger still holds the singles (flattened identical), so unfold
+        // back to them rather than leave a folded group main never heard of.
+        controller.splitTopMainGroup(direction === 'undo' ? 'redo' : 'undo');
+      }
+    }
+    delegating = null;
+    if (disposed) {
+      queuedInboundPushes.length = 0;
+      pendingHistoryAction = null;
+      return;
+    }
+    finishDelegation();
+  }
+  /**
    * Hand one UI undo/redo of an adopted main-origin step back to the session's
    * history, and adopt the result without publishing a step of this window's
    * own.
@@ -1558,6 +1877,16 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // this window authored, and a fresh press would have taken the local
       // path for it.
       localHistory(direction);
+      return;
+    }
+    if (origin?.mainEntryIds && origin.mainEntryIds.length > 1) {
+      // No main channel: the local snapshot undo reverses the whole turn at
+      // once, which is exactly the net effect, so it stays correct there.
+      if (!options.requestMainHistory) {
+        localHistory(direction);
+        return;
+      }
+      await delegateGroupHistoryAction(direction, origin);
       return;
     }
     delegating = { direction, mainEntryId: origin?.mainEntryId ?? null };
@@ -1589,39 +1918,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       return;
     }
     if (reply) applyMainHistoryReply(direction, origin, reply, generation);
-    // A reconcile deferred while this delegation was in flight (its
-    // transmission settled mid-flight, but reconcileLatestLocalSnapshot
-    // returns while delegating) starts now, before the held pushes below
-    // are replayed: if main does not yet hold the latest local snapshot it
-    // is pushed first and the replay queues behind that push, releasing on
-    // its settle in sequence order. A still-pending write keeps ownership
-    // of the settle. (The full reconcile — drains plus dispatch — runs on
-    // that push's settle; the guarded dispatch below covers the no-push
-    // case.)
-    pushLatestLocalSnapshotIfNeeded();
-    // Held pushes are normally the echo of the state just adopted, and are
-    // dropped by the mirror. A held sequenced push needs no content guess:
-    // the reply advanced the gate to main's sequence when it processed the
-    // step, so a held main push at or below it predates the step and is gated
-    // out in applyMainPush, and one above it followed the step and applies.
-    // The content heuristic below is the legacy fallback for seq-absent
-    // pushes only: a held CURSOR push with no sequence may have been sent
-    // before main processed the step, and its snapshot then carries the
-    // pre-step content. A cursor is not work, so the position is dropped
-    // rather than applied over the settled project.
-    for (const held of queuedInboundPushes.splice(0)) {
-      if (!isRendererSyncMetadata(held.metadata)
-        && mainPushSequence(held.metadata) === undefined
-        && isMainSyncMetadata(held.metadata) && held.metadata.kind === 'playhead'
-        && !sameProjectExceptPlayhead(controller.getProject(), held.project as Project)) {
-        continue;
-      }
-      applyInbound(held.project, held.incoming, held.metadata);
-    }
-    drainQueuedMainPushes();
-    if (!pendingLocal && outstandingTransmissions === 0) {
-      dispatchQueuedHistoryAction();
-    }
+    finishDelegation();
   }
 
   /**

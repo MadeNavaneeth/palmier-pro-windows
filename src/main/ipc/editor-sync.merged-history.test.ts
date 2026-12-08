@@ -462,6 +462,96 @@ describe('redo coordination through the merged order', () => {
   });
 });
 
+describe('grouped agent turns (#331 phase 2b)', () => {
+  const grouped = (ids: number[]): HistoryRegistration['undo'] => [
+    { kind: 'main', mainEntryId: ids[ids.length - 1], mainEntryIds: [...ids] },
+  ];
+  const singles = (ids: number[]): HistoryRegistration['undo'] => (
+    ids.map((mainEntryId) => ({ kind: 'main' as const, mainEntryId }))
+  );
+
+  it('recognizes a group at the tip, then refuses a main undo into the group', () => {
+    const session = setup();
+    const ids = [
+      mainSideEdit(session, 'One'),
+      mainSideEdit(session, 'Two'),
+      mainSideEdit(session, 'Three'),
+    ];
+    report(1, registration(grouped(ids)));
+
+    // The window holds the whole turn as its top step. Undoing only the top
+    // command in main would strand the rest of the group describing a
+    // project main has moved off, so it is refused as its own reason.
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.undoRefusalMessage('undo')).toContain('grouped agent turn');
+    expect(session.controller.getProject().name).toBe('Three');
+    expect(session.controller.canUndo()).toBe(true);
+
+    // Once the window has expanded the group into singles and reported them
+    // (the whole-group delegation path), the same undo is a single step again
+    // and is allowed one member at a time.
+    report(1, registration(singles(ids)));
+    expect(session.controller.undo()).toBe(true);
+    expect(session.controller.getProject().name).toBe('Two');
+  });
+
+  it('orders a group below a local branch as the branch base, refusing the main undo as moved', () => {
+    const session = setup();
+    const ids = [mainSideEdit(session, 'One'), mainSideEdit(session, 'Two')];
+    report(1, registration([
+      ...grouped(ids),
+      { kind: 'local', id: 41, name: 'addTrack' },
+    ]));
+
+    expect(session.controller.undo()).toBe(false);
+    const reason = session.controller.undoRefusalMessage('undo') ?? '';
+    expect(reason).toContain('another window has newer edits');
+    expect(reason).not.toContain('grouped agent turn');
+  });
+
+  it('refuses a partial group overlap instead of lining it up by position', () => {
+    const session = setup();
+    mainSideEdit(session, 'One');
+    const tail = [mainSideEdit(session, 'Two'), mainSideEdit(session, 'Three')];
+    // A group naming only the tail of main stack is not a prefix segment:
+    // its flattened ids start at the second main entry, so the order is
+    // ambiguous and refused rather than guessed at.
+    report(1, registration(grouped(tail)));
+
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.undoRefusalMessage('undo'))
+      .toContain('based on an older history step');
+  });
+
+  it('refuses a main redo into a grouped step on the window redo top', () => {
+    const session = setup();
+    const ids = [mainSideEdit(session, 'One'), mainSideEdit(session, 'Two')];
+    // Undo both in main, proven through the singles a whole-group delegation
+    // reports, then show the group whole on the window redo stack.
+    report(1, registration(singles(ids)));
+    expect(session.controller.undo()).toBe(true);
+    // As each member settles the window report follows it, exactly as the
+    // delegation settles report between calls.
+    report(1, registration(singles(ids.slice(0, 1)), {
+      redo: singles([ids[1]]),
+    }));
+    expect(session.controller.undo()).toBe(true);
+    report(1, registration([], { redo: grouped(ids) }));
+
+    expect(session.controller.redo()).toBe(false);
+    expect(session.controller.undoRefusalMessage('redo')).toContain('grouped agent turn');
+  });
+
+  it('refuses a malformed group report whole instead of ordering against it', () => {
+    const session = setup();
+    mainSideEdit(session, 'One');
+    const reply = report(1, registration([
+      { kind: 'main', mainEntryId: 1, mainEntryIds: [1] },
+    ])) as { success: boolean };
+    expect(reply.success).toBe(false);
+  });
+});
+
 describe('the IPC path uses the same order', () => {
   it('refuses an expected entry that is no longer the merged top', () => {
     const session = setup();
