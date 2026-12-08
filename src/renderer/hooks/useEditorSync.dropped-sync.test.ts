@@ -656,6 +656,41 @@ describe('queue-not-drop: a held main push is ordered against the acknowledgemen
 
     window.sync.dispose();
   });
+  it('keeps the main entry when the winning sibling snapshot retains the held edit, without adopting its file', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+    window.reports.length = 0;
+
+    edit();
+    const payload = agentEditOnCurrentProject(300);
+    window.apply(payload, {
+      source: 'main',
+      kind: 'edit',
+      sequence: 3,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+    // The sibling applied that edit and moved only the playhead before its
+    // snapshot was accepted at sequence 4: its content retains the edit.
+    const retained = new EditorController(JSON.parse(payload) as Project);
+    retained.setPlayhead(120);
+    window.apply(JSON.stringify(retained.getProject()), { source: 'renderer', sequence: 4 });
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // The edit stands with its undo entry, under this window's own file:
+    // one undo returns to the local edit alone, not past the agent edit.
+    expect(controller().getClips()[0].startFrame).toBe(300);
+    expect(controller().getClips()[0].blendMode).toBe('multiply');
+    expect(controller().getPlayhead()).toBe(120);
+    expect(useProjectStore.getState().filePath).toBe('C:\\projects\\reported.vproj');
+    expect(window.reports).not.toContain('C:\\projects\\switched.vproj');
+    expect(controller().undo()).toBe(true);
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    expect(controller().getClips()[0].blendMode).toBe('multiply');
+
+    window.sync.dispose();
+  });
 });
 
 describe('droppedSyncNotice', () => {

@@ -416,6 +416,33 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    */
   let outstandingTransmissions = 0;
   /**
+   * Set only while drainQueuedMainPushes applies a held push whose content
+   * a higher-sequence sibling snapshot retains: the entry is published (the
+   * sibling's silent adopt would otherwise lose it) but its filePath
+   * announcement is not adopted, because the sibling snapshot — which
+   * carries no path — is the surviving content and the window's existing
+   * path belongs to it.
+   */
+  let suppressHeldMainFilePath = false;
+  /**
+   * The epoch in which a local transmission failed and its snapshot is
+   * still unsent (main never confirmed it). While set for the current
+   * epoch, inbound pushes are held at ingress like a pending write: applying
+   * one would replace the project holding the unsent edit and lose it
+   * silently. Cleared when a settle leaves main holding the current
+   * snapshot; a held push then drains in sequence order on the retry.
+   */
+  let unsentLocalEpoch: number | undefined;
+  /**
+   * Canonical snapshot of a delegated reply adopted while a local
+   * transmission was still outstanding. That transmission's late ack
+   * overwrites the reply's confirmed snapshot in StateMirror, which would
+   * make reconcile push the reply state over a held main edit broadcast
+   * after the reply. Remembered so reconcile can release the held queue
+   * first when the current state is still exactly this reply.
+   */
+  let delegatedReplySnapshot: { canonical: string; epoch: number } | undefined;
+  /**
    * Transmissions are serialized on this chain: a newer snapshot is not sent
    * until the previous acknowledgement has been processed. Main accepts and
    * broadcasts a write before its reply returns here, so two concurrent
@@ -601,17 +628,19 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    *
    * Cross-queue winner. Both queues draw from the one session counter and
    * carry full snapshots, so a queued sibling snapshot sequenced after a
-   * held main push supersedes that push entirely: the sibling snapshot is
-   * the state main accepted last. Such a main push is skipped here —
-   * silently, like every other stale full snapshot — rather than applied
-   * and then overwritten. Applying it first would publish an undo entry for
-   * a document the sibling snapshot replaces (redo would resurrect it under
-   * the sibling document's path), and adopting its filePath announcement
-   * would pair the sibling's surviving content with the superseded push's
-   * file. Identical project content settles nothing either way: the
-   * sibling snapshot carries no path, so content equality cannot tell
-   * which file the surviving snapshot belongs to, and the window's existing
-   * path is simply left in place.
+   * held main push decides that push's fate — with one refinement. If the
+   * sibling snapshot differs from the held push only in the playhead, it
+   * RETAINS the main edit (the sibling applied it, then moved the cursor):
+   * the main push is then applied so its undo entry is published — the
+   * sibling's silent adopt would otherwise keep the content but lose the
+   * entry — while its filePath announcement is suppressed, because the
+   * sibling snapshot carries no path and identical content cannot tell
+   * which file the surviving state belongs to. Otherwise the sibling
+   * snapshot supersedes the held push entirely (it is the state main
+   * accepted last) and the push is skipped here — silently, like every
+   * other stale full snapshot — instead of being applied and overwritten:
+   * publishing its entry would let redo resurrect a replaced document
+   * under the sibling document's path.
    *
    * refuseAll is the failed-transmission settlement: no acknowledgement
    * will order the held pushes against the unsent local write, so every
@@ -622,12 +651,12 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
     if (pendingLocal || delegating || outstandingTransmissions > 0) return;
     const watermark = refuseAll ? Number.POSITIVE_INFINITY : rendererSequence;
     const epoch = controller.getHistoryEpoch();
-    let highestRendererSequence: number | undefined;
+    let highestRenderer: { sequence: number; project: unknown } | undefined;
     if (!refuseAll) {
-      for (const sequence of queuedRendererSyncs.keys()) {
+      for (const [sequence, update] of queuedRendererSyncs.entries()) {
         if (sequence > watermark
-          && (highestRendererSequence === undefined || sequence > highestRendererSequence)) {
-          highestRendererSequence = sequence;
+          && (highestRenderer === undefined || sequence > highestRenderer.sequence)) {
+          highestRenderer = { sequence, project: update.project };
         }
       }
     }
@@ -638,7 +667,19 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
       if (held.epoch !== epoch) continue;
       const sequence = mainPushSequence(held.metadata);
       if (sequence !== undefined && sequence > watermark) {
-        if (highestRendererSequence !== undefined && sequence <= highestRendererSequence) {
+        if (highestRenderer !== undefined && sequence <= highestRenderer.sequence) {
+          if (!sameProjectExceptPlayhead(
+            held.project as Project,
+            highestRenderer.project as Project,
+          )) {
+            continue;
+          }
+          suppressHeldMainFilePath = true;
+          try {
+            applyMainPush(held.project, held.incoming, held.metadata);
+          } finally {
+            suppressHeldMainFilePath = false;
+          }
           continue;
         }
         applyMainPush(held.project, held.incoming, held.metadata);
@@ -646,6 +687,12 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
       }
       reportDroppedSync(isMainSyncMetadata(held.metadata) ? held.metadata.kind : 'edit');
     }
+  }
+
+  /** Whether a failed transmission left this epoch's snapshot unsent. */
+  function hasUnsentLocalEdit(): boolean {
+    return unsentLocalEpoch !== undefined
+      && unsentLocalEpoch === controller.getHistoryEpoch();
   }
 
 /**
@@ -672,7 +719,17 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * won before it can ignore an older sibling event.
    */
   async function pushToMain(json: string, pending: PendingLocalSync): Promise<void> {
-    const run = transmissionChain.then(() => transmitToMain(json, pending));
+    // Captured with the snapshot, at queue time: while this transmission
+    // waits on the chain the user may switch documents, and reading the
+    // then-current path/history at send time would send this snapshot under
+    // the new document's metadata. The epoch check in transmitToMain
+    // refuses a snapshot whose document was replaced meanwhile.
+    const captured = {
+      filePath: useProjectStore.getState().filePath,
+      history: historyRegistration(),
+      epoch: controller.getHistoryEpoch(),
+    };
+    const run = transmissionChain.then(() => transmitToMain(json, pending, captured));
     transmissionChain = run.then(
       () => undefined,
       () => undefined,
@@ -680,15 +737,32 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     await run;
   }
 
-  async function transmitToMain(json: string, pending: PendingLocalSync): Promise<void> {
+  async function transmitToMain(
+    json: string,
+    pending: PendingLocalSync,
+    captured: { filePath: string | null; history: HistoryRegistration; epoch: number },
+  ): Promise<void> {
+    if (disposed) return;
+    if (captured.epoch !== controller.getHistoryEpoch()) {
+      // The document this snapshot belongs to was replaced while it waited
+      // on the chain; its own replacement write is pending behind it and
+      // settles the queues. Never send it under the new document's metadata.
+      if (pendingLocal === pending && pending.json === json) {
+        pendingLocal = null;
+        drainQueuedMainPushes();
+        drainQueuedRendererSyncs();
+        if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
+      }
+      return;
+    }
     outstandingTransmissions += 1;
     let result: Awaited<ReturnType<typeof mirror.push>>;
     try {
       result = await mirror.push(json, async (payload) => {
         const response = await pushSnapshot(
           payload,
-          useProjectStore.getState().filePath,
-          historyRegistration(),
+          captured.filePath,
+          captured.history,
         );
         if (rendererSyncWasRejected(response)) {
           throw new Error('The main process rejected the renderer editor sync.');
@@ -715,6 +789,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // local write (pendingLocal === pending, or a newer one) keeps the
       // existing retry-on-next-edit behaviour, so this cannot loop: the
       // reconciled push fails with its own pending still set and stops here.
+      unsentLocalEpoch = controller.getHistoryEpoch();
       if (pendingLocal === pending && pending.json === json) {
         // This write is the current pending one and main refused it: no
         // acknowledgement will ever order the pushes held behind it, and
@@ -726,6 +801,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // its own settle orders the queue.
         pendingLocal = null;
         drainQueuedMainPushes(true);
+        // A press queued behind this write is settled with it, visibly: the
+        // stacks it would have acted on were never decided, and leaving it
+        // queued would replay it after some later press's delegation,
+        // moving two steps for two presses. Cancelling through the refusal
+        // notice keeps the press counted exactly once.
+        if (pendingHistoryAction) {
+          pendingHistoryAction = null;
+          useProjectStore.getState().recordUndoRefusal(
+            'Undo was cancelled: the edit before it could not be saved, '
+            + 'so the history it would act on is not decided yet.',
+          );
+        }
       } else if (!pendingLocal) {
         reconcileLatestLocalSnapshot();
       }
@@ -733,8 +820,20 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     }
     if (pendingLocal === pending && pending.json === json) {
       pendingLocal = null;
+      // This ack confirmed the latest local snapshot, so an earlier
+      // failure's unsent state is settled — clear it BEFORE the drains:
+      // applyMainPush re-checks the ingress hold, and a drain that left the
+      // flag set would re-queue the very pushes it is releasing.
+      if (!mirror.needsPush(controller.serialize())) {
+        unsentLocalEpoch = undefined;
+        delegatedReplySnapshot = undefined;
+      }
       drainQueuedMainPushes();
       drainQueuedRendererSyncs();
+      if (!mirror.needsPush(controller.serialize())) {
+        unsentLocalEpoch = undefined;
+        delegatedReplySnapshot = undefined;
+      }
       if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
       return;
     }
@@ -765,12 +864,53 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * latest snapshot, the queues drain immediately.
    */
   function reconcileLatestLocalSnapshot(): void {
-    if (pushLatestLocalSnapshotIfNeeded()) return;
     if (disposed || pendingLocal || delegating || outstandingTransmissions > 0) return;
     if (useTimelineStore.getState().isGestureFrameStaged()) return;
+    const json = controller.serialize();
+    if (!mirror.needsPush(json)) unsentLocalEpoch = undefined;
+    // A delegated reply adopted while this transmission was outstanding is
+    // still the current state, but the late ack overwrote its confirmed
+    // snapshot: pushing it now would stamp a fresh sequence over main edits
+    // broadcast after the reply and get them refused at drain. Release the
+    // held main queue first — those pushes were broadcast after the reply
+    // settled, so they apply over it in session order — and only push the
+    // latest snapshot afterwards if it is still unconfirmed.
+    if (delegatedReplySnapshot
+      && delegatedReplySnapshot.epoch === controller.getHistoryEpoch()) {
+      const canonical = JSON.stringify(JSON.parse(json) as unknown);
+      if (canonical === delegatedReplySnapshot.canonical && queuedMainPushes.length > 0) {
+        delegatedReplySnapshot = undefined;
+        drainQueuedMainPushes();
+      } else if (canonical !== delegatedReplySnapshot.canonical) {
+        // Local work superseded the reply snapshot; it is no longer the
+        // state a reconcile would push.
+        delegatedReplySnapshot = undefined;
+      }
+    }
+    if (pushLatestLocalSnapshotIfNeeded()) return;
     drainQueuedMainPushes();
     drainQueuedRendererSyncs();
+    if (!mirror.needsPush(controller.serialize())) {
+      unsentLocalEpoch = undefined;
+      delegatedReplySnapshot = undefined;
+    }
     dispatchQueuedHistoryAction();
+  }
+
+  /**
+   * Remember the just-adopted delegated reply snapshot when its
+   * confirmation can still be overwritten by an outstanding transmission's
+   * late ack (see reconcileLatestLocalSnapshot).
+   */
+  function noteDelegatedReplySnapshot(): void {
+    if (outstandingTransmissions === 0) {
+      delegatedReplySnapshot = undefined;
+      return;
+    }
+    delegatedReplySnapshot = {
+      canonical: JSON.stringify(JSON.parse(controller.serialize()) as unknown),
+      epoch: controller.getHistoryEpoch(),
+    };
   }
 
   /**
@@ -844,6 +984,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (useTimelineStore.getState().isGestureFrameStaged()) return;
       const json = controller.serialize();
       if (!mirror.needsPush(json)) {
+        // Main already holds this exact snapshot: any earlier failure's
+        // unsent state no longer exists.
+        unsentLocalEpoch = undefined;
         if (pendingLocal === pending) {
           pendingLocal = null;
           // Both drains hold while an older transmission is in flight; the
@@ -900,7 +1043,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // the acknowledgement watermark is not yet known here, so a sibling
       // snapshot sequenced after that transmission must wait for its settle
       // rather than apply against the stale gate.
-      if (pendingLocal || outstandingTransmissions > 0) {
+      if (pendingLocal || outstandingTransmissions > 0 || hasUnsentLocalEdit()) {
         queuedRendererSyncs.set(metadata.sequence, { project, incoming });
         return;
       }
@@ -960,7 +1103,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // snapshot this echo matches may already be superseded locally, so
         // its path announcement is not adopted now; like a refused push's
         // tag it stays pending in main for a later broadcast to carry.
-        if (outstandingTransmissions === 0
+        if (outstandingTransmissions === 0 && !suppressHeldMainFilePath
+          && !hasUnsentLocalEdit()
           && isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
           adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
         }
@@ -995,10 +1139,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // too, which is reported as the edit it might be, matching the
       // undoable default the adoption path below already assumes for it.
       // Held behind a pending write — and, once the needsPush settle has
-      // cleared pendingLocal, behind a transmission still outstanding: the
-      // acknowledgement watermark is not known until that settles, so the
-      // same hold applies at ingress as at drain.
-      if (pendingLocal || outstandingTransmissions > 0) {
+      // cleared pendingLocal, behind a transmission still outstanding (the
+      // acknowledgement watermark is not known until that settles) or
+      // behind an unsent local edit main refused (applying over it would
+      // discard work no notice reports): the same hold applies at ingress
+      // as at drain.
+      if (pendingLocal || outstandingTransmissions > 0 || hasUnsentLocalEdit()) {
         queuedMainPushes.push({
           project,
           incoming,
@@ -1026,8 +1172,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // a file whose project it does not hold, and the store's own report below
       // then hands the path back to the session it came from. `undefined` is
       // absent — the path did not change — while null is a change: the agent's
-      // `new_project` left the session holding no file at all.
-      if (isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
+      // `new_project` left the session holding no file at all. Suppressed
+      // while a retained push applies under a higher sibling snapshot (see
+      // drainQueuedMainPushes): the path follows the surviving snapshot.
+      if (!suppressHeldMainFilePath
+        && isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
         adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
       }
 
@@ -1324,6 +1473,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // that carries it be recognized as this window's own echo instead of
     // being adopted as a second undoable step.
     mirror.markConfirmed(JSON.stringify(reply.data));
+    noteDelegatedReplySnapshot();
     // The settle moved the step to the other stack without notifying, so the
     // session would otherwise keep ordering against the pre-undo snapshot.
     reportHistory();
@@ -1371,6 +1521,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       reportHistory();
     }
     mirror.markConfirmed(JSON.stringify(reply.data));
+    noteDelegatedReplySnapshot();
     adoptReplyFilePath(reply);
     gateRendererSequence(reply);
     useProjectStore.getState().clearUndoRefusal();

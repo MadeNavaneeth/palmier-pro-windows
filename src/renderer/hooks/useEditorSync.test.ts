@@ -618,6 +618,119 @@ describe('a main push never replaces the controller under a pending commit', () 
     window.sync.dispose();
   });
 
+  it('does not send a queued snapshot after the document it belongs to was replaced while it waited on the chain', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    controller().addClip({ assetId: 'a-edit', trackId: 'v1', startFrame: 42 });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    // A second edit queues behind the in-flight transmission on the chain...
+    controller().moveClip(controller().getClips()[0].id, 55);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    // ...and the user opens another document before it is sent. loadProject
+    // arms the new document's own write behind it on the chain.
+    controller().loadProject(createEmptyProject('B'));
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    releaseFirst!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The queued A snapshot was never sent under B's path/history: the
+    // sends are the first A edit and then B's own write.
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[0]).name).toBe('Local');
+    expect(JSON.parse(window.pushes[1]).name).toBe('B');
+    expect(JSON.parse(window.pushes[1]).timeline.clips).toHaveLength(0);
+    expect(controller().getProject().name).toBe('B');
+    window.sync.dispose();
+  });
+
+  it('does not send a transmission queued on the chain after dispose', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    controller().addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    controller().moveClip(controller().getClips()[0].id, 55);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    window.sync.dispose();
+    releaseFirst!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(window.pushes).toHaveLength(1);
+  });
+
+  it('holds a later main push behind an unsent local edit until its retry settles', async () => {
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        return calls === 2
+          ? { success: false, error: 'rejected' }
+          : { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+
+    controller().addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(useProjectStore.getState().droppedSync).toBeNull();
+
+    // The write was refused and settled (nothing was held behind it), but
+    // the edit is unsent: a later main push must not overwrite it silently.
+    window.apply(JSON.stringify(projectWithWork('Later agent')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 9,
+    });
+    expect(controller().getProject().name).toBe('Local');
+    expect(clipStarts()).toEqual([42]);
+
+    // The next local edit retries the snapshot first; only then is the
+    // held push ordered (sequenced after the retry ack, so it applies).
+    controller().moveClip(controller().getClips()[0].id, 55);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(JSON.parse(window.pushes[1]).timeline.clips[0].startFrame).toBe(55);
+    expect(controller().getProject().name).toBe('Later agent');
+    window.sync.dispose();
+  });
+
   it('ignores a sibling echo of this window’s own snapshot', async () => {
     const window = mount();
     await window.sync.ready;
@@ -988,6 +1101,108 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     expect(controller().getClips()[0].startFrame).toBe(30);
     expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
     expect(useProjectStore.getState().undoRefusal).toBe('Cannot undo: newer work is in the way.');
+    window.sync.dispose();
+  });
+
+  it('cancels a press queued behind a cursor write that fails, instead of replaying it after a later delegation', async () => {
+    let calls = 0;
+    const requestMainHistory = vi.fn(async () => ({
+      success: true,
+      data: createEmptyProject('Before agent'),
+      sequence: 5,
+    }));
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        return calls === 2
+          ? { success: false, error: 'rejected' }
+          : { success: true, sequence: calls };
+      },
+      requestMainHistory,
+    });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // A cursor write is outstanding; the undo press queues behind it.
+    controller().setPlayhead(10);
+    useTimelineStore.getState().undo();
+    expect(requestMainHistory).not.toHaveBeenCalled();
+
+    // The cursor write fails: the queued press is settled visibly with it.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(useProjectStore.getState().undoRefusal).toContain('cancelled');
+
+    // A fresh press delegates exactly once — the cancelled press is not
+    // replayed behind it to move a second step.
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledTimes(1);
+    expect(controller().getProject().name).toBe('Before agent');
+    window.sync.dispose();
+  });
+
+  it('applies a held agent edit broadcast after a delegated undo instead of reconciling the undo result over it', async () => {
+    let releaseCursor: (() => void) | null = null;
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseCursor = resolve;
+          });
+          return { success: true, sequence: 2 };
+        }
+        return { success: true, sequence: calls };
+      },
+      requestMainHistory,
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // A cursor write goes out and its ack is held; moving back to the
+    // confirmed playhead clears pendingLocal through the needsPush settle.
+    controller().setPlayhead(10);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    controller().setPlayhead(0);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // The delegated undo settles while the cursor ack is still outstanding,
+    // and a further agent edit broadcast after the reply is held behind
+    // the delegation.
+    useTimelineStore.getState().undo();
+    const agent = new EditorController(projectWithWork('After agent'));
+    agent.moveClip(agent.getClips()[0].id, 99);
+    window.apply(JSON.stringify(agent.getProject()), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+    });
+    resolveReply!({
+      success: true,
+      data: createEmptyProject('Before agent'),
+      sequence: 4,
+    });
+    await flushDelegation();
+
+    // The late cursor ack lands: its recorded snapshot must not turn the
+    // settled undo result into an unconfirmed snapshot to push over the
+    // held agent edit. The held edit applies first; nothing is re-pushed.
+    releaseCursor!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(window.pushes).toHaveLength(1);
+    expect(controller().getProject().name).toBe('After agent');
+    expect(controller().getClips()[0].startFrame).toBe(99);
+    expect(useProjectStore.getState().droppedSync).toBeNull();
     window.sync.dispose();
   });
 
