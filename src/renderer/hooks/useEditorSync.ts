@@ -28,14 +28,37 @@
  */
 
 import { useEffect } from 'react';
+import { nanoid } from 'nanoid';
 import { useTimelineStore } from '../store/timeline';
 import { useProjectStore, type DroppedSyncConflict } from '../store/project';
 import { StateMirror } from '../../shared/editor/state-mirror';
 import { asMirroredProject } from '../../shared/ui/detached-panels';
 import { sameProjectExceptPlayhead, type EditorController } from '../../shared/editor/controller';
+import type { HistoryEntryOrigin } from '../../shared/editor/commands';
+import type { HistoryRegistration } from '../../shared/editor/history-sync';
 import type { Project } from '../../shared/types/project';
 
 const PUSH_DEBOUNCE_MS = 300;
+
+/**
+ * One identity per controller, stable across mounts of it.
+ *
+ * A development StrictMode double-mount creates a second sync instance on the
+ * SAME controller; minting a fresh identity there would look like a reload to
+ * the session and disable cross-process undo. A real reload builds a new
+ * controller, which is exactly when the identity must change - so the
+ * controller object, not the mount, is what it is keyed by.
+ */
+const historyInstanceIds = new WeakMap<EditorController, string>();
+
+function historyInstanceId(controller: EditorController): string {
+  let id = historyInstanceIds.get(controller);
+  if (!id) {
+    id = nanoid();
+    historyInstanceIds.set(controller, id);
+  }
+  return id;
+}
 
 interface RendererSyncMetadata {
   source: 'renderer';
@@ -59,7 +82,36 @@ interface RendererSyncMetadata {
 interface MainSyncMetadata {
   source: 'main';
   kind: 'edit' | 'playhead';
+  /**
+   * The main history entry this `edit` carries. The adopted step is tagged
+   * with it, so a UI undo of that step can be delegated back to main instead
+   * of reversing the snapshot here.
+   */
+  mainEntryId?: number;
+  /**
+   * Every main entry a collapsed burst published, oldest first, when this
+   * edit stands for a grouped turn. mainEntryId then names the top one.
+   */
+  mainEntryIds?: number[];
   filePath?: string | null;
+  /**
+   * The session's document epoch: how many main-initiated document switches
+   * (the agent's new_project / open_project) main has drawn against this
+   * session. Present on every main broadcast once the first switch has been
+   * drawn, absent before it. A value newer than the one this window last
+   * applied is a document switch: the window clears its history and adopts
+   * the snapshot entry-free, instead of stacking a replacement document on
+   * top of the old document's undo entries. The same value again is an
+   * ordinary edit on the current document and changes nothing here.
+   */
+  documentEpoch?: number;
+  /**
+   * The session sequence this broadcast drew from main's one counter. The
+   * same counter renderer broadcasts and the undo/redo reply watermark draw
+   * from, so a held push at or below the watermark predates the settled step
+   * and one above it followed it.
+   */
+  sequence?: number;
 }
 
 interface PendingLocalSync {
@@ -78,7 +130,14 @@ function isRendererSyncMetadata(value: unknown): value is RendererSyncMetadata {
 
 function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
   if (typeof value !== 'object' || value === null) return false;
-  const candidate = value as { source?: unknown; kind?: unknown; filePath?: unknown };
+  const candidate = value as {
+    source?: unknown;
+    kind?: unknown;
+    mainEntryId?: unknown;
+    mainEntryIds?: unknown;
+    filePath?: unknown;
+    sequence?: unknown;
+  };
   // A filePath that is neither a path nor absent is not a tag this window can
   // act on, so the whole tag is refused and the push falls back to the
   // conservative untagged default rather than adopting half of it.
@@ -87,8 +146,119 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
     && typeof candidate.filePath !== 'string') {
     return false;
   }
+  // Same rule for the entry id: a tag naming an entry this window cannot
+  // identify is refused whole, never adopted as a step with a broken origin.
+  if (candidate.mainEntryId !== undefined
+    && (typeof candidate.mainEntryId !== 'number'
+      || !Number.isSafeInteger(candidate.mainEntryId)
+      || candidate.mainEntryId < 1)) {
+    return false;
+  }
+  // Same whole-tag rule for a grouped turn: a group that cannot be enumerated
+  // as at least two distinct safe ids is not a tag this window can adopt as a
+  // delegable step, so the push falls back to the untagged default whole.
+  if (candidate.mainEntryIds !== undefined) {
+    const group = candidate.mainEntryIds;
+    if (!Array.isArray(group)
+      || group.length < 2
+      || !group.every((id) => typeof id === 'number'
+        && Number.isSafeInteger(id)
+        && id >= 1)
+      || new Set(group).size !== group.length) {
+      return false;
+    }
+  }
+  // The sequence is different: an invalid one is treated as absent (see
+  // `mainPushSequence`), never as a reason to refuse the whole tag. Refusing
+  // it would downgrade a tagged edit to the untagged default over a field this
+  // window can simply do without, while the kind and entry id are still sound.
   return candidate.source === 'main'
     && (candidate.kind === 'edit' || candidate.kind === 'playhead');
+}
+
+/**
+ * The sequence a main push carries, or undefined when it carries none this
+ * window can act on: untagged pushes, and tags whose sequence is not a safe
+ * non-negative integer, are seq-absent and keep the legacy behaviour.
+ */
+function mainPushSequence(metadata: unknown): number | undefined {
+  if (!isMainSyncMetadata(metadata)) return undefined;
+  const sequence = metadata.sequence;
+  return typeof sequence === 'number'
+    && Number.isSafeInteger(sequence)
+    && sequence >= 0
+    ? sequence
+    : undefined;
+}
+
+/**
+ * The document epoch a main push carries, or undefined when it carries none
+ * this window can act on. Narrowed exactly like the sequence: an invalid
+ * value is treated as absent (today's behaviour — no switch is inferred),
+ * never as a reason to refuse the whole tag.
+ */
+function mainPushDocumentEpoch(metadata: unknown): number | undefined {
+  if (!isMainSyncMetadata(metadata)) return undefined;
+  const documentEpoch = metadata.documentEpoch;
+  return typeof documentEpoch === 'number'
+    && Number.isSafeInteger(documentEpoch)
+    && documentEpoch >= 0
+    ? documentEpoch
+    : undefined;
+}
+
+/**
+ * The main-history origin a push's adopted step should carry, or undefined
+ * when the push names none.
+ *
+ * Only an `edit` can: a playhead push published no command, and an untagged
+ * push is adopted as the conservative undoable default it always was, with no
+ * entry to delegate to.
+ */
+function mainOriginOf(metadata: unknown): HistoryEntryOrigin | undefined {
+  if (!isMainSyncMetadata(metadata)) return undefined;
+  if (metadata.kind !== 'edit') return undefined;
+  if (metadata.mainEntryIds && metadata.mainEntryIds.length >= 2) {
+    return {
+      origin: 'main',
+      mainEntryId: metadata.mainEntryIds[metadata.mainEntryIds.length - 1],
+      mainEntryIds: [...metadata.mainEntryIds],
+    };
+  }
+  if (metadata.mainEntryId === undefined) return undefined;
+  return { origin: 'main', mainEntryId: metadata.mainEntryId };
+}
+
+/**
+ * What `editor:undo` / `editor:redo` answer: a controller boolean, its
+ * project, the session sequence main had reached when it applied the step,
+ * the session's held file path when its record has one, and a refusal reason.
+ */
+interface MainHistoryReply {
+  success?: unknown;
+  data?: unknown;
+  sequence?: unknown;
+  filePath?: unknown;
+  /** The main entry a successful redo replayed, when the handler names it. */
+  entryId?: unknown;
+  error?: unknown;
+}
+
+function asMainHistoryReply(value: unknown): MainHistoryReply {
+  return typeof value === 'object' && value !== null ? value as MainHistoryReply : {};
+}
+
+/**
+ * The held file path a successful reply carries, or undefined when it carries
+ * none this window can act on. Null is a real answer — the session holds a
+ * document with no file — so only an absent or unusable value is undefined,
+ * and only undefined leaves the window's own path untouched.
+ */
+function mainHistoryReplyFilePath(reply: MainHistoryReply): string | null | undefined {
+  if (reply.filePath === null) return null;
+  return typeof reply.filePath === 'string' && reply.filePath.length > 0
+    ? reply.filePath
+    : undefined;
 }
 
 /**
@@ -146,17 +316,30 @@ export interface SessionProjectState {
   project: Project | null;
   /** The .vproj it came from, or null when the session holds no file. */
   filePath: string | null;
+  /**
+   * The session's document epoch at pull time, when main reported a usable
+   * one. A window seeding from the pull adopts this as the epoch it has
+   * already seen, so the next ordinary push of the same document is not
+   * mistaken for a switch.
+   */
+  documentEpoch?: number;
 }
 
 /** Narrow the session-state reply the same way the detached windows do (#286). */
 async function pullSessionState(): Promise<SessionProjectState> {
   const response: unknown = await window.palmier.editor.getState();
   const envelope = (typeof response === 'object' && response !== null)
-    ? response as { filePath?: unknown }
+    ? response as { filePath?: unknown; documentEpoch?: unknown }
     : {};
+  const documentEpoch = envelope.documentEpoch;
   return {
     project: asMirroredProject(response),
     filePath: typeof envelope.filePath === 'string' ? envelope.filePath : null,
+    ...(typeof documentEpoch === 'number'
+      && Number.isSafeInteger(documentEpoch)
+      && documentEpoch >= 0
+      ? { documentEpoch }
+      : {}),
   };
 }
 
@@ -172,12 +355,37 @@ export interface EditorSyncOptions {
    * is the one moment main learns which file the project it is being handed lives
    * in. Without it, a window whose snapshot won the session back from an agent
    * switch left main naming the agent's file over the window's project.
+   *
+   * `history` rides with it for the same reason: the push is the write the
+   * session has to account for, and a registration that arrived separately
+   * could be ordered before or after it. Sending them as one message makes
+   * "this project came from these stacks" atomic.
    */
-  pushSnapshot: (payload: string, filePath: string | null) => Promise<unknown>;
+  pushSnapshot: (
+    payload: string,
+    filePath: string | null,
+    history: HistoryRegistration,
+  ) => Promise<unknown>;
+  /**
+   * Report the window's history alone, for steps that change the stacks but
+   * no project: settling a delegated undo, for one. Absent where no session is
+   * reachable, exactly like `requestMainHistory`.
+   */
+  reportHistory?: (registration: HistoryRegistration) => Promise<unknown>;
   /** Listen for main -> renderer pushes; returns an unsubscribe. */
   onApply: (listener: (payload: unknown, metadata?: unknown) => void) => () => void;
   /** Report the renderer's project path to the session that owns the window. */
   reportSessionPath: (filePath: string | null) => Promise<unknown>;
+  /**
+   * Ask the session's main-process history to undo/redo one entry.
+   *
+   * Present only where a session is reachable. Without it an adopted AI step
+   * is undone on this window's local stack, exactly as before delegation.
+   */
+  requestMainHistory?: (
+    direction: 'undo' | 'redo',
+    mainEntryId?: number,
+  ) => Promise<unknown>;
 }
 
 export interface EditorSync {
@@ -215,10 +423,15 @@ export interface EditorSync {
  *     from the session. Tagged sibling pushes are held for the same reason and
  *     drained by main's acceptance sequence.
  *
- *     An untagged push inside that window is therefore DISCARDED — with main
- *     already told it landed. Sequencing the two is a separate, larger decision
- *     that is deliberately still open, so what happens here instead is that the
- *     refusal is recorded and shown: an agent edit lost this way is invisible
+ *     A main push inside that window is therefore HELD, not adopted and not
+ *     yet refused. When the local write settles, main's acknowledgement is
+ *     the watermark that orders the two: a held push sequenced AFTER that
+ *     acknowledgement was broadcast from a project that already includes the
+ *     local edit, so it applies through the ordinary path; one at or below
+ *     it predates the accepted write and is superseded by it, and a
+ *     seq-absent push cannot be ordered against the write at all, so the
+ *     last two are refused at drain — through the same recording the old
+ *     immediate drop used, because an agent edit lost this way is invisible
  *     from the agent transcript, which still reads as a success. See
  *     `reportDroppedSync` at the drop site, and `DroppedSyncNotice` — mounted at
  *     App level, because a notice inside a panel the user has hidden, detached,
@@ -248,15 +461,205 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // When true, the next controller change came from adopting a main push and
   // must NOT be re-synced back to main.
   let adopting = false;
+  // When true, this window is adopting a delegated reply's file path locally
+  // only: the store change that adoption makes must not be reported back to
+  // main as this window's own path (see adoptReplyFilePath).
+  let adoptingReplyPath = false;
   // The highest renderer-origin snapshot order this window has accepted,
   // either from a sibling event or from the sync acknowledgement.
   let rendererSequence = 0;
+  /**
+   * The newest main document epoch this window has applied (or seeded from
+   * the session pull at mount). A main push carrying a NEWER epoch is a
+   * document switch made in main: this window's history describes the
+   * replaced document, so it is cleared and the snapshot adopted
+   * entry-free — mirroring a renderer-initiated loadProject, whose
+   * cleared-history report then drops main's history for the old document
+   * too, so undoing the switch itself dies on both sides by design. The
+   * same epoch again is an ordinary edit on the current document, which is
+   * what makes a replayed switch signal idempotent: it must not re-clear
+   * history this window has since written on the new document.
+   */
+  let lastSeenDocumentEpoch = 0;
   // A local snapshot that has not yet been accepted by main. Incoming snapshots
   // are held behind it so a slow IPC response cannot make this window apply an
   // older state over the edit it is already sending.
   let pendingLocal: PendingLocalSync | null = null;
+  /**
+   * Local transmissions sent to main whose acknowledgement has not been
+   * processed yet, tracked separately from pendingLocal. The two diverge
+   * when an undo restores the exact snapshot main already confirmed: the
+   * debounce then finds nothing to send and clears pendingLocal, while the
+   * snapshot sent just before the undo is still in flight and its
+   * acknowledgement sequence not yet known here. Held pushes must not drain
+   * against the stale watermark in that window (see
+   * reconcileLatestLocalSnapshot, which runs when this reaches zero).
+   */
+  let outstandingTransmissions = 0;
+  /**
+   * Set only while drainQueuedMainPushes applies a held push whose content
+   * a higher-sequence sibling snapshot retains: the entry is published (the
+   * sibling's silent adopt would otherwise lose it) but its filePath
+   * announcement is not adopted, because the sibling snapshot — which
+   * carries no path — is the surviving content and the window's existing
+   * path belongs to it.
+   */
+  let suppressHeldMainFilePath = false;
+  /**
+   * The epoch in which a local transmission failed and its snapshot is
+   * still unsent (main never confirmed it). While set for the current
+   * epoch, inbound pushes are held at ingress like a pending write: applying
+   * one would replace the project holding the unsent edit and lose it
+   * silently. Cleared when a settle leaves main holding the current
+   * snapshot; a held push then drains in sequence order on the retry.
+   */
+  let unsentLocalEpoch: number | undefined;
+  /**
+   * Canonical snapshot of a delegated reply adopted while a local
+   * transmission was still outstanding. That transmission's late ack
+   * overwrites the reply's confirmed snapshot in StateMirror, which would
+   * make reconcile push the reply state over a held main edit broadcast
+   * after the reply. Remembered so reconcile can release the held queue
+   * first when the current state is still exactly this reply.
+   */
+  let delegatedReplySnapshot: { canonical: string; epoch: number } | undefined;
+  /**
+   * Transmissions are serialized on this chain: a newer snapshot is not sent
+   * until the previous acknowledgement has been processed. Main accepts and
+   * broadcasts a write before its reply returns here, so two concurrent
+   * sends can be acknowledged out of acceptance order — the older reply
+   * would then overwrite the newer confirmed snapshot in StateMirror, and a
+   * later reconcile would resend the newer state as a fresh write over
+   * whatever main accepted in between.
+   */
+  let transmissionChain: Promise<void> = Promise.resolve();
   const queuedRendererSyncs = new Map<number, { project: unknown; incoming: string }>();
+  /**
+   * Main pushes held while a local write is outstanding, in arrival order —
+   * the main-source counterpart of queuedRendererSyncs, and the mirror of
+   * queuedInboundPushes below. Nothing is applied from it mid-flight: the
+   * debounce serializes at fire time, so adopting one now would lose the
+   * local edit exactly as rule 2 above describes. Drained when the pending
+   * write settles, where the acknowledgement sequence orders each held
+   * push against the local write (see drainQueuedMainPushes).
+   */
+  const queuedMainPushes: Array<{
+    project: unknown;
+    incoming: string;
+    metadata?: unknown;
+    /** History epoch at queue time; a held push from a replaced document must not be reported (or applied) in the new one. */
+    epoch: number;
+  }> = [];
   const mirror = new StateMirror();
+  // The main-history step this window is delegating right now, if any. While
+  // set, inbound main pushes are held: they would otherwise publish a second
+  // entry on top of the one the delegation is about to settle, and the reply
+  // would then describe a project older than what the push already adopted.
+  let delegating: { direction: 'undo' | 'redo'; mainEntryId: number | null } | null = null;
+  /** A second UI undo/redo pressed during the round trip, replayed after it. */
+  let pendingHistoryAction: 'undo' | 'redo' | null = null;
+  /**
+   * Inbound pushes held while a delegation is in flight, in arrival order.
+   * Both kinds: a main push would publish over the step the reply settles, and
+   * a sibling push would be replaced by the reply's older snapshot.
+   */
+  const queuedInboundPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
+  const instanceId = historyInstanceId(controller);
+  let lastReportedRevision = -1;
+  let lastReportedEpoch = -1;
+  let lastReportedSignature = '';
+  let historyReportInFlight: Promise<boolean> | null = null;
+
+  /** This window's history as identity; what the session ledger orders. */
+  function historyRegistration(): HistoryRegistration {
+    return {
+      instanceId,
+      epoch: controller.getHistoryEpoch(),
+      undo: controller.getHistorySnapshot(),
+      redo: controller.getHistoryRedoSnapshot(),
+      unhistoryedWrites: controller.getUnhistoryedWrites(),
+    };
+  }
+
+  /**
+   * Tell the session what this window's stacks hold, if they changed.
+   *
+   * Reported on every history transition - publish, local undo/redo, adoption,
+   * settlement, clear - because the ledger's answer is only as fresh as the
+   * last report. Deduped by revision and epoch so a playhead notification (the
+   * common case) costs nothing.
+   */
+  /**
+   * Report now and await the delivery: a grouped delegation must know the
+   * session ledger holds the singles before its first delegated call, and
+   * after each settle before the next. Ordinary transitions keep the
+   * fire-and-forget wrapper below.
+   */
+  function reportHistoryNow(): Promise<boolean> {
+    const report = options.reportHistory;
+    if (disposed || !report) return Promise.resolve(true);
+    const revision = controller.getHistoryRevision();
+    const epoch = controller.getHistoryEpoch();
+    if (revision === lastReportedRevision && epoch === lastReportedEpoch) {
+      return historyReportInFlight ?? Promise.resolve(true);
+    }
+    const registration = historyRegistration();
+    const signature = JSON.stringify(registration);
+    if (signature === lastReportedSignature) {
+      return historyReportInFlight ?? Promise.resolve(true);
+    }
+    const previous = {
+      revision: lastReportedRevision,
+      epoch: lastReportedEpoch,
+      signature: lastReportedSignature,
+    };
+    lastReportedRevision = revision;
+    lastReportedEpoch = epoch;
+    lastReportedSignature = signature;
+    historyReportInFlight = (async (): Promise<boolean> => {
+      try {
+        const response: unknown = await report(registration);
+        if (typeof response === 'object' && response !== null
+          && (response as { success?: unknown }).success === false) {
+          throw new Error('The main process rejected the history report.');
+        }
+        return true;
+      } catch (error) {
+        console.warn(
+          '[useEditorSync] Could not report this window\'s history to the main process; '
+          + 'cross-process undo order may be stale until the next report.',
+          error,
+        );
+        // Roll the attempt markers back: this registration was never
+        // delivered, so the next report must resend it instead of deduping
+        // it away as though main already held it.
+        if (lastReportedRevision === revision && lastReportedEpoch === epoch
+          && lastReportedSignature === signature) {
+          lastReportedRevision = previous.revision;
+          lastReportedEpoch = previous.epoch;
+          lastReportedSignature = previous.signature;
+        }
+        return false;
+      }
+    })();
+    return historyReportInFlight;
+  }
+
+  /**
+   * Report until main accepts it (bounded immediate retries; a failure
+   * rolls the dedup markers back, so each retry really resends). Returns
+   * whether the session ledger now holds this window's stacks. A grouped
+   * delegation must not issue a member undo until this is true, both for
+   * the initial split report and between settled members.
+   */
+  async function reportHistoryWithRetry(): Promise<boolean> {
+    if (await reportHistoryNow()) return true;
+    if (await reportHistoryNow()) return true;
+    return reportHistoryNow();
+  }
+  function reportHistory(): void {
+    void reportHistoryNow();
+  }
 
   function applyRendererSync(
     sequence: number,
@@ -283,14 +686,158 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   function drainQueuedRendererSyncs(): void {
     // A newer local snapshot is still authoritative until main acknowledges
     // it. Once it does, the sequence numbers decide which queued peer state
-    // (if any) came after the local write.
-    if (pendingLocal) return;
+    // (if any) came after the local write. An older transmission still in
+    // flight means the acknowledgement watermark is not yet known, so the
+    // sequence comparison below would be made against a stale gate.
+    if (pendingLocal || outstandingTransmissions > 0) return;
     const queued = [...queuedRendererSyncs.entries()]
       .sort(([left], [right]) => left - right);
     queuedRendererSyncs.clear();
     for (const [sequence, update] of queued) {
       applyRendererSync(sequence, update.project, update.incoming);
     }
+  }
+
+  /**
+   * Settle the main pushes held behind a local write now that it has settled.
+   *
+   * The acknowledgement advanced rendererSequence to the session sequence
+   * main assigned the local write, and that value — captured here, before
+   * any held push advances the gate again — is the watermark ordering the
+   * held pushes against the write:
+   *
+   *   sequence >  watermark: broadcast after main accepted the local write,
+   *     so its project builds on the local edit. Apply it through the
+   *     ordinary path, whose own gate re-check drops it silently if an
+   *     earlier held push in this drain already advanced past it (a newer
+   *     full snapshot supersedes it; nothing was lost).
+   *   sequence <= watermark: broadcast before main accepted the local
+   *     write. Main now holds the local snapshot instead, so adopting the
+   *     held payload would restore the pre-write project over the user's
+   *     edit. Superseded by the local write: refused, and reported through
+   *     reportDroppedSync exactly as the former immediate drop reported it.
+   *   seq-absent: no ordering against the acknowledgement is possible.
+   *     Every current main broadcast carries a sequence (#131 draws one in
+   *     the push timer), so this is only a legacy untagged push or a tag
+   *     whose sequence is unusable — it cannot be told newer from older.
+   *     The conservative legacy answer is kept: refused and reported at
+   *     drain, deferred from arrival rather than changed.
+   *
+   * A refused push's filePath tag is refused with its payload, exactly as
+   * the pre-queue drop refused it. An announcement is spent by APPLICATION,
+   * so refusing leaves it pending in main for the next broadcast to carry
+   * (see session-project-path.ts), while adopting the path alone here
+   * would pair the surviving local project with the superseded push's
+   * file — the pairing the announcement contract exists to prevent.
+   *
+   * Drained BEFORE the queued sibling syncs at every settle site: both
+   * draw from the one session counter, so applying a held main push first
+   * lets applyRendererSync gate a sibling snapshot at or below its
+   * sequence as stale instead of applying it and then being overwritten.
+   * While a delegation is in flight this leaves the queue untouched — the
+   * delegation drain replays its own held pushes through applyInbound,
+   * which queues any that land behind a still-pending write here exactly
+   * once, and calls this again once it has settled its step.
+   *
+   * Two guards keep the drain inside the document and the session order it
+   * was queued under:
+   *
+   *   Epoch. Each held push is stamped with the history epoch at queue time.
+   *   A document switch (createNew, loadProject) clears the history — and
+   *   the dropped-sync record with it — so a held push from the replaced
+   *   document is dropped silently here: neither applied (it belongs to a
+   *   project this window no longer holds) nor reported (the refusal is not
+   *   this document's loss to announce). Same-epoch refusals report exactly
+   *   as before.
+   *
+   * Outstanding transmissions. While an older local snapshot is still in
+   * flight awaiting its acknowledgement, rendererSequence does not yet
+   * include that snapshot's sequence, so the watermark comparison above
+   * would be made against a stale gate — an agent push broadcast from the
+   * in-flight snapshot would look newer than the local write and be applied
+   * over the state its sender had already moved past (undoing an undo, for
+   * one). The drain therefore waits until outstandingTransmissions reaches
+   * zero; reconcileLatestLocalSnapshot then pushes the latest local state
+   * first and only releases this queue once that settles.
+   *
+   * Cross-queue winner. Both queues draw from the one session counter and
+   * carry full snapshots, so a queued sibling snapshot sequenced after a
+   * held main push decides that push's fate — with one refinement. If the
+   * sibling snapshot differs from the held push only in the playhead, it
+   * RETAINS the main edit (the sibling applied it, then moved the cursor):
+   * the main push is then applied so its undo entry is published — the
+   * sibling's silent adopt would otherwise keep the content but lose the
+   * entry — while its filePath announcement is suppressed, because the
+   * sibling snapshot carries no path and identical content cannot tell
+   * which file the surviving state belongs to. Otherwise the sibling
+   * snapshot supersedes the held push entirely (it is the state main
+   * accepted last) and the push is skipped here — silently, like every
+   * other stale full snapshot — instead of being applied and overwritten:
+   * publishing its entry would let redo resurrect a replaced document
+   * under the sibling document's path.
+   *
+   * refuseAll is the failed-transmission settlement: no acknowledgement
+   * will order the held pushes against the unsent local write, so every
+   * held push is refused and reported instead of waiting indefinitely for
+   * a next edit that may never come.
+   */
+  function drainQueuedMainPushes(refuseAll = false): void {
+    if (pendingLocal || delegating || outstandingTransmissions > 0) return;
+    const watermark = refuseAll ? Number.POSITIVE_INFINITY : rendererSequence;
+    const epoch = controller.getHistoryEpoch();
+    let highestRenderer: { sequence: number; project: unknown } | undefined;
+    if (!refuseAll) {
+      for (const [sequence, update] of queuedRendererSyncs.entries()) {
+        if (sequence > watermark
+          && (highestRenderer === undefined || sequence > highestRenderer.sequence)) {
+          highestRenderer = { sequence, project: update.project };
+        }
+      }
+    }
+    for (const held of queuedMainPushes.splice(0)) {
+      // Held under a document this window has since replaced: the refusal
+      // record was cleared with that document, and recreating it (or
+      // applying the push) in the new document would misattribute the loss.
+      if (held.epoch !== epoch) continue;
+      const sequence = mainPushSequence(held.metadata);
+      if (sequence !== undefined && sequence > watermark) {
+        if (highestRenderer !== undefined && sequence <= highestRenderer.sequence) {
+          // Retaining the entry is only sound when the sibling snapshot is
+          // known to belong to the same document as this push: identical
+          // content alone cannot prove that (the same project JSON can live
+          // in two files). A held push announcing a different file than the
+          // window currently holds is a document switch the sibling
+          // snapshot supersedes, entry and all.
+          const heldFilePath = isMainSyncMetadata(held.metadata)
+            ? held.metadata.filePath
+            : undefined;
+          const sameDocument = heldFilePath === undefined
+            || heldFilePath === useProjectStore.getState().filePath;
+          if (!sameDocument || !sameProjectExceptPlayhead(
+            held.project as Project,
+            highestRenderer.project as Project,
+          )) {
+            continue;
+          }
+          suppressHeldMainFilePath = true;
+          try {
+            applyMainPush(held.project, held.incoming, held.metadata);
+          } finally {
+            suppressHeldMainFilePath = false;
+          }
+          continue;
+        }
+        applyMainPush(held.project, held.incoming, held.metadata);
+        continue;
+      }
+      reportDroppedSync(isMainSyncMetadata(held.metadata) ? held.metadata.kind : 'edit');
+    }
+  }
+
+  /** Whether a failed transmission left this epoch's snapshot unsent. */
+  function hasUnsentLocalEdit(): boolean {
+    return unsentLocalEpoch !== undefined
+      && unsentLocalEpoch === controller.getHistoryEpoch();
   }
 
 /**
@@ -317,29 +864,249 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * won before it can ignore an older sibling event.
    */
   async function pushToMain(json: string, pending: PendingLocalSync): Promise<void> {
-    const result = await mirror.push(json, async (payload) => {
-      const response = await pushSnapshot(payload, useProjectStore.getState().filePath);
-      if (rendererSyncWasRejected(response)) {
-        throw new Error('The main process rejected the renderer editor sync.');
+    // Captured with the snapshot, at queue time: while this transmission
+    // waits on the chain the user may switch documents, and reading the
+    // then-current path/history at send time would send this snapshot under
+    // the new document's metadata. The epoch check in transmitToMain
+    // refuses a snapshot whose document was replaced meanwhile.
+    const captured = {
+      filePath: useProjectStore.getState().filePath,
+      history: historyRegistration(),
+      epoch: controller.getHistoryEpoch(),
+    };
+    const run = transmissionChain.then(() => transmitToMain(json, pending, captured));
+    transmissionChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    await run;
+  }
+
+  async function transmitToMain(
+    json: string,
+    pending: PendingLocalSync,
+    captured: { filePath: string | null; history: HistoryRegistration; epoch: number },
+  ): Promise<void> {
+    if (disposed) return;
+    if (captured.epoch !== controller.getHistoryEpoch()) {
+      // The document this snapshot belongs to was replaced while it waited
+      // on the chain; its own replacement write is pending behind it and
+      // settles the queues. Never send it under the new document's metadata.
+      if (pendingLocal === pending && pending.json === json) {
+        pendingLocal = null;
+        drainQueuedMainPushes();
+        drainQueuedRendererSyncs();
+        if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
       }
-      const sequence = rendererSyncSequenceFromResponse(response);
-      if (sequence !== null) {
-        rendererSequence = Math.max(rendererSequence, sequence);
-      }
-      return response;
-    });
+      return;
+    }
+    // A snapshot superseded while it waited on the chain must not send at
+    // all: pendingLocal has moved on (a newer edit, a needsPush settle back
+    // to the confirmed snapshot, or a delegated history step that settled
+    // over it). Sending it would revert that newer state in main with a
+    // history registration main can no longer line up, diverging the
+    // merged ledger. The snapshot that owns pendingLocal now sends on its
+    // own chain slot and settles the queues.
+    if (pendingLocal !== pending || pending.json !== json) return;
+    outstandingTransmissions += 1;
+    let result: Awaited<ReturnType<typeof mirror.push>>;
+    try {
+      result = await mirror.push(json, async (payload) => {
+        // Path is read live (the epoch guard above proves this is still
+        // the captured snapshot's document): a Save that completed while
+        // this waited on the chain moved the store to the saved file, and
+        // sending the captured null would make main record a path change
+        // to nothing over the just-saved document.
+        const response = await pushSnapshot(
+          payload,
+          useProjectStore.getState().filePath,
+          captured.history,
+        );
+        if (rendererSyncWasRejected(response)) {
+          throw new Error('The main process rejected the renderer editor sync.');
+        }
+        const sequence = rendererSyncSequenceFromResponse(response);
+        if (sequence !== null) {
+          rendererSequence = Math.max(rendererSequence, sequence);
+        }
+        return response;
+      });
+    } finally {
+      outstandingTransmissions -= 1;
+    }
     if (result.attempted && !result.delivered) {
       console.warn(
         '[useEditorSync] Failed to mirror the project to the main process. '
         + 'Agent and MCP tools may see stale state until the next edit.',
         result.error,
       );
+      // A pending cleared by the needsPush settle while this transmission
+      // was in flight is not retried by the next-edit path the warning
+      // promises — there may be no next edit — so reconcile the latest
+      // local snapshot now that nothing is outstanding. A still-pending
+      // local write (pendingLocal === pending, or a newer one) keeps the
+      // existing retry-on-next-edit behaviour, so this cannot loop: the
+      // reconciled push fails with its own pending still set and stops here.
+      unsentLocalEpoch = controller.getHistoryEpoch();
+      if (pendingLocal === pending && pending.json === json) {
+        // This write is the current pending one and main refused it: no
+        // acknowledgement will ever order the pushes held behind it, and
+        // pendingLocal staying set would queue every later main push
+        // indefinitely (retaining a full snapshot each) until some future
+        // edit. Settle them now as refused — reported, never applied over
+        // the unsent local edit, which stays in this window for the next
+        // edit to retry. A newer pending write keeps ownership instead:
+        // its own settle orders the queue.
+        pendingLocal = null;
+        drainQueuedMainPushes(true);
+        // A press queued behind this write is settled with it, visibly: the
+        // stacks it would have acted on were never decided, and leaving it
+        // queued would replay it after some later press's delegation,
+        // moving two steps for two presses. Cancelling through the refusal
+        // notice keeps the press counted exactly once.
+        if (pendingHistoryAction) {
+          pendingHistoryAction = null;
+          useProjectStore.getState().recordUndoRefusal(
+            'Undo was cancelled: the edit before it could not be saved, '
+            + 'so the history it would act on is not decided yet.',
+          );
+        }
+      } else if (!pendingLocal) {
+        reconcileLatestLocalSnapshot();
+      }
       return;
     }
     if (pendingLocal === pending && pending.json === json) {
       pendingLocal = null;
+      // This ack confirmed the latest local snapshot, so an earlier
+      // failure's unsent state is settled — clear it BEFORE the drains:
+      // applyMainPush re-checks the ingress hold, and a drain that left the
+      // flag set would re-queue the very pushes it is releasing.
+      if (!mirror.needsPush(controller.serialize())) {
+        unsentLocalEpoch = undefined;
+        delegatedReplySnapshot = undefined;
+      }
+      drainQueuedMainPushes();
       drainQueuedRendererSyncs();
+      if (!mirror.needsPush(controller.serialize())) {
+        unsentLocalEpoch = undefined;
+        delegatedReplySnapshot = undefined;
+      }
+      if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
+      return;
     }
+    // This transmission settled after its pending was superseded or cleared
+    // (an undo back to the confirmed snapshot clears pendingLocal through
+    // the needsPush settle while the earlier snapshot is still in flight).
+    // Its acknowledgement is only now known, so held pushes are released
+    // through the reconcile path, which pushes the latest local snapshot
+    // first if main does not already hold it. A newer pendingLocal keeps
+    // ownership of the settle — its own push drains the queues.
+    if (outstandingTransmissions === 0 && !pendingLocal) {
+      reconcileLatestLocalSnapshot();
+    }
+  }
+
+  /**
+   * Release held pushes only once no local transmission is outstanding, and
+   * only after the latest local snapshot is the one main holds.
+   *
+   * The needsPush settle can clear pendingLocal while an older snapshot is
+   * still in flight (undoing back to the confirmed state). When that older
+   * transmission is finally acknowledged, main holds a snapshot this window
+   * has already undone past, and rendererSequence only now includes its
+   * sequence. Draining held main pushes against the pre-ack watermark would
+   * misorder them; pushing the latest local snapshot first advances the
+   * watermark past everything broadcast from the in-flight state, and its
+   * own settle then drains the queues in order. When main already holds the
+   * latest snapshot, the queues drain immediately.
+   */
+  function reconcileLatestLocalSnapshot(): void {
+    if (disposed || pendingLocal || delegating || outstandingTransmissions > 0) return;
+    if (useTimelineStore.getState().isGestureFrameStaged()) return;
+    const json = controller.serialize();
+    if (!mirror.needsPush(json)) unsentLocalEpoch = undefined;
+    // A delegated reply adopted while this transmission was outstanding is
+    // still the current state, but the late ack overwrote its confirmed
+    // snapshot: pushing it now would stamp a fresh sequence over main edits
+    // broadcast after the reply and get them refused at drain. Release the
+    // held main queue first — those pushes were broadcast after the reply
+    // settled, so they apply over it in session order — and only push the
+    // latest snapshot afterwards if it is still unconfirmed.
+    if (delegatedReplySnapshot
+      && delegatedReplySnapshot.epoch === controller.getHistoryEpoch()) {
+      const canonical = JSON.stringify(JSON.parse(json) as unknown);
+      if (canonical === delegatedReplySnapshot.canonical
+        && (queuedMainPushes.length > 0 || queuedRendererSyncs.size > 0)) {
+        delegatedReplySnapshot = undefined;
+        drainQueuedMainPushes();
+        drainQueuedRendererSyncs();
+      } else if (canonical !== delegatedReplySnapshot.canonical) {
+        // Local work superseded the reply snapshot; it is no longer the
+        // state a reconcile would push.
+        delegatedReplySnapshot = undefined;
+      }
+    }
+    if (pushLatestLocalSnapshotIfNeeded()) return;
+    drainQueuedMainPushes();
+    drainQueuedRendererSyncs();
+    if (!mirror.needsPush(controller.serialize())) {
+      unsentLocalEpoch = undefined;
+      delegatedReplySnapshot = undefined;
+    }
+    dispatchQueuedHistoryAction();
+  }
+
+  /**
+   * Remember the just-adopted delegated reply snapshot when its
+   * confirmation can still be overwritten by an outstanding transmission's
+   * late ack (see reconcileLatestLocalSnapshot).
+   */
+  /**
+   * A successful delegated reply confirms the current snapshot itself, so
+   * an earlier failed transmission's unsent state is superseded: release
+   * the unsent hold and drain both queues against the reply's sequence
+   * (the gate was just advanced to it). A refused reply never reaches
+   * here, so the marker survives a refusal untouched.
+   */
+  function releaseHeldQueuesAfterDelegatedReply(): void {
+    if (mirror.needsPush(controller.serialize())) return;
+    unsentLocalEpoch = undefined;
+    drainQueuedMainPushes();
+    drainQueuedRendererSyncs();
+  }
+
+  function noteDelegatedReplySnapshot(): void {
+    if (outstandingTransmissions === 0) {
+      delegatedReplySnapshot = undefined;
+      return;
+    }
+    delegatedReplySnapshot = {
+      canonical: JSON.stringify(JSON.parse(controller.serialize()) as unknown),
+      epoch: controller.getHistoryEpoch(),
+    };
+  }
+
+  /**
+   * Start pushing the latest local snapshot if main does not already hold
+   * it, and report whether a push was started. Split from the drain so the
+   * delegation tail can start the reconcile BEFORE replaying its held
+   * pushes: those then queue behind this push (pendingLocal is set) and
+   * release on its settle, in sequence order, instead of applying against
+   * a watermark the missing acknowledgement would have advanced.
+   */
+  function pushLatestLocalSnapshotIfNeeded(): boolean {
+    if (disposed || pendingLocal || delegating || outstandingTransmissions > 0) return false;
+    // Same staged-frame rule as the debounce timer: a mid-drag frame is not
+    // state anyone else may hold. The gesture's closing notification arms a
+    // fresh pending write whose settle releases the queues instead.
+    if (useTimelineStore.getState().isGestureFrameStaged()) return false;
+    const json = controller.serialize();
+    if (!mirror.needsPush(json)) return false;
+    const pending: PendingLocalSync = { json };
+    pendingLocal = pending;
+    void pushToMain(json, pending);
+    return true;
   }
 
   // renderer -> main: mirror authoritative state.
@@ -351,8 +1118,15 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // launch would offer to recover a project with no unsaved editorial work.
     if (kind !== 'playhead') useProjectStore.getState().markDirty();
 
+    // An adoption changes the stacks without changing the project (main
+    // already holds it), so it is reported here. Everything else that changes
+    // the stacks ALSO changes the project, and is reported with the push that
+    // carries that project: a report sent ahead of the push would tell main
+    // the branch is gone while main still holds the project that has it, and
+    // an agent undo in that window would run over the user's un-pushed edit.
     if (adopting) {
       adopting = false;
+      reportHistory();
       return;
     }
     // A cursor move still has to reach main: `get_timeline` reports the
@@ -384,9 +1158,17 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (useTimelineStore.getState().isGestureFrameStaged()) return;
       const json = controller.serialize();
       if (!mirror.needsPush(json)) {
+        // Main already holds this exact snapshot: any earlier failure's
+        // unsent state no longer exists.
+        unsentLocalEpoch = undefined;
         if (pendingLocal === pending) {
           pendingLocal = null;
+          // Both drains hold while an older transmission is in flight; the
+          // queued press likewise waits for reconcileLatestLocalSnapshot,
+          // which dispatches it once that transmission settles.
+          drainQueuedMainPushes();
           drainQueuedRendererSyncs();
+          if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
         }
         return;
       }
@@ -400,22 +1182,125 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   // moves, so it is adopted as a view update; a tagged sibling update is
   // renderer-origin and takes the silent branch above.
   const offApply = onApply((payload: unknown, metadata?: unknown) => {
+    let project: unknown;
+    let incoming: string;
     try {
-      const project: unknown = JSON.parse(payload as string);
-      const incoming = JSON.stringify(project);
+      project = JSON.parse(payload as string);
+      incoming = JSON.stringify(project);
+    } catch {
+      /* ignore malformed payloads */
+      return;
+    }
 
-      if (isRendererSyncMetadata(metadata)) {
-        // Main assigns sequence numbers in acceptance order. Ignore an
-        // older event that arrives after this window has accepted a newer
-        // write; hold newer events while a local write is pending.
-        if (metadata.sequence <= rendererSequence) return;
-        if (pendingLocal) {
-          queuedRendererSyncs.set(metadata.sequence, { project, incoming });
-          return;
-        }
-        applyRendererSync(metadata.sequence, project, incoming);
+    // A delegation owns the outcome while it is in flight, so BOTH kinds of
+    // inbound push are held. A main push would publish an entry on top of the
+    // one the reply settles; a sibling push would be silently replaced by the
+    // reply's older snapshot and then recorded as confirmed, leaving this
+    // window behind main while it believes it is in step. Replayed in arrival
+    // order once the reply is in, each keeps its own result.
+    if (delegating) {
+      queuedInboundPushes.push({ project, incoming, metadata });
+      return;
+    }
+
+    applyInbound(project, incoming, metadata);
+  });
+
+  /** Route one inbound push to the branch its tag selects. */
+  function applyInbound(project: unknown, incoming: string, metadata?: unknown): void {
+    if (isRendererSyncMetadata(metadata)) {
+      // Main assigns sequence numbers in acceptance order. Ignore an
+      // older event that arrives after this window has accepted a newer
+      // write; hold newer events while a local write is pending.
+      if (metadata.sequence <= rendererSequence) return;
+      // The same hold as at drain: while a local transmission is outstanding
+      // the acknowledgement watermark is not yet known here, so a sibling
+      // snapshot sequenced after that transmission must wait for its settle
+      // rather than apply against the stale gate.
+      if (pendingLocal || outstandingTransmissions > 0) {
+        queuedRendererSyncs.set(metadata.sequence, { project, incoming });
         return;
       }
+      // Unsent local edit: refuse silently, as a stale sibling snapshot is
+      // refused — applying it would overwrite the unsent edit, and queueing
+      // it would retain a snapshot per update for as long as the user makes
+      // no further edit.
+      if (hasUnsentLocalEdit()) return;
+      applyRendererSync(metadata.sequence, project, incoming);
+      return;
+    }
+
+    applyMainPush(project, incoming, metadata);
+  }
+
+  // The UI's undo/redo reaches main through this module, which is the only
+  // renderer half that knows the session and its mirror. Nothing is installed
+  // when no request channel was provided, and the local stack answers then
+  // exactly as it always did.
+  if (options.requestMainHistory) {
+    useTimelineStore.setState({ delegateHistory: requestHistoryAction });
+  }
+
+  /**
+   * The document epoch a main push switches this window to, or undefined
+   * when the push carries none newer than the one already applied. Only a
+   * NEWER epoch switches: the same epoch on every later broadcast is the
+   * current document, and an epoch this window already seeded from the
+   * mount pull is the document it started on.
+   */
+  function pendingDocumentSwitch(metadata: unknown): number | undefined {
+    const documentEpoch = mainPushDocumentEpoch(metadata);
+    return documentEpoch !== undefined && documentEpoch > lastSeenDocumentEpoch
+      ? documentEpoch
+      : undefined;
+  }
+
+  /**
+   * Adopt a main-initiated document switch entry-free.
+   *
+   * The store's own loadProject, exactly as a renderer-initiated open does:
+   * the controller replaces the project and clears its history (bumping the
+   * history epoch), and the transient selection/playing state of the old
+   * document goes with it. The adopting flag makes the sync subscriber treat
+   * the notification as an adoption — mark dirty, report the cleared
+   * history with its new epoch (main already dropped the switch entry
+   * itself in the executor; the report drops anything main recorded for
+   * the replaced document since), and never echo the project back. No
+   * ReplaceProjectCommand entry is published and no mainEntryId shadow is
+   * reconciled: there is no step to undo back across a document identity
+   * change. The epoch is recorded only after the load lands, so a malformed
+   * payload that throws leaves the switch pending for the next broadcast
+   * (every main broadcast re-carries the epoch) rather than spent.
+   */
+  function adoptDocumentSwitch(project: unknown, documentEpoch: number): void {
+    adopting = true;
+    try {
+      useTimelineStore.getState().loadProject(project as Project);
+    } finally {
+      adopting = false;
+    }
+    lastSeenDocumentEpoch = documentEpoch;
+    useTimelineStore.getState().syncFromController();
+  }
+
+  /**
+   * Take one main-side push: the project, its serialized form (already parsed
+   * by the caller) and the tag main sent with it.
+   *
+   * Split out of the listener so a push held during a delegation is applied by
+   * exactly the same rules as one that arrives when nothing is in flight.
+   */
+  function applyMainPush(project: unknown, incoming: string, metadata?: unknown): void {
+    try {
+      // A sequenced main push at or below the gate this window has already
+      // accepted (or been settled past, by a delegation reply) is stale: main
+      // broadcast the state it now holds after this snapshot, so adopting it
+      // would restore content that has already been superseded. This is the
+      // same gate sibling renderer pushes are held to, now fed by main's own
+      // broadcasts because both draw from the one session counter. A push
+      // with no usable sequence is seq-absent and passes, as it always did.
+      const sequence = mainPushSequence(metadata);
+      if (sequence !== undefined && sequence <= rendererSequence) return;
 
       // This window's own state, echoed back. Checked before the pending-local
       // guard below, because an echo is not a change from another editor: main
@@ -429,40 +1314,96 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // announcement on applying the push, and skipping it here left the path
       // riding every later push for the life of the session.
       if (mirror.isEcho(incoming)) {
-        if (isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
+        // An echo is still a broadcast on the session order: consume its
+        // sequence, or a later replay of a snapshot broadcast before it could
+        // be taken for newer than the state main demonstrably holds.
+        if (sequence !== undefined) {
+          rendererSequence = Math.max(rendererSequence, sequence);
+        }
+        // While a local transmission is still outstanding the confirmed
+        // snapshot this echo matches may already be superseded locally, so
+        // its path announcement is not adopted now; like a refused push's
+        // tag it stays pending in main for a later broadcast to carry.
+        if (outstandingTransmissions === 0 && !suppressHeldMainFilePath
+          && !hasUnsentLocalEdit()
+          && isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
           adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
+        }
+        // An echo can still be the first carrier of a document switch: the
+        // payload is the snapshot this window confirmed, but the epoch says
+        // main now holds it AS a different document — agent new/open over
+        // an identical project, say. Clearing entry-free is the switch
+        // adoption; the project itself does not move. Gated like the path
+        // above (plus no armed local write behind it): while a transmission
+        // or an unsent edit is outstanding the confirmed snapshot may
+        // already be superseded locally, the epoch is not spent, and the
+        // next broadcast re-carries it.
+        const echoSwitchEpoch = pendingDocumentSwitch(metadata);
+        if (echoSwitchEpoch !== undefined
+          && !pendingLocal
+          && outstandingTransmissions === 0
+          && !hasUnsentLocalEdit()) {
+          adoptDocumentSwitch(project, echoSwitchEpoch);
         }
         return;
       }
 
-      // A local write is outstanding, so this inbound state is dropped, and
-      // main's reply already told the sender it landed. The local write wins
-      // the session, and that is a PRIORITY this module asserts rather than an
-      // ordering it derives: the window is mid-gesture or mid-debounce, and
-      // adopting now would swap the controller out from under a commit about to
-      // be sent, after which the timer would serialize the adopted state and
-      // push that — losing the user's edit from the window and from the session.
-      // So it is dropped, and nothing is queued: the state is discarded with a
-      // success receipt, so an agent edit that landed inside a 300ms debounce
-      // window is gone from this window for good, with main told the push
-      // succeeded. Sequencing these instead — ordering them by main's
-      // acceptance sequence, rebasing, or versioning — is a separate decision
-      // and is deliberately not taken here.
+      // A local write is outstanding, so this inbound state is held, not
+      // taken. Adopting now would swap the controller out from under a
+      // commit about to be sent, after which the timer would serialize the
+      // adopted state and push that — losing the user's edit from the window
+      // and from the session. (The debounce serializes at fire time, so
+      // mid-flight adoption can never be made safe by holding the TIMER
+      // instead; the push has to wait for the write it arrived behind.)
       //
-      // WHICH of the two things this can be is what decides whether anything
-      // was lost, and main's own tag is what says so (an `edit` published a
-      // command, a `playhead` only moved the cursor). An edit dropped here is
-      // user-visible data loss that no other surface reports: the agent's turn
-      // completes and its transcript reads as a success. So the refusal is
-      // RECORDED — the kind, and a count so a multi-tool turn's worth of losses
-      // is not reported as one — and `DroppedSyncNotice` renders that record in
-      // front of the user. The payload is not kept: see DroppedSyncConflict.
-      // This holds for an untagged push too, which is reported as the edit it
-      // might be, matching the undoable default the adoption path below already
-      // assumes for it.
-      if (pendingLocal) {
+      // Held, then, until the pending write settles, where the
+      // acknowledgement sequence orders the two — see
+      // drainQueuedMainPushes for the decision table. Nothing is recorded
+      // yet: a held push sequenced after the acknowledgement will still
+      // apply, and reporting it now would cry wolf over an edit that lands.
+      //
+      // WHICH of the two things a REFUSED held push can be is what decides
+      // whether anything was lost, and main's own tag is what says so (an
+      // `edit` published a command, a `playhead` only moved the cursor). An
+      // edit refused at drain is user-visible data loss that no other surface
+      // reports: the agent's turn completes and its transcript reads as a
+      // success. So the refusal is RECORDED at drain, through the same
+      // contract the former immediate drop used — the kind, and a count so a
+      // multi-tool turn's worth of losses is not reported as one — and
+      // `DroppedSyncNotice` renders that record in front of the user. The
+      // payload is not kept while held beyond this queue, and not at all once
+      // refused: see DroppedSyncConflict. This holds for an untagged push
+      // too, which is reported as the edit it might be, matching the
+      // undoable default the adoption path below already assumes for it.
+      // Held behind a pending write — and, once the needsPush settle has
+      // cleared pendingLocal, behind a transmission still outstanding (the
+      // acknowledgement watermark is not known until that settles) or
+      // behind an unsent local edit main refused (applying over it would
+      // discard work no notice reports): the same hold applies at ingress
+      // as at drain.
+      if (pendingLocal || outstandingTransmissions > 0) {
+        queuedMainPushes.push({
+          project,
+          incoming,
+          metadata,
+          epoch: controller.getHistoryEpoch(),
+        });
+        return;
+      }
+      if (hasUnsentLocalEdit()) {
+        // Bounded settlement for the unsent hold: nothing is retained per
+        // incoming push. The refusal is reported exactly as a drain refusal
+        // is, and the unsent local edit is never overwritten — it retries
+        // on the next local edit.
         reportDroppedSync(isMainSyncMetadata(metadata) ? metadata.kind : 'edit');
         return;
+      }
+
+      // Taken in from here: consume the sequence, so a replay of any snapshot
+      // broadcast before this one is gated out above instead of being adopted
+      // a second time over the state it preceded.
+      if (sequence !== undefined) {
+        rendererSequence = Math.max(rendererSequence, sequence);
       }
 
       // Main demonstrably holds this state, so it need not be echoed back.
@@ -476,11 +1417,30 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // a file whose project it does not hold, and the store's own report below
       // then hands the path back to the session it came from. `undefined` is
       // absent — the path did not change — while null is a change: the agent's
-      // `new_project` left the session holding no file at all.
-      if (isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
+      // `new_project` left the session holding no file at all. Suppressed
+      // while a retained push applies under a higher sibling snapshot (see
+      // drainQueuedMainPushes): the path follows the surviving snapshot.
+      if (!suppressHeldMainFilePath
+        && isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
         adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
       }
 
+      // A newer document epoch is a main-initiated document switch, and it
+      // trumps every other reading of this push — playhead, edit, shadow
+      // reconciliation alike: the history those readings would publish or
+      // settle belongs to the replaced document. The snapshot is adopted
+      // entry-free (no ReplaceProjectCommand, no mainEntryId shadow) on a
+      // cleared history. The path suppression above does not exempt the
+      // history: a retained held push applies only when a higher sibling
+      // snapshot carries the same document except the playhead, so clearing
+      // here and letting that sibling adopt silently onto the cleared
+      // history is still the new document, while leaving the old entries
+      // under it would keep a resurrecting undo alive.
+      const switchEpoch = pendingDocumentSwitch(metadata);
+      if (switchEpoch !== undefined) {
+        adoptDocumentSwitch(project, switchEpoch);
+        return;
+      }
       if (isMainSyncMetadata(metadata) && metadata.kind === 'playhead') {
         // The agent moved the playhead. That is the cursor and nothing else —
         // main's controller published no command for it, so taking an undo
@@ -495,12 +1455,44 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         return;
       }
 
+      // A tagged edit is not always a NEW main step: after an agent undo or
+      // redo it names the step main moved onto, which this window may already
+      // shadow. Appending it again would leave `[A, B, A]` against main's
+      // `[A]` and no later undo could be ordered. Settle the shadow instead.
+      if (isMainSyncMetadata(metadata) && metadata.kind === 'edit'
+        && (metadata.mainEntryId !== undefined || metadata.mainEntryIds !== undefined)) {
+        const reconciliation = controller.reconcileMainEntry(
+          metadata.mainEntryId
+            ?? metadata.mainEntryIds![metadata.mainEntryIds!.length - 1],
+        );
+        if (reconciliation.kind === 'blocked') {
+          reportDroppedSync('edit');
+          return;
+        }
+        if (reconciliation.kind !== 'published') {
+          // Announced, not silent: the stacks were settled without a command,
+          // but the project DID change, and crash recovery only listens for
+          // notifications. The adopting flag makes the sync handler treat the
+          // notification as an adoption - mark dirty, report the stacks, and
+          // never echo the project back to main.
+          adopting = true;
+          try {
+            controller.setProjectAnnounced(project as never);
+          } finally {
+            adopting = false;
+          }
+          useTimelineStore.getState().syncFromController();
+          mirror.markConfirmed(incoming);
+          return;
+        }
+      }
+
       adopting = true;
-      adoptIntoStore(project);
+      adoptIntoStore(project, mainOriginOf(metadata));
     } catch {
       /* ignore malformed payloads */
     }
-  });
+  }
 
   /**
    * Decide whether this freshly mounted window owes main a snapshot.
@@ -515,7 +1507,28 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * first real edit.
    */
   async function ownsTheProject(): Promise<boolean> {
-    if (useProjectStore.getState().isLoaded) return true;
+    if (useProjectStore.getState().isLoaded) {
+      // This window's own project wins, so the pull's project is ignored --
+      // but its document epoch is the baseline switch detection starts
+      // from. Without it, a window mounted onto a session the agent has
+      // already switched would take the NEXT ordinary push of the current
+      // document for a switch and clear history it wrote on that document.
+      // A pull that fails leaves the baseline at zero, which is today's
+      // behaviour for every push that carries no epoch.
+      try {
+        const state = await options.pullSessionState();
+        if (state.documentEpoch !== undefined) {
+          lastSeenDocumentEpoch = Math.max(lastSeenDocumentEpoch, state.documentEpoch);
+        }
+      } catch (error) {
+        console.warn(
+          '[useEditorSync] Could not read the session project from the main process; '
+          + 'this window will mirror its own state on the first edit.',
+          error,
+        );
+      }
+      return true;
+    }
     let state: SessionProjectState;
     try {
       state = await options.pullSessionState();
@@ -526,6 +1539,15 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         error,
       );
       return false;
+    }
+    // The pulled epoch is the document the session held at pull time, so it
+    // is this window's seen baseline whichever way the ownership question
+    // below lands — including the local-edit-won-it case, where the pull's
+    // project is ignored but its epoch is still the newest word on which
+    // document main was holding when the pull was answered. Never regresses:
+    // a switch broadcast applied during the pull may already have advanced it.
+    if (state.documentEpoch !== undefined) {
+      lastSeenDocumentEpoch = Math.max(lastSeenDocumentEpoch, state.documentEpoch);
     }
     // The pull crossed an IPC round trip: anything that happened here is a real
     // edit, and it wins over a snapshot of the session.
@@ -568,6 +1590,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   //     panel never changes the path (it only ever mirrors the session's), so it
   //     reports nothing and cannot clear another window's document.
   const offPathReport = useProjectStore.subscribe((state, previous) => {
+    if (adoptingReplyPath) return;
     if (state.filePath === previous.filePath) return;
     // A window holding no project of its own has no standing to clear the
     // session's file. A reloading window's store comes back empty, and a read
@@ -586,7 +1609,531 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     });
   });
 
+  /** The origin of the step a UI undo/redo would apply, or null. */
+  function peekOrigin(direction: 'undo' | 'redo'): HistoryEntryOrigin | null {
+    return direction === 'undo' ? controller.undoOrigin() : controller.redoOrigin();
+  }
+
+  /** Apply an undo/redo on this window's own stack. */
+  function localHistory(direction: 'undo' | 'redo'): void {
+    if (direction === 'undo') controller.undo();
+    else controller.redo();
+  }
+
+  /**
+   * Replay what a delegation held back, once its reply is settled.
+   *
+   * A reconcile deferred while the delegation was in flight starts first:
+   * if main does not yet hold the latest local snapshot it is pushed and the
+   * replay queues behind that push, releasing on its settle in sequence
+   * order. Held pushes are normally the echo of the state just adopted and
+   * are dropped by the mirror; a held sequenced push at or below the reply
+   * watermark predates the step and is gated out, one above it followed the
+   * step and applies. The seq-absent cursor fallback drops a held cursor
+   * snapshot carrying pre-step content rather than applying it over the
+   * settled project.
+   */
+  function finishDelegation(): void {
+    pushLatestLocalSnapshotIfNeeded();
+    for (const held of queuedInboundPushes.splice(0)) {
+      if (!isRendererSyncMetadata(held.metadata)
+        && mainPushSequence(held.metadata) === undefined
+        && isMainSyncMetadata(held.metadata) && held.metadata.kind === 'playhead'
+        && !sameProjectExceptPlayhead(controller.getProject(), held.project as Project)) {
+        continue;
+      }
+      applyInbound(held.project, held.incoming, held.metadata);
+    }
+    drainQueuedMainPushes();
+    if (!pendingLocal && outstandingTransmissions === 0) {
+      dispatchQueuedHistoryAction();
+    }
+  }
+
+  /**
+   * Undo or redo a grouped agent turn whole, never part of it.
+   *
+   * The group entry is first expanded into single-id entries and that report
+   * is awaited, so the session ledger no longer shows a group on top: its
+   * mid-group refusal is what stops a main-side undo of one member, and it
+   * must not fire at the window own delegated steps. Each member is then
+   * delegated in order through the same reply path a single step takes, and
+   * each success settles only that member. Every call carries its expected
+   * entry id, so main refuses rather than reverses a different step if its
+   * stack moved; inbound pushes stay held behind the whole sequence.
+   *
+   * A refusal mid-group stops the sequence. The members already settled stay
+   * settled and the rest stay on the stack, which is exactly the prefix main
+   * still holds. When the refusal is a mismatch (an intervening main entry
+   * landed between members), the reply names the entry its project sits on
+   * and that shadow is reconciled before the snapshot is confirmed, so the
+   * intervening push cannot be suppressed as an echo; otherwise the last
+   * settled project already describes main and is left as it stands. The
+   * refusal reaches the amber notice: main sentence when it sent one, a
+   * grouped-turn sentence when it sent none. A history report that main
+   * never accepts stops the sequence before any further member is sent.
+   */
+  async function delegateGroupHistoryAction(
+    direction: 'undo' | 'redo',
+    origin: HistoryEntryOrigin,
+  ): Promise<void> {
+    delegating = { direction, mainEntryId: origin.mainEntryId };
+    const expectedIds = controller.splitTopMainGroup(direction);
+    if (!expectedIds) {
+      delegating = null;
+      localHistory(direction);
+      return;
+    }
+    const splitDelivered = await reportHistoryWithRetry();
+    if (disposed) {
+      delegating = null;
+      queuedInboundPushes.length = 0;
+      pendingHistoryAction = null;
+      return;
+    }
+    if (!splitDelivered) {
+      // Main never saw the split and no member was delegated: fold the group
+      // back whole (the ledger still shows it) instead of leaving singles
+      // main would refuse, and say so rather than sending an undo bound to
+      // be refused as a mid-group step.
+      controller.restoreTopMainGroup(direction, [...origin.mainEntryIds!]);
+      delegating = null;
+      useProjectStore.getState().recordUndoRefusal(
+        direction === 'undo'
+          ? 'Cannot undo: this window could not confirm its history with the main process, so the grouped step was left unchanged.'
+          : 'Cannot redo: this window could not confirm its history with the main process, so the grouped step was left unchanged.',
+      );
+      finishDelegation();
+      return;
+    }
+    let completed = true;
+    for (const expectedId of expectedIds) {
+      const current = peekOrigin(direction);
+      if (!current || current.mainEntryIds || current.mainEntryId !== expectedId) {
+        completed = false;
+        break;
+      }
+      const generation = {
+        revision: controller.getHistoryRevision(),
+        epoch: controller.getHistoryEpoch(),
+      };
+      let reply: MainHistoryReply | null = null;
+      try {
+        reply = asMainHistoryReply(
+          await options.requestMainHistory!(direction, expectedId),
+        );
+      } catch (error) {
+        console.warn(
+          '[useEditorSync] Could not reach the main process to undo/redo the grouped step.',
+          error,
+        );
+      }
+      if (disposed) {
+        delegating = null;
+        queuedInboundPushes.length = 0;
+        pendingHistoryAction = null;
+        return;
+      }
+      if (!reply) {
+        completed = false;
+        break;
+      }
+      if (reply.success !== true) {
+        applyMainHistoryReply(direction, current, reply, generation);
+        const still = peekOrigin(direction);
+        const stillExpected = still !== null
+          && !still.mainEntryIds
+          && still.mainEntryId === expectedId;
+        if (!stillExpected) {
+          completed = false;
+          break;
+        }
+        if (typeof reply.error !== 'string') {
+          useProjectStore.getState().recordUndoRefusal(
+            direction === 'undo'
+              ? 'Cannot undo: the grouped agent turn could not be undone in full in the main process.'
+              : 'Cannot redo: the grouped agent turn could not be redone in full in the main process.',
+          );
+        }
+        // A mismatch refusal carries the entry main's returned project sits
+        // on (an intervening publish or undo landed between members).
+        // Reconcile the shadow to it BEFORE confirming the snapshot:
+        // adopting the project and marking it confirmed without registering
+        // that entry would make its matching push arrive as an echo, leaving
+        // this window showing the intervening project while its stacks still
+        // name the refused member. With no intervening identity the returned
+        // project is the last settled one (or its push will register it on
+        // replay), so neither adopting nor confirming it here: the settled
+        // project and partitioned stacks already describe main exactly.
+        const interveningId = typeof reply.entryId === 'number'
+          && Number.isSafeInteger(reply.entryId)
+          && reply.entryId >= 1
+          && reply.entryId !== expectedId
+          ? reply.entryId
+          : null;
+        if (interveningId !== null && typeof reply.data === 'object' && reply.data !== null) {
+          const reconciliation = controller.reconcileMainEntry(interveningId);
+          if (reconciliation.kind === 'published') {
+            adopting = true;
+            try {
+              adoptIntoStore(reply.data, { origin: 'main', mainEntryId: interveningId });
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+          } else if (reconciliation.kind !== 'blocked') {
+            adopting = true;
+            try {
+              controller.setProjectAnnounced(reply.data as never);
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+          }
+          if (reconciliation.kind === 'blocked') {
+            reportDroppedSync('edit');
+          } else {
+            useProjectStore.getState().markDirty();
+            mirror.markConfirmed(JSON.stringify(reply.data));
+            noteDelegatedReplySnapshot();
+            gateRendererSequence(reply);
+            reportHistory();
+          }
+        }
+        completed = false;
+        break;
+      }
+      applyMainHistoryReply(direction, current, reply, generation);
+      // The settle just reported the singles; the next member call must not
+      // race that report, or the guard would order it against the pre-settle
+      // stack and refuse a step main is holding correctly.
+      let settleDelivered = await historyReportInFlight;
+      if (!settleDelivered) settleDelivered = await reportHistoryWithRetry();
+      if (disposed) {
+        delegating = null;
+        queuedInboundPushes.length = 0;
+        pendingHistoryAction = null;
+        return;
+      }
+      if (!settleDelivered) {
+        // Progress stands (settled members stay settled), but the next member
+        // must not be delegated against a ledger that still shows the
+        // pre-settle stack. Stop here; a later press resends the report
+        // (failure rolled the dedup markers back) and continues.
+        useProjectStore.getState().recordUndoRefusal(
+          direction === 'undo'
+            ? 'Cannot undo: the grouped agent turn was only partly undone; this window could not confirm its updated history with the main process.'
+            : 'Cannot redo: the grouped agent turn was only partly redone; this window could not confirm its updated history with the main process.',
+        );
+        completed = false;
+        break;
+      }
+      const after = peekOrigin(direction);
+      if (after && !after.mainEntryIds && after.mainEntryId === expectedId) {
+        completed = false;
+        break;
+      }
+    }
+    if (completed && !disposed) {
+      // Every member settled: fold the singles back into one group on the
+      // stack they landed on, so the reverse press is one whole-group step
+      // again instead of one press per member. A refusal above leaves the
+      // singles partitioned exactly where main stopped, and no fold happens.
+      const ascendingIds = direction === 'undo' ? [...expectedIds].reverse() : expectedIds;
+      controller.collapseTopMainGroup(direction, ascendingIds);
+      if (!(await reportHistoryWithRetry())) {
+        // The ledger still holds the singles (flattened identical), so unfold
+        // back to them rather than leave a folded group main never heard of.
+        controller.splitTopMainGroup(direction === 'undo' ? 'redo' : 'undo');
+      }
+    }
+    delegating = null;
+    if (disposed) {
+      queuedInboundPushes.length = 0;
+      pendingHistoryAction = null;
+      return;
+    }
+    finishDelegation();
+  }
+  /**
+   * Hand one UI undo/redo of an adopted main-origin step back to the session's
+   * history, and adopt the result without publishing a step of this window's
+   * own.
+   *
+   * The adopted AI step is only a snapshot of main's command here: reversing
+   * it locally would take the whole snapshot back, while main's history holds
+   * the actual command and its captured inverse state. So the press is
+   * forwarded over `editor:undo` / `editor:redo`, and on success the step is
+   * moved across the stacks untouched and main's project adopted silently.
+   *
+   * A refusal is main's to explain and is shown as returned: undoing a stale
+   * entry would overwrite work done since, and the notice says so instead of
+   * the press looking like a no-op. Both stacks stay where they are.
+   */
+  async function delegateHistoryAction(direction: 'undo' | 'redo'): Promise<void> {
+    const origin = peekOrigin(direction);
+    if (!origin && !(direction === 'redo' && !controller.canRedo())) {
+      // A press replayed after its delegation finished can land on an entry
+      // this window authored, and a fresh press would have taken the local
+      // path for it.
+      localHistory(direction);
+      return;
+    }
+    if (origin?.mainEntryIds && origin.mainEntryIds.length > 1) {
+      // No main channel: the local snapshot undo reverses the whole turn at
+      // once, which is exactly the net effect, so it stays correct there.
+      if (!options.requestMainHistory) {
+        localHistory(direction);
+        return;
+      }
+      await delegateGroupHistoryAction(direction, origin);
+      return;
+    }
+    delegating = { direction, mainEntryId: origin?.mainEntryId ?? null };
+    // What the stacks were when the press was issued, for a reply that has no
+    // entry to verify itself against (the empty-redo press): a local edit or a
+    // document switch during the round trip makes the reply stale.
+    const generation = {
+      revision: controller.getHistoryRevision(),
+      epoch: controller.getHistoryEpoch(),
+    };
+    let reply: MainHistoryReply | null = null;
+    try {
+      reply = asMainHistoryReply(
+        await options.requestMainHistory!(direction, origin?.mainEntryId),
+      );
+    } catch (error) {
+      console.warn(
+        '[useEditorSync] Could not reach the main process to undo/redo the adopted step.',
+        error,
+      );
+    }
+    delegating = null;
+    // A disposed instance owns nothing any more: its controller may already
+    // have been replaced by a later mount, so it must not apply the reply,
+    // drain held pushes into the live store, or dispatch a queued press.
+    if (disposed) {
+      queuedInboundPushes.length = 0;
+      pendingHistoryAction = null;
+      return;
+    }
+    if (reply) applyMainHistoryReply(direction, origin, reply, generation);
+    finishDelegation();
+  }
+
+  /**
+   * Adopt one delegated undo/redo reply, if it is still the step it was issued
+   * for.
+   *
+   * The top entry can change during the round trip (a local edit publishes over
+   * it), and applying an older main snapshot then would discard that edit. A
+   * reply that no longer matches is dropped: the newer entry wins, exactly the
+   * priority a local write has over an inbound push.
+   */
+  function applyMainHistoryReply(
+    direction: 'undo' | 'redo',
+    origin: HistoryEntryOrigin | null,
+    reply: MainHistoryReply,
+    generation: { revision: number; epoch: number },
+  ): void {
+    // The step this reply is about must still be the top of its stack. It can
+    // change during the round trip (a local edit publishes over it, or the
+    // document is replaced), and both halves of the reply are then about a
+    // step this window no longer holds: a success would adopt an older main
+    // snapshot over newer work, and a refusal would raise a notice in a
+    // document that never asked. A newer step wins either way, exactly the
+    // priority a local write has over an inbound push.
+    //
+    // A reply issued with no shadow (`origin` null: the empty-redo press) has
+    // to find the same situation again - nothing local left to redo - or it is
+    // as stale as one whose entry moved.
+    const current = peekOrigin(direction);
+    if (origin === null) {
+      if (current || controller.canRedo()) return;
+      if (generation.epoch !== controller.getHistoryEpoch()
+        || generation.revision !== controller.getHistoryRevision()) {
+        return;
+      }
+    } else if (!current || current.mainEntryId !== origin.mainEntryId) {
+      return;
+    }
+    if (reply.success !== true) {
+      const message = typeof reply.error === 'string' ? reply.error : null;
+      if (message) useProjectStore.getState().recordUndoRefusal(message);
+      return;
+    }
+    if (typeof reply.data !== 'object' || reply.data === null) return;
+    if (origin === null) {
+      adoptMainRedo(reply, direction);
+      return;
+    }
+    if (direction === 'undo') controller.settleDelegatedUndo();
+    else controller.settleDelegatedRedo();
+    controller.setProjectSilent(reply.data as never);
+    useTimelineStore.getState().syncFromController();
+    // The adopted step is unsaved work like any other: without this the title
+    // bar keeps reporting "saved" after an undo of a saved AI edit. Recovery
+    // scheduling rides the next controller notification; a silent adoption has
+    // never armed it (see adoptRendererState, the sibling path).
+    useProjectStore.getState().markDirty();
+    // Main already holds this state; recording it here is what lets the push
+    // that carries it be recognized as this window's own echo instead of
+    // being adopted as a second undoable step.
+    mirror.markConfirmed(JSON.stringify(reply.data));
+    noteDelegatedReplySnapshot();
+    // The settle moved the step to the other stack without notifying, so the
+    // session would otherwise keep ordering against the pre-undo snapshot.
+    reportHistory();
+    // The reply's held path, taken with the settled project it belongs to: a
+    // held push gated out at drain may be the broadcast that carried the path
+    // announcement, and another window applying it spends that announcement
+    // for the session, so this window cannot depend on that push for the path.
+    adoptReplyFilePath(reply);
+    gateRendererSequence(reply);
+    useProjectStore.getState().clearUndoRefusal();
+    releaseHeldQueuesAfterDelegatedReply();
+  }
+
+  /**
+   * Adopt a redo main replayed for a window that had no shadow of it.
+   *
+   * There is no local step to settle: main moved a step it owns, and this
+   * window takes it as the shadow entry a tagged push would have created - or,
+   * if it already shadows it, reconciles the stacks instead of duplicating it.
+   */
+  function adoptMainRedo(reply: MainHistoryReply, direction: 'undo' | 'redo'): void {
+    if (direction !== 'redo') return;
+    const entryId = typeof reply.entryId === 'number'
+      && Number.isSafeInteger(reply.entryId)
+      && reply.entryId >= 1
+      ? reply.entryId
+      : null;
+    if (entryId === null) return;
+    const reconciliation = controller.reconcileMainEntry(entryId);
+    if (reconciliation.kind === 'blocked') {
+      reportDroppedSync('edit');
+      return;
+    }
+    if (reconciliation.kind === 'published') {
+      adopting = true;
+      adoptIntoStore(reply.data, { origin: 'main', mainEntryId: entryId });
+    } else {
+      adopting = true;
+      try {
+        controller.setProjectAnnounced(reply.data as never);
+      } finally {
+        adopting = false;
+      }
+      useTimelineStore.getState().syncFromController();
+      useProjectStore.getState().markDirty();
+      reportHistory();
+    }
+    mirror.markConfirmed(JSON.stringify(reply.data));
+    noteDelegatedReplySnapshot();
+    adoptReplyFilePath(reply);
+    gateRendererSequence(reply);
+    useProjectStore.getState().clearUndoRefusal();
+    releaseHeldQueuesAfterDelegatedReply();
+  }
+
+  /**
+   * Adopt a successful reply's held file path together with its project, so
+   * the store names the file the settled project belongs to even when the
+   * held push that announced the path is gated out at drain.
+   */
+  function adoptReplyFilePath(reply: MainHistoryReply): void {
+    const filePath = mainHistoryReplyFilePath(reply);
+    if (filePath === undefined) return;
+    // Adopted locally only, never confirmed back: a settled reply's path was
+    // main's record when the reply was produced, and main may since have
+    // switched documents the held pushes have not delivered yet (a
+    // new_project clearing the record to null, say). Reporting this path
+    // back then would not spend an announcement — main's consume treats a
+    // report that does not match its record as this window's own authored
+    // write and arms it, pairing the old path with the new document's next
+    // push. So neither the same-path confirmation nor the store-change
+    // report fires for a reply path. The announcement stays pending in main
+    // until a push adoption confirms it as pushes do, or a later switch
+    // supersedes it; a genuine local path change still reports and arms.
+    adoptingReplyPath = true;
+    try {
+      adoptSessionDocument(reply.data, filePath, () => {});
+    } finally {
+      adoptingReplyPath = false;
+    }
+  }
+
+  /**
+   * Advance the session-sequence gate by the reply's sequence.
+   *
+   * Main tells us how far its one session order had advanced when it applied
+   * the step. A held snapshot — a sibling's, or main's own broadcast, both of
+   * which draw from that order — at or below that sequence was broadcast
+   * BEFORE the step and still carries the project as it was then; advancing
+   * the gate makes its replay a no-op instead of restoring content main has
+   * already undone. A push broadcast after the step carries a higher
+   * sequence and still applies.
+   */
+  function gateRendererSequence(reply: MainHistoryReply): void {
+    if (typeof reply.sequence === 'number'
+      && Number.isSafeInteger(reply.sequence)
+      && reply.sequence >= 0) {
+      rendererSequence = Math.max(rendererSequence, reply.sequence);
+    }
+  }
+
+  /**
+   * The store's entry point. A second press during the round trip is replayed
+   * after it rather than dropped, so holding Ctrl+Z still walks the stack.
+   */
+  function requestHistoryAction(direction: 'undo' | 'redo'): void {
+    if (delegating) {
+      pendingHistoryAction = direction;
+      return;
+    }
+    const canDelegateRedo = direction === 'redo'
+      && options.requestMainHistory !== undefined
+      && !controller.canRedo();
+    const wantsMain = peekOrigin(direction) !== null || canDelegateRedo;
+    // A local write is outstanding, so the stacks the session would order
+    // against are about to change. Queue the press behind the push instead of
+    // racing it with a snapshot main has not accepted yet.
+    if (wantsMain && pendingLocal) {
+      pendingHistoryAction = direction;
+      return;
+    }
+    if (!peekOrigin(direction)) {
+      // An empty local redo is still worth one question: main owns the merged
+      // redo, and may hold a step this window never shadowed - or refuse
+      // because newer work has made that step unreachable, which the amber
+      // notice then explains.
+      if (canDelegateRedo) {
+        void delegateHistoryAction(direction);
+        return;
+      }
+      localHistory(direction);
+      return;
+    }
+    void delegateHistoryAction(direction);
+  }
+
+  /**
+   * Run the press that was queued behind a delegation or a pending push.
+   *
+   * Cleared before the call so the replayed press queues itself again if it
+   * still cannot run, instead of recursing forever.
+   */
+  function dispatchQueuedHistoryAction(): void {
+    if (!pendingHistoryAction) return;
+    const next = pendingHistoryAction;
+    pendingHistoryAction = null;
+    requestHistoryAction(next);
+  }
+
   const ready = (async () => {
+    // The session starts out knowing nothing about this window; one report
+    // makes its (possibly empty) stacks part of the merged order.
+    reportHistory();
     if (disposed || !(await ownsTheProject())) return;
     const initialJson = controller.serialize();
     // An edit that arrived during the pull is already armed and owns the
@@ -603,6 +2150,14 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       disposed = true;
       if (pushTimer) clearTimeout(pushTimer);
       pushTimer = null;
+      pendingHistoryAction = null;
+      queuedInboundPushes.length = 0;
+      queuedMainPushes.length = 0;
+      // Only if it is still ours: a later mount in the same process owns the
+      // delegate now, and tearing this one down must not disarm it.
+      if (useTimelineStore.getState().delegateHistory === requestHistoryAction) {
+        useTimelineStore.setState({ delegateHistory: null });
+      }
       offPathReport();
       unsubscribe();
       offApply();
@@ -615,9 +2170,14 @@ export function useEditorSync() {
   useEffect(() => createEditorSync({
     controller,
     pullSessionState,
-    pushSnapshot: (payload, filePath) => window.palmier.editor.syncState(payload, filePath),
+    pushSnapshot: (payload, filePath, history) =>
+      window.palmier.editor.syncState(payload, filePath, history),
+    reportHistory: (registration) => window.palmier.editor.reportHistory(registration),
     onApply: (listener) => window.palmier.on('editor:apply-from-main', listener),
     reportSessionPath: (filePath) => window.palmier.project.setSessionPath(filePath),
+    requestMainHistory: (direction, mainEntryId) => direction === 'undo'
+      ? window.palmier.editor.undo(mainEntryId)
+      : window.palmier.editor.redo(mainEntryId),
   }).dispose, [controller]);
 }
 
@@ -661,7 +2221,7 @@ function adoptSessionProject(project: Project, filePath: string | null): void {
 }
 
 /** Adopt a project into the live store + controller as the main-side path. */
-function adoptIntoStore(project: unknown): void {
+function adoptIntoStore(project: unknown, origin?: HistoryEntryOrigin): void {
   const { controller } = useTimelineStore.getState();
-  controller.adoptProject(project as never, 'AI edit');
+  controller.adoptProject(project as never, 'AI edit', origin);
 }

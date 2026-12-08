@@ -40,6 +40,7 @@ import type { Clip, Frame, Project, Timeline, Track } from '../types/project';
 import { clampFrame } from '../utils/safe-number';
 import { clampPan } from '../audio/pan';
 import { effectiveSpeed } from '../media/source-time';
+import { timelineExtent } from './edit-points';
 
 /** Synthetic asset id for compound clips, mirroring `__title__`/`__shape__`. */
 export const COMPOUND_ASSET_ID = '__compound__';
@@ -454,7 +455,7 @@ export function planNest(
   }
 
   const startFrame = Math.min(...nested.map((clip) => clip.startFrame));
-  const endFrame = Math.max(...nested.map((clip) => clip.startFrame + clip.durationFrames));
+  const endFrame = timelineExtent(nested);
   const durationFrames = clampFrame(endFrame - startFrame, 1);
 
   const trackById = new Map(source.tracks.map((track) => [track.id, track] as const));

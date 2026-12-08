@@ -14,6 +14,7 @@
 
 import type { Project } from '../types/project';
 import { diagnoseTimeline } from './diagnostics';
+import { timelineExtent } from './edit-points';
 
 /** One-line-ish digest, bounded by construction (counts and one heading). */
 export function buildProjectDigest(project: Project): string {
@@ -21,10 +22,10 @@ export function buildProjectDigest(project: Project): string {
   const clips = project.timeline.clips;
   const tracks = project.timeline.tracks;
 
-  const contentEnd = clips.reduce(
-    (maximum, clip) => Math.max(maximum, clip.startFrame + clip.durationFrames),
-    0,
-  );
+  // The digest is rebuilt from whatever project a caller hands over, and the
+  // project type does not require immutable clips, so never trust the extent
+  // cache here: read the current clip values.
+  const contentEnd = timelineExtent(clips, { memo: false });
   const byType = (type: string) => clips.filter((clip) => clip.type === type).length;
   const locked = tracks.filter((track) => track.locked).length;
   const hidden = tracks.filter((track) => track.visible === false).length;

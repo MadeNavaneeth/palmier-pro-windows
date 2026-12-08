@@ -4,6 +4,7 @@ import {
   wipeParamsFor,
   slideOffsetFor,
   WIPE_MODE,
+  type TransitionDirection,
 } from './transition';
 import { EditorController } from './controller';
 import type { Clip } from '../types/project';
@@ -59,7 +60,7 @@ describe('slideOffsetFor', () => {
   });
 
   it('handles each direction', () => {
-    const mk = (direction: any) => clip({ width: 200, height: 100, transitionIn: { type: 'slide', direction, frames: 10 } });
+    const mk = (direction: TransitionDirection) => clip({ width: 200, height: 100, transitionIn: { type: 'slide', direction, frames: 10 } });
     expect(slideOffsetFor(mk('right'), 0)).toEqual({ dx: 200, dy: 0 });
     expect(slideOffsetFor(mk('up'), 0)).toEqual({ dx: 0, dy: -100 });
     expect(slideOffsetFor(mk('down'), 0)).toEqual({ dx: 0, dy: 100 });

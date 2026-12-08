@@ -44,6 +44,17 @@ function easeValue(u: number, easing: MotionEasing): number {
   }
 }
 
+/**
+ * Eased progress for normalized time u ∈ [0,1], clamped, with an unknown or
+ * absent easing normalized to linear. Shared by playback evaluation, export
+ * expression generation (same formulas), and the Inspector's curve view
+ * sampling, so a drawn curve cannot drift from the evaluated one.
+ */
+export function easedProgress(u: number, easing: unknown): number {
+  const clamped = Number.isFinite(u) ? Math.min(1, Math.max(0, u)) : 0;
+  return easeValue(clamped, normalizeEasing(easing));
+}
+
 /** Normalize agent/user input: finite values, sorted, first-frame dedupe. */
 export function sanitizeMotion(
   points: Array<{ frame?: number; value?: number; easing?: unknown }> | undefined | null,
@@ -91,7 +102,7 @@ export function evaluateMotion(
     if (frame <= b.frame) {
       const a = track[i - 1]!;
       const u = (frame - a.frame) / (b.frame - a.frame);
-      const eased = easeValue(u, normalizeEasing(a.easing));
+      const eased = easedProgress(u, a.easing);
       return a.value + (b.value - a.value) * eased;
     }
   }

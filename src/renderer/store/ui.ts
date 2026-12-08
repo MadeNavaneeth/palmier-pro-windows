@@ -324,6 +324,15 @@ interface UiState {
    * entry.
    */
   appearance: Appearance;
+  /**
+   * Tracks whose keyframe lane stack is open on the timeline (upstream
+   * #535-541 remainder).
+   *
+   * Session only, and empty by default: the stack is a transient inspection
+   * surface, so a restart must not change the timeline's layout. The lanes are
+   * read-only in this slice; the Inspector remains the editor.
+   */
+  expandedKeyframeTrackIds: ReadonlySet<string>;
 
   openShortcutHelp: () => void;  closeShortcutHelp: () => void;
   toggleShortcutHelp: () => void;
@@ -349,6 +358,8 @@ interface UiState {
   setShortcutPreset: (preset: ShortcutPresetId) => void;
   /** Switch appearance; the value is narrowed and persisted. */
   setAppearance: (appearance: Appearance) => void;
+  /** Open or close one track's keyframe lane stack (session only). */
+  toggleKeyframeTrackLanes: (trackId: string) => void;
 }
 
 export const useUiStore = create<UiState>((set) => ({
@@ -362,6 +373,7 @@ export const useUiStore = create<UiState>((set) => ({
   splits: loadSplits(),
   shortcutPreset: loadShortcutPreset(),
   appearance: loadAppearance(),
+  expandedKeyframeTrackIds: new Set(),
 
   openShortcutHelp: () => set({ shortcutHelpOpen: true }),
   closeShortcutHelp: () => set({ shortcutHelpOpen: false }),
@@ -490,5 +502,13 @@ export const useUiStore = create<UiState>((set) => ({
       if (next === state.appearance) return {};
       saveAppearance(next);
       return { appearance: next };
+    }),
+
+  toggleKeyframeTrackLanes: (trackId) =>
+    set((state) => {
+      const next = new Set(state.expandedKeyframeTrackIds);
+      if (next.has(trackId)) next.delete(trackId);
+      else next.add(trackId);
+      return { expandedKeyframeTrackIds: next };
     }),
 }));
