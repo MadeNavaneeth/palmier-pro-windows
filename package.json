@@ -64,7 +64,6 @@
     "@typescript-eslint/eslint-plugin": "^8.33.1",
     "@typescript-eslint/parser": "^8.33.1",
     "@vitejs/plugin-react": "^4.5.2",
-    "concurrently": "^9.1.2",
     "electron": "^43.5.0",
     "electron-builder": "^26.0.12",
     "eslint": "^9.28.0",
@@ -75,8 +74,7 @@
     "vite": "^6.4.5",
     "vite-plugin-electron": "^0.29.0",
     "vite-plugin-electron-renderer": "^0.14.6",
-    "vitest": "^5.0.2",
-    "wait-on": "^8.0.3"
+    "vitest": "^5.0.2"
   },
   "build": {
     "appId": "io.palmier.pro.windows",
