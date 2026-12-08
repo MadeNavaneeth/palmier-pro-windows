@@ -15,21 +15,29 @@ import { promises as fsp } from 'fs';
 import { createEmptyProject } from '../../shared/types/project';
 import type { Clip, Project } from '../../shared/types/project';
 
+type MockChildProcess = {
+  killed: number;
+  kill: () => void;
+  stderr: { on: (event: string, cb: (...args: unknown[]) => void) => MockChildProcess['stderr'] };
+  on: (event: string, cb: (...args: unknown[]) => void) => void;
+  emit: (event: string, ...args: unknown[]) => void;
+};
+
 const { spawned, spawn } = vi.hoisted(() => {
-  const spawned: any[] = [];
+  const spawned: MockChildProcess[] = [];
   // Stand-in ChildProcess: registration only — `close` is emitted by the test.
   const spawn = () => {
-    const handlers = new Map<string, Array<(...args: any[]) => void>>();
-    const proc: any = {
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const proc: MockChildProcess = {
       killed: 0,
       kill: () => { proc.killed += 1; },
       stderr: { on: () => proc.stderr },
-      on: (event: string, cb: (...args: any[]) => void) => {
+      on: (event: string, cb: (...args: unknown[]) => void) => {
         const list = handlers.get(event) ?? [];
         list.push(cb);
         handlers.set(event, list);
       },
-      emit: (event: string, ...args: any[]) => {
+      emit: (event: string, ...args: unknown[]) => {
         for (const cb of handlers.get(event) ?? []) cb(...args);
       },
     };

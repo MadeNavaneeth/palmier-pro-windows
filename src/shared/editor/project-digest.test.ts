@@ -66,6 +66,16 @@ describe('buildProjectDigest (L4)', () => {
     expect(digest).toContain('Structural audit: 1 error(s), 0 warning(s) — run verify_timeline for detail');
   });
 
+  it('reads clips mutated in place instead of a cached extent', () => {
+    const project = createEmptyProject();
+    project.timeline.clips = [clip({ id: 'v1c', startFrame: 0, durationFrames: 300 })];
+    expect(buildProjectDigest(project)).toContain('content 10s');
+
+    project.timeline.clips[0]!.durationFrames = 600;
+
+    expect(buildProjectDigest(project)).toContain('content 20s');
+  });
+
   it('is deterministic for the same project state', () => {
     const project = createEmptyProject();
     project.timeline.clips = [clip()];

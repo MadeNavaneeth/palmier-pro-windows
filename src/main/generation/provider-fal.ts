@@ -3,14 +3,21 @@
  *
  * Supported models (free/open tiers where available):
  * - fal-ai/flux/dev, schnell, pro (text-to-image)
- * - fal-ai/ideogram/v2, recraft/v3, stable-diffusion-v3-medium (text-to-image)
- * - fal-ai/kling-video, minimax-video, luma-dream-machine, wan (video)
+ * - fal-ai/ideogram/v2, recraft/v3/text-to-image (text-to-image)
+ * - fal-ai/kling-video, minimax/video-01 (video)
+ *
+ * Catalog verified live 2026-12-06: the recraft successor and the renamed
+ * minimax successor below replaced ids that now 404 at fal, and the dead
+ * stable-diffusion-v3-medium, luma-dream-machine and wan/v2.1 ids were
+ * removed with no official successor.
  *
  * Uses the fal.ai REST API directly (no SDK dependency).
  */
 
 import type {
+  GenerationDurationLimits,
   GenerationExecutionContext,
+  GenerationModelCapabilities,
   GenerationProvider,
   GenerationRequest,
   GenerationResult,
@@ -21,6 +28,87 @@ import { downloadFile, sleep } from './util';
 import { encodeReferenceImage } from './reference-image';
 
 const FAL_API_BASE = 'https://queue.fal.run';
+
+/**
+ * Kling v1 text-to-video. Its fal schema types duration as the string enum
+ * "5" | "10" (default "5") — see the model API reference at
+ * https://fal.ai/models/fal-ai/kling-video/v1/standard/text-to-video/api (duration).
+ */
+const KLING_V1_TEXT_TO_VIDEO = 'fal-ai/kling-video/v1/standard/text-to-video';
+
+/**
+ * Recraft text-to-image successor (fal-ai/recraft/v3 now 404s). Its live
+ * schema (verified 2026-12-06) accepts only prompt, image_size, style,
+ * colors, style_id, enable_safety_checker and images — notably no
+ * negative_prompt and no image_url, so buildPayload withholds both (and a
+ * reference image is refused rather than silently dropped).
+ */
+const RECRAFT_V3_TEXT_TO_IMAGE = 'fal-ai/recraft/v3/text-to-image';
+
+/**
+ * MiniMax video-01 under its current fal id (fal-ai/minimax-video/video-01
+ * no longer resolves). Its live schema accepts only prompt,
+ * prompt_optimizer and enable_safety_checker — no duration, image_size,
+ * negative_prompt or image_url — so buildPayload sends the prompt alone
+ * for it and durationSeconds is ignored (no duration limit is published).
+ */
+const MINIMAX_VIDEO_01 = 'fal-ai/minimax/video-01';
+
+/** Subset of fal's queue status document that this module reads. */
+interface FalQueueStatus {
+  status?: string;
+  error?: string;
+}
+
+/** Subset of fal's queue result document that this module reads. */
+interface FalResultPayload {
+  images?: Array<{ url?: string }>;
+  video?: { url?: string };
+  output?: { url?: string };
+  url?: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asUrlOutput(value: unknown): { url?: string } | undefined {
+  const record = asRecord(value);
+  return record ? { url: asString(record.url) } : undefined;
+}
+
+/**
+ * Narrow parsed fal JSON to the fields this module reads.
+ *
+ * fal's queue API crosses the network boundary and is parsed as unknown JSON,
+ * so every consumed field is checked here. Absent or wrongly-typed fields read
+ * as undefined, which is how fal already reports fields it has no value for.
+ */
+function parseQueueStatus(value: unknown): FalQueueStatus {
+  const record = asRecord(value) ?? {};
+  return { status: asString(record.status), error: asString(record.error) };
+}
+
+function parseResultPayload(value: unknown): FalResultPayload | null {
+  // A null document stays null so the existing timeout branch still fires;
+  // any other non-object reads as an empty result, as before.
+  if (value === null || value === undefined) return null;
+  const record = asRecord(value) ?? {};
+  return {
+    images: Array.isArray(record.images)
+      ? record.images.map((image) => ({ url: asString(asRecord(image)?.url) }))
+      : undefined,
+    video: asUrlOutput(record.video),
+    output: asUrlOutput(record.output),
+    url: asString(record.url),
+  };
+}
 
 export class FalProvider implements GenerationProvider {
   readonly id = 'fal';
@@ -45,19 +133,60 @@ export class FalProvider implements GenerationProvider {
         'fal-ai/flux/schnell',
         'fal-ai/flux-pro/v1.1',
         'fal-ai/ideogram/v2',
-        'fal-ai/recraft/v3',
-        'fal-ai/stable-diffusion-v3-medium',
+        RECRAFT_V3_TEXT_TO_IMAGE,
       ];
     }
     if (type === 'video') {
       return [
-        'fal-ai/kling-video/v1/standard/text-to-video',
-        'fal-ai/minimax-video/video-01',
-        'fal-ai/luma-dream-machine',
-        'fal-ai/wan/v2.1/text-to-video',
+        KLING_V1_TEXT_TO_VIDEO,
+        MINIMAX_VIDEO_01,
       ];
     }
     return [];
+  }
+
+  getModelDurationLimits(model: string): GenerationDurationLimits | undefined {
+    // Sourced from the fal model API reference above: duration is the
+    // string enum "5" | "10". No other catalogued fal model publishes
+    // a duration limit here, so none is encoded for them.
+    return model === KLING_V1_TEXT_TO_VIDEO ? { kind: 'enum', values: [5, 10] } : undefined;
+  }
+
+  /**
+   * Conservative capabilities from what buildPayload actually sends:
+   * image-type requests can carry image_url (except recraft, whose live
+   * schema has no such input), while a video request refuses any reference
+   * in encodeReferenceImage before submission, so its models read text only.
+   * Output types are exactly the getModels sections listing the model.
+   * Descriptions appear only where this adapter's own documentation states
+   * the fact.
+   */
+  getModelCapabilities(model: string): GenerationModelCapabilities | undefined {
+    if (model === RECRAFT_V3_TEXT_TO_IMAGE) {
+      return {
+        input: ['text'],
+        output: ['image'],
+        description: 'Text-to-image; no reference image input.',
+      };
+    }
+    if (this.getModels('image').includes(model)) {
+      return { input: ['text', 'image'], output: ['image'] };
+    }
+    if (model === KLING_V1_TEXT_TO_VIDEO) {
+      return {
+        input: ['text'],
+        output: ['video'],
+        description: 'Text-to-video; 5s or 10s duration.',
+      };
+    }
+    if (model === MINIMAX_VIDEO_01) {
+      return {
+        input: ['text'],
+        output: ['video'],
+        description: 'Text-to-video; prompt only.',
+      };
+    }
+    return undefined;
   }
 
   async generate(
@@ -104,7 +233,7 @@ export class FalProvider implements GenerationProvider {
       execution?.onProviderRequest(request_id);
 
       // Poll for completion
-      let result: any = null;
+      let result: FalResultPayload | null = null;
       let attempts = 0;
       const maxAttempts = 300; // 5 min at 1s polling
 
@@ -121,7 +250,7 @@ export class FalProvider implements GenerationProvider {
         );
 
         if (!statusResponse.ok) continue;
-        const statusData = await statusResponse.json();
+        const statusData = parseQueueStatus(await statusResponse.json());
 
         if (statusData.status === 'COMPLETED') {
           // Fetch result
@@ -132,7 +261,7 @@ export class FalProvider implements GenerationProvider {
               signal: execution?.signal,
             },
           );
-          result = await resultResponse.json();
+          result = parseResultPayload(await resultResponse.json());
           break;
         }
 
@@ -177,11 +306,11 @@ export class FalProvider implements GenerationProvider {
         elapsedMs: Date.now() - startTime,
         metadata: { model, provider: 'fal' },
       };
-    } catch (err: any) {
+    } catch (err) {
       return {
         id: request.id,
         status: 'failed',
-        error: err.message,
+        error: err instanceof Error ? err.message : String(err),
         elapsedMs: Date.now() - startTime,
       };
     }
@@ -203,6 +332,41 @@ export class FalProvider implements GenerationProvider {
       prompt: request.prompt,
     };
 
+    // Per-model schema restrictions for the renamed successors (see the
+    // constants above): each sends only keys its live schema accepts, and
+    // a reference it cannot carry is refused here, before any provider
+    // call, instead of being dropped into an unrelated generation.
+    if (model === RECRAFT_V3_TEXT_TO_IMAGE) {
+      if (request.width) payload.image_size = { width: request.width, height: request.height };
+      if (request.referenceImagePath) {
+        await encodeReferenceImage(request.referenceImagePath, {
+          provider: this.name,
+          model,
+          type: request.type,
+          field: 'image_url',
+          unsupported:
+            `fal.ai ${model} accepts no reference image (its schema has no image_url input), so ${request.referenceImagePath} cannot be sent. Drop referenceImagePath, or generate the still with a flux or ideogram model and cut it in.`,
+        });
+      }
+      return payload;
+    }
+    if (model === MINIMAX_VIDEO_01) {
+      if (request.referenceImagePath) {
+        // Text-to-video only: refuse any reference, including an
+        // image-typed request (encoding alone would accept the latter and
+        // the URI would then be discarded into a prompt-only submission).
+        await encodeReferenceImage(request.referenceImagePath, {
+          provider: this.name,
+          model,
+          type: request.type,
+          field: 'image_url',
+          unsupported:
+            `fal.ai ${model} is text-to-video only, so ${request.referenceImagePath} cannot be sent. Drop referenceImagePath.`,
+        });
+      }
+      return payload;
+    }
+
     if (request.width) payload.image_size = { width: request.width, height: request.height };
     if (request.negativePrompt) payload.negative_prompt = request.negativePrompt;
     if (request.referenceImagePath) {
@@ -214,12 +378,20 @@ export class FalProvider implements GenerationProvider {
         field: 'image_url',
       });
     }
-    if (request.durationSeconds) payload.duration = request.durationSeconds;
+    if (request.durationSeconds) {
+      // Kling v1 schema types duration as a string enum, so the number
+      // this adapter carries must be sent as "5"/"10" for that model;
+      // every other model keeps receiving the number as before. Omitted
+      // stays omitted above, leaving fal to apply the model default.
+      payload.duration = model === KLING_V1_TEXT_TO_VIDEO
+        ? String(request.durationSeconds)
+        : request.durationSeconds;
+    }
 
     return payload;
   }
 
-  private extractUrl(result: any, type: GenerationType): string | null {
+  private extractUrl(result: FalResultPayload, _type: GenerationType): string | null {
     // fal.ai returns different shapes per model
     if (result.images?.[0]?.url) return result.images[0].url;
     if (result.video?.url) return result.video.url;

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { clampPan, stereoBalanceGains, ffmpegPanFilter } from './pan';
+import { stereoBalanceGains, ffmpegPanFilter } from './pan';
 
 describe('stereoBalanceGains', () => {
   it('is identity at center', () => {

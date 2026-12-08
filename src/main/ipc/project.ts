@@ -62,8 +62,8 @@ export function registerProjectHandlers(): void {
       // queue instead of racing, and a failed write leaves the last good
       // project on disk (upstream #337 / #403 / #422).
       await writeProjectFile(targetPath, projectJson);
-    } catch (err: any) {
-      return { success: false, error: err.message };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
 
     // A hard kill during a previous save left a full-size staging file beside
@@ -109,8 +109,8 @@ export function registerProjectHandlers(): void {
       // a project the user works in, so it is recorded for the same reasons.
       recordRecentProject(filePath);
       return { success: true, data: content, path: filePath };
-    } catch (err: any) {
-      return { success: false, error: err.message };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 

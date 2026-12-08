@@ -31,21 +31,29 @@ import { parseVtt } from '../../shared/editor/vtt-parse';
 import { buildFfmpegArgs } from './export-args';
 import { Exporter } from './exporter';
 
+type MockChildProcess = {
+  args: string[];
+  kill: () => void;
+  stderr: { on: (event: string, cb: (...args: unknown[]) => void) => MockChildProcess['stderr'] };
+  on: (event: string, cb: (...args: unknown[]) => void) => void;
+  emit: (event: string, ...args: unknown[]) => void;
+};
+
 const { spawned, spawn } = vi.hoisted(() => {
-  const spawned: Array<{ args: string[]; proc: any }> = [];
+  const spawned: Array<{ args: string[]; proc: MockChildProcess }> = [];
   // Stand-in ChildProcess: registration only — `close` is emitted by the test.
   const spawn = (_bin: string, args: string[]) => {
-    const handlers = new Map<string, Array<(...args: any[]) => void>>();
-    const proc: any = {
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const proc: MockChildProcess = {
       args,
       kill: () => {},
       stderr: { on: () => proc.stderr },
-      on: (event: string, cb: (...args: any[]) => void) => {
+      on: (event: string, cb: (...args: unknown[]) => void) => {
         const list = handlers.get(event) ?? [];
         list.push(cb);
         handlers.set(event, list);
       },
-      emit: (event: string, ...args: any[]) => {
+      emit: (event: string, ...args: unknown[]) => {
         for (const cb of handlers.get(event) ?? []) cb(...args);
       },
     };
