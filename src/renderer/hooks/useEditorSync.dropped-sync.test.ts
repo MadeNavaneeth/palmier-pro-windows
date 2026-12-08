@@ -664,11 +664,12 @@ describe('queue-not-drop: a held main push is ordered against the acknowledgemen
 
     edit();
     const payload = agentEditOnCurrentProject(300);
+    // No filePath announcement rides this push: no document switch is
+    // claimed, so the sibling snapshot is known to belong to this document.
     window.apply(payload, {
       source: 'main',
       kind: 'edit',
       sequence: 3,
-      filePath: 'C:\\projects\\switched.vproj',
     });
     // The sibling applied that edit and moved only the playhead before its
     // snapshot was accepted at sequence 4: its content retains the edit.

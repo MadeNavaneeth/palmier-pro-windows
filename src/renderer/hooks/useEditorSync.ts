@@ -668,7 +668,18 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
       const sequence = mainPushSequence(held.metadata);
       if (sequence !== undefined && sequence > watermark) {
         if (highestRenderer !== undefined && sequence <= highestRenderer.sequence) {
-          if (!sameProjectExceptPlayhead(
+          // Retaining the entry is only sound when the sibling snapshot is
+          // known to belong to the same document as this push: identical
+          // content alone cannot prove that (the same project JSON can live
+          // in two files). A held push announcing a different file than the
+          // window currently holds is a document switch the sibling
+          // snapshot supersedes, entry and all.
+          const heldFilePath = isMainSyncMetadata(held.metadata)
+            ? held.metadata.filePath
+            : undefined;
+          const sameDocument = heldFilePath === undefined
+            || heldFilePath === useProjectStore.getState().filePath;
+          if (!sameDocument || !sameProjectExceptPlayhead(
             held.project as Project,
             highestRenderer.project as Project,
           )) {
@@ -759,9 +770,14 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     let result: Awaited<ReturnType<typeof mirror.push>>;
     try {
       result = await mirror.push(json, async (payload) => {
+        // Path is read live (the epoch guard above proves this is still
+        // the captured snapshot's document): a Save that completed while
+        // this waited on the chain moved the store to the saved file, and
+        // sending the captured null would make main record a path change
+        // to nothing over the just-saved document.
         const response = await pushSnapshot(
           payload,
-          captured.filePath,
+          useProjectStore.getState().filePath,
           captured.history,
         );
         if (rendererSyncWasRejected(response)) {
@@ -878,9 +894,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     if (delegatedReplySnapshot
       && delegatedReplySnapshot.epoch === controller.getHistoryEpoch()) {
       const canonical = JSON.stringify(JSON.parse(json) as unknown);
-      if (canonical === delegatedReplySnapshot.canonical && queuedMainPushes.length > 0) {
+      if (canonical === delegatedReplySnapshot.canonical
+        && (queuedMainPushes.length > 0 || queuedRendererSyncs.size > 0)) {
         delegatedReplySnapshot = undefined;
         drainQueuedMainPushes();
+        drainQueuedRendererSyncs();
       } else if (canonical !== delegatedReplySnapshot.canonical) {
         // Local work superseded the reply snapshot; it is no longer the
         // state a reconcile would push.
@@ -902,6 +920,20 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * confirmation can still be overwritten by an outstanding transmission's
    * late ack (see reconcileLatestLocalSnapshot).
    */
+  /**
+   * A successful delegated reply confirms the current snapshot itself, so
+   * an earlier failed transmission's unsent state is superseded: release
+   * the unsent hold and drain both queues against the reply's sequence
+   * (the gate was just advanced to it). A refused reply never reaches
+   * here, so the marker survives a refusal untouched.
+   */
+  function releaseHeldQueuesAfterDelegatedReply(): void {
+    if (mirror.needsPush(controller.serialize())) return;
+    unsentLocalEpoch = undefined;
+    drainQueuedMainPushes();
+    drainQueuedRendererSyncs();
+  }
+
   function noteDelegatedReplySnapshot(): void {
     if (outstandingTransmissions === 0) {
       delegatedReplySnapshot = undefined;
@@ -1043,10 +1075,15 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // the acknowledgement watermark is not yet known here, so a sibling
       // snapshot sequenced after that transmission must wait for its settle
       // rather than apply against the stale gate.
-      if (pendingLocal || outstandingTransmissions > 0 || hasUnsentLocalEdit()) {
+      if (pendingLocal || outstandingTransmissions > 0) {
         queuedRendererSyncs.set(metadata.sequence, { project, incoming });
         return;
       }
+      // Unsent local edit: refuse silently, as a stale sibling snapshot is
+      // refused — applying it would overwrite the unsent edit, and queueing
+      // it would retain a snapshot per update for as long as the user makes
+      // no further edit.
+      if (hasUnsentLocalEdit()) return;
       applyRendererSync(metadata.sequence, project, incoming);
       return;
     }
@@ -1144,13 +1181,21 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // behind an unsent local edit main refused (applying over it would
       // discard work no notice reports): the same hold applies at ingress
       // as at drain.
-      if (pendingLocal || outstandingTransmissions > 0 || hasUnsentLocalEdit()) {
+      if (pendingLocal || outstandingTransmissions > 0) {
         queuedMainPushes.push({
           project,
           incoming,
           metadata,
           epoch: controller.getHistoryEpoch(),
         });
+        return;
+      }
+      if (hasUnsentLocalEdit()) {
+        // Bounded settlement for the unsent hold: nothing is retained per
+        // incoming push. The refusal is reported exactly as a drain refusal
+        // is, and the unsent local edit is never overwritten — it retries
+        // on the next local edit.
+        reportDroppedSync(isMainSyncMetadata(metadata) ? metadata.kind : 'edit');
         return;
       }
 
@@ -1484,6 +1529,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     adoptReplyFilePath(reply);
     gateRendererSequence(reply);
     useProjectStore.getState().clearUndoRefusal();
+    releaseHeldQueuesAfterDelegatedReply();
   }
 
   /**
@@ -1525,6 +1571,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     adoptReplyFilePath(reply);
     gateRendererSequence(reply);
     useProjectStore.getState().clearUndoRefusal();
+    releaseHeldQueuesAfterDelegatedReply();
   }
 
   /**
