@@ -1386,8 +1386,20 @@ export function toolsToJsonSchema() {
 
 const MAX_ZOD_SCHEMA_DEPTH = 12;
 
-// Minimal Zod → JSON Schema conversion for MCP compatibility
-function zodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
+// Minimal Zod → JSON Schema conversion for MCP compatibility.
+//
+// Internal view of a zod schema for the converter below. In zod v4 the
+// classic schemas extend core $ZodType, whose unwrap()/element accessors
+// are typed against the bare core type, while the classic schemas also
+// carry `description`. This structural superset — the `_zod` internals
+// every schema carries, plus the classic `description` — accepts both
+// classic schemas and core-typed unwrap results without casts.
+type ZodSchemaLike = {
+  readonly _zod: z.core._$ZodTypeInternals;
+  readonly description?: string;
+};
+
+function zodToJsonSchema(schema: ZodSchemaLike): Record<string, unknown> {
   // Runtime refinements are transparent for discovery; keep the historical
   // object fallback for a non-object top-level schema.
   const converted = zodFieldToSchema(schema, 0, new Set());
@@ -1395,9 +1407,9 @@ function zodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
 }
 
 function zodFieldToSchema(
-  field: z.ZodTypeAny,
+  field: ZodSchemaLike,
   depth: number,
-  active: Set<z.ZodTypeAny>,
+  active: Set<ZodSchemaLike>,
 ): Record<string, unknown> {
   if (depth >= MAX_ZOD_SCHEMA_DEPTH || active.has(field)) {
     return zodStringFallback(field);
@@ -1423,8 +1435,13 @@ function zodFieldToSchema(
         ? zodWithDescription({ type, const: field.value }, field)
         : zodStringFallback(field);
     }
-    if (field instanceof z.ZodEffects) {
-      return zodWithDescription(zodFieldToSchema(field.innerType(), depth, active), field);
+    if (field instanceof z.ZodPipe) {
+      // zod v4 represents .transform()/.pipe() as a pipe from the input
+      // schema to the output schema; discovery describes the input the
+      // caller supplies, matching the v3 ZodEffects inner-schema unwrap.
+      // (.refine() no longer wraps the schema in v4, so refined fields
+      // reach their base-type branch above with checks attached.)
+      return zodWithDescription(zodFieldToSchema(field.in, depth, active), field);
     }
     if (field instanceof z.ZodOptional) {
       return zodWithDescription(
@@ -1433,14 +1450,14 @@ function zodFieldToSchema(
       );
     }
     if (field instanceof z.ZodDefault) {
-      return zodWithDescription(zodFieldToSchema(field.removeDefault(), depth, active), field);
+      return zodWithDescription(zodFieldToSchema(field.unwrap(), depth, active), field);
     }
     if (field instanceof z.ZodObject) {
       const properties: Record<string, unknown> = {};
       const required: string[] = [];
 
       for (const [key, value] of Object.entries(field.shape)) {
-        const zodField = value as z.ZodTypeAny;
+        const zodField = value;
         properties[key] = zodFieldToSchema(zodField, depth + 1, active);
         if (!isOptionalZodField(zodField)) required.push(key);
       }
@@ -1470,15 +1487,15 @@ function zodFieldToSchema(
   }
 }
 
-function isOptionalZodField(field: z.ZodTypeAny): boolean {
-  const seen = new Set<z.ZodTypeAny>();
-  let current: z.ZodTypeAny | undefined = field;
+function isOptionalZodField(field: ZodSchemaLike): boolean {
+  const seen = new Set<ZodSchemaLike>();
+  let current: ZodSchemaLike | undefined = field;
 
   while (current && !seen.has(current)) {
     seen.add(current);
     if (current instanceof z.ZodOptional || current instanceof z.ZodDefault) return true;
-    if (current instanceof z.ZodEffects) {
-      current = current.innerType();
+    if (current instanceof z.ZodPipe) {
+      current = current.in;
       continue;
     }
     if (current instanceof z.ZodNullable) {
@@ -1492,14 +1509,14 @@ function isOptionalZodField(field: z.ZodTypeAny): boolean {
 
 function zodWithDescription(
   schema: Record<string, unknown>,
-  field: z.ZodTypeAny,
+  field: ZodSchemaLike,
 ): Record<string, unknown> {
   return field.description === undefined
     ? schema
     : { ...schema, description: field.description };
 }
 
-function zodStringFallback(field: z.ZodTypeAny): Record<string, unknown> {
+function zodStringFallback(field: ZodSchemaLike): Record<string, unknown> {
   return zodWithDescription({ type: 'string' }, field);
 }
 
