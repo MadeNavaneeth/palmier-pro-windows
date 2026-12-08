@@ -676,7 +676,19 @@ export function registerEditorSyncHandlers(
     if (!session) return { success: false, error: NO_SESSION_ERROR };
     const controller = session.controller;
     const mismatch = historyStepRefusal(controller, 'undo', expectedEntryId);
-    if (mismatch) return { success: false, data: controller.getProject(), error: mismatch };
+    if (mismatch) {
+      // Only a mismatch names an intervening entry: main's current undo top
+      // is the step the returned project actually sits on, so a window
+      // adopting that project can reconcile its shadow to it. A guard or
+      // stale refusal keeps the expected entry on top and carries none.
+      const undoTop = controller.getUndoEntryId();
+      return {
+        success: false,
+        data: controller.getProject(),
+        error: mismatch,
+        ...(undoTop === null ? {} : { entryId: undoTop }),
+      };
+    }
     const success = controller.undo();
     const refusal = success ? null : controller.undoRefusalMessage('undo');
     return {
@@ -694,7 +706,18 @@ export function registerEditorSyncHandlers(
     if (!session) return { success: false, error: NO_SESSION_ERROR };
     const controller = session.controller;
     const mismatch = historyStepRefusal(controller, 'redo', expectedEntryId);
-    if (mismatch) return { success: false, data: controller.getProject(), error: mismatch };
+    if (mismatch) {
+      // As on undo: the undo top names the step the returned project sits
+      // on after whatever intervened (a publish, an undo), which is the
+      // identity a window adopting that project reconciles against.
+      const undoTop = controller.getUndoEntryId();
+      return {
+        success: false,
+        data: controller.getProject(),
+        error: mismatch,
+        ...(undoTop === null ? {} : { entryId: undoTop }),
+      };
+    }
     const success = controller.redo();
     const refusal = success ? null : controller.undoRefusalMessage('redo');
     const entryId = success ? controller.getUndoEntryId() : null;
@@ -848,6 +871,7 @@ export function attachSessionEditorPush(session: Session): void {
   // transition, so the window's start cannot be read when it opens.
   let lastSentRevision = session.controller.getHistoryRevision();
   let lastSentUndoIds = mainUndoIds(session);
+  let lastSentNextEntryId = session.controller.getNextHistoryEntryId();
   session.controller.subscribe((_project, kind) => {
     if (kind === 'edit') collapsedKind = 'edit';
     if (pushTimer) clearTimeout(pushTimer);
@@ -874,10 +898,30 @@ export function attachSessionEditorPush(session: Session): void {
       const currentUndoIds = mainUndoIds(session);
       const extension = contiguousExtension(lastSentUndoIds, currentUndoIds);
       const revisionDiff = revision - lastSentRevision;
+      // A group is only offered when this window can actually extend the
+      // ledger prefix it reports: it must be the session's sole live window
+      // (a sibling holding the same group on top would veto a delegated undo
+      // of one member), and its latest report must adopt exactly the
+      // pre-burst stack (a window missing that base could never line its
+      // split report up against main, so its burst keeps the local snapshot
+      // undo instead). Members must also be ids allocated since the last
+      // send, which excludes a redone entry replayed inside the window: it
+      // extends the stack without being a new publish.
+      const liveWindows = [...session.windows.values()].filter((win) => !win.isDestroyed());
+      let groupEligible = liveWindows.length === 1;
+      if (groupEligible) {
+        const report = currentLedger(session).windows.get(liveWindows[0]!.id);
+        const adopted = report ? adoptedMainIds(report) : null;
+        groupEligible = adopted !== null
+          && adopted.length === lastSentUndoIds.length
+          && adopted.every((id, index) => id === lastSentUndoIds[index]);
+      }
       const mainEntryIds = collapsedKind === 'edit'
+        && groupEligible
         && extension !== null
         && extension.length >= 2
         && revisionDiff === extension.length
+        && extension.every((id) => id >= lastSentNextEntryId)
         ? extension
         : null;
       const mainEntryId = mainEntryIds !== null
@@ -887,6 +931,7 @@ export function attachSessionEditorPush(session: Session): void {
           : null;
       lastSentRevision = revision;
       lastSentUndoIds = currentUndoIds;
+      lastSentNextEntryId = session.controller.getNextHistoryEntryId();
       // One sequence per broadcast, drawn here inside the timer like the
       // payload: a burst collapsed into this push draws exactly one, every
       // window of the session gets that same value, and it interleaves with

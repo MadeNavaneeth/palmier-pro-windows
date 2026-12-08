@@ -1310,6 +1310,19 @@ export class EditorController {  private project: Project;
     return this.history.collapseTopMainGroup(direction, ascendingIds);
   }
 
+  /** Fold a split group back into one grouped step; see `CommandHistory.restoreTopMainGroup`. */
+  restoreTopMainGroup(
+    direction: 'undo' | 'redo',
+    ascendingIds: readonly number[],
+  ): number[] | null {
+    return this.history.restoreTopMainGroup(direction, ascendingIds);
+  }
+
+  /** The id the next published main history entry will receive. */
+  getNextHistoryEntryId(): number {
+    return this.history.peekNextEntryId();
+  }
+
   /**
    * Reconcile this shadow stack with a main-side transition onto
    * `mainEntryId`; see `CommandHistory.reconcileMainEntry`. Silent, like the

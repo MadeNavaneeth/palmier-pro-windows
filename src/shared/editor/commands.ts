@@ -551,6 +551,43 @@ export class CommandHistory {
   }
 
   /**
+   * Fold the top singles of the stack a group was split on back into the
+   * group entry itself, undoing a split whose history report never reached
+   * main: the ledger still shows the group, so the restored entry is the
+   * stack both sides agree on. Exact-segment or nothing, like the collapse
+   * above. Returns the group ids, or null when the top singles are not
+   * this group in split order.
+   */
+  restoreTopMainGroup(direction: 'undo' | 'redo', ascendingIds: readonly number[]): number[] | null {
+    const stack = direction === 'undo' ? this.undoStack : this.redoStack;
+    if (ascendingIds.length < 2 || stack.length < ascendingIds.length) return null;
+    const expectedSegment = direction === 'undo'
+      ? [...ascendingIds]
+      : [...ascendingIds].reverse();
+    const segment = stack.slice(stack.length - ascendingIds.length);
+    const matches = segment.every((entry, index) => (
+      entry.origin !== undefined
+      && !entry.origin.mainEntryIds
+      && entry.origin.mainEntryId === expectedSegment[index]
+    ));
+    if (!matches) return null;
+    const [first] = segment;
+    const groupEntry: HistoryEntry = {
+      id: this.nextEntryId++,
+      command: first!.command,
+      version: first!.version,
+      origin: {
+        origin: 'main',
+        mainEntryId: ascendingIds[ascendingIds.length - 1]!,
+        mainEntryIds: [...ascendingIds],
+      },
+    };
+    stack.splice(stack.length - ascendingIds.length, ascendingIds.length, groupEntry);
+    this.revision += 1;
+    return [...ascendingIds];
+  }
+
+  /**
    * Line this shadow stack up with a main-side transition onto `mainEntryId`,
    * instead of appending yet another snapshot of it.
    *
@@ -664,6 +701,16 @@ export class CommandHistory {
   /** Monotonic count of history transitions; see the field. */
   getRevision(): number {
     return this.revision;
+  }
+
+  /**
+   * The id the next published entry will receive. Emission diffs a burst
+   * against this baseline so a replayed (redone) entry, whose id was
+   * allocated before the burst, can never be stamped as a newly published
+   * group member.
+   */
+  peekNextEntryId(): number {
+    return this.nextEntryId;
   }
 
   /**

@@ -274,6 +274,24 @@ describe('reconciling a main-side transition into a shadow stack', () => {
     ]);
   });
 
+  it('restores a split group whole when its split never reached main', () => {
+    const { history } = groupedShadow();
+    history.splitTopMainGroup('undo');
+
+    expect(history.restoreTopMainGroup('undo', [7, 8, 9])).toEqual([7, 8, 9]);
+    expect(history.historySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9] },
+    ]);
+
+    history.splitTopMainGroup('undo');
+    expect(history.restoreTopMainGroup('undo', [6, 9])).toBeNull();
+    expect(history.historySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+      { kind: 'main', mainEntryId: 9 },
+    ]);
+  });
+
   it('expands a grouped redo top so the first member redoes first', () => {
     const { history, project } = groupedShadow();
     history.undo(project);

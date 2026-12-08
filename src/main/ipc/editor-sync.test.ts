@@ -87,6 +87,20 @@ function syncFrom(windowId: number, project: unknown): Promise<unknown> {
   return Promise.resolve(handler({ sender: { id: windowId } }, JSON.stringify(project)));
 }
 
+/** Report one window's stacks to the ledger, as its history subscriber does. */
+function reportHistory(
+  windowId: number,
+  undo: unknown,
+  redo: unknown = [],
+): unknown {
+  const handler = electronMocks.handlers.get('editor:report-history');
+  if (!handler) throw new Error('editor report-history handler was not registered');
+  return handler(
+    { sender: { id: windowId } },
+    { instanceId: `window-${windowId}`, epoch: 0, undo, redo, unhistoryedWrites: 0 },
+  );
+}
+
 beforeAll(() => {
   registerEditorSyncHandlers();
 });
@@ -224,6 +238,9 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     addWindow(session.id, main);
     attachSessionEditorPush(session);
 
+    // The window's last report adopts exactly the pre-burst (empty) stack,
+    // which is what makes this burst eligible for a group tag at all.
+    reportHistory(1, []);
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
@@ -253,6 +270,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     expect(main.calls[0].args[1]).toEqual({
       source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
     });
+    reportHistory(1, [{ kind: 'main', mainEntryId: 1 }]);
 
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
@@ -282,6 +300,96 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     expect(main.calls).toHaveLength(1);
     expect(JSON.parse(main.calls[0].args[0] as string).name).toBe('Three');
     expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+  });
+
+  it('does not stamp a group when two windows receive the burst', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    const panel = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, panel);
+    attachSessionEditorPush(session);
+    reportHistory(1, []);
+    reportHistory(2, []);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+
+    // Both windows would adopt the group on top; either one's report would
+    // then veto the other's delegated undo as a mid-group step. With more
+    // than one receiving window the burst stays untagged and each window
+    // keeps the one-step local snapshot undo.
+    expect(main.calls).toHaveLength(1);
+    expect(panel.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+    expect(panel.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+  });
+
+  it('leaves a later clean burst untagged when the window lacks the adopted base prefix', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+    reportHistory(1, []);
+
+    // First burst cannot be enumerated (an undo folded in), so it lands
+    // untagged: main holds [1, 3], the window holds only a local snapshot
+    // entry and adopts no main ids.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    session.controller.undo();
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+    reportHistory(1, [{ kind: 'local', id: 1, name: 'replaceProject' }]);
+
+    // A clean [4, 5] burst now extends main provably, but splitting a group
+    // for it would report [4, 5], which can never line up as a prefix of
+    // [1, 3, 4, 5] - so it too stays untagged, preserving the working local
+    // snapshot undo instead of a delegation that can only refuse.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Four' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Five' });
+    await settle();
+
+    expect(main.calls).toHaveLength(2);
+    expect(JSON.parse(main.calls[1].args[0] as string).name).toBe('Five');
+    expect(main.calls[1].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 2 });
+  });
+
+  it('does not stamp a redone entry as a newly published group member', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    await settle();
+    reportHistory(1, [{ kind: 'main', mainEntryId: 1 }]);
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+    reportHistory(1, [
+      { kind: 'main', mainEntryId: 1 },
+      { kind: 'main', mainEntryId: 2 },
+    ]);
+    session.controller.undo();
+    await settle();
+    expect(main.calls[2].args[1]).toEqual(expect.objectContaining({ mainEntryId: 1, sequence: 3 }));
+    reportHistory(
+      1,
+      [{ kind: 'main', mainEntryId: 1 }],
+      [{ kind: 'main', mainEntryId: 2 }],
+    );
+
+    // Redoing 2 and publishing 3 in one collapsed window grows the stack by
+    // [2, 3] with a matching revision diff, but 2 was allocated long before
+    // this burst: a replayed entry is not a newly published group member.
+    session.controller.redo();
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+
+    expect(main.calls).toHaveLength(4);
+    expect(main.calls[3].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 4 });
   });
 
   it('sequences consecutive main pushes with strictly increasing values', async () => {
@@ -514,6 +622,7 @@ describe('editor:undo / editor:redo', () => {
     success: boolean;
     data: { name: string };
     error?: string;
+    entryId?: number;
     filePath?: string | null;
   } {
     const handler = electronMocks.handlers.get(channel);
@@ -522,6 +631,7 @@ describe('editor:undo / editor:redo', () => {
       success: boolean;
       data: { name: string };
       error?: string;
+      entryId?: number;
       filePath?: string | null;
     };
   }
@@ -617,6 +727,10 @@ describe('editor:undo / editor:redo', () => {
     const refused = invoke('editor:undo', 1, firstId!);
     expect(refused.success).toBe(false);
     expect(refused.error).toContain('history moved');
+    // A mismatch refusal names the entry the returned project sits on, so a
+    // window adopting that project can reconcile its shadow to the
+    // intervening step instead of suppressing its push as an echo.
+    expect(refused.entryId).toBe(secondId);
     // Neither stack moved, and the project is untouched.
     expect(session.controller.getProject().name).toBe('Second');
     expect(session.controller.getUndoEntryId()).toBe(secondId);

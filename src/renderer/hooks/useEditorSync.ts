@@ -568,7 +568,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   let lastReportedRevision = -1;
   let lastReportedEpoch = -1;
   let lastReportedSignature = '';
-  let historyReportInFlight: Promise<unknown> | null = null;
+  let historyReportInFlight: Promise<boolean> | null = null;
 
   /** This window's history as identity; what the session ledger orders. */
   function historyRegistration(): HistoryRegistration {
@@ -595,27 +595,68 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * after each settle before the next. Ordinary transitions keep the
    * fire-and-forget wrapper below.
    */
-  function reportHistoryNow(): Promise<unknown> {
-    if (disposed || !options.reportHistory) return Promise.resolve();
+  function reportHistoryNow(): Promise<boolean> {
+    const report = options.reportHistory;
+    if (disposed || !report) return Promise.resolve(true);
     const revision = controller.getHistoryRevision();
     const epoch = controller.getHistoryEpoch();
-    if (revision === lastReportedRevision && epoch === lastReportedEpoch) return Promise.resolve();
+    if (revision === lastReportedRevision && epoch === lastReportedEpoch) {
+      return historyReportInFlight ?? Promise.resolve(true);
+    }
     const registration = historyRegistration();
     const signature = JSON.stringify(registration);
+    if (signature === lastReportedSignature) {
+      return historyReportInFlight ?? Promise.resolve(true);
+    }
+    const previous = {
+      revision: lastReportedRevision,
+      epoch: lastReportedEpoch,
+      signature: lastReportedSignature,
+    };
     lastReportedRevision = revision;
     lastReportedEpoch = epoch;
-    if (signature === lastReportedSignature) return Promise.resolve();
     lastReportedSignature = signature;
-    historyReportInFlight = options.reportHistory(registration).catch((error: unknown) => {
-      console.warn(
-        '[useEditorSync] Could not report this window\'s history to the main process; '
-        + 'cross-process undo order may be stale until the next report.',
-        error,
-      );
-    });
+    historyReportInFlight = (async (): Promise<boolean> => {
+      try {
+        const response: unknown = await report(registration);
+        if (typeof response === 'object' && response !== null
+          && (response as { success?: unknown }).success === false) {
+          throw new Error('The main process rejected the history report.');
+        }
+        return true;
+      } catch (error) {
+        console.warn(
+          '[useEditorSync] Could not report this window\'s history to the main process; '
+          + 'cross-process undo order may be stale until the next report.',
+          error,
+        );
+        // Roll the attempt markers back: this registration was never
+        // delivered, so the next report must resend it instead of deduping
+        // it away as though main already held it.
+        if (lastReportedRevision === revision && lastReportedEpoch === epoch
+          && lastReportedSignature === signature) {
+          lastReportedRevision = previous.revision;
+          lastReportedEpoch = previous.epoch;
+          lastReportedSignature = previous.signature;
+        }
+        return false;
+      }
+    })();
     return historyReportInFlight;
   }
 
+  /**
+   * Report until main accepts it (bounded immediate retries; a failure
+   * rolls the dedup markers back, so each retry really resends). Returns
+   * whether the session ledger now holds this window's stacks. A grouped
+   * delegation must not issue a member undo until this is true, both for
+   * the initial split report and between settled members.
+   */
+  async function reportHistoryWithRetry(): Promise<boolean> {
+    if (await reportHistoryNow()) return true;
+    if (await reportHistoryNow()) return true;
+    return reportHistoryNow();
+  }
   function reportHistory(): void {
     void reportHistoryNow();
   }
@@ -1623,10 +1664,14 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    *
    * A refusal mid-group stops the sequence. The members already settled stay
    * settled and the rest stay on the stack, which is exactly the prefix main
-   * still holds, and main current project (carried on every refusal reply)
-   * is adopted silently, so the window project and both stacks describe the
-   * same history main now holds. The refusal reaches the amber notice: main
-   * sentence when it sent one, a grouped-turn sentence when it sent none.
+   * still holds. When the refusal is a mismatch (an intervening main entry
+   * landed between members), the reply names the entry its project sits on
+   * and that shadow is reconciled before the snapshot is confirmed, so the
+   * intervening push cannot be suppressed as an echo; otherwise the last
+   * settled project already describes main and is left as it stands. The
+   * refusal reaches the amber notice: main sentence when it sent one, a
+   * grouped-turn sentence when it sent none. A history report that main
+   * never accepts stops the sequence before any further member is sent.
    */
   async function delegateGroupHistoryAction(
     direction: 'undo' | 'redo',
@@ -1639,11 +1684,26 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       localHistory(direction);
       return;
     }
-    await reportHistoryNow();
+    const splitDelivered = await reportHistoryWithRetry();
     if (disposed) {
       delegating = null;
       queuedInboundPushes.length = 0;
       pendingHistoryAction = null;
+      return;
+    }
+    if (!splitDelivered) {
+      // Main never saw the split and no member was delegated: fold the group
+      // back whole (the ledger still shows it) instead of leaving singles
+      // main would refuse, and say so rather than sending an undo bound to
+      // be refused as a mid-group step.
+      controller.restoreTopMainGroup(direction, [...origin.mainEntryIds!]);
+      delegating = null;
+      useProjectStore.getState().recordUndoRefusal(
+        direction === 'undo'
+          ? 'Cannot undo: this window could not confirm its history with the main process, so the grouped step was left unchanged.'
+          : 'Cannot redo: this window could not confirm its history with the main process, so the grouped step was left unchanged.',
+      );
+      finishDelegation();
       return;
     }
     let completed = true;
@@ -1695,14 +1755,50 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
               : 'Cannot redo: the grouped agent turn could not be redone in full in the main process.',
           );
         }
-        if (typeof reply.data === 'object' && reply.data !== null) {
-          controller.setProjectSilent(reply.data as never);
-          useTimelineStore.getState().syncFromController();
-          useProjectStore.getState().markDirty();
-          mirror.markConfirmed(JSON.stringify(reply.data));
-          noteDelegatedReplySnapshot();
-          gateRendererSequence(reply);
-          reportHistory();
+        // A mismatch refusal carries the entry main's returned project sits
+        // on (an intervening publish or undo landed between members).
+        // Reconcile the shadow to it BEFORE confirming the snapshot:
+        // adopting the project and marking it confirmed without registering
+        // that entry would make its matching push arrive as an echo, leaving
+        // this window showing the intervening project while its stacks still
+        // name the refused member. With no intervening identity the returned
+        // project is the last settled one (or its push will register it on
+        // replay), so neither adopting nor confirming it here: the settled
+        // project and partitioned stacks already describe main exactly.
+        const interveningId = typeof reply.entryId === 'number'
+          && Number.isSafeInteger(reply.entryId)
+          && reply.entryId >= 1
+          && reply.entryId !== expectedId
+          ? reply.entryId
+          : null;
+        if (interveningId !== null && typeof reply.data === 'object' && reply.data !== null) {
+          const reconciliation = controller.reconcileMainEntry(interveningId);
+          if (reconciliation.kind === 'published') {
+            adopting = true;
+            try {
+              adoptIntoStore(reply.data, { origin: 'main', mainEntryId: interveningId });
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+          } else if (reconciliation.kind !== 'blocked') {
+            adopting = true;
+            try {
+              controller.setProjectAnnounced(reply.data as never);
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+          }
+          if (reconciliation.kind === 'blocked') {
+            reportDroppedSync('edit');
+          } else {
+            useProjectStore.getState().markDirty();
+            mirror.markConfirmed(JSON.stringify(reply.data));
+            noteDelegatedReplySnapshot();
+            gateRendererSequence(reply);
+            reportHistory();
+          }
         }
         completed = false;
         break;
@@ -1711,12 +1807,26 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // The settle just reported the singles; the next member call must not
       // race that report, or the guard would order it against the pre-settle
       // stack and refuse a step main is holding correctly.
-      await historyReportInFlight;
+      let settleDelivered = await historyReportInFlight;
+      if (!settleDelivered) settleDelivered = await reportHistoryWithRetry();
       if (disposed) {
         delegating = null;
         queuedInboundPushes.length = 0;
         pendingHistoryAction = null;
         return;
+      }
+      if (!settleDelivered) {
+        // Progress stands (settled members stay settled), but the next member
+        // must not be delegated against a ledger that still shows the
+        // pre-settle stack. Stop here; a later press resends the report
+        // (failure rolled the dedup markers back) and continues.
+        useProjectStore.getState().recordUndoRefusal(
+          direction === 'undo'
+            ? 'Cannot undo: the grouped agent turn was only partly undone; this window could not confirm its updated history with the main process.'
+            : 'Cannot redo: the grouped agent turn was only partly redone; this window could not confirm its updated history with the main process.',
+        );
+        completed = false;
+        break;
       }
       const after = peekOrigin(direction);
       if (after && !after.mainEntryIds && after.mainEntryId === expectedId) {
@@ -1731,7 +1841,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // singles partitioned exactly where main stopped, and no fold happens.
       const ascendingIds = direction === 'undo' ? [...expectedIds].reverse() : expectedIds;
       controller.collapseTopMainGroup(direction, ascendingIds);
-      await reportHistoryNow();
+      if (!(await reportHistoryWithRetry())) {
+        // The ledger still holds the singles (flattened identical), so unfold
+        // back to them rather than leave a folded group main never heard of.
+        controller.splitTopMainGroup(direction === 'undo' ? 'redo' : 'undo');
+      }
     }
     delegating = null;
     if (disposed) {
