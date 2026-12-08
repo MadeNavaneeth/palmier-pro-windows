@@ -541,6 +541,90 @@ describe('queue-not-drop: a held main push is ordered against the acknowledgemen
 
     window.sync.dispose();
   });
+  it('does not recreate a replaced document\'s conflict after createNew — a held edit from the old document is dropped silently at drain', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    edit();
+    // Held behind the local write, stamped with this document's epoch.
+    window.apply(agentEdit(baseline, 300), { source: 'main', kind: 'edit', sequence: 2 });
+
+    // The user starts a new document before the local write settles. The
+    // conflict record of the old document is cleared with it, exactly as the
+    // immediate drop was cleared before queueing existed.
+    useProjectStore.getState().createNew();
+    expect(conflict()).toBeNull();
+
+    // The new document's own push settles (acknowledged as sequence 2, the
+    // held push's watermark, so it would be superseded): the held edit
+    // belongs to the replaced document, so the drain drops it without
+    // recreating that document's notice in this one — and never applies it.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(controller().getClips()).toHaveLength(0);
+    expect(conflict()).toBeNull();
+    expect(notice()).toBeNull();
+
+    window.sync.dispose();
+  });
+
+  it('keeps project and path paired when a higher-sequence sibling snapshot overwrites a held main push at drain', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+    window.reports.length = 0;
+
+    edit();
+    // A held main push announcing a document switch to another file...
+    window.apply(agentEditOnCurrentProject(300), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 3,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+    // ...followed in the session order by a sibling window's snapshot of the
+    // document this window already holds (no path rides a sibling snapshot).
+    window.apply(JSON.stringify(baseline), { source: 'renderer', sequence: 4 });
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // The sibling snapshot survives (sequence 4), so its content stands
+    // WITHOUT the main push's path: the window holds this document, named
+    // and filed as this document — never its content under the switched file.
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    expect(controller().getClips()[0].blendMode).toBeUndefined();
+    expect(useProjectStore.getState().filePath).toBe('C:\\projects\\reported.vproj');
+    expect(useProjectStore.getState().name).toBe('Reported');
+    expect(window.reports).not.toContain('C:\\projects\\switched.vproj');
+
+    window.sync.dispose();
+  });
+
+  it('adopts a held main push\'s filePath at drain when no sibling snapshot overwrites it', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+    window.reports.length = 0;
+
+    edit();
+    window.apply(agentEditOnCurrentProject(300), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 3,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // The surviving snapshot is the main push itself, so its document —
+    // project and path together — is adopted, and the path is reported back
+    // as the adoption spends the announcement.
+    expect(controller().getClips()[0].startFrame).toBe(300);
+    expect(useProjectStore.getState().filePath).toBe('C:\\projects\\switched.vproj');
+    expect(window.reports).toContain('C:\\projects\\switched.vproj');
+
+    window.sync.dispose();
+  });
 });
 
 describe('droppedSyncNotice', () => {

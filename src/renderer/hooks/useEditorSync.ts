@@ -404,6 +404,27 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // are held behind it so a slow IPC response cannot make this window apply an
   // older state over the edit it is already sending.
   let pendingLocal: PendingLocalSync | null = null;
+  /**
+   * Local transmissions sent to main whose acknowledgement has not been
+   * processed yet, tracked separately from pendingLocal. The two diverge
+   * when an undo restores the exact snapshot main already confirmed: the
+   * debounce then finds nothing to send and clears pendingLocal, while the
+   * snapshot sent just before the undo is still in flight and its
+   * acknowledgement sequence not yet known here. Held pushes must not drain
+   * against the stale watermark in that window (see
+   * reconcileLatestLocalSnapshot, which runs when this reaches zero).
+   */
+  let outstandingTransmissions = 0;
+  /**
+   * While a held-main drain runs, whether a queued sibling snapshot with a
+   * higher sequence will overwrite the content this drain applies. A sibling
+   * snapshot carries no filePath, so adopting a held main push's announced
+   * path and then the sibling's content would pair that content with the
+   * main push's file. Suppressing the adoption for this drain leaves the
+   * window's existing path — the one the surviving sibling snapshot belongs
+   * to — in place (see drainQueuedMainPushes).
+   */
+  let suppressQueuedMainFilePath = false;
   const queuedRendererSyncs = new Map<number, { project: unknown; incoming: string }>();
   /**
    * Main pushes held while a local write is outstanding, in arrival order —
@@ -414,7 +435,13 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * write settles, where the acknowledgement sequence orders each held
    * push against the local write (see drainQueuedMainPushes).
    */
-  const queuedMainPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
+  const queuedMainPushes: Array<{
+    project: unknown;
+    incoming: string;
+    metadata?: unknown;
+    /** History epoch at queue time; a held push from a replaced document must not be reported (or applied) in the new one. */
+    epoch: number;
+  }> = [];
   const mirror = new StateMirror();
   // The main-history step this window is delegating right now, if any. While
   // set, inbound main pushes are held: they would otherwise publish a second
@@ -498,8 +525,10 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   function drainQueuedRendererSyncs(): void {
     // A newer local snapshot is still authoritative until main acknowledges
     // it. Once it does, the sequence numbers decide which queued peer state
-    // (if any) came after the local write.
-    if (pendingLocal) return;
+    // (if any) came after the local write. An older transmission still in
+    // flight means the acknowledgement watermark is not yet known, so the
+    // sequence comparison below would be made against a stale gate.
+    if (pendingLocal || outstandingTransmissions > 0) return;
     const queued = [...queuedRendererSyncs.entries()]
       .sort(([left], [right]) => left - right);
     queuedRendererSyncs.clear();
@@ -548,17 +577,73 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * delegation drain replays its own held pushes through applyInbound,
    * which queues any that land behind a still-pending write here exactly
    * once, and calls this again once it has settled its step.
+   *
+   * Two guards keep the drain inside the document and the session order it
+   * was queued under:
+   *
+   *   Epoch. Each held push is stamped with the history epoch at queue time.
+   *   A document switch (createNew, loadProject) clears the history — and
+   *   the dropped-sync record with it — so a held push from the replaced
+   *   document is dropped silently here: neither applied (it belongs to a
+   *   project this window no longer holds) nor reported (the refusal is not
+   *   this document's loss to announce). Same-epoch refusals report exactly
+   *   as before.
+   *
+   * Outstanding transmissions. While an older local snapshot is still in
+   * flight awaiting its acknowledgement, rendererSequence does not yet
+   * include that snapshot's sequence, so the watermark comparison above
+   * would be made against a stale gate — an agent push broadcast from the
+   * in-flight snapshot would look newer than the local write and be applied
+   * over the state its sender had already moved past (undoing an undo, for
+   * one). The drain therefore waits until outstandingTransmissions reaches
+   * zero; reconcileLatestLocalSnapshot then pushes the latest local state
+   * first and only releases this queue once that settles.
+   *
+   * Path pairing across queues. If a queued sibling snapshot sequenced
+   * after every held main push this drain applies will overwrite the
+   * content applied here, the main pushes' filePath announcements are NOT
+   * adopted (suppressQueuedMainFilePath): the sibling snapshot carries no
+   * path, so adopting the main push's file and then the sibling's content
+   * would save the sibling's project into the main push's file. The
+   * window's existing path — the document the surviving snapshot belongs
+   * to — is left untouched instead. A same-payload sibling entry is not an
+   * overtake: it carries the very content being adopted, path included.
    */
   function drainQueuedMainPushes(): void {
-    if (pendingLocal || delegating) return;
+    if (pendingLocal || delegating || outstandingTransmissions > 0) return;
     const watermark = rendererSequence;
-    for (const held of queuedMainPushes.splice(0)) {
+    const epoch = controller.getHistoryEpoch();
+    let highestMainSequence: number | undefined;
+    let highestMainIncoming: string | undefined;
+    for (const held of queuedMainPushes) {
+      if (held.epoch !== epoch) continue;
       const sequence = mainPushSequence(held.metadata);
-      if (sequence !== undefined && sequence > watermark) {
-        applyMainPush(held.project, held.incoming, held.metadata);
-        continue;
+      if (sequence !== undefined && sequence > watermark
+        && (highestMainSequence === undefined || sequence > highestMainSequence)) {
+        highestMainSequence = sequence;
+        highestMainIncoming = held.incoming;
       }
-      reportDroppedSync(isMainSyncMetadata(held.metadata) ? held.metadata.kind : 'edit');
+    }
+    suppressQueuedMainFilePath = highestMainSequence !== undefined
+      && [...queuedRendererSyncs.entries()].some(
+        ([sequence, update]) => sequence > highestMainSequence!
+          && update.incoming !== highestMainIncoming,
+      );
+    try {
+      for (const held of queuedMainPushes.splice(0)) {
+        // Held under a document this window has since replaced: the refusal
+        // record was cleared with that document, and recreating it (or
+        // applying the push) in the new document would misattribute the loss.
+        if (held.epoch !== epoch) continue;
+        const sequence = mainPushSequence(held.metadata);
+        if (sequence !== undefined && sequence > watermark) {
+          applyMainPush(held.project, held.incoming, held.metadata);
+          continue;
+        }
+        reportDroppedSync(isMainSyncMetadata(held.metadata) ? held.metadata.kind : 'edit');
+      }
+    } finally {
+      suppressQueuedMainFilePath = false;
     }
   }
 
@@ -586,35 +671,92 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * won before it can ignore an older sibling event.
    */
   async function pushToMain(json: string, pending: PendingLocalSync): Promise<void> {
-    const result = await mirror.push(json, async (payload) => {
-      const response = await pushSnapshot(
-        payload,
-        useProjectStore.getState().filePath,
-        historyRegistration(),
-      );
-      if (rendererSyncWasRejected(response)) {
-        throw new Error('The main process rejected the renderer editor sync.');
-      }
-      const sequence = rendererSyncSequenceFromResponse(response);
-      if (sequence !== null) {
-        rendererSequence = Math.max(rendererSequence, sequence);
-      }
-      return response;
-    });
+    outstandingTransmissions += 1;
+    let result: Awaited<ReturnType<typeof mirror.push>>;
+    try {
+      result = await mirror.push(json, async (payload) => {
+        const response = await pushSnapshot(
+          payload,
+          useProjectStore.getState().filePath,
+          historyRegistration(),
+        );
+        if (rendererSyncWasRejected(response)) {
+          throw new Error('The main process rejected the renderer editor sync.');
+        }
+        const sequence = rendererSyncSequenceFromResponse(response);
+        if (sequence !== null) {
+          rendererSequence = Math.max(rendererSequence, sequence);
+        }
+        return response;
+      });
+    } finally {
+      outstandingTransmissions -= 1;
+    }
     if (result.attempted && !result.delivered) {
       console.warn(
         '[useEditorSync] Failed to mirror the project to the main process. '
         + 'Agent and MCP tools may see stale state until the next edit.',
         result.error,
       );
+      // A pending cleared by the needsPush settle while this transmission
+      // was in flight is not retried by the next-edit path the warning
+      // promises — there may be no next edit — so reconcile the latest
+      // local snapshot now that nothing is outstanding. A still-pending
+      // local write (pendingLocal === pending, or a newer one) keeps the
+      // existing retry-on-next-edit behaviour, so this cannot loop: the
+      // reconciled push fails with its own pending still set and stops here.
+      if (!pendingLocal) reconcileLatestLocalSnapshot();
       return;
     }
     if (pendingLocal === pending && pending.json === json) {
       pendingLocal = null;
       drainQueuedMainPushes();
       drainQueuedRendererSyncs();
-      dispatchQueuedHistoryAction();
+      if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
+      return;
     }
+    // This transmission settled after its pending was superseded or cleared
+    // (an undo back to the confirmed snapshot clears pendingLocal through
+    // the needsPush settle while the earlier snapshot is still in flight).
+    // Its acknowledgement is only now known, so held pushes are released
+    // through the reconcile path, which pushes the latest local snapshot
+    // first if main does not already hold it. A newer pendingLocal keeps
+    // ownership of the settle — its own push drains the queues.
+    if (outstandingTransmissions === 0 && !pendingLocal) {
+      reconcileLatestLocalSnapshot();
+    }
+  }
+
+  /**
+   * Release held pushes only once no local transmission is outstanding, and
+   * only after the latest local snapshot is the one main holds.
+   *
+   * The needsPush settle can clear pendingLocal while an older snapshot is
+   * still in flight (undoing back to the confirmed state). When that older
+   * transmission is finally acknowledged, main holds a snapshot this window
+   * has already undone past, and rendererSequence only now includes its
+   * sequence. Draining held main pushes against the pre-ack watermark would
+   * misorder them; pushing the latest local snapshot first advances the
+   * watermark past everything broadcast from the in-flight state, and its
+   * own settle then drains the queues in order. When main already holds the
+   * latest snapshot, the queues drain immediately.
+   */
+  function reconcileLatestLocalSnapshot(): void {
+    if (disposed || pendingLocal || delegating || outstandingTransmissions > 0) return;
+    // Same staged-frame rule as the debounce timer: a mid-drag frame is not
+    // state anyone else may hold. The gesture's closing notification arms a
+    // fresh pending write whose settle releases the queues instead.
+    if (useTimelineStore.getState().isGestureFrameStaged()) return;
+    const json = controller.serialize();
+    if (mirror.needsPush(json)) {
+      const pending: PendingLocalSync = { json };
+      pendingLocal = pending;
+      void pushToMain(json, pending);
+      return;
+    }
+    drainQueuedMainPushes();
+    drainQueuedRendererSyncs();
+    dispatchQueuedHistoryAction();
   }
 
   // renderer -> main: mirror authoritative state.
@@ -668,9 +810,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (!mirror.needsPush(json)) {
         if (pendingLocal === pending) {
           pendingLocal = null;
+          // Both drains hold while an older transmission is in flight; the
+          // queued press likewise waits for reconcileLatestLocalSnapshot,
+          // which dispatches it once that transmission settles.
           drainQueuedMainPushes();
           drainQueuedRendererSyncs();
-          dispatchQueuedHistoryAction();
+          if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
         }
         return;
       }
@@ -771,7 +916,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         if (sequence !== undefined) {
           rendererSequence = Math.max(rendererSequence, sequence);
         }
-        if (isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
+        if (!suppressQueuedMainFilePath
+          && isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
           adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
         }
         return;
@@ -805,7 +951,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // too, which is reported as the edit it might be, matching the
       // undoable default the adoption path below already assumes for it.
       if (pendingLocal) {
-        queuedMainPushes.push({ project, incoming, metadata });
+        queuedMainPushes.push({
+          project,
+          incoming,
+          metadata,
+          epoch: controller.getHistoryEpoch(),
+        });
         return;
       }
 
@@ -827,8 +978,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // a file whose project it does not hold, and the store's own report below
       // then hands the path back to the session it came from. `undefined` is
       // absent — the path did not change — while null is a change: the agent's
-      // `new_project` left the session holding no file at all.
-      if (isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
+      // `new_project` left the session holding no file at all. Suppressed
+      // only while a queued sibling snapshot sequenced after this push is
+      // about to overwrite its content in the same drain (see
+      // drainQueuedMainPushes): the path must follow the surviving snapshot.
+      if (!suppressQueuedMainFilePath
+        && isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
         adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
       }
 

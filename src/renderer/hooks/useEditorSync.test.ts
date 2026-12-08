@@ -473,6 +473,76 @@ describe('a main push never replaces the controller under a pending commit', () 
     window.sync.dispose();
   });
 
+  it('does not drain a held main push while an older local transmission is still in flight after an undo to the confirmed snapshot', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        // Call 1 is the mount push, call 2 the local edit held open, call 3
+        // the reconcile of the latest local snapshot — acknowledged past the
+        // held agent push's sequence 3.
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          return { success: true, sequence: 2 };
+        }
+        return { success: true, sequence: calls === 3 ? 10 : calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+
+    // The local edit is sent and its acknowledgement is still outstanding.
+    // adoptProject stands in for a command like folder creation: its undo
+    // restores the captured previous project object exactly.
+    const withFolder = new EditorController(controller().getProject());
+    withFolder.addClip({ assetId: 'folder', trackId: 'v1', startFrame: 42 });
+    controller().adoptProject(withFolder.getProject());
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    // Undoing it restores the exact snapshot main already confirmed, so the
+    // debounce finds nothing to send — but the edit's transmission is still
+    // in flight.
+    expect(controller().undo()).toBe(true);
+    expect(clipCount()).toBe(0);
+
+    // An agent push based on the in-flight snapshot arrives behind the undo.
+    // Sequenced 3 against the still-unknown ack (gate 1 here), it would be
+    // applied at the needsPush settle if that settle released the queue,
+    // resurrecting the clip the user just removed.
+    const agent = new EditorController(withFolder.getProject());
+    agent.moveClip(agent.getClips()[0].id, 99);
+    window.apply(JSON.stringify(agent.getProject()), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 3,
+    });
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    // The needsPush settle ran, but the outstanding transmission holds the
+    // drain: nothing applied, nothing reported yet.
+    expect(clipCount()).toBe(0);
+    expect(useProjectStore.getState().droppedSync).toBeNull();
+
+    releaseFirst!();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The ack lands, the latest local snapshot (the undo state) is
+    // reconciled to main BEFORE the held queue is released, and only then
+    // does the drain order the agent push: sequenced below the reconcile's
+    // acknowledgement, it is superseded and reported — never applied.
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[1]).timeline.clips).toHaveLength(0);
+    expect(clipCount()).toBe(0);
+    expect(controller().getProject().name).toBe('Local');
+    expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+    window.sync.dispose();
+  });
+
   it('ignores a sibling echo of this window’s own snapshot', async () => {
     const window = mount();
     await window.sync.ready;
