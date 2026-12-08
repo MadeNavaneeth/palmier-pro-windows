@@ -169,7 +169,7 @@ import { createEmptyProject } from '../../shared/types/project';
 import type { ProjectSettings } from '../../shared/types/project';
 import type { ExportEventSink, ExportOptions } from '../media/exporter';
 import { EditorController } from '../../shared/editor/controller';
-import { recordSessionProjectPath } from '../session-project-path';
+import { markSessionDocumentSwitch } from '../session-project-path';
 import { sessionForController } from '../sessions';
 
 export interface ToolResult {
@@ -498,8 +498,17 @@ export class ToolExecutor {
    * says nothing.
    */
   private rememberSessionPath(filePath: string | null): void {
+    // A document switch, not a path write: this is the main-initiated
+    // replacement of the session's document (new_project / open_project
+    // below, the only callers), so it also draws the next document epoch.
+    // The epoch is what lets a window tell that switch from an ordinary
+    // edit on the document it already holds — including the untitled to
+    // untitled and same-path reopen cases a path comparison cannot see --
+    // and clear its history instead of adopting the new document on top
+    // of the old one's entries. Ordinary adoptProject edits (FCPXML
+    // import, media folder ops) never come through here and never draw one.
     const session = sessionForController(this.editor);
-    if (session) recordSessionProjectPath(session, filePath);
+    if (session) markSessionDocumentSwitch(session, filePath);
   }
 
   async execute(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {

@@ -90,6 +90,17 @@ interface MainSyncMetadata {
   mainEntryId?: number;
   filePath?: string | null;
   /**
+   * The session's document epoch: how many main-initiated document switches
+   * (the agent's new_project / open_project) main has drawn against this
+   * session. Present on every main broadcast once the first switch has been
+   * drawn, absent before it. A value newer than the one this window last
+   * applied is a document switch: the window clears its history and adopts
+   * the snapshot entry-free, instead of stacking a replacement document on
+   * top of the old document's undo entries. The same value again is an
+   * ordinary edit on the current document and changes nothing here.
+   */
+  documentEpoch?: number;
+  /**
    * The session sequence this broadcast drew from main's one counter. The
    * same counter renderer broadcasts and the undo/redo reply watermark draw
    * from, so a held push at or below the watermark predates the settled step
@@ -157,6 +168,22 @@ function mainPushSequence(metadata: unknown): number | undefined {
     && Number.isSafeInteger(sequence)
     && sequence >= 0
     ? sequence
+    : undefined;
+}
+
+/**
+ * The document epoch a main push carries, or undefined when it carries none
+ * this window can act on. Narrowed exactly like the sequence: an invalid
+ * value is treated as absent (today's behaviour — no switch is inferred),
+ * never as a reason to refuse the whole tag.
+ */
+function mainPushDocumentEpoch(metadata: unknown): number | undefined {
+  if (!isMainSyncMetadata(metadata)) return undefined;
+  const documentEpoch = metadata.documentEpoch;
+  return typeof documentEpoch === 'number'
+    && Number.isSafeInteger(documentEpoch)
+    && documentEpoch >= 0
+    ? documentEpoch
     : undefined;
 }
 
@@ -261,17 +288,30 @@ export interface SessionProjectState {
   project: Project | null;
   /** The .vproj it came from, or null when the session holds no file. */
   filePath: string | null;
+  /**
+   * The session's document epoch at pull time, when main reported a usable
+   * one. A window seeding from the pull adopts this as the epoch it has
+   * already seen, so the next ordinary push of the same document is not
+   * mistaken for a switch.
+   */
+  documentEpoch?: number;
 }
 
 /** Narrow the session-state reply the same way the detached windows do (#286). */
 async function pullSessionState(): Promise<SessionProjectState> {
   const response: unknown = await window.palmier.editor.getState();
   const envelope = (typeof response === 'object' && response !== null)
-    ? response as { filePath?: unknown }
+    ? response as { filePath?: unknown; documentEpoch?: unknown }
     : {};
+  const documentEpoch = envelope.documentEpoch;
   return {
     project: asMirroredProject(response),
     filePath: typeof envelope.filePath === 'string' ? envelope.filePath : null,
+    ...(typeof documentEpoch === 'number'
+      && Number.isSafeInteger(documentEpoch)
+      && documentEpoch >= 0
+      ? { documentEpoch }
+      : {}),
   };
 }
 
@@ -400,6 +440,19 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // The highest renderer-origin snapshot order this window has accepted,
   // either from a sibling event or from the sync acknowledgement.
   let rendererSequence = 0;
+  /**
+   * The newest main document epoch this window has applied (or seeded from
+   * the session pull at mount). A main push carrying a NEWER epoch is a
+   * document switch made in main: this window's history describes the
+   * replaced document, so it is cleared and the snapshot adopted
+   * entry-free — mirroring a renderer-initiated loadProject, whose
+   * cleared-history report then drops main's history for the old document
+   * too, so undoing the switch itself dies on both sides by design. The
+   * same epoch again is an ordinary edit on the current document, which is
+   * what makes a replayed switch signal idempotent: it must not re-clear
+   * history this window has since written on the new document.
+   */
+  let lastSeenDocumentEpoch = 0;
   // A local snapshot that has not yet been accepted by main. Incoming snapshots
   // are held behind it so a slow IPC response cannot make this window apply an
   // older state over the edit it is already sending.
@@ -1108,6 +1161,47 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   /**
+   * The document epoch a main push switches this window to, or undefined
+   * when the push carries none newer than the one already applied. Only a
+   * NEWER epoch switches: the same epoch on every later broadcast is the
+   * current document, and an epoch this window already seeded from the
+   * mount pull is the document it started on.
+   */
+  function pendingDocumentSwitch(metadata: unknown): number | undefined {
+    const documentEpoch = mainPushDocumentEpoch(metadata);
+    return documentEpoch !== undefined && documentEpoch > lastSeenDocumentEpoch
+      ? documentEpoch
+      : undefined;
+  }
+
+  /**
+   * Adopt a main-initiated document switch entry-free.
+   *
+   * The store's own loadProject, exactly as a renderer-initiated open does:
+   * the controller replaces the project and clears its history (bumping the
+   * history epoch), and the transient selection/playing state of the old
+   * document goes with it. The adopting flag makes the sync subscriber treat
+   * the notification as an adoption — mark dirty, report the cleared
+   * history with its new epoch (which is what drops main's history for the
+   * replaced document), and never echo the project back. No
+   * ReplaceProjectCommand entry is published and no mainEntryId shadow is
+   * reconciled: there is no step to undo back across a document identity
+   * change. The epoch is recorded only after the load lands, so a malformed
+   * payload that throws leaves the switch pending for the next broadcast
+   * (every main broadcast re-carries the epoch) rather than spent.
+   */
+  function adoptDocumentSwitch(project: unknown, documentEpoch: number): void {
+    adopting = true;
+    try {
+      useTimelineStore.getState().loadProject(project as Project);
+    } finally {
+      adopting = false;
+    }
+    lastSeenDocumentEpoch = documentEpoch;
+    useTimelineStore.getState().syncFromController();
+  }
+
+  /**
    * Take one main-side push: the project, its serialized form (already parsed
    * by the caller) and the tag main sent with it.
    *
@@ -1152,6 +1246,22 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           && !hasUnsentLocalEdit()
           && isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
           adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
+        }
+        // An echo can still be the first carrier of a document switch: the
+        // payload is the snapshot this window confirmed, but the epoch says
+        // main now holds it AS a different document — agent new/open over
+        // an identical project, say. Clearing entry-free is the switch
+        // adoption; the project itself does not move. Gated like the path
+        // above (plus no armed local write behind it): while a transmission
+        // or an unsent edit is outstanding the confirmed snapshot may
+        // already be superseded locally, the epoch is not spent, and the
+        // next broadcast re-carries it.
+        const echoSwitchEpoch = pendingDocumentSwitch(metadata);
+        if (echoSwitchEpoch !== undefined
+          && !pendingLocal
+          && outstandingTransmissions === 0
+          && !hasUnsentLocalEdit()) {
+          adoptDocumentSwitch(project, echoSwitchEpoch);
         }
         return;
       }
@@ -1233,6 +1343,22 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
       }
 
+      // A newer document epoch is a main-initiated document switch, and it
+      // trumps every other reading of this push — playhead, edit, shadow
+      // reconciliation alike: the history those readings would publish or
+      // settle belongs to the replaced document. The snapshot is adopted
+      // entry-free (no ReplaceProjectCommand, no mainEntryId shadow) on a
+      // cleared history. The path suppression above does not exempt the
+      // history: a retained held push applies only when a higher sibling
+      // snapshot carries the same document except the playhead, so clearing
+      // here and letting that sibling adopt silently onto the cleared
+      // history is still the new document, while leaving the old entries
+      // under it would keep a resurrecting undo alive.
+      const switchEpoch = pendingDocumentSwitch(metadata);
+      if (switchEpoch !== undefined) {
+        adoptDocumentSwitch(project, switchEpoch);
+        return;
+      }
       if (isMainSyncMetadata(metadata) && metadata.kind === 'playhead') {
         // The agent moved the playhead. That is the cursor and nothing else —
         // main's controller published no command for it, so taking an undo
@@ -1296,7 +1422,28 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * first real edit.
    */
   async function ownsTheProject(): Promise<boolean> {
-    if (useProjectStore.getState().isLoaded) return true;
+    if (useProjectStore.getState().isLoaded) {
+      // This window's own project wins, so the pull's project is ignored --
+      // but its document epoch is the baseline switch detection starts
+      // from. Without it, a window mounted onto a session the agent has
+      // already switched would take the NEXT ordinary push of the current
+      // document for a switch and clear history it wrote on that document.
+      // A pull that fails leaves the baseline at zero, which is today's
+      // behaviour for every push that carries no epoch.
+      try {
+        const state = await options.pullSessionState();
+        if (state.documentEpoch !== undefined) {
+          lastSeenDocumentEpoch = Math.max(lastSeenDocumentEpoch, state.documentEpoch);
+        }
+      } catch (error) {
+        console.warn(
+          '[useEditorSync] Could not read the session project from the main process; '
+          + 'this window will mirror its own state on the first edit.',
+          error,
+        );
+      }
+      return true;
+    }
     let state: SessionProjectState;
     try {
       state = await options.pullSessionState();
@@ -1307,6 +1454,15 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         error,
       );
       return false;
+    }
+    // The pulled epoch is the document the session held at pull time, so it
+    // is this window's seen baseline whichever way the ownership question
+    // below lands — including the local-edit-won-it case, where the pull's
+    // project is ignored but its epoch is still the newest word on which
+    // document main was holding when the pull was answered. Never regresses:
+    // a switch broadcast applied during the pull may already have advanced it.
+    if (state.documentEpoch !== undefined) {
+      lastSeenDocumentEpoch = Math.max(lastSeenDocumentEpoch, state.documentEpoch);
     }
     // The pull crossed an IPC round trip: anything that happened here is a real
     // edit, and it wins over a snapshot of the session.
