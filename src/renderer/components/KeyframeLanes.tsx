@@ -60,6 +60,7 @@ import { useTimelineStore } from '../store/timeline';
 import {
   commitLaneTrack,
   planAddLaneKeyframe,
+  planInsertLaneKeyframeAtPlayhead,
   planMoveLaneKeyframe,
   planRemoveLaneKeyframe,
   swallowDeleteRepeats,
@@ -462,7 +463,11 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
     if (event.key === 'Insert') {
       event.preventDefault();
       event.stopPropagation();
-      addKeyframeAt(lane, Math.min(range.end, Math.max(range.start, Math.round(playhead))));
+      const plan = planInsertLaneKeyframeAtPlayhead(lane, playhead, range);
+      if (plan) {
+        commitLaneTrack(controller, clipId, lane, plan.next, plan.label);
+        focusSelected(lane.id, plan.selection);
+      }
       return;
     }
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
@@ -686,9 +691,9 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                         onKeyDown={(event) => onDotKeyDown(event, lane, point.frame)}
                         aria-label={`${lane.label} keyframe at frame ${point.frame}, ${value}`}
                         aria-pressed={isSelected}
-                        aria-keyshortcuts="Delete Backspace"
-                        aria-description="Alt+click or press Delete to remove this keyframe."
-                        title={`Frame ${displayFrame}: ${lane.formatValue(displayValue)} - Alt+click or Delete to remove`}
+                        aria-keyshortcuts="Delete Backspace Insert"
+                        aria-description="Alt+click or press Delete to remove this keyframe; press Insert to add a keyframe at the playhead."
+                        title={`Frame ${displayFrame}: ${lane.formatValue(displayValue)} - Alt+click or Delete to remove; Insert adds at the playhead`}
                         data-keyframe-dot={`${lane.id}:${point.frame}`}
                         data-dragging={dragged ? 'true' : undefined}
                         className={`absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 touch-none rounded-full border transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${

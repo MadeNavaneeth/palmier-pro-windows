@@ -7,7 +7,9 @@
  * arrow keys step the selection, horizontal drag moves the frame (snapped,
  * clamped between neighbours and the shared range, one undo entry), Delete or
  * Backspace removes, double-click on empty lane space adds at the evaluated
- * value, and Alt+click removes. The Inspector stays the place for curve view.
+ * value, Alt+click removes, and Insert on a selected dot adds at the
+ * playhead (clamped into the lane's shared range, evaluated value) exactly
+ * as in the Inspector. The Inspector stays the place for curve view.
  *
  * The lane background spans the clip's shared range in timeline pixels, so a
  * dot sits over the exact frame the clip's ruler position would put it at, and
@@ -42,6 +44,7 @@ import {
 import {
   commitLaneTrack,
   planAddLaneKeyframe,
+  planInsertLaneKeyframeAtPlayhead,
   planMoveLaneKeyframe,
   planRemoveLaneKeyframe,
   swallowDeleteRepeats,
@@ -87,6 +90,7 @@ export function TimelineKeyframeLanes({
   locked?: boolean;
 }) {
   const controller = useTimelineStore((s) => s.controller);
+  const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
   const [selected, setSelected] = useState<{ rowKey: string; frame: number } | null>(null);
   const [drag, setDrag] = useState<LaneDrag | null>(null);
   const dotRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -163,6 +167,14 @@ export function TimelineKeyframeLanes({
 
   const addKeyframeAt = (row: TimelineLaneRow, frame: number) => {
     const plan = planAddLaneKeyframe(row.lane, frame);
+    if (!plan) return;
+    commitLaneTrack(controller, row.clipId, row.lane, plan.next, plan.label);
+    focusSelected(timelineLaneRowKey(row), plan.selection);
+  };
+
+  /** Insert at the playhead, clamped into the lane range; selection follows. */
+  const insertKeyframeAtPlayhead = (row: TimelineLaneRow) => {
+    const plan = planInsertLaneKeyframeAtPlayhead(row.lane, playhead, row.range);
     if (!plan) return;
     commitLaneTrack(controller, row.clipId, row.lane, plan.next, plan.label);
     focusSelected(timelineLaneRowKey(row), plan.selection);
@@ -279,6 +291,14 @@ export function TimelineKeyframeLanes({
       }
       return;
     }
+    // Insert adds at the playhead, mirroring the Inspector: a dot is the
+    // only focusable target and has no clicked frame of its own.
+    if (event.key === 'Insert') {
+      event.preventDefault();
+      event.stopPropagation();
+      insertKeyframeAtPlayhead(row);
+      return;
+    }
     // Delete/Backspace mirror Alt+click.
     if (event.key === 'Delete' || event.key === 'Backspace') {
       event.preventDefault();
@@ -351,7 +371,7 @@ export function TimelineKeyframeLanes({
             key={key}
             role="group"
             aria-label={`${row.lane.label} keyframe lane for ${row.clipLabel}`}
-            aria-description="Click a keyframe dot to select it; drag moves it; double-click empty lane space adds a keyframe; Alt+click or Delete removes it."
+            aria-description="Click a keyframe dot to select it; drag moves it; double-click empty lane space adds a keyframe; Alt+click or Delete removes it; Insert on a selected dot adds a keyframe at the playhead."
             data-timeline-lane={key}
             className={`relative h-5 overflow-hidden bg-surface-0/40 ${locked ? 'opacity-50' : ''}`}
           >
@@ -361,7 +381,7 @@ export function TimelineKeyframeLanes({
                 else laneRefs.current.delete(key);
               }}
               data-lane-add-hint
-              title={locked ? 'Track locked' : 'Double-click to add a keyframe at the clicked frame'}
+              title={locked ? 'Track locked' : 'Double-click to add a keyframe at the clicked frame; Insert on a selected dot adds at the playhead'}
               className={`absolute inset-y-0 select-none rounded-sm bg-surface-1 ${locked ? 'cursor-not-allowed' : 'cursor-pointer'}`}
               style={{ left: `${rect.left}px`, width: `${rect.width}px` }}
               onClick={(event) => onLaneClick(event, row)}
@@ -424,9 +444,9 @@ export function TimelineKeyframeLanes({
                     aria-label={`${row.lane.label} keyframe at frame ${point.frame}, ${value}`}
                     aria-pressed={isSelected}
                     aria-disabled={locked ? 'true' : undefined}
-                    aria-keyshortcuts="Delete Backspace"
-                    aria-description="Alt+click or press Delete to remove this keyframe."
-                    title={`Frame ${displayFrame}: ${row.lane.formatValue(point.value)} - Alt+click or Delete to remove`}
+                    aria-keyshortcuts="Delete Backspace Insert"
+                    aria-description="Alt+click or press Delete to remove this keyframe; press Insert to add a keyframe at the playhead."
+                    title={`Frame ${displayFrame}: ${row.lane.formatValue(point.value)} - Alt+click or Delete to remove; Insert adds at the playhead`}
                     data-timeline-lane-dot={`${row.lane.id}:${point.frame}`}
                     data-dragging={dragged ? 'true' : undefined}
                     className={`absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 touch-none rounded-full border transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${

@@ -23,6 +23,7 @@ import {
   moveKeyframeInTrack,
   nearestKeyframeFrame,
   removeKeyframeFromTrack,
+  type LaneRange,
   type LaneSpec,
 } from './keyframe-lane';
 
@@ -123,6 +124,32 @@ export function planAddLaneKeyframe(lane: LaneSpec, frame: number): LaneEditPlan
     label: `Add ${lane.label} keyframe`,
     selection: frame,
   };
+}
+
+/**
+ * Playhead frame clamped into a lane's shared range (rounded first). This is
+ * the Inspector's Insert arithmetic, factored out so the timeline lanes insert
+ * at exactly the same frame: a playhead outside the range lands on the nearer
+ * range edge instead of adding a point the lane cannot draw.
+ */
+export function clampPlayheadFrameToLaneRange(
+  playheadFrame: number,
+  range: LaneRange,
+): number {
+  return Math.min(range.end, Math.max(range.start, Math.round(playheadFrame)));
+}
+
+/**
+ * Plan for Insert-at-playhead: the same add as double-click, at the playhead
+ * clamped into the shared range, capturing the evaluated value there and
+ * selecting the new point. An occupied clamped frame is a no-op.
+ */
+export function planInsertLaneKeyframeAtPlayhead(
+  lane: LaneSpec,
+  playheadFrame: number,
+  range: LaneRange,
+): LaneEditPlan | undefined {
+  return planAddLaneKeyframe(lane, clampPlayheadFrameToLaneRange(playheadFrame, range));
 }
 
 /** Plan for removing the point at `frame`, moving selection to the nearest survivor. */

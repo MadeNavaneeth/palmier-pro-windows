@@ -176,7 +176,7 @@ describe('Inspector keyframe lanes', () => {
     expect(html).toContain('data-lane-add-hint');
     expect(html).toContain('Double-click to add a keyframe at the clicked frame');
     // Dots expose the remove gesture to assistive tech and in their tooltip.
-    expect(html).toContain('aria-keyshortcuts="Delete Backspace"');
+    expect(html).toContain('aria-keyshortcuts="Delete Backspace Insert"');
     expect(html).toContain('press Delete to remove this keyframe');
     expect(html).toContain('Alt+click or Delete to remove');
     // The visible hint teaches both gestures and the keyboard add.
