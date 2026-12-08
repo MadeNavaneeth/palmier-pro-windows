@@ -4,10 +4,17 @@
  * The defect these pin: when a local write was outstanding, an inbound main push
  * was discarded outright and main's reply had already reported it landed. So an
  * agent turn could finish with its transcript reading "done" while the edit was
- * in neither the window nor the session, with no notice anywhere. Sequencing
- * the two instead of dropping one is a separate and still-open decision; what
- * is pinned here is only that the loss is now REPORTED — never that it stopped
- * happening, which is what the "still discards" test below is for.
+ * in neither the window nor the session, with no notice anywhere.
+ *
+ * Sequencing the two is now the behaviour under test: a main push arriving
+ * behind a pending local write is HELD, and when the write settles the
+ * acknowledgement sequence orders them. A held push sequenced after the
+ * acknowledgement was broadcast from a project that already includes the local
+ * edit, so it applies; one at or below it was superseded by the accepted local
+ * write, and a seq-absent one cannot be ordered at all, so those two are
+ * refused AT DRAIN — reported through this same record, deferred rather than
+ * immediate. What is pinned here is that the loss is still REPORTED, at drain
+ * time, and never that a superseded or unorderable push quietly applies.
  *
  * The over-warning half matters as much as the reporting half: this notice
  * shares a channel with media errors and the GPU notice, so a rule that fires
@@ -28,6 +35,8 @@ const PUSH_DEBOUNCE_MS = 300;
 interface Mounted {
   sync: EditorSync;
   pushes: string[];
+  /** Project paths this window reported to the session, in order. */
+  reports: Array<string | null>;
   apply: (payload: unknown, metadata?: unknown) => void;
 }
 
@@ -36,6 +45,7 @@ let sessionSequence = 0;
 
 function mount(): Mounted {
   const pushes: string[] = [];
+  const reports: Array<string | null> = [];
   const listeners: Array<(payload: unknown, metadata?: unknown) => void> = [];
   const sync = createEditorSync({
     controller: useTimelineStore.getState().controller,
@@ -50,11 +60,15 @@ function mount(): Mounted {
         listeners.splice(listeners.indexOf(listener), 1);
       };
     },
-    reportSessionPath: async () => ({ success: true }),
+    reportSessionPath: async (filePath) => {
+      reports.push(filePath);
+      return { success: true };
+    },
   });
   return {
     sync,
     pushes,
+    reports,
     apply: (payload, metadata) => {
       for (const listener of [...listeners]) listener(payload, metadata);
     },
@@ -135,11 +149,20 @@ describe('a refused push is reported', () => {
 
     // The user is mid-edit, so a local write is outstanding...
     edit();
-    // ...and the agent's edit lands inside that window.
+    // ...and the agent's edit lands inside that window. It carries no
+    // sequence, so it cannot be ordered against the local write: held behind
+    // it, and refused at drain.
     window.apply(agentEdit(baseline, 300), { source: 'main', kind: 'edit' });
 
-    // Recorded: main's own verdict, plus a count so a multi-tool turn's worth
-    // of losses is not reported as one.
+    // Held, not yet refused: neither applied nor reported while the local
+    // write is still outstanding.
+    expect(conflict()).toBeNull();
+    expect(controller().getClips()[0].startFrame).toBe(30);
+
+    // Drained when the local write settles, and Recorded there: main's own
+    // verdict, plus a count so a multi-tool turn's worth of losses is not
+    // reported as one.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
     expect(conflict()).toEqual({ kind: 'edit', dropped: 1 });
 
     // And said in the app's existing notice words: what was lost, the cause,
@@ -169,6 +192,10 @@ describe('a refused push is reported', () => {
     window.apply(agentEdit(baseline, 400), { source: 'main', kind: 'edit' });
     window.apply(agentEdit(baseline, 500), { source: 'main', kind: 'edit' });
 
+    // All three are held behind the one local write, then refused together
+    // when it settles and the drain reaches them.
+    expect(conflict()).toBeNull();
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
     expect(conflict()).toEqual({ kind: 'edit', dropped: 3 });
     expect(notice()).toContain('3 agent changes were not applied');
 
@@ -185,13 +212,14 @@ describe('a refused push is reported', () => {
     edit();
     window.apply(agentEdit(baseline, 300), undefined);
 
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
     expect(conflict()).toEqual({ kind: 'edit', dropped: 1 });
     expect(notice()).toContain('An agent change was not applied');
 
     window.sync.dispose();
   });
 
-  it('STILL DISCARDS the push, so this cannot quietly become a rebase', async () => {
+  it('STILL DISCARDS a seq-absent push at drain, so this cannot quietly become a rebase', async () => {
     const window = mount();
     await window.sync.ready;
     window.pushes.length = 0;
@@ -199,9 +227,10 @@ describe('a refused push is reported', () => {
     edit();
     window.apply(agentEdit(baseline, 300), { source: 'main', kind: 'edit' });
 
-    // The agent's clip position is in neither the window...
+    // The agent's clip position is in neither the window while held...
     expect(controller().getClips()[0].startFrame).toBe(30);
-    // ...nor the session, and the local edit is the one that reached main.
+    // ...nor the session after the drain refuses it, and the local edit is
+    // the one that reached main.
     await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
     expect(JSON.parse(window.pushes[0]).timeline.clips[0].startFrame).toBe(30);
     // One undoable step, the user's own: the refusal published no history.
@@ -212,20 +241,25 @@ describe('a refused push is reported', () => {
     window.sync.dispose();
   });
 
-  it('still discards and records a sequenced push while a local write is outstanding', async () => {
+  it('still discards and records a sequenced push at the acknowledgement watermark', async () => {
     const window = mount();
     await window.sync.ready;
     window.pushes.length = 0;
 
     edit();
-    // Fresh on the session order (the mount push was acknowledged as
-    // sequence 1), so the sequence gate passes it and the pending-local
-    // refusal is what drops it: discarded, and recorded as the loss it is.
+    // Fresh on the session order when it arrives (the mount push was
+    // acknowledged as sequence 1), so the arrival gate passes it and it is
+    // held behind the local write. The local push is then acknowledged as
+    // sequence 2 — exactly this push's sequence, the watermark — so at
+    // drain it is superseded by the accepted local write: discarded, and
+    // recorded as the loss it is.
     window.apply(agentEdit(baseline, 300), { source: 'main', kind: 'edit', sequence: 2 });
 
-    expect(conflict()).toEqual({ kind: 'edit', dropped: 1 });
+    expect(conflict()).toBeNull();
     expect(controller().getClips()[0].startFrame).toBe(30);
     await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(conflict()).toEqual({ kind: 'edit', dropped: 1 });
+    expect(controller().getClips()[0].startFrame).toBe(30);
     expect(JSON.parse(window.pushes[0]).timeline.clips[0].startFrame).toBe(30);
 
     window.sync.dispose();
@@ -256,6 +290,12 @@ describe('the ordinary cases stay silent', () => {
     // And the refusal itself is unchanged, which is the pre-existing contract.
     expect(controller().getPlayhead()).toBe(0);
 
+    // Draining it when the local write settles refuses it in the same way,
+    // and still says nothing.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(notice()).toBeNull();
+    expect(controller().getPlayhead()).toBe(0);
+
     window.sync.dispose();
   });
 
@@ -269,8 +309,10 @@ describe('the ordinary cases stay silent', () => {
     parked.setPlayhead(120);
     window.apply(JSON.stringify(parked.getProject()), { source: 'main', kind: 'playhead' });
 
-    // It happened, so it is on the record — which is what keeps a later edit's
-    // count from inheriting a cursor move as if it were lost work.
+    // Held behind the local write, then refused at drain. It happened, so it
+    // is on the record — which is what keeps a later edit's count from
+    // inheriting a cursor move as if it were lost work.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
     expect(conflict()).toEqual({ kind: 'playhead', dropped: 1 });
     expect(notice()).toBeNull();
 
@@ -317,6 +359,8 @@ describe('the ordinary cases stay silent', () => {
 
     edit();
     window.apply(agentEdit(baseline, 300), { source: 'main', kind: 'edit' });
+    // Refused at drain, when the local write settles.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
     expect(notice()).toContain('An agent change');
 
     // What the notice's own click does. Without this, a conflict the user has
@@ -325,9 +369,9 @@ describe('the ordinary cases stay silent', () => {
     useProjectStore.getState().clearDroppedSync();
     expect(notice()).toBeNull();
 
-    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
     edit('screen');
     window.apply(agentEdit(baseline, 400), { source: 'main', kind: 'edit' });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
 
     // One, not two: the second conflict is a new event, not the tail of the
     // first.
@@ -344,10 +388,7 @@ describe('the notice has a bounded life', () => {
 
     edit();
     window.apply(agentEdit(baseline, 300), { source: 'main', kind: 'edit' });
-    expect(notice()).toContain('An agent change was not applied');
-
-    // The local write lands — which is NOT what retires it, because that write
-    // is the cause and it lands about 200ms later.
+    // The refusal is recorded at drain, when the local write lands.
     await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
     expect(notice()).toContain('An agent change was not applied');
 
@@ -366,12 +407,138 @@ describe('the notice has a bounded life', () => {
 
     edit();
     window.apply(agentEdit(baseline, 300), { source: 'main', kind: 'edit' });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
     expect(conflict()).not.toBeNull();
 
     useProjectStore.getState().createNew();
 
     expect(conflict()).toBeNull();
     expect(notice()).toBeNull();
+    window.sync.dispose();
+  });
+});
+
+describe('queue-not-drop: a held main push is ordered against the acknowledgement at drain', () => {
+  /** A main payload built on the state this window currently holds: the local edit included. */
+  function agentEditOnCurrentProject(startFrame: number): string {
+    const agent = new EditorController(controller().getProject());
+    agent.moveClip(agent.getClips()[0].id, startFrame);
+    return JSON.stringify(agent.getProject());
+  }
+
+  it('applies a held push sequenced after the ack, as exactly one step, once the local write settles', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    edit();
+    // Broadcast after main accepted the local write (which the harness
+    // acknowledges as sequence 2), so its payload builds on the local edit:
+    // blendMode from the user, clip position from the agent.
+    window.apply(agentEditOnCurrentProject(300), { source: 'main', kind: 'edit', sequence: 3 });
+
+    // Held, never taken mid-flight: adopting now would swap the controller
+    // out from under the commit the debounce timer is about to serialize.
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    expect(controller().getClips()[0].blendMode).toBe('multiply');
+    expect(conflict()).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // Applied at drain: both edits stand, nothing was reported lost, and the
+    // adoption was not echoed back to main.
+    expect(controller().getClips()[0].startFrame).toBe(300);
+    expect(controller().getClips()[0].blendMode).toBe('multiply');
+    expect(conflict()).toBeNull();
+    expect(window.pushes).toHaveLength(1);
+
+    // Exactly one undoable step was added for the held push: one undo returns
+    // to the local edit alone, the next to the saved project.
+    expect(controller().undo()).toBe(true);
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    expect(controller().getClips()[0].blendMode).toBe('multiply');
+    expect(controller().undo()).toBe(true);
+    expect(controller().getClips()[0].blendMode).toBeUndefined();
+
+    window.sync.dispose();
+  });
+
+  it('does not apply a held push at the ack watermark, and reports it once at drain', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    edit();
+    // Sequence 2 is the acknowledgement the local push then receives, so this
+    // broadcast predates the accepted local write: main holds the local
+    // snapshot, and adopting this payload would restore the older project
+    // over the user's edit.
+    window.apply(agentEditOnCurrentProject(300), { source: 'main', kind: 'edit', sequence: 2 });
+
+    expect(conflict()).toBeNull();
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    expect(controller().getClips()[0].blendMode).toBe('multiply');
+    expect(conflict()).toEqual({ kind: 'edit', dropped: 1 });
+    expect(JSON.parse(window.pushes[0]).timeline.clips[0].startFrame).toBe(30);
+
+    window.sync.dispose();
+  });
+
+  it('still refuses and reports a seq-absent held push at drain (the legacy behaviour, deferred)', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    edit();
+    // No sequence: every current main broadcast carries one, so this is a
+    // legacy-shaped push that cannot be ordered against the acknowledgement.
+    // It keeps the conservative pre-queue answer — refused and reported —
+    // now at drain instead of at arrival, and never applied on a guess.
+    window.apply(agentEditOnCurrentProject(300), { source: 'main', kind: 'edit' });
+
+    expect(conflict()).toBeNull();
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    expect(conflict()).toEqual({ kind: 'edit', dropped: 1 });
+
+    window.sync.dispose();
+  });
+
+  it('refuses a superseded push\'s filePath tag with its payload, leaving the announcement unspent', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+    window.reports.length = 0;
+
+    edit();
+    // A document-switch announcement riding a push the drain supersedes (at
+    // the ack watermark, as above). The pre-queue drop refused the tag with
+    // the payload and spent nothing, and that is preserved: an announcement
+    // is spent by a window APPLYING it, so refusing leaves it pending in
+    // main for the next broadcast, while adopting the path alone here would
+    // pair the surviving local project with the superseded push's file.
+    window.apply(agentEditOnCurrentProject(300), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 2,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    expect(conflict()).toEqual({ kind: 'edit', dropped: 1 });
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    expect(useProjectStore.getState().filePath).toBe('C:\\projects\\reported.vproj');
+    expect(useProjectStore.getState().name).toBe('Reported');
+    // Never reported back either: spending the announcement is what applying
+    // the push would have done, and this window did not apply it.
+    expect(window.reports).toEqual([]);
+    expect(window.reports).not.toContain('C:\\projects\\switched.vproj');
+
     window.sync.dispose();
   });
 });

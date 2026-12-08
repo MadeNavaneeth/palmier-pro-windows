@@ -355,10 +355,15 @@ export interface EditorSync {
  *     from the session. Tagged sibling pushes are held for the same reason and
  *     drained by main's acceptance sequence.
  *
- *     An untagged push inside that window is therefore DISCARDED — with main
- *     already told it landed. Sequencing the two is a separate, larger decision
- *     that is deliberately still open, so what happens here instead is that the
- *     refusal is recorded and shown: an agent edit lost this way is invisible
+ *     A main push inside that window is therefore HELD, not adopted and not
+ *     yet refused. When the local write settles, main's acknowledgement is
+ *     the watermark that orders the two: a held push sequenced AFTER that
+ *     acknowledgement was broadcast from a project that already includes the
+ *     local edit, so it applies through the ordinary path; one at or below
+ *     it predates the accepted write and is superseded by it, and a
+ *     seq-absent push cannot be ordered against the write at all, so the
+ *     last two are refused at drain — through the same recording the old
+ *     immediate drop used, because an agent edit lost this way is invisible
  *     from the agent transcript, which still reads as a success. See
  *     `reportDroppedSync` at the drop site, and `DroppedSyncNotice` — mounted at
  *     App level, because a notice inside a panel the user has hidden, detached,
@@ -400,6 +405,16 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // older state over the edit it is already sending.
   let pendingLocal: PendingLocalSync | null = null;
   const queuedRendererSyncs = new Map<number, { project: unknown; incoming: string }>();
+  /**
+   * Main pushes held while a local write is outstanding, in arrival order —
+   * the main-source counterpart of queuedRendererSyncs, and the mirror of
+   * queuedInboundPushes below. Nothing is applied from it mid-flight: the
+   * debounce serializes at fire time, so adopting one now would lose the
+   * local edit exactly as rule 2 above describes. Drained when the pending
+   * write settles, where the acknowledgement sequence orders each held
+   * push against the local write (see drainQueuedMainPushes).
+   */
+  const queuedMainPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
   const mirror = new StateMirror();
   // The main-history step this window is delegating right now, if any. While
   // set, inbound main pushes are held: they would otherwise publish a second
@@ -493,6 +508,60 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
     }
   }
 
+  /**
+   * Settle the main pushes held behind a local write now that it has settled.
+   *
+   * The acknowledgement advanced rendererSequence to the session sequence
+   * main assigned the local write, and that value — captured here, before
+   * any held push advances the gate again — is the watermark ordering the
+   * held pushes against the write:
+   *
+   *   sequence >  watermark: broadcast after main accepted the local write,
+   *     so its project builds on the local edit. Apply it through the
+   *     ordinary path, whose own gate re-check drops it silently if an
+   *     earlier held push in this drain already advanced past it (a newer
+   *     full snapshot supersedes it; nothing was lost).
+   *   sequence <= watermark: broadcast before main accepted the local
+   *     write. Main now holds the local snapshot instead, so adopting the
+   *     held payload would restore the pre-write project over the user's
+   *     edit. Superseded by the local write: refused, and reported through
+   *     reportDroppedSync exactly as the former immediate drop reported it.
+   *   seq-absent: no ordering against the acknowledgement is possible.
+   *     Every current main broadcast carries a sequence (#131 draws one in
+   *     the push timer), so this is only a legacy untagged push or a tag
+   *     whose sequence is unusable — it cannot be told newer from older.
+   *     The conservative legacy answer is kept: refused and reported at
+   *     drain, deferred from arrival rather than changed.
+   *
+   * A refused push's filePath tag is refused with its payload, exactly as
+   * the pre-queue drop refused it. An announcement is spent by APPLICATION,
+   * so refusing leaves it pending in main for the next broadcast to carry
+   * (see session-project-path.ts), while adopting the path alone here
+   * would pair the surviving local project with the superseded push's
+   * file — the pairing the announcement contract exists to prevent.
+   *
+   * Drained BEFORE the queued sibling syncs at every settle site: both
+   * draw from the one session counter, so applying a held main push first
+   * lets applyRendererSync gate a sibling snapshot at or below its
+   * sequence as stale instead of applying it and then being overwritten.
+   * While a delegation is in flight this leaves the queue untouched — the
+   * delegation drain replays its own held pushes through applyInbound,
+   * which queues any that land behind a still-pending write here exactly
+   * once, and calls this again once it has settled its step.
+   */
+  function drainQueuedMainPushes(): void {
+    if (pendingLocal || delegating) return;
+    const watermark = rendererSequence;
+    for (const held of queuedMainPushes.splice(0)) {
+      const sequence = mainPushSequence(held.metadata);
+      if (sequence !== undefined && sequence > watermark) {
+        applyMainPush(held.project, held.incoming, held.metadata);
+        continue;
+      }
+      reportDroppedSync(isMainSyncMetadata(held.metadata) ? held.metadata.kind : 'edit');
+    }
+  }
+
 /**
  * Note a refused inbound push, and nothing else.
  *
@@ -542,6 +611,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     }
     if (pendingLocal === pending && pending.json === json) {
       pendingLocal = null;
+      drainQueuedMainPushes();
       drainQueuedRendererSyncs();
       dispatchQueuedHistoryAction();
     }
@@ -598,6 +668,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (!mirror.needsPush(json)) {
         if (pendingLocal === pending) {
           pendingLocal = null;
+          drainQueuedMainPushes();
           drainQueuedRendererSyncs();
           dispatchQueuedHistoryAction();
         }
@@ -706,33 +777,35 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         return;
       }
 
-      // A local write is outstanding, so this inbound state is dropped, and
-      // main's reply already told the sender it landed. The local write wins
-      // the session, and that is a PRIORITY this module asserts rather than an
-      // ordering it derives: the window is mid-gesture or mid-debounce, and
-      // adopting now would swap the controller out from under a commit about to
-      // be sent, after which the timer would serialize the adopted state and
-      // push that — losing the user's edit from the window and from the session.
-      // So it is dropped, and nothing is queued: the state is discarded with a
-      // success receipt, so an agent edit that landed inside a 300ms debounce
-      // window is gone from this window for good, with main told the push
-      // succeeded. Sequencing these instead — ordering them by main's
-      // acceptance sequence, rebasing, or versioning — is a separate decision
-      // and is deliberately not taken here.
+      // A local write is outstanding, so this inbound state is held, not
+      // taken. Adopting now would swap the controller out from under a
+      // commit about to be sent, after which the timer would serialize the
+      // adopted state and push that — losing the user's edit from the window
+      // and from the session. (The debounce serializes at fire time, so
+      // mid-flight adoption can never be made safe by holding the TIMER
+      // instead; the push has to wait for the write it arrived behind.)
       //
-      // WHICH of the two things this can be is what decides whether anything
-      // was lost, and main's own tag is what says so (an `edit` published a
-      // command, a `playhead` only moved the cursor). An edit dropped here is
-      // user-visible data loss that no other surface reports: the agent's turn
-      // completes and its transcript reads as a success. So the refusal is
-      // RECORDED — the kind, and a count so a multi-tool turn's worth of losses
-      // is not reported as one — and `DroppedSyncNotice` renders that record in
-      // front of the user. The payload is not kept: see DroppedSyncConflict.
-      // This holds for an untagged push too, which is reported as the edit it
-      // might be, matching the undoable default the adoption path below already
-      // assumes for it.
+      // Held, then, until the pending write settles, where the
+      // acknowledgement sequence orders the two — see
+      // drainQueuedMainPushes for the decision table. Nothing is recorded
+      // yet: a held push sequenced after the acknowledgement will still
+      // apply, and reporting it now would cry wolf over an edit that lands.
+      //
+      // WHICH of the two things a REFUSED held push can be is what decides
+      // whether anything was lost, and main's own tag is what says so (an
+      // `edit` published a command, a `playhead` only moved the cursor). An
+      // edit refused at drain is user-visible data loss that no other surface
+      // reports: the agent's turn completes and its transcript reads as a
+      // success. So the refusal is RECORDED at drain, through the same
+      // contract the former immediate drop used — the kind, and a count so a
+      // multi-tool turn's worth of losses is not reported as one — and
+      // `DroppedSyncNotice` renders that record in front of the user. The
+      // payload is not kept while held beyond this queue, and not at all once
+      // refused: see DroppedSyncConflict. This holds for an untagged push
+      // too, which is reported as the edit it might be, matching the
+      // undoable default the adoption path below already assumes for it.
       if (pendingLocal) {
-        reportDroppedSync(isMainSyncMetadata(metadata) ? metadata.kind : 'edit');
+        queuedMainPushes.push({ project, incoming, metadata });
         return;
       }
 
@@ -977,6 +1050,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       }
       applyInbound(held.project, held.incoming, held.metadata);
     }
+    // A held push replayed above may itself have queued behind a local write
+    // outstanding during the flight; settle it now that this step has, or
+    // leave it queued if that write is still outstanding. drainQueuedMainPushes
+    // re-checks both, and its entries are removed as they drain, so no push
+    // is applied twice across the two queues.
+    drainQueuedMainPushes();
     dispatchQueuedHistoryAction();
   }
 
@@ -1207,6 +1286,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       pushTimer = null;
       pendingHistoryAction = null;
       queuedInboundPushes.length = 0;
+      queuedMainPushes.length = 0;
       // Only if it is still ours: a later mount in the same process owns the
       // delegate now, and tearing this one down must not disarm it.
       if (useTimelineStore.getState().delegateHistory === requestHistoryAction) {

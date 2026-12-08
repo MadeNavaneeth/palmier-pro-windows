@@ -447,6 +447,32 @@ describe('a main push never replaces the controller under a pending commit', () 
     window.sync.dispose();
   });
 
+  it('applies a sequenced main push held behind the local write once the ack orders it newer', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    controller().addClip({ assetId: 'dragged', trackId: 'v1', startFrame: 42 });
+    // Broadcast after main accepted the local write (acknowledged as
+    // sequence 2 by the harness), so its snapshot builds on the local edit.
+    // Held behind the pending write, never taken mid-flight.
+    window.apply(JSON.stringify(projectWithWork('Agent state')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 9,
+    });
+    expect(controller().getProject().name).toBe('Local');
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // Applied at drain, as one step, and not echoed back to main.
+    expect(controller().getProject().name).toBe('Agent state');
+    expect(window.pushes).toHaveLength(1);
+    expect(controller().undo()).toBe(true);
+    expect(controller().getProject().name).toBe('Local');
+    window.sync.dispose();
+  });
+
   it('ignores a sibling echo of this window’s own snapshot', async () => {
     const window = mount();
     await window.sync.ready;
