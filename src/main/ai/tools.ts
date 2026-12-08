@@ -832,12 +832,12 @@ export const tools = {
   generateMedia: {
     name: 'generate_media',
     description:
-      'Generate an image, video, or audio asset from a text prompt using a configured generation provider (fal.ai, Replicate, or HiggsField — whichever has an API key set; pass providerId to choose). The finished file is imported into the project media library and its asset id is returned. Video generations can take a few minutes. Pass referenceImagePath to generate from an existing picture.',
+      'Generate an image, video, or audio asset from a text prompt using a configured generation provider (fal.ai or Replicate — whichever has an API key set; pass providerId to choose). The finished file is imported into the project media library and its asset id is returned. Video generations can take a few minutes. Pass referenceImagePath to generate from an existing picture.',
     parameters: z.object({
       type: z.enum(['image', 'video', 'audio']).describe('Type of media to generate.'),
       prompt: z.string().min(1).max(2000).describe('Generation prompt.'),
       negativePrompt: z.string().max(1000).optional().describe('What to avoid.'),
-      providerId: z.string().optional().describe('Provider id ("fal", "replicate", "higgsfield"). Defaults to the first configured provider supporting the type.'),
+      providerId: z.string().optional().describe('Provider id ("fal", "replicate"). Defaults to the first configured provider supporting the type.'),
       modelId: z.string().optional().describe('Provider-specific model id. Defaults to the provider\'s default for the type.'),
       durationSeconds: z.number().finite().min(1).max(60).optional().describe('Duration for video/audio generation.'),
       width: z.number().int().min(256).max(4096).optional().describe('Output width in pixels.'),
@@ -855,12 +855,13 @@ export const tools = {
   transcribeAudio: {
     name: 'transcribe_audio',
     description:
-      'Transcribe a library audio/video asset to text with word-level timestamps, then lay the result onto a video track as caption clips snapped to word boundaries (#39/#91). Engines ("engine", default "auto"): local whisper.cpp runs fully offline when its binary + model are downloaded and never sends audio anywhere; custom uses the saved OpenAI-compatible server; cloud uses a BYOK provider serving /audio/transcriptions (OpenAI, Groq); auto prefers local, then custom, then cloud. An explicit engine never falls back — it refuses with a setup message instead (local in particular never spends cloud credit). Pass language as an ISO-639-1 hint like "en" or leave it for auto-detection; it reaches the engine as a model language selection, not the system locale, and unsupported codes are refused. Optional planning controls: maxWordsPerCue, maxCharsPerLine, maxLines, pauseBreakSec (omitted fields use broadcast defaults).',
+      'Transcribe a library audio/video asset to text with word-level timestamps, then lay the result onto a video track as caption clips snapped to word boundaries (#39/#91). Engines ("engine", default "auto"): local whisper.cpp runs fully offline when its binary + model are downloaded and never sends audio anywhere; custom uses the saved OpenAI-compatible server; cloud uses a BYOK provider serving /audio/transcriptions (OpenAI, Groq); auto prefers local, then custom, then cloud. An explicit engine never falls back — it refuses with a setup message instead (local in particular never spends cloud credit). Pass language as an ISO-639-1 hint like "en" or leave it for auto-detection; it reaches the engine as a model language selection, not the system locale, and unsupported codes are refused. Optional planning controls: maxWordsPerCue, maxCharsPerLine, maxLines, pauseBreakSec (omitted fields use broadcast defaults). Optional trackIndex (upstream PR #429) selects one embedded audio stream of the asset (0 = first audio stream) instead of the backend\'s existing default stream selection: it is validated once against the asset\'s actual audio streams and resolved internally to that stream\'s stable ffprobe id, and an out-of-range index refuses the call listing the available tracks.',
     parameters: z.object({
       assetId: z.string().describe('Library asset containing speech.'),
       language: z.string().max(12).optional().describe('ISO-639-1 language hint, e.g. "en".'),
       model: z.string().optional().describe('Transcription model id. Cloud default "whisper-1" (Groq: "whisper-large-v3"); local honours a downloaded model id (tiny/base/small/medium/large-v3-turbo).'),
       engine: z.enum(['auto', 'local', 'custom', 'cloud']).optional().describe('Transcription engine. Default "auto" (local when ready, else custom server, else cloud).'),
+      trackIndex: z.number().int().min(0).max(255).optional().describe('0-based index of the embedded audio stream to transcribe (0 = first audio stream), for assets carrying several audio streams. Omit to preserve the backend\'s existing default stream selection. Out-of-range values refuse the call and list the available tracks.'),
       maxWordsPerCue: z.number().int().min(1).max(20).optional()
         .describe('Maximum words per caption. Omit for no word ceiling.'),
       maxCharsPerLine: z.number().int().min(10).max(80).optional()
@@ -951,7 +952,7 @@ export const tools = {
       + '`wheels` adds lift/gamma/gain color wheels (shadows/midtones/highlights): each zone is a pad position (x, y in -1..1) plus a master (m). '
       + '`hueCurves` adds hue-vs-hue/saturation/luminance curves: each channel is a list of {x, y} points in 0-1 with strictly ascending x, sampled at the pixel hue. '
       + '`lutPath` applies a .cube LUT file (validated at the boundary — missing or invalid files refuse the call); `lutIntensity` blends it 0..1 (default 1). '
-      + 'An empty lutPath clears the LUT. `blurRadius` (0-100px gaussian blur), `vignette` ({amount -1..1, midpoint, roundness, feather}), '
+      + 'An empty lutPath clears the LUT. `blurRadius` (0-100px gaussian blur), `clarity` ({clarity -1..1, dehaze -1..1}, applied after the grade and before the blur), `vignette` ({amount -1..1, midpoint, roundness, feather}), '
       + '`grain` ({amount 0..1, size 0.5..4px, animated per frame}) and `glow` ({intensity, radius, threshold, warmth}) add the #157 effect stages after the grade. '
       + 'Effect components merge per component (omitted stays); an all-identity effect clears it.',
     parameters: z.object({
@@ -1031,13 +1032,23 @@ export const tools = {
         + '[{x:0,y:0.8},{x:0.15,y:0.5}] } boosts red saturation.',
       ),
       clear: z.boolean().optional()
-        .describe('Reset the whole grade — brightness, contrast, saturation, hue, exposure, temperature, tint, vibrance, highlights, shadows, blacks, whites, curves, wheels, hue curves, LUT, blur, vignette, grain, glow, and invert — to neutral.'),
+        .describe('Reset the whole grade — brightness, contrast, saturation, hue, exposure, temperature, tint, vibrance, highlights, shadows, blacks, whites, curves, wheels, hue curves, LUT, blur, clarity, vignette, grain, glow, and invert — to neutral.'),
       lutPath: z.string().max(MAX_LUT_PATH_CHARS).optional()
         .describe('Absolute path to a .cube LUT file (1D or 3D). The file is validated when set — missing or invalid files refuse the call. An empty string clears the LUT.'),
       lutIntensity: z.number().finite().min(0).max(1).optional()
         .describe('LUT blend strength 0 to 1. 1 = full LUT, 0 = original frame. Defaults to 1 when a LUT is set.'),
       blurRadius: z.number().finite().min(0).max(100).optional()
         .describe('Gaussian blur radius in px, 0 to 100. 0 = sharp (clears the blur). Applied after the grade.'),
+      clarity: z.object({
+        clarity: z.number().finite().min(-1).max(1).optional()
+          .describe('Local-contrast unsharp against a blur, -1 to 1. Positive sharpens, negative softens.'),
+        dehaze: z.number().finite().min(-1).max(1).optional()
+          .describe('Dark-channel-prior dehaze, -1 to 1. Clears the veil on washed-out footage.'),
+      }).optional().describe(
+        'Clarity & Dehaze (upstream #157 detail.clarity, applied after the grade '
+        + 'and before the blur). Components merge like vignette, and an '
+        + 'all-default (both 0) clarity clears the field.',
+      ),
       vignette: z.object({
         amount: z.number().finite().min(-1).max(1).optional()
           .describe('Edge gain -1 (darken) to 1 (lighten). 0 = no vignette and clears it.'),
@@ -1082,6 +1093,7 @@ export const tools = {
         || op.invertColors !== undefined
         || op.lutPath !== undefined || op.lutIntensity !== undefined
         || op.blurRadius !== undefined
+        || (op.clarity !== undefined && Object.keys(op.clarity).length > 0)
         || (op.vignette !== undefined && Object.keys(op.vignette).length > 0)
         || (op.grain !== undefined && Object.keys(op.grain).length > 0)
         || (op.glow !== undefined && Object.keys(op.glow).length > 0)
@@ -1154,9 +1166,9 @@ export const tools = {
   setClipMotion: {
     name: 'set_clip_motion',
     description:
-      'Animate a video/image/shape clip\'s position with keyframes (#535 v1.5): at least two {frame, value} points per axis; values interpolate between frames with easing and clamp at the ends. An empty points array clears that axis. Titles are static in v1. Scale axes (sx/sy) default to 1.0 (identity).',
+      'Animate a video/image/shape clip\'s position with keyframes (#535 v1.5): at least two {frame, value} points per axis; values interpolate between frames with easing and clamp at the ends. An empty points array clears that axis. Scale axes (sx/sy) default to 1.0 (identity). Title clips accept sx/sy only (#539 animated text size): the two ratios scale the font size by their minimum, so matching sx/sy values give uniform text growth; values must be positive, and title x/y/r axes are refused.',
     parameters: z.object({
-      clipId: z.string().describe('The video, image, or shape clip to animate.'),
+      clipId: z.string().describe('The video, image, shape, or title (sx/sy text-size axes only) clip to animate.'),
       axis: z.enum(['x', 'y', 'r', 'sx', 'sy']).describe('Which axis to animate: x position, y position, rotation (degrees), scale X, or scale Y.'),
       points: z.array(z.object({
         frame: z.number().int().min(0).describe('Timeline frame for this keyframe.'),
@@ -1274,11 +1286,13 @@ export const tools = {
     description:
       'Arrange visual clips into a grid mosaic (upstream #410, #493). Each clip fills an equal cell of the project canvas. '
       + 'Clip ids are mapped to cells in order (first = top-left). Audio clips are skipped. '
+      + 'Compound clips (nested sequences from nest_clips) are arranged exactly like video/image clips — only the compound clip moves; its nested content is untouched. '
+      + 'Every clip id must exist (a nested timeline id is not a clip id); unknown ids refuse the call without changing anything. '
       + 'Grid presets: grid_2x2 (4 cells), grid_3x3 (9 cells), grid_4x4 (16 cells), three_stack (3 full-width rows: top, middle, bottom). '
       + 'Clips beyond the grid capacity are left untouched. Undoable.',
     parameters: z.object({
       clipIds: z.array(z.string().min(1)).min(1)
-        .describe('Clip IDs to arrange, in row-major order (top-left to bottom-right; three_stack rows run top to bottom).'),
+        .describe('Clip IDs to arrange, in row-major order (top-left to bottom-right; three_stack rows run top to bottom). Video, image, and compound (nested-sequence) clips are accepted; audio clips are skipped.'),
       preset: z.enum(['grid_2x2', 'grid_3x3', 'grid_4x4', 'three_stack'])
         .describe('Grid layout preset.'),
     }),
@@ -1372,8 +1386,20 @@ export function toolsToJsonSchema() {
 
 const MAX_ZOD_SCHEMA_DEPTH = 12;
 
-// Minimal Zod → JSON Schema conversion for MCP compatibility
-function zodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
+// Minimal Zod → JSON Schema conversion for MCP compatibility.
+//
+// Internal view of a zod schema for the converter below. In zod v4 the
+// classic schemas extend core $ZodType, whose unwrap()/element accessors
+// are typed against the bare core type, while the classic schemas also
+// carry `description`. This structural superset — the `_zod` internals
+// every schema carries, plus the classic `description` — accepts both
+// classic schemas and core-typed unwrap results without casts.
+type ZodSchemaLike = {
+  readonly _zod: z.core._$ZodTypeInternals;
+  readonly description?: string;
+};
+
+function zodToJsonSchema(schema: ZodSchemaLike): Record<string, unknown> {
   // Runtime refinements are transparent for discovery; keep the historical
   // object fallback for a non-object top-level schema.
   const converted = zodFieldToSchema(schema, 0, new Set());
@@ -1381,9 +1407,9 @@ function zodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
 }
 
 function zodFieldToSchema(
-  field: z.ZodTypeAny,
+  field: ZodSchemaLike,
   depth: number,
-  active: Set<z.ZodTypeAny>,
+  active: Set<ZodSchemaLike>,
 ): Record<string, unknown> {
   if (depth >= MAX_ZOD_SCHEMA_DEPTH || active.has(field)) {
     return zodStringFallback(field);
@@ -1409,8 +1435,13 @@ function zodFieldToSchema(
         ? zodWithDescription({ type, const: field.value }, field)
         : zodStringFallback(field);
     }
-    if (field instanceof z.ZodEffects) {
-      return zodWithDescription(zodFieldToSchema(field.innerType(), depth, active), field);
+    if (field instanceof z.ZodPipe) {
+      // zod v4 represents .transform()/.pipe() as a pipe from the input
+      // schema to the output schema; discovery describes the input the
+      // caller supplies, matching the v3 ZodEffects inner-schema unwrap.
+      // (.refine() no longer wraps the schema in v4, so refined fields
+      // reach their base-type branch above with checks attached.)
+      return zodWithDescription(zodFieldToSchema(field.in, depth, active), field);
     }
     if (field instanceof z.ZodOptional) {
       return zodWithDescription(
@@ -1419,14 +1450,14 @@ function zodFieldToSchema(
       );
     }
     if (field instanceof z.ZodDefault) {
-      return zodWithDescription(zodFieldToSchema(field.removeDefault(), depth, active), field);
+      return zodWithDescription(zodFieldToSchema(field.unwrap(), depth, active), field);
     }
     if (field instanceof z.ZodObject) {
       const properties: Record<string, unknown> = {};
       const required: string[] = [];
 
       for (const [key, value] of Object.entries(field.shape)) {
-        const zodField = value as z.ZodTypeAny;
+        const zodField = value;
         properties[key] = zodFieldToSchema(zodField, depth + 1, active);
         if (!isOptionalZodField(zodField)) required.push(key);
       }
@@ -1456,15 +1487,15 @@ function zodFieldToSchema(
   }
 }
 
-function isOptionalZodField(field: z.ZodTypeAny): boolean {
-  const seen = new Set<z.ZodTypeAny>();
-  let current: z.ZodTypeAny | undefined = field;
+function isOptionalZodField(field: ZodSchemaLike): boolean {
+  const seen = new Set<ZodSchemaLike>();
+  let current: ZodSchemaLike | undefined = field;
 
   while (current && !seen.has(current)) {
     seen.add(current);
     if (current instanceof z.ZodOptional || current instanceof z.ZodDefault) return true;
-    if (current instanceof z.ZodEffects) {
-      current = current.innerType();
+    if (current instanceof z.ZodPipe) {
+      current = current.in;
       continue;
     }
     if (current instanceof z.ZodNullable) {
@@ -1478,14 +1509,14 @@ function isOptionalZodField(field: z.ZodTypeAny): boolean {
 
 function zodWithDescription(
   schema: Record<string, unknown>,
-  field: z.ZodTypeAny,
+  field: ZodSchemaLike,
 ): Record<string, unknown> {
   return field.description === undefined
     ? schema
     : { ...schema, description: field.description };
 }
 
-function zodStringFallback(field: z.ZodTypeAny): Record<string, unknown> {
+function zodStringFallback(field: ZodSchemaLike): Record<string, unknown> {
   return zodWithDescription({ type: 'string' }, field);
 }
 

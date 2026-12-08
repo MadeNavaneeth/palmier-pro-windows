@@ -76,6 +76,44 @@ const RESOLUTIONS = [
 ] as const;
 
 /**
+ * The message to put on the panel's error channel when a reveal did not reveal
+ * anything, or `null` when it did.
+ *
+ * `export:reveal` used to answer `{ success: true }` for every path and the
+ * panel never read the answer, so a failed reveal was indistinguishable from a
+ * successful one. Only an explicit `success: false` counts as a failure: the
+ * handler answers success for a non-path without calling the shell at all.
+ */
+export function revealFailureMessage(result: unknown): string | null {
+  const res = result as { success?: boolean; error?: string } | null;
+  if (res?.success) return null;
+  return res?.error ?? 'Could not reveal the file in Explorer.';
+}
+
+/**
+ * The name a Save preset would store, or `null` when Save must stay disabled.
+ *
+ * A typed name wins (trimmed); with the name box blank the deferred v1
+ * `savePreset` naming survives as the fallback (`My MP4 normal` and so on),
+ * so Save works straight away for the common case. A name already taken —
+ * compared case-insensitively, the way the grade-preset store refuses a
+ * duplicate name — is refused rather than overwritten: named-preset saves in
+ * this app do not prompt to overwrite, they ask for a fresh name.
+ */
+export function resolveNewExportPresetName(
+  typedName: string,
+  format: Format,
+  quality: Quality,
+  existingNames: readonly string[],
+): string | null {
+  const name = typedName.trim() || `My ${format.toUpperCase()} ${quality}`;
+  const taken = existingNames.some(
+    (existing) => existing.trim().toLowerCase() === name.toLowerCase(),
+  );
+  return taken ? null : name;
+}
+
+/**
  * Does the render actually put caption text on screen? The panel gates the
  * sidecar on this so a project with no titles never writes an empty `.vtt`.
  *
@@ -262,6 +300,15 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
   const hasTitles = useTimelineStore((s) => hasCaptionTitles(s.project));
   const [exportCaptions, setExportCaptions] = useState(true);
   const [presets, setPresets] = useState<ExportPreset[]>([]);
+  // The recall select is controlled so Save/Delete update the selection
+  // coherently: a fresh save selects the new preset, deleting the selected
+  // preset falls back to the placeholder instead of a stale id.
+  const [selectedPresetId, setSelectedPresetId] = useState('');
+  const [presetName, setPresetName] = useState('');
+  // Save stays disabled until the stored list has answered: saving from the
+  // initial empty state would persist that empty list over the real presets
+  // (setPresets replaces the whole list in main) before the load lands.
+  const [presetsLoaded, setPresetsLoaded] = useState(false);
   const [recentExports, setRecentExports] = useState<ExportHistoryEntry[]>([]);
   const [isExporting, setIsExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
@@ -316,7 +363,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     void window.palmier.media.getPresets().then((res: unknown) => {
       const r = res as { presets?: ExportPreset[] } | undefined;
       if (r?.presets) setPresets(r.presets);
-    });
+    }).finally(() => setPresetsLoaded(true));
   }, []);
 
   const applyPreset = useCallback((preset: ExportPreset) => {
@@ -325,25 +372,36 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     setUseRange(preset.useRange && hasRange);
   }, [hasRange]);
 
+  const selectedPreset = presets.find((p) => p.id === selectedPresetId) ?? null;
+  const newPresetName = resolveNewExportPresetName(
+    presetName, format, quality, presets.map((p) => p.name),
+  );
+  // Covers a typed duplicate and the blank-box generated name colliding
+  // with a preset saved earlier (Save then waits for a distinct typed name).
+  const presetNameTaken = newPresetName === null;
+
   const savePreset = useCallback(() => {
-    const name = `My ${format.toUpperCase()} ${quality}`;
+    if (!presetsLoaded || !newPresetName) return;
     const preset: ExportPreset = {
       id: `${Date.now()}`,
-      name,
+      name: newPresetName,
       format,
       quality,
       useRange,
     };
     const next = [...presets, preset];
     setPresets(next);
+    setSelectedPresetId(preset.id);
+    setPresetName('');
     void window.palmier.media.setPresets(next);
-  }, [presets, format, quality, useRange]);
+  }, [presets, format, quality, useRange, newPresetName, presetsLoaded]);
 
   const deletePreset = useCallback((id: string) => {
     const next = presets.filter((p) => p.id !== id);
     setPresets(next);
+    if (selectedPresetId === id) setSelectedPresetId('');
     void window.palmier.media.setPresets(next);
-  }, [presets]);
+  }, [presets, selectedPresetId]);
 
   const handleExport = useCallback(async () => {
     setError(null);
@@ -390,6 +448,15 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     setIsExporting(false);
   }, []);
 
+  // A reveal used to be fired and forgotten, so a failed one was reported as a
+  // completed one. Await the answer and put any failure on the panel's error
+  // channel, which the completion view renders too.
+  const handleReveal = useCallback(async (target: string) => {
+    setError(null);
+    const failure = revealFailureMessage(await window.palmier.export.reveal(target));
+    if (failure) setError(failure);
+  }, []);
+
   // ─── Interchange XML (#154) ──────────────────────────────────────────────
   const [xmlNote, setXmlNote] = useState('');
   const [xmlOmissions, setXmlOmissions] = useState<XmlOmissionSummary | null>(null);
@@ -430,27 +497,74 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
 
+        {/* Error message — shared by every view, so a failed reveal in the
+            completion view is as visible as a failed export in the setup one. */}
+        {error && (
+          <div className="mb-4 rounded bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs text-red-400">
+            {error}
+          </div>
+        )}
+
         {!isExporting && !outputPath ? (
           <>
-            {/* Presets */}
-            {presets.length > 0 && (
-              <div className="mb-4">
-                <label className="block text-xs text-text-secondary mb-1.5">Presets</label>
-                <select
-                  onChange={(e) => {
-                    const preset = presets.find((p) => p.id === e.target.value);
-                    if (preset) applyPreset(preset);
+            {/* Presets: recall via the select; Save/Delete act on the
+                current settings and the selected preset. The section always
+                renders — gated on presets.length > 0 it could never create
+                the first preset. Button/input styling is the panel's own
+                secondary-button and select classes above. */}
+            <div className="mb-4">
+              <label className="block text-xs text-text-secondary mb-1.5">Presets</label>
+              <select
+                value={selectedPresetId}
+                onChange={(e) => {
+                  setSelectedPresetId(e.target.value);
+                  const preset = presets.find((p) => p.id === e.target.value);
+                  if (preset) applyPreset(preset);
+                }}
+                className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
+              >
+                <option value="">Choose a preset…</option>
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <input
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  onKeyDown={(e) => {
+                    // isComposing: Enter confirming an IME candidate must not
+                    // also commit the preset.
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && newPresetName) savePreset();
                   }}
-                  defaultValue=""
-                  className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
+                  placeholder="Preset name"
+                  aria-label="Preset name"
+                  className="min-w-0 flex-1 rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
+                />
+                <button
+                  onClick={savePreset}
+                  disabled={!presetsLoaded || !newPresetName}
+                  className="rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-xs text-text-secondary transition hover:border-surface-4 hover:text-text-primary disabled:opacity-40"
                 >
-                  <option value="">Choose a preset…</option>
-                  {presets.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
+                  Save preset
+                </button>
+                <button
+                  onClick={() => {
+                    if (selectedPreset) deletePreset(selectedPreset.id);
+                  }}
+                  disabled={!selectedPreset}
+                  title={selectedPreset ? `Delete “${selectedPreset.name}”` : undefined}
+                  className="rounded border border-red-500/50 px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 transition disabled:opacity-40"
+                >
+                  Delete preset
+                </button>
               </div>
-            )}
+              {presetNameTaken && (
+                <p className="mt-1 text-[9px] text-red-400">
+                  A preset with that name already exists.
+                </p>
+              )}
+            </div>
 
             {/* Interchange (#154): project XML for Resolve / FCP / Premiere */}
             <div className="mb-4">
@@ -619,13 +733,6 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
               </div>
             </div>
 
-            {/* Error message */}
-            {error && (
-              <div className="mb-4 rounded bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs text-red-400">
-                {error}
-              </div>
-            )}
-
             {/* Buttons */}
             <div className="flex justify-end gap-3">
               <button
@@ -696,7 +803,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 {recentExports.slice(0, 5).map((r, i) => (
                   <div key={i} className="flex items-center gap-2 rounded px-1 py-0.5 text-[9px] text-text-muted hover:bg-white/[0.04]">
                     <button
-                      onClick={() => void window.palmier.export.reveal(r.outputPath)}
+                      onClick={() => void handleReveal(r.outputPath)}
                       className="min-w-0 flex-1 truncate text-left hover:text-text-secondary"
                       title={`Reveal ${r.outputPath}`}
                     >
@@ -721,7 +828,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             <div className="flex justify-end gap-2">
               <button
                 onClick={() => {
-                  if (outputPath) void window.palmier.export.reveal(outputPath);
+                  if (outputPath) void handleReveal(outputPath);
                 }}
                 className="rounded border border-surface-3 px-4 py-2 text-sm text-text-secondary hover:bg-surface-3 transition"
               >

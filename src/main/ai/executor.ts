@@ -11,20 +11,35 @@ import { writeProjectFile } from '../services/project-writer';
 import os from 'os';
 import path from 'path';
 import { nanoid } from 'nanoid';
-import { tools, getToolByName, MAX_REFERENCE_IMAGE_BYTES, REFERENCE_IMAGE_EXTENSIONS } from './tools';
+import {
+  getToolByName,
+  MAX_REFERENCE_IMAGE_BYTES,
+  REFERENCE_IMAGE_EXTENSIONS,
+  type ToolName,
+} from './tools';
 import { defaultSkillsDir, loadSkillBody } from './skills';
 import { clampFrame } from '../../shared/utils/safe-number';
 import type { TrimEdge } from '../../shared/editor/controller';
+import type { BlendMode } from '../../shared/types/blend-mode';
 import { detectSilenceForFile } from '../media/audio-envelope';
 import { loadSilenceSettings } from '../media/silence-settings';
-import { probeMedia } from '../media/probe';
+import {
+  audioTrackStableId,
+  describeAudioTracks,
+  extractAudioTrack,
+  probeAudioTracks,
+  probeMedia,
+  resolveAudioTrack,
+  type AudioTrackInfo,
+} from '../media/probe';
 import { secondsToProjectFrames } from '../../shared/media/source-time';
 import {
   configuredProvidersFor,
   listGenerationProviders,
   runGeneration,
+  validateGenerationDuration,
 } from '../generation/manager';
-import type { GenerationType } from '../generation/types';
+import type { GenerationProvider, GenerationType } from '../generation/types';
 
 /** Bounded wait for a provider render; video gens can be minutes. */
 const GENERATION_TIMEOUT_MS = 600_000;
@@ -92,21 +107,26 @@ import {
 } from '../../shared/editor/color-grade';
 import { lutRefsEqual, sanitizeLutRef, type LutRef } from '../../shared/editor/lut';
 import {
+  DEFAULT_CLARITY,
   DEFAULT_GLOW,
   DEFAULT_GRAIN,
   DEFAULT_VIGNETTE,
   EFFECT_LIMITS,
+  claritiesEqual,
   glowsEqual,
   grainsEqual,
   hasEffects,
+  parseClarityPatch,
   parseGlowPatch,
   parseGrainPatch,
   parseVignettePatch,
   sanitizeBlurRadius,
+  sanitizeClarity,
   sanitizeGlow,
   sanitizeGrain,
   sanitizeVignette,
   vignettesEqual,
+  type ClarityPatch,
   type GlowPatch,
   type GrainPatch,
   type VignettePatch,
@@ -119,6 +139,7 @@ import { folderAssetCount } from '../../shared/media/folders';
 import { normalizePlan, planSummary, type PlanStep } from '../../shared/editor/plan';
 import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
 import { normalizeCaptionPlanOptions, planCaptions } from '../../shared/captions/planner';
+import { CaptionPrepQueue } from '../../shared/captions/prep';
 import { applyCaptionCues } from '../../shared/captions/apply';
 import type { TranscriptionResult } from './transcribe';
 import {
@@ -148,13 +169,29 @@ import { createEmptyProject } from '../../shared/types/project';
 import type { ProjectSettings } from '../../shared/types/project';
 import type { ExportEventSink, ExportOptions } from '../media/exporter';
 import { EditorController } from '../../shared/editor/controller';
-import { recordSessionProjectPath } from '../session-project-path';
+import { markSessionDocumentSwitch } from '../session-project-path';
 import { sessionForController } from '../sessions';
 
 export interface ToolResult {
   success: boolean;
   data?: unknown;
   error?: string;
+}
+
+/**
+ * Arguments a tool accepts, as validated by its Zod schema in `tools.ts`.
+ *
+ * `dispatch` switches on the tool name, which TypeScript cannot use to narrow
+ * an argument bag, so each case re-asserts its own schema's shape with
+ * `toolArgs` instead of reading it as `any`. The runtime guard is the `parse`
+ * in `execute`; these types only describe what it already proved.
+ */
+type ToolEntry<N extends ToolName> = Extract<NonNullable<ReturnType<typeof getToolByName>>, { name: N }>;
+type ToolArgsFor<N extends ToolName> = z.infer<ToolEntry<N>['parameters']>;
+type ToolArgsUnion = ToolArgsFor<ToolName>;
+
+function toolArgs<N extends ToolName>(_name: N, raw: ToolArgsUnion): ToolArgsFor<N> {
+  return raw as ToolArgsFor<N>;
 }
 
 /** Omitted detected spans grouped by reason, or null when none were omitted. */
@@ -366,7 +403,18 @@ export interface ToolExecutorDeps {
     audioPath: string;
     language?: string;
     modelId: string;
+    /** Absolute ffprobe stream index of the selected embedded audio stream (#429). */
+    audioStreamIndex?: number;
+    /** Stable ffprobe id of the selected stream (#429). */
+    audioTrackId?: string;
   }) => Promise<TranscriptionResult>;
+  /**
+   * Audio-stream enumeration/extraction for transcribe_audio track
+   * selection (#429). Defaults to ffprobe/ffmpeg in ../media/probe;
+   * tests inject fakes so no media binary is needed.
+   */
+  probeAudioTracks?: (filePath: string) => Promise<AudioTrackInfo[]>;
+  extractAudioTrack?: (filePath: string, track: AudioTrackInfo) => Promise<string>;
   /**
    * Vision runtime for `describe_media` (BYOK; Anthropic or
    * OpenAI-compatible). Null = no usable vision provider configured.
@@ -450,8 +498,17 @@ export class ToolExecutor {
    * says nothing.
    */
   private rememberSessionPath(filePath: string | null): void {
+    // A document switch, not a path write: this is the main-initiated
+    // replacement of the session's document (new_project / open_project
+    // below, the only callers), so it also draws the next document epoch.
+    // The epoch is what lets a window tell that switch from an ordinary
+    // edit on the document it already holds — including the untitled to
+    // untitled and same-path reopen cases a path comparison cannot see --
+    // and clear its history instead of adopting the new document on top
+    // of the old one's entries. Ordinary adoptProject edits (FCPXML
+    // import, media folder ops) never come through here and never draw one.
     const session = sessionForController(this.editor);
-    if (session) recordSessionProjectPath(session, filePath);
+    if (session) markSessionDocumentSwitch(session, filePath);
   }
 
   async execute(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
@@ -464,11 +521,11 @@ export class ToolExecutor {
     try {
       const validated = tool.parameters.parse(args);
       return await this.dispatch(toolName, validated);
-    } catch (err: any) {
+    } catch (err) {
       if (err instanceof z.ZodError) {
-        return { success: false, error: `Validation error: ${err.errors.map((e) => e.message).join(', ')}` };
+        return { success: false, error: `Validation error: ${err.issues.map((e) => e.message).join(', ')}` };
       }
-      return { success: false, error: err.message };
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -657,10 +714,11 @@ export class ToolExecutor {
     };
   }
 
-  private async dispatch(name: string, args: any): Promise<ToolResult> {
+  private async dispatch(name: string, rawArgs: ToolArgsUnion): Promise<ToolResult> {
     switch (name) {
       // ── Read operations ───────────────────────────────────────────────────
       case 'get_timeline': {
+        const args = toolArgs('get_timeline', rawArgs);
         // The tool contract promises project settings alongside the timeline, and
         // set_project_settings is only useful if the agent can read the canvas
         // back (upstream #417).
@@ -705,6 +763,7 @@ export class ToolExecutor {
       }
 
       case 'get_clips': {
+        const args = toolArgs('get_clips', rawArgs);
         // Explicit scope only, like get_timeline: omitted means the main
         // timeline even if the UI has a nest open elsewhere.
         let scoped;
@@ -727,6 +786,7 @@ export class ToolExecutor {
         return { success: true, data: { presets: this.gradePresets.list() } };
 
       case 'update_plan': {
+        const args = toolArgs('update_plan', rawArgs);
         const steps = normalizePlan(args.steps);
         // Reported to the session, never persisted: no project change, no
         // undo entry, and an empty plan is a valid "clear".
@@ -738,6 +798,7 @@ export class ToolExecutor {
       }
 
       case 'load_skill': {
+        const args = toolArgs('load_skill', rawArgs);
         // L7: advisory text only. The body is returned as data; nothing in it
         // is interpreted, dispatched, or executed — a skill cannot invoke
         // tools or mutate state by itself. No project access, no undo entry.
@@ -754,6 +815,7 @@ export class ToolExecutor {
       }
 
       case 'verify_timeline': {
+        const args = toolArgs('verify_timeline', rawArgs);
         const project = this.editor.getProject();
         // The audit is pure; the executor supplies the one fact it cannot
         // know, whether each library file is still on disk.
@@ -782,6 +844,7 @@ export class ToolExecutor {
       }
 
       case 'manage_clip_links': {
+        const args = toolArgs('manage_clip_links', rawArgs);
         try {
           const receipt = args.action === 'link'
             ? this.editor.linkClips(args.clipIds)
@@ -796,6 +859,7 @@ export class ToolExecutor {
       }
 
       case 'swap_clip_media': {
+        const args = toolArgs('swap_clip_media', rawArgs);
         try {
           const receipt = this.editor.swapClipMedia(args.clipId, args.assetId);
           return { success: true, data: receipt };
@@ -808,6 +872,7 @@ export class ToolExecutor {
       }
 
       case 'normalize_audio': {
+        const args = toolArgs('normalize_audio', rawArgs);
         try {
           const clip = this.editor.getClips().find((c) => c.id === args.clipId);
           if (!clip) return { success: false, error: `Clip not found: ${args.clipId}` };
@@ -867,6 +932,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_speed': {
+        const args = toolArgs('set_clip_speed', rawArgs);
         try {
           const ok = this.editor.setClipSpeed(args.clipId, args.speed);
           return ok
@@ -881,6 +947,7 @@ export class ToolExecutor {
       }
 
       case 'add_texts': {
+        const args = toolArgs('add_texts', rawArgs);
         try {
           const results: Array<{ clipId: string; text: string }> = [];
           const errors: string[] = [];
@@ -980,6 +1047,7 @@ export class ToolExecutor {
       }
 
       case 'import_srt': {
+        const args = toolArgs('import_srt', rawArgs);
         const track = this.editor.getTracks().find((t) => t.id === args.trackId);
         if (!track) {
           return { success: false, error: `No track "${args.trackId}" on this timeline.` };
@@ -1002,6 +1070,7 @@ export class ToolExecutor {
       }
 
       case 'import_vtt': {
+        const args = toolArgs('import_vtt', rawArgs);
         const vt = this.editor.getTracks().find((t) => t.id === args.trackId);
         if (!vt) {
           return { success: false, error: `No track "${args.trackId}" on this timeline.` };
@@ -1024,6 +1093,7 @@ export class ToolExecutor {
       }
 
       case 'set_title_text': {
+        const args = toolArgs('set_title_text', rawArgs);
         try {
           // Resolve and type-check before any mutation: a style-only call used
           // to reach the mutator with no guard, so a non-title clip was
@@ -1124,21 +1194,9 @@ export class ToolExecutor {
       }
 
       case 'add_shapes': {
+        const args = toolArgs('add_shapes', rawArgs);
         try {
-          const result = this.editor.addShapeClips(args.entries.map((entry: {
-            trackId: string;
-            startFrame: number;
-            durationFrames: number;
-            kind?: unknown;
-            x?: unknown;
-            y?: unknown;
-            width?: unknown;
-            height?: unknown;
-            strokeColor?: unknown;
-            strokeWidth?: unknown;
-            fillColor?: unknown;
-            preset?: unknown;
-          }) => ({
+          const result = this.editor.addShapeClips(args.entries.map((entry) => ({
             trackId: entry.trackId,
             startFrame: entry.startFrame,
             durationFrames: entry.durationFrames,
@@ -1165,6 +1223,7 @@ export class ToolExecutor {
       }
 
       case 'set_shape_style': {
+        const args = toolArgs('set_shape_style', rawArgs);
         try {
           const clip = this.editor.getClips().find((c) => c.id === args.clipId);
           if (!clip) return { success: false, error: 'Clip not found.' };
@@ -1249,7 +1308,9 @@ export class ToolExecutor {
         }
       }
 
-      case 'set_clip_pan': {        try {
+      case 'set_clip_pan': {
+        const args = toolArgs('set_clip_pan', rawArgs);
+        try {
           const ok = this.editor.setClipPan(args.clipId, args.pan);
           return ok
             ? { success: true, data: { clipId: args.clipId, pan: args.pan } }
@@ -1263,6 +1324,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_eq': {
+        const args = toolArgs('set_clip_eq', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'audio') {
@@ -1315,6 +1377,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_compressor': {
+        const args = toolArgs('set_clip_compressor', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'audio') {
@@ -1356,6 +1419,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_noise_reduction': {
+        const args = toolArgs('set_clip_noise_reduction', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'audio') {
@@ -1390,6 +1454,7 @@ export class ToolExecutor {
       }
 
       case 'manage_tracks': {
+        const args = toolArgs('manage_tracks', rawArgs);
         try {
           const receipt = this.editor.manageTracks({
             ...(args.reorder !== undefined ? { reorder: args.reorder } : {}),
@@ -1408,6 +1473,7 @@ export class ToolExecutor {
       }
 
       case 'copy_clip_settings': {
+        const args = toolArgs('copy_clip_settings', rawArgs);
         try {
           let targetClipIds: string[];
           let targetTrackSelection: Record<string, unknown> | undefined;
@@ -1431,7 +1497,7 @@ export class ToolExecutor {
             if (!source) {
               return { success: false, error: `Clip not found: ${String(args.sourceClipId)}` };
             }
-            const range = args.targetTrack.range;
+            const range = args.targetTrack!.range;
             const scoped = this.editor
               .getClips()
               .filter(
@@ -1474,6 +1540,7 @@ export class ToolExecutor {
       }
 
       case 'manage_markers': {
+        const args = toolArgs('manage_markers', rawArgs);
         try {
           if (args.action === 'create') {
             if (args.name === undefined || args.startFrame === undefined) {
@@ -1535,6 +1602,7 @@ export class ToolExecutor {
       }
 
       case 'manage_media_folders': {
+        const args = toolArgs('manage_media_folders', rawArgs);
         try {
           if (args.action === 'list') {
             const project = this.editor.getProject();
@@ -1599,6 +1667,7 @@ export class ToolExecutor {
 
       // ── Write operations ──────────────────────────────────────────────────
       case 'add_clip': {
+        const args = toolArgs('add_clip', rawArgs);
         if (args.mode !== undefined || args.source !== undefined) {
           const placed = this.editor.placeClipWithMode({
             assetId: args.assetId,
@@ -1639,6 +1708,7 @@ export class ToolExecutor {
       }
 
       case 'remove_clip': {
+        const args = toolArgs('remove_clip', rawArgs);
         const removed = this.editor.removeClip(args.clipId);
         return removed
           ? { success: true, data: { removed: args.clipId } }
@@ -1646,6 +1716,7 @@ export class ToolExecutor {
       }
 
       case 'ripple_delete_clips': {
+        const args = toolArgs('ripple_delete_clips', rawArgs);
         const report = this.editor.rippleDeleteClips(args.clipIds);
         return report
           ? { success: true, data: report }
@@ -1653,6 +1724,7 @@ export class ToolExecutor {
       }
 
       case 'ripple_delete_gap': {
+        const args = toolArgs('ripple_delete_gap', rawArgs);
         const report = this.editor.rippleDeleteGap(args.trackId, {
           start: clampFrame(args.startFrame),
           end: clampFrame(args.endFrame, 1),
@@ -1663,6 +1735,7 @@ export class ToolExecutor {
       }
 
       case 'ripple_delete_ranges': {
+        const args = toolArgs('ripple_delete_ranges', rawArgs);
         const report = this.editor.rippleDeleteRanges(
           args.trackId,
           args.ranges.map(([start, end]: [number, number]) => ({
@@ -1679,6 +1752,7 @@ export class ToolExecutor {
       }
 
       case 'ripple_trim_clip': {
+        const args = toolArgs('ripple_trim_clip', rawArgs);
         const report = this.editor.trimClipEdge(
           args.clipId,
           args.edge,
@@ -1690,18 +1764,25 @@ export class ToolExecutor {
           : { success: false, error: 'Ripple trim could not be applied.' };
       }
 
-      case 'trim_clips':
+      case 'trim_clips': {
+        const args = toolArgs('trim_clips', rawArgs);
         return this.trimClips(args);
+      }
 
-      case 'move_clip':
+      case 'move_clip': {
+        const args = toolArgs('move_clip', rawArgs);
         this.editor.moveClip(args.clipId, clampFrame(args.startFrame), args.trackId);
         return { success: true, data: { moved: args.clipId } };
+      }
 
-      case 'trim_clip':
+      case 'trim_clip': {
+        const args = toolArgs('trim_clip', rawArgs);
         this.editor.trimClip(args.clipId, clampFrame(args.inPoint), clampFrame(args.outPoint, 1));
         return { success: true, data: { trimmed: args.clipId } };
+      }
 
       case 'split_clip': {
+        const args = toolArgs('split_clip', rawArgs);
         const newClipId = this.editor.splitClip(args.clipId, clampFrame(args.atFrame));
         if (!newClipId) {
           return { success: false, error: 'Split failed — invalid frame or clip not found.' };
@@ -1710,6 +1791,7 @@ export class ToolExecutor {
       }
 
       case 'nest_clips': {
+        const args = toolArgs('nest_clips', rawArgs);
         try {
           const receipt = this.editor.nestClips(args.clipIds, { name: args.name, scopeTimelineId: args.scopeTimelineId ?? null });
           return { success: true, data: receipt };
@@ -1722,6 +1804,7 @@ export class ToolExecutor {
       }
 
       case 'flatten_compound': {
+        const args = toolArgs('flatten_compound', rawArgs);
         try {
           const receipt = this.editor.flattenCompound(args.clipId, { scopeTimelineId: args.scopeTimelineId ?? null });
           return { success: true, data: receipt };
@@ -1734,18 +1817,21 @@ export class ToolExecutor {
       }
 
       case 'add_track': {
+        const args = toolArgs('add_track', rawArgs);
         const trackId = this.editor.addTrack(args.type, args.name);
         return { success: true, data: { trackId } };
       }
 
       case 'set_playhead': {
+        const args = toolArgs('set_playhead', rawArgs);
         const frame = clampFrame(args.frame);
         this.editor.setPlayhead(frame);
         return { success: true, data: { frame } };
       }
 
       case 'set_clip_blend_mode': {
-        const applied = this.editor.setClipBlendMode(args.clipId, args.blendMode);
+        const args = toolArgs('set_clip_blend_mode', rawArgs);
+        const applied = this.editor.setClipBlendMode(args.clipId, args.blendMode as BlendMode);
         if (!applied) {
           return {
             success: false,
@@ -1756,6 +1842,7 @@ export class ToolExecutor {
       }
 
       case 'remove_silence': {
+        const args = toolArgs('remove_silence', rawArgs);
         const legacySingle = args.clipId !== undefined;
         const scoped = args.clipIds !== undefined;
         if (legacySingle && scoped) {
@@ -1800,7 +1887,7 @@ export class ToolExecutor {
             this.editor.getProject().settings.fps,
             ranges,
           );
-          const committed = this.editor.removeSilence(args.clipId, ranges);
+          const committed = this.editor.removeSilence(clip.id, ranges);
           const omitted = omissionCounts(mapping.omitted);
           return {
             success: true,
@@ -1810,12 +1897,13 @@ export class ToolExecutor {
               ...(omitted ? { notes: [omissionNote(committed > 0, omitted)] } : {}),
             },
           };
-        } catch (err: any) {
-          return { success: false, error: `Silence detection failed: ${err.message}` };
+        } catch (err) {
+          return { success: false, error: `Silence detection failed: ${err instanceof Error ? err.message : String(err)}` };
         }
       }
 
       case 'set_clip_fade': {
+        const args = toolArgs('set_clip_fade', rawArgs);
         const fps = this.editor.getProject().settings.fps;
         const fin = args.fadeInSeconds === undefined ? undefined : Math.round(args.fadeInSeconds * fps);
         const fout = args.fadeOutSeconds === undefined ? undefined : Math.round(args.fadeOutSeconds * fps);
@@ -1825,6 +1913,7 @@ export class ToolExecutor {
       }
 
       case 'cross_dissolve': {
+        const args = toolArgs('cross_dissolve', rawArgs);
         const fps = this.editor.getProject().settings.fps;
         const d = Math.round(args.durationSeconds * fps);
         const ok = this.editor.createCrossDissolve(args.firstClipId, args.secondClipId, d);
@@ -1838,6 +1927,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_transition': {
+        const args = toolArgs('set_clip_transition', rawArgs);
         const fps = this.editor.getProject().settings.fps;
         if (args.type === 'none') {
           const ok = this.editor.setClipTransition(args.clipId, null);
@@ -1858,11 +1948,12 @@ export class ToolExecutor {
       }
 
       case 'set_project_settings': {
+        const args = toolArgs('set_project_settings', rawArgs);
         let resolved: { fps?: number; width?: number; height?: number };
         try {
           resolved = resolveProjectSettings(args, this.editor.getProject().settings);
-        } catch (err: any) {
-          return { success: false, error: err.message };
+        } catch (err) {
+          return { success: false, error: err instanceof Error ? err.message : String(err) };
         }
 
         const report = this.editor.applyProjectSettings(resolved);
@@ -1906,6 +1997,7 @@ export class ToolExecutor {
       }
 
       case 'new_project': {
+        const args = toolArgs('new_project', rawArgs);
         try {
           const project = createEmptyProject(
             typeof args.name === 'string' && args.name.trim().length > 0
@@ -1917,6 +2009,15 @@ export class ToolExecutor {
           // overwrites the project the agent just discarded.
           this.rememberSessionPath(null);
           this.editor.adoptProject(project, 'New project');
+          // Drop the switch entry itself, here, rather than waiting for a
+          // window's cleared-history report: until that report lands, an
+          // agent/MCP undo in main would pass the history guard (no window
+          // branch is on record yet) and restore the replaced document --
+          // which every window would then adopt as an ordinary edit of the
+          // new document, resurrecting it. Clearing at the switch makes
+          // undo-of-the-switch impossible from the moment it completes;
+          // the window report later forgets again, harmlessly.
+          this.editor.forgetHistory();
           return {
             success: true,
             data: { name: project.name, tracks: project.timeline.tracks.length, clips: 0, media: 0 },
@@ -1927,6 +2028,7 @@ export class ToolExecutor {
       }
 
       case 'open_project': {
+        const args = toolArgs('open_project', rawArgs);
         if (typeof args.path !== 'string' || args.path.length === 0) {
           return { success: false, error: 'A project file path is required.' };
         }
@@ -1941,6 +2043,9 @@ export class ToolExecutor {
           // a caller passing an id it could get wrong.
           this.rememberSessionPath(args.path);
           this.editor.adoptProject(project, 'Open project');
+          // As in new_project: the switch entry must not survive for an
+          // undo issued before a window reports the switch.
+          this.editor.forgetHistory();
           return {
             success: true,
             data: {
@@ -1960,6 +2065,7 @@ export class ToolExecutor {
       }
 
       case 'save_project': {
+        const args = toolArgs('save_project', rawArgs);
         if (typeof args.path !== 'string' || args.path.length === 0) {
           return { success: false, error: 'A project file path is required.' };
         }
@@ -1978,6 +2084,7 @@ export class ToolExecutor {
       }
 
       case 'export_project': {
+        const args = toolArgs('export_project', rawArgs);
         const outputPath = typeof args.outputPath === 'string' ? args.outputPath : '';
         if (!path.isAbsolute(outputPath)) {
           return { success: false, error: 'outputPath must be an absolute path.' };
@@ -2048,6 +2155,7 @@ export class ToolExecutor {
       }
 
       case 'import_fcpxml': {
+        const args = toolArgs('import_fcpxml', rawArgs);
         const xml = await fs.readFile(args.path, 'utf8');
         const plan = parseFcpxml(xml);
         const projectFps = this.editor.getProject().settings.fps;
@@ -2174,6 +2282,7 @@ export class ToolExecutor {
       }
 
       case 'export_fcpxml': {
+        const args = toolArgs('export_fcpxml', rawArgs);
         const report = exportFcpxmlWithReport(this.editor.getProject());
         await fs.writeFile(args.path, report.xml, 'utf8');
         // Mirror import_fcpxml's unsupported list, truncated for context:
@@ -2193,6 +2302,7 @@ export class ToolExecutor {
       }
 
       case 'inspect_frame': {
+        const args = toolArgs('inspect_frame', rawArgs);
         const asset = this.editor.getMedia().find((m) => m.id === args.assetId);
         if (!asset) return { success: false, error: 'Asset not found.' };
         if (asset.type === 'audio') {
@@ -2249,10 +2359,19 @@ export class ToolExecutor {
       }
 
       case 'set_clip_motion': {
+        const args = toolArgs('set_clip_motion', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
-        if (clip.type !== 'video' && clip.type !== 'image' && clip.type !== 'shape') {
-          return { success: false, error: 'Motion animation applies to video, image, and shape clips only (titles are static in v1).' };
+        // Titles animate text size only (#539): sx/sy reuse the ordinary
+        // scale tracks and scale the glyphs in preview and drawtext
+        // export (shared titleTextScaleAt). Position/rotation tracks on a
+        // title would be written but never rendered by any title path, so
+        // they stay refused rather than silently inert.
+        if (clip.type === 'title' && args.axis !== 'sx' && args.axis !== 'sy') {
+          return { success: false, error: 'Title clips animate text size only: set_clip_motion on a title accepts sx/sy axes (animated text size, upstream #539); position and rotation keyframes do not apply to titles.' };
+        }
+        if (clip.type !== 'video' && clip.type !== 'image' && clip.type !== 'shape' && clip.type !== 'title') {
+          return { success: false, error: 'Motion animation applies to video, image, shape, and title (sx/sy text size) clips only.' };
         }
         if (Array.isArray(args.points) && args.points.length === 0) {
           this.editor.applyClipProperties([args.clipId], 'Clear motion', (draft) => {
@@ -2264,6 +2383,18 @@ export class ToolExecutor {
             return true;
           });
           return { success: true, data: { clipId: args.clipId, axis: args.axis, cleared: true } };
+        }
+        // A text-size factor must be positive: zero or a flip has no font
+        // rendering (preview would degrade it to static size), so refuse
+        // it at write time instead of storing an inert track. Media scale
+        // axes keep their sign (a negative sx flips the picture). This
+        // checks the ORIGINAL points, before sanitizeMotion's duplicate
+        // collapse: [{0, 0}, {0, 1}, {60, 2}] must refuse, not silently
+        // succeed once the zero is collapsed away by the later POINT at
+        // the same frame.
+        if (clip.type === 'title' && Array.isArray(args.points)
+          && args.points.some((point: { value?: unknown }) => typeof point?.value === 'number' && point.value <= 0)) {
+          return { success: false, error: 'Title text-size keyframes must be positive scale factors (greater than 0); 1 is the static size.' };
         }
         const track = sanitizeMotion(args.points);
         if (!track) {
@@ -2288,6 +2419,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_opacity_keyframes': {
+        const args = toolArgs('set_clip_opacity_keyframes', rawArgs);
         const clip = this.editor.getClips().find((candidate) => candidate.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         // Match the Inspector's decoded-media eligibility: video, image, and
@@ -2340,6 +2472,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_volume_keyframes': {
+        const args = toolArgs('set_clip_volume_keyframes', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'audio') {
@@ -2370,6 +2503,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_crop': {
+        const args = toolArgs('set_clip_crop', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2392,6 +2526,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_edge_effects': {
+        const args = toolArgs('set_clip_edge_effects', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2435,6 +2570,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_chroma_key': {
+        const args = toolArgs('set_clip_chroma_key', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2474,6 +2610,7 @@ export class ToolExecutor {
       }
 
       case 'save_grade_preset': {
+        const args = toolArgs('save_grade_preset', rawArgs);
         const clip = this.editor.getClips().find((candidate) => candidate.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2493,6 +2630,7 @@ export class ToolExecutor {
       }
 
       case 'rename_grade_preset': {
+        const args = toolArgs('rename_grade_preset', rawArgs);
         const result = this.gradePresets.rename(args.presetId, args.name);
         if (!result.ok) return { success: false, error: result.error };
         return {
@@ -2506,6 +2644,7 @@ export class ToolExecutor {
       }
 
       case 'delete_grade_preset': {
+        const args = toolArgs('delete_grade_preset', rawArgs);
         const referencingClipIds = this.editor.getClips()
           .filter((clip) => clip.gradePresetId === args.presetId)
           .map((clip) => clip.id);
@@ -2523,6 +2662,7 @@ export class ToolExecutor {
       }
 
       case 'apply_grade_preset': {
+        const args = toolArgs('apply_grade_preset', rawArgs);
         const targetModes = [
           args.clipId !== undefined,
           args.clipIds !== undefined,
@@ -2589,6 +2729,7 @@ export class ToolExecutor {
       }
 
       case 'set_clip_color_grade': {
+        const args = toolArgs('set_clip_color_grade', rawArgs);
         const clip = this.editor.getClips().find((c) => c.id === args.clipId);
         if (!clip) return { success: false, error: 'Clip not found.' };
         if (clip.type !== 'video' && clip.type !== 'image') {
@@ -2619,6 +2760,12 @@ export class ToolExecutor {
         // Effect stages (#157 subgroups) are validated strictly like the
         // wheels: a malformed component refuses the call rather than
         // silently rendering a different look.
+        let clarityPatch: ClarityPatch | undefined;
+        if (args.clarity !== undefined) {
+          const parsed = parseClarityPatch(args.clarity);
+          if (!parsed.ok) return { success: false, error: parsed.error };
+          clarityPatch = parsed.patch;
+        }
         let vignettePatch: VignettePatch | undefined;
         if (args.vignette !== undefined) {
           const parsed = parseVignettePatch(args.vignette);
@@ -2710,6 +2857,7 @@ export class ToolExecutor {
               delete draft.hueCurves;
               delete draft.lut;
               delete draft.blurRadius;
+              delete draft.clarity;
               delete draft.vignette;
               delete draft.grain;
               delete draft.glow;
@@ -2800,6 +2948,14 @@ export class ToolExecutor {
                 else draft.blurRadius = clean;
               }
             }
+            if (clarityPatch && Object.keys(clarityPatch).length > 0) {
+              const merged = { ...(sanitizeClarity(draft.clarity) ?? { ...DEFAULT_CLARITY }), ...clarityPatch };
+              const next = sanitizeClarity(merged);
+              if (!claritiesEqual(next, draft.clarity)) {
+                if (next) draft.clarity = next;
+                else delete draft.clarity;
+              }
+            }
             if (vignettePatch && Object.keys(vignettePatch).length > 0) {
               // Per-component merge like the wheels: a provided component
               // replaces, an omitted one stays. All-default drops the field
@@ -2855,6 +3011,7 @@ export class ToolExecutor {
             hueCurves: sanitizeHueCurves(updated?.hueCurves) ?? null,
             lut: sanitizeLutRef(updated?.lut) ?? null,
             blurRadius: sanitizeBlurRadius(updated?.blurRadius) ?? 0,
+            clarity: sanitizeClarity(updated?.clarity) ?? null,
             vignette: sanitizeVignette(updated?.vignette) ?? null,
             grain: sanitizeGrain(updated?.grain) ?? null,
             glow: sanitizeGlow(updated?.glow) ?? null,
@@ -2864,8 +3021,39 @@ export class ToolExecutor {
       }
 
       case 'transcribe_audio': {
+        let args = toolArgs('transcribe_audio', rawArgs);
         const asset = this.editor.getMedia().find((m) => m.id === args.assetId);
         if (!asset) return { success: false, error: 'Asset not found.' };
+
+        // Audio-track selection (#429): validate the positional trackIndex
+        // once against the asset's ffprobe audio streams and resolve it to
+        // the stream's stable identity (absolute stream index + ffprobe id);
+        // engines below consume only that resolution. Omitted preserves
+        // each backend's existing default stream selection, with no probe.
+        let selectedTrack: AudioTrackInfo | null = null;
+        if (args.trackIndex !== undefined) {
+          let available: AudioTrackInfo[];
+          try {
+            available = await (this.deps.probeAudioTracks ?? probeAudioTracks)(asset.path);
+          } catch (err: unknown) {
+            return {
+              success: false,
+              error: 'Could not enumerate audio tracks of "' + asset.filename + '" to validate trackIndex ' + String(args.trackIndex) + ': ' + (err instanceof Error ? err.message : String(err)),
+            };
+          }
+          selectedTrack = resolveAudioTrack(available, args.trackIndex) ?? null;
+          if (!selectedTrack) {
+            return {
+              success: false,
+              error: 'Audio track ' + String(args.trackIndex) + ' does not exist in "' + asset.filename + '". Available audio tracks: ' + describeAudioTracks(available) + '. Omit trackIndex to use the backend default stream selection.',
+            };
+          }
+        }
+        const trackReceipt = selectedTrack ? {
+          audioTrackIndex: selectedTrack.trackIndex,
+          audioTrackId: audioTrackStableId(selectedTrack),
+          audioStreamIndex: selectedTrack.streamIndex,
+        } : {};
 
         // Engine resolution (#39 local half / #287): per-job `engine`, else
         // the persisted choice; `auto` prefers local when its binary + model
@@ -2926,6 +3114,10 @@ export class ToolExecutor {
           return { success: false, error: resolution.error };
         }
 
+        // The prep snapshot is taken immediately before the long phase: the
+        // revision must not move between the words being produced and the
+        // cues being placed, or the result is stale (upstream #372).
+        const revisionAtStart = this.editor.getProject().updatedAt;
         let transcription: TranscriptionResult;
         if (resolution.kind === 'local') {
           const runLocal = this.deps.runLocalTranscription ?? ((input) => runWhisperLocal({
@@ -2934,12 +3126,17 @@ export class ToolExecutor {
             audioPath: input.audioPath,
             language: input.language,
             modelId: input.modelId,
+            audioStreamIndex: input.audioStreamIndex,
           }));
           try {
             transcription = await runLocal({
               audioPath: asset.path,
               language: typeof args.language === 'string' ? args.language : undefined,
               modelId: resolution.modelId,
+              ...(selectedTrack ? {
+                audioStreamIndex: selectedTrack.streamIndex,
+                audioTrackId: audioTrackStableId(selectedTrack),
+              } : {}),
             });
           } catch (err: unknown) {
             return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -2952,20 +3149,36 @@ export class ToolExecutor {
           if (resolution.kind === 'custom') {
             args = { ...args, model: args.model ?? transcribeConfig.model };
           }
+          // Cloud/custom endpoints receive one file and pick its default
+          // stream, so a selected track (#429) is extracted to a temp WAV
+          // first; the extracted file is removed on every outcome.
+          let extractedPath: string | null = null;
+          if (selectedTrack) {
+            try {
+              extractedPath = await (this.deps.extractAudioTrack ?? extractAudioTrack)(asset.path, selectedTrack);
+            } catch (err: unknown) {
+              return {
+                success: false,
+                error: 'Could not extract audio track ' + selectedTrack.trackIndex + ' (' + audioTrackStableId(selectedTrack) + ') from "' + asset.filename + '": ' + (err instanceof Error ? err.message : String(err)),
+              };
+            }
+          }
           try {
             const { transcribeAudio } = await import('./transcribe');
-            transcription = await transcribeAudio(runtime, asset.path, {
+            transcription = await transcribeAudio(runtime, extractedPath ?? asset.path, {
               model: args.model,
               language: args.language,
             });
           } catch (err: unknown) {
             return { success: false, error: err instanceof Error ? err.message : String(err) };
+          } finally {
+            if (extractedPath) await fs.rm(extractedPath, { force: true }).catch(() => undefined);
           }
         }
         if (transcription.words.length === 0 && transcription.segments.length === 0) {
           return {
             success: true,
-            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.' },
+            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt },
           };
         }
 
@@ -2975,10 +3188,26 @@ export class ToolExecutor {
           ...(args.maxLines !== undefined ? { maxLines: args.maxLines } : {}),
           ...(args.pauseBreakSec !== undefined ? { pauseBreakSec: args.pauseBreakSec } : {}),
         });
-        const cues = planCaptions(transcription.words, planOptions);
+        // Planning is the fast pure pass; the commit is the guarded step: it
+        // revalidates the revision captured above, so a project edited during
+        // transcription (a user in the window, another agent tool) cannot be
+        // overwritten with cues anchored to the old state.
+        const prepared = new CaptionPrepQueue({
+          currentRevision: () => this.editor.getProject().updatedAt,
+        }).begin({ revision: revisionAtStart }).commit(
+          () => planCaptions(transcription.words, planOptions),
+        );
+        if (prepared.status !== 'current') {
+          return {
+            success: false,
+            error: prepared.status === 'stale'
+              ? 'The timeline changed while the asset was being transcribed; captions were not placed. Run transcribe_audio again.'
+              : 'Caption preparation was cancelled; nothing was placed.',
+          };
+        }
         // Anchored on the source asset, so cues land over the clip the speech
         // is in rather than at frame 0 (see shared/captions/apply.ts).
-        const applied = applyCaptionCues(this.editor, cues, { assetId: asset.id });
+        const applied = applyCaptionCues(this.editor, prepared.cues, { assetId: asset.id });
 
         return {
           success: true,
@@ -2987,14 +3216,36 @@ export class ToolExecutor {
             trackId: applied.trackId,
             words: transcription.words.length,
             model: transcription.model,
-            previewText: cues[0]?.text ?? '',
+            previewText: prepared.cues[0]?.text ?? '',
+            ...trackReceipt,
           },
         };
       }
 
       case 'apply_layout': {
+        const args = toolArgs('apply_layout', rawArgs);
         try {
+          // Upstream PR #493 parity: every layout item must resolve before
+          // anything mutates — an unknown id (including a nested timeline's
+          // id passed where a clip id belongs) refuses the whole call, the
+          // same "clip not found" shape nest_clips/flatten_compound report.
+          // Compound clips (upstream mediaType 'sequence') are visual layout
+          // items like video/image clips: the layout positions the compound
+          // clip itself and never touches its nested content. Audio clips
+          // keep the controller's documented skip.
+          const knownClipIds = new Set(this.editor.getClips().map((clip) => clip.id));
+          for (const clipId of args.clipIds) {
+            if (!knownClipIds.has(clipId)) {
+              return { success: false, error: `Clip not found: ${clipId}` };
+            }
+          }
           const count = this.editor.applyLayout(args.clipIds, args.preset);
+          if (count === 0) {
+            return {
+              success: false,
+              error: 'apply_layout found no visual clips to arrange (audio clips are skipped).',
+            };
+          }
           return {
             success: true,
             data: {
@@ -3011,16 +3262,25 @@ export class ToolExecutor {
         }
       }
 
-      case 'generate_media': {        const configured = configuredProvidersFor(args.type);
+      case 'generate_media': {
+        const args = toolArgs('generate_media', rawArgs);
+        const configured = configuredProvidersFor(args.type);
         if (configured.length === 0) {
           return {
             success: false,
             error: `No generation provider with an API key supports ${args.type}. Add a key under Settings → Generation (providers: ${listGenerationProviders().map((p) => p.id).join(', ')}).`,
           };
         }
-        const provider = (args.providerId && configured.find((p) => p.id === args.providerId))
-          ?? configured[0]!;
+        const provider = ((args.providerId && configured.find((p) => p.id === args.providerId))
+          ?? configured[0]!) as GenerationProvider;
         const modelId = args.modelId ?? provider.getModels(args.type)[0];
+
+        // A duration the resolved model cannot honour (per the limits its
+        // provider publishes) refuses here, before any provider call — same
+        // boundary discipline as the reference check below. Omitted passes:
+        // the provider applies its own default.
+        const durationError = validateGenerationDuration(provider, modelId, args.durationSeconds);
+        if (durationError) return { success: false, error: durationError };
 
         // A reference image is validated against the resolved model before the
         // request exists, so a refused path costs no provider call and leaves
@@ -3103,6 +3363,7 @@ export class ToolExecutor {
       }
 
       case 'describe_media': {
+        const args = toolArgs('describe_media', rawArgs);
         const asset = this.editor.getMedia().find((m) => m.id === args.assetId);
         if (!asset) return { success: false, error: 'Asset not found.' };
         if (asset.type === 'audio') {

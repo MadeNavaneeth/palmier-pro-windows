@@ -17,11 +17,13 @@ import fs from 'fs/promises';
 import fsSync from 'fs';
 import type { Clip, Project } from '../../shared/types/project';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
+import { timelineExtent } from '../../shared/editor/edit-points';
 import { selectExportClips } from '../../shared/media/export-eligibility';
 import { offlineExportBlockers, formatOfflineNames } from '../../shared/media/offline';
 import { buildVtt } from '../../shared/editor/vtt';
 import { recordExport, loadExportHistory } from './export-history';
 import { buildFfmpegArgs as buildExportFfmpegArgs } from './export-args';
+import { prepareFfmpegArgsForSpawn } from './ffmpeg-spawn-args';
 import type { HdrProfile } from './export-args';
 import { validateLutFile } from './lut-loader';
 import type { SessionSender } from '../sessions';
@@ -167,9 +169,7 @@ export class Exporter {
     const clips = selectExportClips(view);
     const totalFrames = options.range
       ? options.range.end - options.range.start
-      : clips.length > 0
-        ? Math.max(...clips.map((c) => c.startFrame + c.durationFrames))
-        : 0;
+      : timelineExtent(clips);
 
     if (totalFrames === 0) {
       sink.send('export:error', 'No clips on timeline');
@@ -237,7 +237,29 @@ export class Exporter {
     // so a cancel from the owning session reaches exactly this process.
     const job: ExportJob = { process: null, cancelled: false };
     this.jobs.set(owner, job);
+    let filterScriptTempFile: string | undefined;
     try {
+      // Windows caps spawned command lines at 32,767 chars: a graph
+      // past the conservative budget rides a temp script file instead
+      // (removed when the run settles, below).
+      const preparedOrPromise = prepareFfmpegArgsForSpawn(args);
+      const prepared = preparedOrPromise instanceof Promise ? await preparedOrPromise : preparedOrPromise;
+      args = prepared.args;
+      filterScriptTempFile = prepared.tempFile;
+      if (job.cancelled) {
+        // Cancelled while the script file was being written: no process
+        // exists yet to kill, so report through the cancelled path here
+        // instead of spawning a render nobody wants. Both temp dirs die
+        // with the run, mirroring the settle cleanup below.
+        sink.send('export:error', 'Export cancelled');
+        if (filterScriptTempFile) {
+          await fs.rm(path.dirname(filterScriptTempFile), { recursive: true, force: true }).catch(() => {});
+        }
+        if (options.bakedTempDir) {
+          await fs.rm(options.bakedTempDir, { recursive: true, force: true }).catch(() => {});
+        }
+        return;
+      }
       const run = new Promise<void>((resolve, reject) => {
         const proc = spawn('ffmpeg', args, {
           stdio: ['ignore', 'ignore', 'pipe'], // stderr for progress
@@ -345,6 +367,9 @@ export class Exporter {
         });
       });
       void run.finally(() => {
+        if (filterScriptTempFile) {
+          void fs.rm(path.dirname(filterScriptTempFile), { recursive: true, force: true }).catch(() => {});
+        }
         if (options.bakedTempDir) {
           void fs.rm(options.bakedTempDir, { recursive: true, force: true }).catch(() => {});
         }
@@ -547,8 +572,8 @@ export function registerExportHandlers(
       // reaches it; another session's cancel or export never does.
       await exporter.export(project, options, win.webContents, sessionId);
       return { success: true, outputPath };
-    } catch (err: any) {
-      return { success: false, error: err.message };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 
@@ -560,8 +585,22 @@ export function registerExportHandlers(
     return { success: true };
   });
 
-  ipcMain.handle('export:reveal', (_event, outputPath: string) => {
+  ipcMain.handle('export:reveal', async (_event, outputPath: string) => {
     if (typeof outputPath === 'string' && outputPath.length > 0) {
+      // `showItemInFolder` is fire-and-forget in Electron: it posts to a
+      // worker thread and returns nothing, so a failure inside the shell is
+      // dropped before it can reach us and this handler cannot observe one.
+      // What we CAN know is whether the shell could resolve the containing
+      // directory. Node stats it through the same filesystem Explorer reads,
+      // so a directory we cannot open is one the shell cannot parse either.
+      // Report that rather than a success nothing backs.
+      const dir = path.dirname(outputPath);
+      try {
+        await fs.stat(dir);
+      } catch (err: unknown) {
+        const reason = err instanceof Error ? err.message : String(err);
+        return { success: false, error: `Could not open ${dir}: ${reason}` };
+      }
       shell.showItemInFolder(outputPath);
     }
     return { success: true };

@@ -19,8 +19,8 @@ import type { GridLayoutPreset } from '../../shared/editor/grid-layout';
 import type { ShapeKind } from '../../shared/editor/shape';
 import type { SilenceConfig } from '../../shared/audio/silence-detector';
 import { mapSilenceRangesToTimeline, type OmittedSilenceRange } from '../../shared/editor/silence-scoping';
-import { nextEditPoint, previousEditPoint, timelineContentEnd } from '../../shared/editor/edit-points';
-import { createEmptyProject } from '../../shared/types/project';
+import { nextEditPoint, previousEditPoint, timelineContentEnd, timelineExtent } from '../../shared/editor/edit-points';
+import { primarySelectedClip, resolveSelectedClips } from '../lib/selection';
 
 // ──── Types ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -274,6 +274,13 @@ export interface TimelineState {
   // Marquee (R1 selection model)
   /** Additive base captured when a rubber band starts; null when idle. */
   marqueeBaseIds: ReadonlySet<string> | null;
+  /**
+   * Selection held for the Inspector while a rubber band is live; null when
+   * idle. The band keeps publishing to `selectedClipIds` so the timeline
+   * overlay stays live, while the Inspector follows this pre-drag set and
+   * syncs once at drag end instead of on every mousemove.
+   */
+  marqueeAnchorIds: ReadonlySet<string> | null;
   /** Snapshot the current selection as the additive base for a rubber band. */
   beginMarquee: (additive: boolean) => void;
   /**
@@ -335,7 +342,7 @@ export interface TimelineState {
   setSelectedClipsOpacity: (opacity: number) => void;
   setSelectedClipsFade: (fadeInFrames?: Frame, fadeOutFrames?: Frame) => void;
   /** Clips backing the current selection, in timeline order. */
-  getSelectedClips: () => Clip[];
+  getSelectedClips: () => readonly Clip[];
   setClipTransition: (clipId: string, transition: ClipTransition | null) => void;
   /**
    * Detect and ripple-remove silence in one clip.
@@ -378,6 +385,12 @@ export interface TimelineState {
   goToOutPoint: () => void;
 
   // Undo/Redo
+  /**
+   * Hands a UI undo/redo of an adopted main-origin step back to the session's
+   * main-process history. Installed by useEditorSync while a session mirror is
+   * mounted; null means no session is reachable and the local stack answers.
+   */
+  delegateHistory: ((direction: 'undo' | 'redo') => void) | null;
   undo: () => void;
   redo: () => void;
 
@@ -527,6 +540,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     selectedMarkerIds: new Set(),
     rippleMarkers: true,
     marqueeBaseIds: null,
+    marqueeAnchorIds: null,
     offlinePaths: new Set(),
 
     isPlaying: false,
@@ -569,11 +583,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
      * what it reads as state.
      */
     isGestureFrameStaged: () => get().drag.frameAfter !== undefined,
-    getProjectDuration: () => {
-      const clips = get().project.timeline.clips;
-      if (clips.length === 0) return 300; // default 10s at 30fps
-      return Math.max(...clips.map((c) => c.startFrame + c.durationFrames)) + 90;
-    },
+    getProjectDuration: () =>
+      // 90 frames of drop room past the material; 10s at 30fps before the first clip.
+      timelineExtent(get().project.timeline.clips, { pad: 90, empty: 300 }),
     canUndo: () => get().controller.canUndo(),
     canRedo: () => get().controller.canRedo(),
 
@@ -965,28 +977,34 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
   beginMarquee: (additive) => {
     set((state) => ({
       marqueeBaseIds: additive ? state.selectedClipIds : new Set<string>(),
+      // The Inspector keeps showing what was selected when the band started.
+      marqueeAnchorIds: state.selectedClipIds,
       selectedGap: null,
       selectedMarkerIds: new Set(),
     }));
   },
 
   applyMarqueeRegion: (startFrame, endFrame, trackIds) => {
-    set((state) => {
-      const next = new Set(state.marqueeBaseIds ?? new Set<string>());
-      for (const clip of state.getClips()) {
-        if (
-          trackIds.has(clip.trackId)
-          && clip.startFrame < endFrame
-          && clip.startFrame + clip.durationFrames > startFrame
-        ) {
-          next.add(clip.id);
-        }
+    const state = get();
+    const next = new Set(state.marqueeBaseIds ?? new Set<string>());
+    for (const clip of state.getClips()) {
+      if (
+        trackIds.has(clip.trackId)
+        && clip.startFrame < endFrame
+        && clip.startFrame + clip.durationFrames > startFrame
+      ) {
+        next.add(clip.id);
       }
-      return { selectedClipIds: next };
-    });
+    }
+    // A band move that selects the same set publishes nothing: every clip
+    // reads the live set, so a fresh Set would re-render them all for no
+    // visual change.
+    const current = state.selectedClipIds;
+    if (next.size === current.size && [...next].every((clipId) => current.has(clipId))) return;
+    set({ selectedClipIds: next });
   },
 
-  endMarquee: () => set({ marqueeBaseIds: null }),
+  endMarquee: () => set({ marqueeBaseIds: null, marqueeAnchorIds: null }),
 
   // ──── Offline media (R0/R1) ────────────────────────────────────────────────────────────────────────
   refreshOfflineStatus: async () => {
@@ -1203,10 +1221,8 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       controller.setClipsFade(selectedClipIds, fadeInFrames, fadeOutFrames);
     },
 
-    getSelectedClips: () => {
-      const { selectedClipIds } = get();
-      return get().getScopeTimeline().clips.filter((clip) => selectedClipIds.has(clip.id));
-    },
+    getSelectedClips: () =>
+      resolveSelectedClips(get().getScopeTimeline().clips, get().selectedClipIds),
 
     removeSilenceForClip: async (clipId, overrides) => {
       const clip = get().getClips().find((c) => c.id === clipId);
@@ -1236,21 +1252,13 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
             ? { omitted: countOmissions(mapping.omitted) }
             : {}),
         };
-      } catch (err: any) {
-        return { removed: 0, error: err.message };
+      } catch (err) {
+        return { removed: 0, error: err instanceof Error ? err.message : String(err) };
       }
     },
 
-    getSelectedClip: () => {
-      const { selectedClipIds } = get();
-      const selected = get().getScopeTimeline().clips.filter((clip) => selectedClipIds.has(clip.id));
-      if (selected.length === 1) return selected[0];
-      if (selected.length === 0) return null;
-
-      const linkGroupId = selected[0].linkGroupId;
-      if (!linkGroupId || selected.some((clip) => clip.linkGroupId !== linkGroupId)) return null;
-      return selected.find((clip) => clip.type !== 'audio') || selected[0];
-    },
+    getSelectedClip: () =>
+      primarySelectedClip(resolveSelectedClips(get().getScopeTimeline().clips, get().selectedClipIds)),
 
     // ──── Playback ─────────────────────────────────────────────────────────────────────────────────────────────
     setPlayhead: (frame, scopeId?: string | null) => {
@@ -1304,8 +1312,30 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
 
     // ──── Undo / Redo ────────────────────────────────────────────────────────────────────────────────────────
-    undo: () => get().controller.undo(),
-    redo: () => get().controller.redo(),
+    delegateHistory: null,
+    // A step adopted from main's history is only a snapshot here, so its undo
+    // is delegated to the history that holds the command. Both directions go
+    // through the delegate while one is installed, even when the target is a
+    // local step: a delegated operation may be in flight, and the delegate is
+    // the only party that can queue the press behind it instead of letting a
+    // local redo run underneath a pending main undo. With no delegate the
+    // local stack answers byte for byte as before.
+    undo: () => {
+      const { controller, delegateHistory } = get();
+      if (delegateHistory) {
+        delegateHistory('undo');
+        return;
+      }
+      controller.undo();
+    },
+    redo: () => {
+      const { controller, delegateHistory } = get();
+      if (delegateHistory) {
+        delegateHistory('redo');
+        return;
+      }
+      controller.redo();
+    },
 
     // ──── Viewport ─────────────────────────────────────────────────────────────────────────────────────────────
     zoomIn: () => {
@@ -1462,6 +1492,10 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         selectedClipIds: new Set(),
         selectedGap: null,
         selectedMarkerIds: new Set(),
+        // A drag cannot survive the project it was measuring; leaving the
+        // marquee fields behind would freeze the Inspector on a stale anchor.
+        marqueeBaseIds: null,
+        marqueeAnchorIds: null,
         isPlaying: false,
       });
     },
@@ -1472,12 +1506,23 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         selectedClipIds: new Set(),
         selectedGap: null,
         selectedMarkerIds: new Set(),
+        marqueeBaseIds: null,
+        marqueeAnchorIds: null,
         isPlaying: false,
       });
     },
 
     syncFromController: () => {
-      set({ project: get().controller.getProject() });
+      // The whole view of the controller, not just the project: a silent
+      // adoption can close the timeline scope that was open (undoing a nest,
+      // say), and a stale activeTimelineId/timelinePath would then show the
+      // old breadcrumb while the project on screen is the root one.
+      const { controller } = get();
+      set({
+        project: controller.getProject(),
+        activeTimelineId: controller.getActiveTimelineId(),
+        timelinePath: controller.getTimelineBreadcrumbs(),
+      });
     },
   };
 });

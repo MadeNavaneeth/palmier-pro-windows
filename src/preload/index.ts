@@ -100,9 +100,21 @@ const api = {
         maxLines?: number;
         pauseBreakSec?: number;
       };
+      /**
+       * Embedded audio-stream selection (#429): 0-based position among the
+       * file's audio streams. Omit for the backend's default stream
+       * selection; main validates the index against ffprobe.
+       */
+      trackIndex?: number;
     }) => ipcRenderer.invoke('media:transcribe', payload),
     /** Stop the window's in-flight local transcription run. */
     cancelTranscribe: () => ipcRenderer.invoke('media:transcribe-cancel'),
+    /**
+     * Embedded audio streams of one media file (#429), for the Captions
+     * track picker: positional trackIndex plus codec/channels/language.
+     */
+    listAudioTracks: (filePath: string) =>
+      ipcRenderer.invoke('media:list-audio-tracks', filePath),
     /** Custom STT server preference (#287): read + persist. */
     getTranscribeConfig: () => ipcRenderer.invoke('media:get-transcribe-config'),
     setTranscribeConfig: (patch: {
@@ -178,10 +190,17 @@ const api = {
   editor: {
     execute: (commandName: string, args: Record<string, unknown>) =>
       ipcRenderer.invoke('editor:execute', commandName, args),
-    undo: () => ipcRenderer.invoke('editor:undo'),
-    redo: () => ipcRenderer.invoke('editor:redo'),
+    // `entryId` is the main history entry the window is showing; main refuses
+    // if its own top is no longer that entry.
+    undo: (entryId?: number) => ipcRenderer.invoke('editor:undo', entryId),
+    redo: (entryId?: number) => ipcRenderer.invoke('editor:redo', entryId),
     getState: () => ipcRenderer.invoke('editor:get-state'),
-    syncState: (projectJson: string) => ipcRenderer.invoke('editor:sync-from-renderer', projectJson),
+    syncState: (projectJson: string, filePath?: string | null, history?: unknown) =>
+      ipcRenderer.invoke('editor:sync-from-renderer', projectJson, filePath, history),
+    // The window's undo/redo stacks as identity, so the session can order them
+    // against its own history (upstream #331, phase 2a).
+    reportHistory: (registration: unknown) =>
+      ipcRenderer.invoke('editor:report-history', registration),
   },
 
   // ── Timeline markers (upstream PR #560: rippleTimelineMarkers preference) ──

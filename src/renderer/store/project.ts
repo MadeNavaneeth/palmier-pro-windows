@@ -24,6 +24,14 @@ interface ProjectState {
    * threw the push away.
    */
   droppedSync: DroppedSyncConflict | null;
+  /**
+   * Why a main-history undo/redo this window delegated was refused, or null.
+   *
+   * The reason is main's own sentence, kept verbatim: main refused because the
+   * entry is stale (the project changed since it was applied), and rewording
+   * it here would let the two surfaces tell the user different things.
+   */
+  undoRefusal: string | null;
 
   createNew: () => void;
   openExisting: () => Promise<void>;
@@ -38,6 +46,10 @@ interface ProjectState {
    * another editor's state again, or the project was replaced.
    */
   clearDroppedSync: () => void;
+  /** Note why main refused a delegated undo/redo, for the app-level notice. */
+  recordUndoRefusal: (message: string) => void;
+  /** Retire the refusal: the user dismissed it, or a later delegation succeeded. */
+  clearUndoRefusal: () => void;
 }
 
 /**
@@ -74,6 +86,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   isLoaded: false,
   hasUnsavedChanges: false,
   droppedSync: null,
+  undoRefusal: null,
 
   createNew: () => {
     useTimelineStore.getState().controller.reset();
@@ -85,6 +98,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       isLoaded: true,
       hasUnsavedChanges: false,
       droppedSync: null,
+      undoRefusal: null,
     });
   },
 
@@ -102,6 +116,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         isLoaded: true,
         hasUnsavedChanges: false,
         droppedSync: null,
+        undoRefusal: null,
       });
     } catch (err) {
       console.error('Failed to parse project file:', err);
@@ -152,5 +167,10 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
   clearDroppedSync: () => {
     if (get().droppedSync) set({ droppedSync: null });
+  },
+
+  recordUndoRefusal: (message) => set({ undoRefusal: message }),
+  clearUndoRefusal: () => {
+    if (get().undoRefusal) set({ undoRefusal: null });
   },
 }));

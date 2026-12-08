@@ -34,7 +34,14 @@ import {
   replaceScopeTimeline,
   trimWindowDurationFrames,
 } from './commands';
-import type { Command, TimelineScopeId, UndoRefusal } from './commands';
+import type {
+  Command,
+  HistoryEntryOrigin,
+  HistorySnapshotEntry,
+  MainEntryReconciliation,
+  TimelineScopeId,
+  UndoRefusal,
+} from './commands';
 import { resolveLayoutPreset, type GridLayoutPreset } from './grid-layout';
 import type { BlendMode } from '../types/blend-mode';
 import type { ClipTransition } from './transition';
@@ -83,9 +90,9 @@ import { placeCaptionCue } from '../captions/apply';
 import { colorGradeOf, gradeCurvesEqual, gradeWheelsEqual, hueCurvesEqual, sanitizeGradeCurve, sanitizeGradeWheels, sanitizeHueCurves } from './color-grade';
 import { normalizeEasing, sanitizeMotion, type MotionTrack } from '../media/motion';
 import { narrowProjectGradePresetLinks } from './grade-preset-store';
-import { clipEffectsEqual, effectsOf, sanitizeBlurRadius, sanitizeGlow, sanitizeGrain, sanitizeVignette } from './effects';
+import { clipEffectsEqual, effectsOf, sanitizeBlurRadius, sanitizeClarity, sanitizeGlow, sanitizeGrain, sanitizeVignette } from './effects';
 import { lutRefsEqual, sanitizeLutRef } from './lut';
-import { migrateProject, CURRENT_SCHEMA_VERSION } from './migrations';
+import { migrateProject } from './migrations';
 import { folderNamesMatch, narrowMediaFolders, sanitizeFolderName } from '../media/folders';
 import type { MediaFolder } from '../types/project';
 import { narrowAiDescription, sanitizeAiDescription } from '../media/ai-description';
@@ -134,6 +141,21 @@ import { timelineSilenceRanges } from './silence-scoping';
 export type StateChangeKind = 'edit' | 'playhead';
 
 export type StateChangeListener = (project: Project, kind: StateChangeKind) => void;
+
+/**
+ * A veto over one history step, owned by whoever knows the order across
+ * processes.
+ *
+ * `null` means no opinion, so the history's own checks decide. `'allow'`
+ * overrides the stale-version check for this step: only the session ledger
+ * returns it, and only when the step is the top of the merged history, which
+ * proves every write since was a registered step that has itself been undone.
+ * A string refuses the step and is reported verbatim.
+ */
+export type HistoryGuard = (
+  direction: 'undo' | 'redo',
+  entryId: number | null,
+) => 'allow' | string | null;
 
 export interface MediaPlacementResult {
   assetIds: string[];
@@ -788,6 +810,20 @@ function sameJsonValue(left: unknown, right: unknown): boolean {
 
 export class EditorController {  private project: Project;
   private history: CommandHistory;
+  /**
+   * Optional cross-process veto over undo/redo, installed by the session that
+   * knows the merged order (see `HistoryGuard`). Null in every controller
+   * that owns its history alone, which is every renderer window.
+   */
+  private historyGuard: HistoryGuard | null = null;
+  /**
+   * Authored project writes that bypass the history entirely - today only the
+   * media-list mutators below. No history entry can ever cover them, so a
+   * cross-process ordering that only knows the stacks cannot prove an undo
+   * safe after one; the session reads this to withhold that proof. Cleared
+   * with the history, on the document boundary.
+   */
+  private unhistoryedWrites = 0;
   private listeners: Set<StateChangeListener> = new Set();
   /**
    * Clip lookups by id, valid only for the exact project object it was built
@@ -1061,12 +1097,12 @@ export class EditorController {  private project: Project;
 
   //  Command execution
 
-  execute(command: Command): void {
+  execute(command: Command, origin?: HistoryEntryOrigin): void {
     // A preview frame applies without publishing, so it never becomes a
     // history entry and never displaces one (see previewFrame).
     this.project = this.previewFrames > 0
       ? command.execute(this.project)
-      : this.history.execute(command, this.project);
+      : this.history.execute(command, this.project, origin);
     this.coerceScope();
     this.notify();
   }
@@ -1179,8 +1215,18 @@ export class EditorController {  private project: Project;
     }
   }
 
+  /** Install (or clear) the cross-process veto; see `HistoryGuard`. */
+  setHistoryGuard(guard: HistoryGuard | null): void {
+    this.historyGuard = guard;
+  }
+
   undo(): boolean {
-    const result = this.history.undo(this.project);
+    const verdict = this.historyGuard?.('undo', this.history.undoEntryId()) ?? null;
+    if (typeof verdict === 'string' && verdict !== 'allow') {
+      this.history.noteBlocked(verdict);
+      return false;
+    }
+    const result = this.history.undo(this.project, verdict === 'allow');
     if (result) {
       this.project = result;
       this.coerceScope();
@@ -1191,7 +1237,12 @@ export class EditorController {  private project: Project;
   }
 
   redo(): boolean {
-    const result = this.history.redo(this.project);
+    const verdict = this.historyGuard?.('redo', this.history.redoEntryId()) ?? null;
+    if (typeof verdict === 'string' && verdict !== 'allow') {
+      this.history.noteBlocked(verdict);
+      return false;
+    }
+    const result = this.history.redo(this.project, verdict === 'allow');
     if (result) {
       this.project = result;
       this.coerceScope();
@@ -1207,6 +1258,133 @@ export class EditorController {  private project: Project;
 
   canRedo(): boolean {
     return this.history.canRedo();
+  }
+
+  /**
+   * The main-process origin of the entry an undo would apply, or null when the
+   * entry is this history's own command.
+   *
+   * The renderer uses this to decide that an undo press belongs to main: the
+   * adopted AI step is only a snapshot here, and main's controller is the one
+   * holding the command that can reverse it.
+   */
+  undoOrigin(): HistoryEntryOrigin | null {
+    return this.history.undoOrigin();
+  }
+
+  /** The redo counterpart of `undoOrigin`. */
+  redoOrigin(): HistoryEntryOrigin | null {
+    return this.history.redoOrigin();
+  }
+
+  /**
+   * Move the top undo entry to redo without executing it, after main performed
+   * the undo. Keeps the UI's redo able to delegate the step back to main.
+   */
+  settleDelegatedUndo(): void {
+    this.history.settleDelegatedUndo();
+  }
+
+  /** The redo counterpart of `settleDelegatedUndo`. */
+  settleDelegatedRedo(): void {
+    this.history.settleDelegatedRedo();
+  }
+
+  /**
+   * Expand the top grouped main step into single-id steps for a whole-group
+   * delegation; see `CommandHistory.splitTopMainGroup`. Returns the member
+   * ids in delegation order, or null when the top step is not a group.
+   */
+  splitTopMainGroup(direction: 'undo' | 'redo'): number[] | null {
+    return this.history.splitTopMainGroup(direction);
+  }
+
+  /**
+   * Fold a completed whole-group delegation back into one grouped step on
+   * the stack it settled onto; see `CommandHistory.collapseTopMainGroup`.
+   */
+  collapseTopMainGroup(
+    direction: 'undo' | 'redo',
+    ascendingIds: readonly number[],
+  ): number[] | null {
+    return this.history.collapseTopMainGroup(direction, ascendingIds);
+  }
+
+  /** Fold a split group back into one grouped step; see `CommandHistory.restoreTopMainGroup`. */
+  restoreTopMainGroup(
+    direction: 'undo' | 'redo',
+    ascendingIds: readonly number[],
+  ): number[] | null {
+    return this.history.restoreTopMainGroup(direction, ascendingIds);
+  }
+
+  /** The id the next published main history entry will receive. */
+  getNextHistoryEntryId(): number {
+    return this.history.peekNextEntryId();
+  }
+
+  /**
+   * Reconcile this shadow stack with a main-side transition onto
+   * `mainEntryId`; see `CommandHistory.reconcileMainEntry`. Silent, like the
+   * settles it generalizes: the caller adopts the project the push carried.
+   */
+  reconcileMainEntry(mainEntryId: number): MainEntryReconciliation {
+    const result = this.history.reconcileMainEntry(mainEntryId);
+    if (result.kind === 'undone' || result.kind === 'redone') this.coerceScope();
+    return result;
+  }
+
+  /**
+   * The id of the entry an undo would apply, or null. Main stamps this into the
+   * push that carries the edit, so a window can name the step it adopted.
+   */
+  getUndoEntryId(): number | null {
+    return this.history.undoEntryId();
+  }
+
+  /** The id of the entry a redo would apply, or null. */
+  getRedoEntryId(): number | null {
+    return this.history.redoEntryId();
+  }
+
+  /**
+   * Monotonic count of history transitions on this controller. A push window
+   * diffs it to tell a single-command edit from a collapsed batch.
+   */
+  getHistoryRevision(): number {
+    return this.history.getRevision();
+  }
+
+  /** Monotonic count of history clears; a change means a new document's history. */
+  getHistoryEpoch(): number {
+    return this.history.getEpoch();
+  }
+
+  /** Authored writes no history entry covers; see the field. */
+  getUnhistoryedWrites(): number {
+    return this.unhistoryedWrites;
+  }
+
+  /** The undo stack as identity, oldest first; see `CommandHistory.historySnapshot`. */
+  getHistorySnapshot(): HistorySnapshotEntry[] {
+    return this.history.historySnapshot();
+  }
+
+  /** The redo stack as identity; see `CommandHistory.redoSnapshot`. */
+  getHistoryRedoSnapshot(): HistorySnapshotEntry[] {
+    return this.history.redoSnapshot();
+  }
+
+  /**
+   * Drop this controller's history without touching the project or notifying.
+   *
+   * Used when the session learns its document changed underneath it: the
+   * entries describe a project that no longer exists, and their captured
+   * inverses must not be reachable from any surface. Unlike `loadProject`
+   * this leaves the project and the editing scope exactly as they are.
+   */
+  forgetHistory(): void {
+    this.history.clear();
   }
 
   /**
@@ -1234,6 +1412,9 @@ export class EditorController {  private project: Project;
    * copy would be free to drift into telling the user something different.
    */
   undoRefusalMessage(direction: 'undo' | 'redo'): string | null {
+    if (this.history.lastRefusalReason() === 'blocked') {
+      return this.history.blockedRefusalMessage();
+    }
     if (this.history.lastRefusalReason() !== 'stale') return null;
     return direction === 'undo'
       ? 'Cannot undo: the project changed since that step was applied, so undoing it would '
@@ -2700,6 +2881,7 @@ export class EditorController {  private project: Project;
                       // overwrites the target's with undefined, and each
                       // sanitizer clones, so clips never share objects.
                       blurRadius: sanitizeBlurRadius(source.blurRadius),
+                      clarity: sanitizeClarity(source.clarity),
                       vignette: sanitizeVignette(source.vignette),
                       grain: sanitizeGrain(source.grain),
                       glow: sanitizeGlow(source.glow),
@@ -2754,8 +2936,8 @@ export class EditorController {  private project: Project;
         || !hueCurvesEqual(a.hueCurves, b.hueCurves)
         || !lutRefsEqual(a.lut, b.lut)
         || !clipEffectsEqual(
-          { blurRadius: a.blurRadius, vignette: a.vignette, grain: a.grain, glow: a.glow },
-          { blurRadius: b.blurRadius, vignette: b.vignette, grain: b.grain, glow: b.glow },
+          { blurRadius: a.blurRadius, clarity: a.clarity, vignette: a.vignette, grain: a.grain, glow: a.glow },
+          { blurRadius: b.blurRadius, clarity: b.clarity, vignette: b.vignette, grain: b.grain, glow: b.glow },
         )
       );
     };
@@ -3022,14 +3204,24 @@ export class EditorController {  private project: Project;
 
     const start = clampFrame(params.startFrame ?? this.getPlayhead());
     const durationFrames = clampFrame(params.durationFrames ?? Math.round(this.project.settings.fps * 3), 1);
-    const clip: Clip = {
+    const clip = this.createTitleClip(params.trackId, text, start, durationFrames);
+    this.execute(new ReplaceClipsCommand(
+      [...this.scopedTimeline().clips, clip],
+      'Add title',
+      this.getActiveTimelineId(),
+    ));
+    return clip.id;
+  }
+
+  private createTitleClip(trackId: string, text: string, start: Frame, durationFrames: Frame): Clip {
+    return {
       ...this.createPlacedClip(
         {
           id: '__title__', path: '', filename: text, type: 'video',
           duration: durationFrames, fileSize: 0, addedAt: new Date().toISOString(),
         },
         'title',
-        params.trackId,
+        trackId,
         start,
         durationFrames,
       ),
@@ -3038,12 +3230,58 @@ export class EditorController {  private project: Project;
       titleSizeRatio: DEFAULT_TITLE_STYLE.sizeRatio,
       titleColor: DEFAULT_TITLE_STYLE.colorHex,
     };
-    this.execute(new ReplaceClipsCommand(
-      [...this.scopedTimeline().clips, clip],
-      'Add title',
+  }
+
+  /**
+   * Add a batch of title clips on ONE fresh video track as a single
+   * assignment (upstream #372: bulk caption placement).
+   *
+   * Every entry is sanitized and clamped before anything mutates, then the
+   * track and all surviving clips are committed by one
+   * `AddMediaAndClipsCommand`: one project mutation, one history entry, and
+   * one notification, instead of a track command plus one full clips-array
+   * replacement per cue. A batch with no usable entry creates nothing (no
+   * empty track, no history entry), so a refused placement cannot leave
+   * partial state behind.
+   *
+   * @returns The new track id and the ids of the clips that landed; both are
+   * empty when no entry survived.
+   */
+  addTitleClipsOnNewTrack(
+    entries: ReadonlyArray<{ text: string; startFrame: Frame; durationFrames: Frame }>,
+  ): { trackId: string; clipIds: string[] } {
+    const tracks = this.scopedTimeline().tracks;
+    const track: Track = {
+      id: nanoid(),
+      name: `Video ${tracks.filter((t) => t.type === 'video').length + 1}`,
+      type: 'video',
+      locked: false,
+      visible: true,
+      syncLocked: true,
+      order: tracks.length,
+    };
+
+    const clips: Clip[] = [];
+    for (const entry of entries) {
+      const text = sanitizeTitleText(entry.text);
+      if (!text) continue;
+      clips.push(this.createTitleClip(
+        track.id,
+        text,
+        clampFrame(entry.startFrame),
+        clampFrame(entry.durationFrames, 1),
+      ));
+    }
+    if (clips.length === 0) return { trackId: '', clipIds: [] };
+
+    this.execute(new AddMediaAndClipsCommand(
+      [],
+      clips,
+      clips.length === 1 ? 'Add caption' : `Add ${clips.length} captions`,
+      [track],
       this.getActiveTimelineId(),
     ));
-    return clip.id;
+    return { trackId: track.id, clipIds: clips.map((clip) => clip.id) };
   }
 
   /** Update a title clip's text. Returns false when refused (invalid text). */
@@ -3916,6 +4154,12 @@ export class EditorController {  private project: Project;
    * Clips are placed in order: first clip -> r1c1, second -> r1c2, etc.
    * Extra clips beyond the grid capacity are left unchanged.
    *
+   * Compound clips (upstream PR #493's mediaType 'sequence' carriers, #155)
+   * are visual layout items exactly like video/image clips: only the
+   * compound clip's own frame is assigned — its start/duration/source window
+   * and every clip inside its nested timeline are left untouched. Audio
+   * clips, unknown ids, and clips beyond the grid capacity are skipped.
+   *
    * @returns The number of clips that received new geometry.
    */
   applyLayout(clipIds: string[], preset: GridLayoutPreset): number {
@@ -3928,21 +4172,26 @@ export class EditorController {  private project: Project;
     const targetClipIds: string[] = [];
     const patches: Array<{ id: string; x: number; y: number; width: number; height: number; scaleX: number; scaleY: number }> = [];
 
+    // Skipped clips (audio, unknown ids) do not consume a cell: visual
+    // clips fill cells in order, so a linked A/V selection interleaving
+    // audio ids neither gaps the grid nor drops trailing visual clips.
+    let cellIndex = 0;
     for (let i = 0; i < clipIds.length; i++) {
-      if (i >= cells.length) break;
+      if (cellIndex >= cells.length) break;
       const clip = this.scopedTimeline().clips.find((c) => c.id === clipIds[i]);
       if (!clip) continue;
       if (clip.type === 'audio') continue;
       targetClipIds.push(clipIds[i]);
       patches.push({
         id: clipIds[i],
-        x: cells[i]!.x,
-        y: cells[i]!.y,
-        width: cells[i]!.width,
-        height: cells[i]!.height,
+        x: cells[cellIndex]!.x,
+        y: cells[cellIndex]!.y,
+        width: cells[cellIndex]!.width,
+        height: cells[cellIndex]!.height,
         scaleX: 1,
         scaleY: 1,
       });
+      cellIndex++;
       changed++;
     }
 
@@ -4474,6 +4723,7 @@ export class EditorController {  private project: Project;
       media: [...this.project.media, asset],
       updatedAt: new Date().toISOString(),
     };
+    this.unhistoryedWrites += 1;
     this.notify();
   }
 
@@ -4483,6 +4733,7 @@ export class EditorController {  private project: Project;
       media: this.project.media.filter((m) => m.id !== assetId),
       updatedAt: new Date().toISOString(),
     };
+    this.unhistoryedWrites += 1;
     this.notify();
   }
 
@@ -4657,6 +4908,7 @@ export class EditorController {  private project: Project;
       )),
     ));
     this.history.clear();
+    this.unhistoryedWrites = 0;
     this.settingsSnapshot = null;
     this.activeTimelinePath = [];
     this.notify();
@@ -4674,6 +4926,21 @@ export class EditorController {  private project: Project;
    */
   setProjectSilent(project: Project): void {
     this.adoptSilently(project);
+  }
+
+  /**
+   * Replace the project WITHOUT touching history, but notify subscribers.
+   *
+   * The announced counterpart of `setProjectSilent`: for a change this window
+   * took from another history - a main undo reconciled into its shadow stack -
+   * where listeners that only react to notifications, crash recovery above
+   * all, must still learn the project moved. It publishes no command, so it
+   * adds no undo entry; a caller whose sync handler must not echo the write
+   * guards it the same way it guards an adoption.
+   */
+  setProjectAnnounced(project: Project): void {
+    this.adoptSilently(project);
+    this.notify();
   }
 
   /**
@@ -4721,14 +4988,19 @@ export class EditorController {  private project: Project;
    * Adopt an externally-produced project (e.g. an AI agent edit) as a single
    * undoable step, so it is visible in the UI and reversible from the UI's
    * undo. Notifies subscribers.
+   *
+   * `origin` says the step came from the main-process history; the entry then
+   * carries main's id so the UI can hand its undo back to main instead of
+   * reversing the snapshot locally.
    */
-  adoptProject(project: Project, label = 'AI edit'): void {
-    this.execute(new ReplaceProjectCommand(project, label));
+  adoptProject(project: Project, label = 'AI edit', origin?: HistoryEntryOrigin): void {
+    this.execute(new ReplaceProjectCommand(project, label), origin);
   }
 
   reset(): void {
     this.project = createEmptyProject();
     this.history.clear();
+    this.unhistoryedWrites = 0;
     this.settingsSnapshot = null;
     this.activeTimelinePath = [];
     this.notify();
