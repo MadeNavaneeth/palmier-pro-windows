@@ -11,7 +11,7 @@
 import { ipcMain, BrowserWindow, app, safeStorage } from 'electron';
 import Store from 'electron-store';
 import { dirname, isAbsolute } from 'path';
-import type { StreamCallbacks } from './agent';
+import type { ChatMessage, StreamCallbacks } from './agent';
 import { agentTranscriptPath } from './transcript-path';
 import { applyMcpHttpSettings } from './mcp-http-settings';
 import { agentForSession, cancelSessionAgent } from './session-agent';
@@ -188,7 +188,7 @@ export function registerAiHandlers(getSession: (sender: SessionSender) => Sessio
   });
 
   // ─── Chat ──────────────────────────────────────────────────────────────────
-  ipcMain.handle('ai:chat', async (event, messages: any[], provider: string) => {
+  ipcMain.handle('ai:chat', async (event, messages: ChatMessage[], provider: string) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win) return;
 

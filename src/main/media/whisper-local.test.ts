@@ -216,6 +216,84 @@ describe('runLocalTranscription (stub binary)', () => {
     expect(result.segments).toHaveLength(1);
   });
 
+  it('passes a resolved stream index (#429) to the WAV conversion', async () => {
+    await makeDirs();
+    const fake = new FakeProcess();
+    let seenStreamIndex: number | undefined;
+    const { deps } = runDeps(fake, {
+      convertToWav: async (_src: string, dest: string, audioStreamIndex?: number) => {
+        seenStreamIndex = audioStreamIndex;
+        await fs.writeFile(dest, Buffer.alloc(16));
+      },
+    });
+    const pending = runLocalTranscription(
+      { userDataDir: userData, modelId: 'base', audioPath, audioStreamIndex: 3 },
+      deps,
+    );
+    await armed(fake);
+    fake.emitStdout(BRACKETS);
+    fake.close(0);
+    await pending;
+    expect(seenStreamIndex).toBe(3);
+  });
+
+  it('omitted stream index reaches conversion as undefined (default stream)', async () => {
+    await makeDirs();
+    const fake = new FakeProcess();
+    let seenStreamIndex: number | undefined | null = null;
+    const { deps } = runDeps(fake, {
+      convertToWav: async (_src: string, dest: string, audioStreamIndex?: number) => {
+        seenStreamIndex = audioStreamIndex;
+        await fs.writeFile(dest, Buffer.alloc(16));
+      },
+    });
+    const pending = runLocalTranscription({ userDataDir: userData, audioPath }, deps);
+    await armed(fake);
+    fake.emitStdout(BRACKETS);
+    fake.close(0);
+    await pending;
+    expect(seenStreamIndex).toBeUndefined();
+  });
+
+  it('refuses an invalid stream index (#429) before converting or spawning', async () => {
+    await makeDirs();
+    const fake = new FakeProcess();
+    const convertToWav = vi.fn(async () => {});
+    const { deps } = runDeps(fake, { convertToWav });
+    await expect(runLocalTranscription(
+      { userDataDir: userData, audioPath, audioStreamIndex: -1 },
+      deps,
+    )).rejects.toThrow(/Invalid audio stream index/);
+    expect(convertToWav).not.toHaveBeenCalled();
+  });
+
+  it('does not spawn the engine when aborted during wav conversion', async () => {
+    // Supersession can land while ffmpeg runs, before the child exists; the
+    // runner must not start whisper after that (upstream #372 prep).
+    await makeDirs();
+    const fake = new FakeProcess();
+    const controller = new AbortController();
+    const spawnFn = vi.fn(() => fake);
+    let wav: string | null = null;
+    const { deps } = runDeps(fake, {
+      spawnFn,
+      convertToWav: async (_src: string, dest: string) => {
+        wav = dest;
+        await fs.writeFile(dest, Buffer.alloc(16));
+        controller.abort();
+      },
+    });
+
+    await expect(runLocalTranscription(
+      { userDataDir: userData, audioPath, signal: controller.signal },
+      deps,
+    )).rejects.toThrow(/cancelled/);
+
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(wav).not.toBeNull();
+    await expect(fs.access(wav!)).rejects.toThrow();
+  });
+
   it('reports progress from streamed segment times', async () => {
     await makeDirs();
     const fake = new FakeProcess();

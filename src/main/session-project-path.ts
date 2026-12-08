@@ -52,6 +52,20 @@ const MAX_SESSION_PATH_LENGTH = 4096;
 interface SessionProjectPath {
   filePath: string | null;
   announced: boolean;
+  /**
+   * How many times a MAIN-initiated document switch (the agent's
+   * new_project / open_project) has replaced this session's document.
+   * Renderer-initiated switches do not move it: the window that made one
+   * already cleared its own history locally, and this counter exists so the
+   * OTHER windows — and any window the switch push reaches — can tell a true
+   * document identity change from an ordinary edit on the current document,
+   * which a filePath comparison cannot (an untitled-to-untitled switch is
+   * null to null, and reopening the same file changes nothing a path can
+   * see). It only ever moves in markSessionDocumentSwitch, beside the path
+   * write that switch performs, so the two can never describe different
+   * documents.
+   */
+  documentEpoch: number;
 }
 
 const sessionProjectPaths = new WeakMap<Session, SessionProjectPath>();
@@ -59,6 +73,17 @@ const sessionProjectPaths = new WeakMap<Session, SessionProjectPath>();
 /** The .vproj this session holds, or null when it holds none. */
 export function sessionProjectPathOf(session: Session): string | null {
   return sessionProjectPaths.get(session)?.filePath ?? null;
+}
+
+/**
+ * Whether the session record holds a path at all, as opposed to holding none
+ * (which also reads as null above). A reply that must carry the held path
+ * only when there is one to carry needs the distinction: with no record the
+ * window's own path is the only word on it, and overwriting it with a null
+ * this session never chose would unpoint it from its file.
+ */
+export function hasSessionProjectPath(session: Session): boolean {
+  return sessionProjectPaths.has(session);
 }
 
 /** A reported or chosen path is a plain path string or nothing at all. */
@@ -80,7 +105,43 @@ export function isSessionFilePath(value: unknown): value is string {
  */
 export function recordSessionProjectPath(session: Session, filePath: string | null): void {
   if (filePath !== null && !isSessionFilePath(filePath)) return;
-  sessionProjectPaths.set(session, { filePath, announced: false });
+  // A path write is not a document switch: it preserves the epoch the last
+  // switch drew, so an ordinary broadcast after a switch still carries it.
+  const documentEpoch = sessionProjectPaths.get(session)?.documentEpoch ?? 0;
+  sessionProjectPaths.set(session, { filePath, announced: false, documentEpoch });
+}
+
+/**
+ * Record a MAIN-initiated document switch: the path the session now holds,
+ * and the next document epoch.
+ *
+ * The agent's new_project / open_project are the only callers. They run
+ * in main against the session controller while every window keeps its own
+ * history for the document being replaced, so the switch has to be said
+ * explicitly — the path alone cannot say it (see the field). The epoch rides
+ * every main-side broadcast from here on (editor-sync.ts), and a window
+ * clears its history and adopts entry-free the first broadcast whose epoch
+ * is newer than the one it last applied; later broadcasts carry the same
+ * epoch and are ordinary edits on the new document.
+ *
+ * Returns the epoch drawn, or the current one when the path is unusable and
+ * the record is left untouched, like recordSessionProjectPath.
+ */
+export function markSessionDocumentSwitch(session: Session, filePath: string | null): number {
+  const current = sessionProjectPaths.get(session)?.documentEpoch ?? 0;
+  if (filePath !== null && !isSessionFilePath(filePath)) return current;
+  const documentEpoch = current + 1;
+  sessionProjectPaths.set(session, { filePath, announced: false, documentEpoch });
+  return documentEpoch;
+}
+
+/**
+ * The session's document epoch: how many main-initiated switches it has had.
+ * Zero for a session no agent switch has touched, which is also what a push
+ * from before this field existed carries by omission.
+ */
+export function sessionDocumentEpochOf(session: Session): number {
+  return sessionProjectPaths.get(session)?.documentEpoch ?? 0;
 }
 
 /**

@@ -19,7 +19,22 @@
  * came from, in two shapes the receiving side tells apart:
  *
  *   { source: 'renderer', sequence }  a sibling window's write
- *   { source: 'main', kind }          a main-side (agent/MCP) notification
+ *   { source: 'main', kind, sequence }  a main-side (agent/MCP) notification
+ *
+ * Both shapes draw their sequence from the one per-session counter below:
+ * renderer broadcasts, main broadcasts and the undo/redo reply watermark are
+ * points on a single order, so a window can tell a snapshot broadcast before
+ * a delegated step from one broadcast after it, whichever direction sent it.
+ *
+ * A main-side `edit` also carries `mainEntryId`, the id of the main history
+ * entry it published (see `CommandHistory`). The window tags the one undoable
+ * step it adopts with it, so a later UI undo can be handed back to the history
+ * that owns the command instead of reversing the adopted snapshot locally.
+ * When the 30ms debounce collapsed several main commands into this one push,
+ * the tag instead carries `mainEntryIds`: every entry the burst published,
+ * oldest first, with `mainEntryId` naming the top one. The window adopts the
+ * burst as one grouped step; see the emission site for when a burst is
+ * provably enumerated that way and when it stays untagged.
  *
  * The main-side kind is the controller's own verdict, forwarded rather than
  * re-derived. The renderer already has `sameProjectExceptPlayhead` for the
@@ -31,6 +46,18 @@
  * one undoable step it always was, and a tagged `playhead` as the view update
  * it is, and the untagged form stays the conservative undoable default for any
  * push that arrives without one.
+ *
+ * A main-side push also carries `documentEpoch`, drawn only by a true
+ * document switch in main (the agent's `new_project` / `open_project`, via
+ * `markSessionDocumentSwitch`). It rides every main broadcast once drawn --
+ * the same value on ordinary edits of the new document — so a window can
+ * tell the switch broadcast (and any later broadcast that reaches it first)
+ * from an ordinary edit by the epoch advancing past the one it last
+ * applied, and clear its history instead of adopting the replacement
+ * document on top of the old document's entries. A path comparison cannot
+ * say that: untitled-to-untitled is null to null and a same-path reopen
+ * changes nothing. Zero (no switch yet) is omitted, so a push from a
+ * session that never switched is byte-identical to the pre-epoch tag.
  *
  * A main-side push also carries `filePath`, and only when the session's record
  * of the file it holds has not been announced to its windows yet — the agent's
@@ -45,12 +72,23 @@
 import { ipcMain, BrowserWindow } from 'electron';
 import { ToolExecutor } from '../ai/executor';
 import {
+  hasSessionProjectPath,
   sessionProjectPathOf,
+  sessionDocumentEpochOf,
   takeSessionProjectPathAnnouncement,
   consumeSessionProjectPathAnnouncement,
   isSessionFilePath,
 } from '../session-project-path';
-import type { EditorController, StateChangeKind } from '../../shared/editor/controller';
+import {
+  carriesAuthoredChange,
+  type EditorController,
+  type StateChangeKind,
+} from '../../shared/editor/controller';
+import {
+  narrowHistoryRegistration,
+  type HistoryRegistration,
+} from '../../shared/editor/history-sync';
+import type { HistorySnapshotEntry } from '../../shared/editor/commands';
 import type { Project } from '../../shared/types/project';
 import {
   NO_SESSION_ERROR,
@@ -63,9 +101,14 @@ const RENDERER_SYNC_SOURCE = 'renderer';
 const MAIN_SYNC_SOURCE = 'main';
 
 /**
- * Main-process order for renderer snapshots. The sender is acknowledged with
- * the same sequence, so it can reject an older sibling event that arrives
- * after its own concurrent snapshot has already won the session.
+ * The session's one sequence counter, shared by every direction. A renderer
+ * sender is acknowledged with the value its broadcast drew, so it can reject
+ * an older sibling event that arrives after its own concurrent snapshot has
+ * already won the session; a main-side broadcast draws the next value and
+ * stamps it on its tag, so a window holding that push during a delegation can
+ * tell whether it predates the delegated step the reply settles (at or below
+ * the reply's watermark) or followed it (above it). The undo/redo replies
+ * report the counter's current value without drawing a new one.
  */
 const rendererSyncSequences = new WeakMap<Session, number>();
 
@@ -83,6 +126,471 @@ function executorFor(controller: EditorController): ToolExecutor {
 
 function controllerForSender(sender: SessionSender): EditorController | null {
   return getSessionForSender(sender)?.controller ?? null;
+}
+
+// ─── Merged history ordering (upstream #331, phase 2a) ──────────────────────
+
+/**
+ * The session's cross-process history order.
+ *
+ * Main holds the agent/MCP history; each window holds its own UI history.
+ * Neither can see the other's stack, so each window reports its stacks as
+ * identity (see `history-sync.ts`) and this ledger lines them up against
+ * main's. It answers one question: which step is the top of the merged
+ * history, and may main undo it?
+ *
+ * It is deliberately not a full command log. It stores the latest report per
+ * window, not transitions, so it cannot be corrupted by a lost or reordered
+ * message: the next report is the whole truth again.
+ */
+interface SessionHistoryLedger {
+  /** Latest report per window (webContents id), replaced as reports arrive. */
+  windows: Map<number, HistoryRegistration>;
+  /** Main's history epoch the reports were validated against. */
+  mainEpoch: number;
+  /**
+   * Authored mirror writes that arrived WITHOUT a history report. They are the
+   * irreversible ones: an old renderer, or a malformed report, may have
+   * written the project behind main's back, and no report can prove what they
+   * were. One is enough to keep the stale refusal for the rest of the
+   * document, which is exactly the behavior before the ledger existed.
+   */
+  unregisteredWrites: number;
+  /**
+   * Set when the reports can no longer be trusted for this document (a window
+   * reloaded mid-session). Cleared by a document switch, never by a guess.
+   */
+  diverged: string | null;
+}
+
+const historyLedgers = new WeakMap<Session, SessionHistoryLedger>();
+
+function ledgerFor(session: Session): SessionHistoryLedger {
+  let ledger = historyLedgers.get(session);
+  if (!ledger) {
+    ledger = {
+      windows: new Map(),
+      mainEpoch: session.controller.getHistoryEpoch(),
+      unregisteredWrites: 0,
+      diverged: null,
+    };
+    historyLedgers.set(session, ledger);
+  }
+  return ledger;
+}
+
+/**
+ * The ledger, with main's own history reset if it was cleared since the last
+ * look (a document switch from the agent's side). Every entry a window had
+ * adopted belongs to the old document then, and every report is stale.
+ */
+function currentLedger(session: Session): SessionHistoryLedger {
+  const ledger = ledgerFor(session);
+  const epoch = session.controller.getHistoryEpoch();
+  if (epoch !== ledger.mainEpoch) {
+    ledger.windows.clear();
+    ledger.unregisteredWrites = 0;
+    ledger.diverged = null;
+    ledger.mainEpoch = epoch;
+  }
+  return ledger;
+}
+
+/** Top of the merged history, or why it cannot be determined. */
+type MergedTip =
+  | { kind: 'none' }
+  | { kind: 'main'; mainEntryId: number }
+  | { kind: 'renderer'; windowId: number; entryId: number }
+  | { kind: 'refused'; reason: string };
+
+const MERGED_HISTORY_MOVED =
+  'Cannot undo: another window has newer edits on top of this step, so undoing it would '
+  + 'overwrite them. Undo them in that window first.';
+const MERGED_HISTORY_AMBIGUOUS =
+  'Cannot undo: a window has edits based on an older history step, so the order of the two '
+  + 'is no longer known. Undo them in the window first.';
+const MERGED_HISTORY_RELOADED =
+  'Cannot undo: a window reloaded and its history no longer lines up with the main process. '
+  + 'Reopen the project to continue undoing across windows.';
+const MERGED_HISTORY_CLOSED =
+  'Cannot undo: a window with newer edits closed, and those edits are still in the project. '
+  + 'Save and reopen the project to continue undoing across windows.';
+const MERGED_HISTORY_CONFLICT =
+  'Cannot undo: a window sent a project built on a history step the main process had already '
+  + 'undone, so the two histories no longer describe the same document. Save and reopen the '
+  + 'project to continue undoing across windows.';
+const MERGED_REDO_BLOCKED =
+  'Cannot redo: newer edits or undone steps are in the way, so this step can no longer be '
+  + 'replayed in order. Finish the history in the window first.';
+const MERGED_REDO_LOCAL =
+  'Cannot redo: a window has a newer undone edit that has to be redone first.';
+const MERGED_REDO_MOVED =
+  'Cannot redo: a window expects a different step next, so replaying this one would put the '
+  + 'two histories out of order.';
+const MERGED_GROUP_UNDO =
+  'Cannot undo: this step is part of a grouped agent turn a window holds as one step, so '
+  + 'undoing only this command would leave the window and the main process describing '
+  + 'different histories. Undo the whole group in that window first.';
+const MERGED_GROUP_REDO =
+  'Cannot redo: this step is part of a grouped agent turn a window holds as one step, so '
+  + 'replaying only this command would leave the window and the main process describing '
+  + 'different histories. Redo the whole group in that window first.';
+
+/**
+ * Every main id one reported entry stands for, oldest first: a whole group
+ * for a collapsed turn, or its single id. Expanding groups here is what lets
+ * the prefix check below treat a group as the contiguous segment of main
+ * stack it was adopted from, and refuse any partial overlap.
+ */
+function snapshotMainIds(entry: HistorySnapshotEntry): number[] {
+  if (entry.kind === 'local') return [entry.id];
+  const group = entry.mainEntryIds;
+  return group && group.length >= 2 ? [...group] : [entry.mainEntryId];
+}
+
+/** Main's undo stack as identity, oldest first. */
+function mainUndoIds(session: Session): number[] {
+  return session.controller.getHistorySnapshot().flatMap(snapshotMainIds);
+}
+
+/** The main steps a window has adopted, in its stack order. */
+function adoptedMainIds(report: HistoryRegistration): number[] {
+  return report.undo.flatMap((entry) => (
+    entry.kind === 'main' ? snapshotMainIds(entry) : []
+  ));
+}
+
+/**
+ * The ids `after` extends `before` by, or null when `after` is not `before`
+ * with new entries appended in order. The prefix must survive intact: an
+ * undo, a clear or a cap trim inside the window all break it, and none of
+ * those bursts can be named as a contiguous group.
+ */
+function contiguousExtension(before: number[], after: number[]): number[] | null {
+  if (after.length < before.length) return null;
+  for (let index = 0; index < before.length; index += 1) {
+    if (after[index] !== before[index]) return null;
+  }
+  return after.slice(before.length);
+}
+
+/**
+ * Whether a window's adopted main steps are a prefix of main's undo stack.
+ *
+ * A window adopts main's pushes in the order main publishes them, so a report
+ * that agrees with main's stack is a prefix of it - never a reordering. A
+ * shorter prefix is a window that has not caught up, which is fine. An id
+ * main no longer holds, or one out of order, is not: the window's project was
+ * built on a step main has since undone.
+ */
+function reportLinesUpWithMain(session: Session, report: HistoryRegistration): boolean {
+  const mainIds = mainUndoIds(session);
+  const adopted = adoptedMainIds(report);
+  return adopted.length <= mainIds.length
+    && adopted.every((id, index) => id === mainIds[index]);
+}
+
+/**
+ * Which step is on top of the session's merged history.
+ *
+ * The rule is one sentence: a window's adopted main steps are a prefix of
+ * main's stack, and a local step above them is newer than everything main
+ * holds - but only if its base is still main's top. Anything else is
+ * ambiguous, and an ambiguous order is refused, never guessed.
+ */
+function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTip {
+  if (ledger.diverged !== null) return { kind: 'refused', reason: ledger.diverged };
+  const mainIds = mainUndoIds(session);
+  const mainTip = mainIds[mainIds.length - 1] ?? null;
+
+  const branches: Array<{ windowId: number; entryId: number }> = [];
+  for (const [windowId, report] of ledger.windows) {
+    // A closed window with no local entries has nothing outstanding: its
+    // adopted steps are main's own, and main's stack already orders them. Its
+    // report is frozen, so letting it fail the prefix check would block every
+    // later undo forever for a branch that never existed.
+    if (!session.windows.has(windowId)
+      && !report.undo.some((entry) => entry.kind === 'local')) {
+      continue;
+    }
+    const adopted = adoptedMainIds(report);
+    if (!reportLinesUpWithMain(session, report)) {
+      return { kind: 'refused', reason: MERGED_HISTORY_AMBIGUOUS };
+    }
+    const top = report.undo[report.undo.length - 1];
+    if (!top || top.kind !== 'local') continue;
+    const base = adopted[adopted.length - 1] ?? null;
+    if (base !== mainTip) return { kind: 'refused', reason: MERGED_HISTORY_AMBIGUOUS };
+    // A closed window cannot undo its branch any more, but its edits are
+    // still in the session project. No main step below them may be undone.
+    if (!session.windows.has(windowId)) {
+      return { kind: 'refused', reason: MERGED_HISTORY_CLOSED };
+    }
+    branches.push({ windowId, entryId: top.id });
+  }
+
+  if (branches.length > 1) return { kind: 'refused', reason: MERGED_HISTORY_MOVED };
+  if (branches.length === 1) {
+    return { kind: 'renderer', windowId: branches[0].windowId, entryId: branches[0].entryId };
+  }
+  if (mainTip === null) return { kind: 'none' };
+  return { kind: 'main', mainEntryId: mainTip };
+}
+
+/** Main's redo stack as identity, bottom first (the top is the last). */
+function mainRedoIds(session: Session): number[] {
+  return session.controller.getHistoryRedoSnapshot().flatMap(snapshotMainIds);
+}
+
+/**
+ * Which step a redo would replay next in the merged history.
+ *
+ * Redo walks the same one sequence back forward, so it is only meaningful when
+ * the undo side is settled at main's tip: a window branch is new work, and new
+ * work truncates the redo tail (main's own history clears its redo on publish,
+ * a window's does too, but the two stacks are separate).
+ *
+ * Given that, main's redo top is next UNLESS a window's redo stack disagrees:
+ * a local step on a window's redo top was undone more recently than anything
+ * main holds, and a main step there must be the very entry main would replay.
+ * Any other answer would replay a step out of order or duplicate one the
+ * window already shadows.
+ */
+function mergedRedoTip(session: Session, ledger: SessionHistoryLedger): MergedTip {
+  if (ledger.diverged !== null) return { kind: 'refused', reason: ledger.diverged };
+  const redoIds = mainRedoIds(session);
+  const redoTip = redoIds[redoIds.length - 1] ?? null;
+  if (redoTip === null) return { kind: 'none' };
+
+  for (const [windowId, report] of ledger.windows) {
+    const live = session.windows.has(windowId);
+    const hasLocal = report.undo.some((entry) => entry.kind === 'local')
+      || report.redo.some((entry) => entry.kind === 'local');
+    // A closed window with no local entries has nothing outstanding: its
+    // adopted steps are main's own and its undone steps are not applied. Its
+    // report is frozen, so it must not fail a prefix check forever - the same
+    // rule the undo path applies to closed history-only reports.
+    if (!live && !hasLocal) continue;
+    // Same prefix rule as undo: a window that still shows a step main has
+    // undone cannot be ordered against main's redo either.
+    if (!reportLinesUpWithMain(session, report)) {
+      return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
+    }
+    const redoTop = report.redo[report.redo.length - 1];
+    const shadowsRedoTip = report.redo.some((entry) => (
+      entry.kind === 'main' && snapshotMainIds(entry).includes(redoTip)
+    ));
+    if (!live) {
+      // A closed window can publish no more, but the local steps it left
+      // behind may have discarded main's redo continuation. If it still
+      // holds that continuation anywhere on redo, the order is intact;
+      // otherwise refuse rather than revive a discarded branch.
+      if (!shadowsRedoTip) {
+        return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
+      }
+      continue;
+    }
+    if (redoTop) {
+      if (redoTop.kind === 'local') return { kind: 'refused', reason: MERGED_REDO_LOCAL };
+      const redoTopIds = snapshotMainIds(redoTop);
+      if (redoTopIds.length > 1) {
+        // A grouped step on top of the window redo stack can only be replayed
+        // whole, from the window. Main redoing one member would put the two
+        // histories on different steps.
+        return {
+          kind: 'refused',
+          reason: redoTopIds.includes(redoTip) ? MERGED_GROUP_REDO : MERGED_REDO_MOVED,
+        };
+      }
+      if (redoTop.mainEntryId !== redoTip) {
+        return { kind: 'refused', reason: MERGED_REDO_MOVED };
+      }
+      // The window's next redo is this very step, so any local entry below it
+      // on the undo stack predates it and does not truncate the continuation.
+      continue;
+    }
+    // No redo shadow: a local step on top may postdate the undone step (new
+    // work), and only the redo stack could tell us which. Refuse to guess.
+    const undoTop = report.undo[report.undo.length - 1];
+    if (undoTop && undoTop.kind === 'local') {
+      return { kind: 'refused', reason: MERGED_REDO_BLOCKED };
+    }
+  }
+  return { kind: 'main', mainEntryId: redoTip };
+}
+
+/**
+ * Whether any live window holds authored mutations that no history entry
+ * covers (a media import adds assets without a command). Their effect cannot
+ * be undone by any stack, so an undo below them would silently keep or drop
+ * them depending on the command - refuse the proof, not the ordinary undo.
+ */
+function hasUnhistoryedWrites(ledger: SessionHistoryLedger): boolean {
+  // Closed windows included: the assets a window imported are still in the
+  // document after it closes, and only a document switch clears the ledger.
+  for (const report of ledger.windows.values()) {
+    if (report.unhistoryedWrites > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Install the merged-order veto on the session's controller.
+ *
+ * Both directions are gated now: undo by `mergedUndoTip`, redo by
+ * `mergedRedoTip`. The veto returns `'allow'` only for the one case it can
+ * prove - the entry is next in the merged order - which is what lets a
+ * legitimate step survive after "edit, then undo the edit" (the stale counter
+ * cannot see that the edit was undone, the ledger can). With no trustworthy
+ * report it stays out of the way, and the counter decides exactly as before.
+ */
+function installHistoryGuard(session: Session): void {
+  session.controller.setHistoryGuard((direction, entryId) => {
+    // Nothing to order against: let the history report the empty stack itself.
+    if (entryId === null) return null;
+    const ledger = currentLedger(session);
+    // Vetoes always apply: a window branch above main's top makes ANY main
+    // step unsafe, whatever else the session has seen. Only the override below
+    // needs a clean ledger, because it is a proof.
+    const tip = direction === 'undo'
+      ? mergedUndoTip(session, ledger)
+      : mergedRedoTip(session, ledger);
+    if (tip.kind === 'refused') return tip.reason;
+    if (tip.kind === 'renderer') return MERGED_HISTORY_MOVED;
+    // A live window holding a grouped turn as the top step of the stack this
+    // direction would consume may only move that group whole, from the window
+    // (which expands it into singles and delegates them in order). Undoing or
+    // redoing one member here would strand the rest of the group describing a
+    // project main has moved off, so every main-side step into the group is
+    // refused, whoever asks. A step above the group is not a member and is
+    // ordered by the tip logic above as before.
+    for (const [windowId, report] of ledger.windows) {
+      if (!session.windows.has(windowId)) continue;
+      const stack = direction === 'undo' ? report.undo : report.redo;
+      const top = stack[stack.length - 1];
+      if (!top || top.kind !== 'main' || !top.mainEntryIds || top.mainEntryIds.length < 2) {
+        continue;
+      }
+      if (top.mainEntryIds.includes(entryId)) {
+        return direction === 'undo' ? MERGED_GROUP_UNDO : MERGED_GROUP_REDO;
+      }
+    }
+    // An unregistered push may have written the project behind the history's
+    // back, and a window may hold authored mutations no command covers, so
+    // neither can be part of a proof. The counter keeps its veto; the ordinary
+    // version check still decides.
+    if (ledger.unregisteredWrites > 0) return null;
+    if (hasUnhistoryedWrites(ledger)) return null;
+    if (tip.kind === 'main' && tip.mainEntryId === entryId) return 'allow';
+    return null;
+  });
+}
+
+/**
+ * Store one window's report, reacting to the two events that invalidate the
+ * ledger: a cleared history (the document changed) and a new controller
+ * instance (the window reloaded).
+ */
+function registerWindowHistory(
+  session: Session,
+  ledger: SessionHistoryLedger,
+  windowId: number,
+  registration: HistoryRegistration,
+): void {
+  const previous = ledger.windows.get(windowId);
+  if (previous && previous.instanceId !== registration.instanceId) {
+    // A reload rebuilt the renderer around a fresh controller. Its old local
+    // steps are gone from its history but their work is still in the session
+    // project, so an undo of an older main step could revert them. Refuse
+    // until the document changes rather than guess which entries survived.
+    // Unhistoryed writes count as retained work too: a window seeded with
+    // main's project has empty stacks but may have imported media since.
+    if (previous.undo.length > 0
+      || previous.redo.length > 0
+      || previous.unhistoryedWrites > 0) {
+      ledger.diverged = MERGED_HISTORY_RELOADED;
+    }
+    ledger.windows.set(windowId, registration);
+    return;
+  }
+  if (previous && previous.epoch !== registration.epoch) {
+    // The window cleared its history: it is on a new document, and main's
+    // entries describe the old one. Dropping them is what keeps an agent undo
+    // from resurrecting a document the user has already left - the same
+    // outcome the stale counter gave, without keeping the entries around.
+    session.controller.forgetHistory();
+    ledger.windows.clear();
+    ledger.unregisteredWrites = 0;
+    ledger.diverged = null;
+    ledger.mainEpoch = session.controller.getHistoryEpoch();
+  }
+  ledger.windows.set(windowId, registration);
+}
+
+/**
+ * Record when an accepted project write came with a registration that
+ * contradicts main's history.
+ *
+ * A registration naming main steps main has already undone is not a stale
+ * view to wait out when the PROJECT it describes was ACCEPTED (the window is
+ * authoritative for its session): the document now holds work main's history
+ * says is undone. Nothing in the stacks can repair that, and the report may
+ * be the last this window ever sends - a window that closes takes it out of
+ * the merged-order walk. Recording the divergence keeps the refusal after the
+ * report is gone.
+ *
+ * Called only from the project-write path. A bare history report
+ * (`editor:report-history`) changes no project: a late report naming a step
+ * main has undone is lag, not conflict, and it reconciles when the window
+ * adopts that undo and reports again. Its mismatch stays a temporary veto in
+ * `mergedUndoTip`, which a clean report clears.
+ *
+ * It is deliberately not set for a report that merely lags: a window that has
+ * not caught up with main's later undos still starts with main's stack, and
+ * must not block the ordinary two-undo case once it closes.
+ */
+function noteRegistrationConflict(
+  session: Session,
+  ledger: SessionHistoryLedger,
+  registration: HistoryRegistration,
+): void {
+  if (ledger.diverged !== null) return;
+  if (reportLinesUpWithMain(session, registration)) return;
+  ledger.diverged = MERGED_HISTORY_CONFLICT;
+}
+
+/**
+ * Why a requested history step cannot be applied, or null when it can.
+ *
+ * `expectedEntryId` is the main history entry the window had on top when the
+ * user pressed undo/redo. Main's history can move between that display and the
+ * press - another window, the agent, or a push not yet delivered - and undoing
+ * whatever is on top then would reverse a step the user never saw while the
+ * window settled the step it did show. Refusing leaves both stacks untouched;
+ * without the check the two redo stacks end up naming different commands.
+ *
+ * An id that is not a positive integer cannot name an entry, so it is refused
+ * like a mismatch rather than silently ignored.
+ */
+function historyStepRefusal(
+  controller: EditorController,
+  direction: 'undo' | 'redo',
+  expectedEntryId: unknown,
+): string | null {
+  if (expectedEntryId === undefined) return null;
+  const top = direction === 'undo'
+    ? controller.getUndoEntryId()
+    : controller.getRedoEntryId();
+  if (typeof expectedEntryId === 'number'
+    && Number.isSafeInteger(expectedEntryId)
+    && expectedEntryId === top) {
+    return null;
+  }
+  return direction === 'undo'
+    ? 'Cannot undo: main\'s history moved since that step was shown, so undoing now '
+      + 'would reverse a different step.'
+    : 'Cannot redo: main\'s history moved since that step was shown, so redoing now '
+      + 'would replay a different step.';
 }
 
 /**
@@ -133,6 +641,10 @@ export function registerEditorSyncHandlers(
       success: true,
       data: session.controller.getProject(),
       filePath: sessionProjectPathOf(session),
+      // The document epoch this project belongs to, so a window seeding from
+      // this pull starts its switch detection at the current document
+      // instead of clearing its (empty) history on the next ordinary push.
+      documentEpoch: sessionDocumentEpochOf(session),
     };
   });
   // `success` is the controller's real boolean, never a constant: undo/redo
@@ -145,34 +657,123 @@ export function registerEditorSyncHandlers(
   // identically is the ambiguity this handler exists to avoid. `data` still
   // carries the unchanged project on both paths, and the success shape is
   // untouched.
-  ipcMain.handle('editor:undo', (event) => {
-    const controller = controllerForSender(event.sender);
-    if (!controller) return { success: false, error: NO_SESSION_ERROR };
+  // The reply also carries the session sequence main had reached when it
+  // processed the step. A window holds inbound snapshots during a delegation,
+  // and one broadcast BEFORE this step carries the project as it was then; the
+  // sequence is what lets the window reject it on replay instead of restoring
+  // content main has already undone. Pushes broadcast after the step carry a
+  // higher sequence and still apply.
+  //
+  // A successful reply also carries the session's held file path, when its
+  // record has one. A held push gated out by the sequence above may be the
+  // one broadcast that carried the path announcement, and another window
+  // applying that broadcast spends the announcement for the whole session —
+  // so the settled window must learn the path from the reply that settles its
+  // project, taken together with that project, rather than depend on a push
+  // the gate discards. No record, no field: the window's own path stands.
+  ipcMain.handle('editor:undo', (event, expectedEntryId?: unknown) => {
+    const session = getSessionForSender(event.sender);
+    if (!session) return { success: false, error: NO_SESSION_ERROR };
+    const controller = session.controller;
+    const mismatch = historyStepRefusal(controller, 'undo', expectedEntryId);
+    if (mismatch) {
+      // Only a mismatch names an intervening entry: main's current undo top
+      // is the step the returned project actually sits on, so a window
+      // adopting that project can reconcile its shadow to it. A guard or
+      // stale refusal keeps the expected entry on top and carries none.
+      const undoTop = controller.getUndoEntryId();
+      return {
+        success: false,
+        data: controller.getProject(),
+        error: mismatch,
+        ...(undoTop === null ? {} : { entryId: undoTop }),
+      };
+    }
     const success = controller.undo();
     const refusal = success ? null : controller.undoRefusalMessage('undo');
-    return { success, data: controller.getProject(), ...(refusal ? { error: refusal } : {}) };
+    return {
+      success,
+      data: controller.getProject(),
+      ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
+      ...(success && hasSessionProjectPath(session)
+        ? { filePath: sessionProjectPathOf(session) }
+        : {}),
+      ...(refusal ? { error: refusal } : {}),
+    };
   });
-  ipcMain.handle('editor:redo', (event) => {
-    const controller = controllerForSender(event.sender);
-    if (!controller) return { success: false, error: NO_SESSION_ERROR };
+  ipcMain.handle('editor:redo', (event, expectedEntryId?: unknown) => {
+    const session = getSessionForSender(event.sender);
+    if (!session) return { success: false, error: NO_SESSION_ERROR };
+    const controller = session.controller;
+    const mismatch = historyStepRefusal(controller, 'redo', expectedEntryId);
+    if (mismatch) {
+      // As on undo: the undo top names the step the returned project sits
+      // on after whatever intervened (a publish, an undo), which is the
+      // identity a window adopting that project reconciles against.
+      const undoTop = controller.getUndoEntryId();
+      return {
+        success: false,
+        data: controller.getProject(),
+        error: mismatch,
+        ...(undoTop === null ? {} : { entryId: undoTop }),
+      };
+    }
     const success = controller.redo();
     const refusal = success ? null : controller.undoRefusalMessage('redo');
-    return { success, data: controller.getProject(), ...(refusal ? { error: refusal } : {}) };
+    const entryId = success ? controller.getUndoEntryId() : null;
+    return {
+      success,
+      data: controller.getProject(),
+      ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
+      ...(success && hasSessionProjectPath(session)
+        ? { filePath: sessionProjectPathOf(session) }
+        : {}),
+      // Which main step was replayed, so a window that had no shadow of it can
+      // reconcile instead of appending a second copy.
+      ...(entryId === null ? {} : { entryId }),
+      ...(refusal ? { error: refusal } : {}),
+    };
   });
 
   // Renderer pushes its authoritative project to main (no history, no echo).
   // setProjectFromMirror, not setProjectSilent: this direction is a FOREIGN
   // change to the session's agent history, so the commands on it go stale and
   // undo refuses rather than rolling the mirror back past the user's own work.
+  //
+  // A push may carry the window's history registration as well. When it does,
+  // the write is accounted for: the ledger knows exactly which renderer steps
+  // produced it and in what order, so the ordering check replaces the blind
+  // stale counter (see `MergedTip`). A push without one is exactly the old
+  // case and still bumps the counter.
   ipcMain.handle('editor:sync-from-renderer', async (
     event,
     projectJson: string,
     filePath?: string | null,
+    history?: unknown,
   ) => {
     const session = getSessionForSender(event.sender);
     if (!session) return { success: false, error: NO_SESSION_ERROR };
     try {
-      session.controller.setProjectFromMirror(JSON.parse(projectJson));
+      const parsed = JSON.parse(projectJson);
+      const registration = narrowHistoryRegistration(history);
+      const before = session.controller.getProject();
+      // The stale counter always moves on an authored mirror write, even when
+      // the push is registered: the counter is what still protects REDO
+      // (phase 2b coordinates it), and a registered push must not leave an
+      // old redo entry looking current. The registration instead lets the
+      // undo guard PROVE the merged order and override the counter when the
+      // step really is the top.
+      session.controller.setProjectFromMirror(parsed);
+      if (registration) {
+        const ledger = currentLedger(session);
+        registerWindowHistory(session, ledger, event.sender.id, registration);
+        // The project was accepted, so a registration that contradicts main
+        // is a real divergence, not a lagging view: record it while the write
+        // is here, and keep it after the window and its report are gone.
+        noteRegistrationConflict(session, ledger, registration);
+      } else if (carriesAuthoredChange(before, parsed)) {
+        currentLedger(session).unregisteredWrites += 1;
+      }
       // The window that just replaced the session's project also says which file
       // that project lives in, and a push carries no path of its own when the
       // store's value did not change. Recording it here is what keeps the record
@@ -199,6 +800,22 @@ export function registerEditorSyncHandlers(
         error: err instanceof Error ? err.message : String(err),
       };
     }
+  });
+
+  // A window's history, as identity. Idempotent state, not an event stream:
+  // the latest report per window replaces the previous one, so a lost message
+  // costs nothing that the next report does not restore. It rides its own
+  // channel rather than the project push because the stacks change on steps
+  // that change no project - settling a delegated undo, for one - and because
+  // a push that is refused for a pending local write must not take the
+  // history report down with it.
+  ipcMain.handle('editor:report-history', (event, registration: unknown) => {
+    const session = getSessionForSender(event.sender);
+    if (!session) return { success: false, error: NO_SESSION_ERROR };
+    const narrowed = narrowHistoryRegistration(registration);
+    if (!narrowed) return { success: false, error: 'Invalid history report.' };
+    registerWindowHistory(session, currentLedger(session), event.sender.id, narrowed);
+    return { success: true };
   });
 }
 
@@ -243,8 +860,18 @@ export function registerEditorSyncHandlers(
  * do.
  */
 export function attachSessionEditorPush(session: Session): void {
+  // The merged-order veto lives on the controller so EVERY undo path is
+  // covered - the agent's undo tool and MCP included, not just the IPC -
+  // because each of them calls the same controller method.
+  installHistoryGuard(session);
   let pushTimer: ReturnType<typeof setTimeout> | null = null;
   let collapsedKind: StateChangeKind = 'playhead';
+  // The history revision the last push carried. Diffed at send time to learn
+  // how many main steps this window collapsed: a notification fires AFTER its
+  // transition, so the window's start cannot be read when it opens.
+  let lastSentRevision = session.controller.getHistoryRevision();
+  let lastSentUndoIds = mainUndoIds(session);
+  let lastSentNextEntryId = session.controller.getNextHistoryEntryId();
   session.controller.subscribe((_project, kind) => {
     if (kind === 'edit') collapsedKind = 'edit';
     if (pushTimer) clearTimeout(pushTimer);
@@ -253,10 +880,93 @@ export function attachSessionEditorPush(session: Session): void {
       // Taken inside the timer, like the project below: a write that lands
       // inside the 30ms window is a change this push is the first to carry.
       const filePath = takeSessionProjectPathAnnouncement(session);
+      // The main history entry this push's edit stands for, read at send time
+      // like the project above: a window that adopts the snapshot can hand its
+      // undo back to the history that owns the command.
+      //
+      // A single-command window keeps the plain single-id tag, exactly as
+      // before. A multi-command window is named as a group only when the
+      // burst is provably a run of publishes: the undo stack extended the
+      // last sent stack by precisely the new ids, in order, and the revision
+      // diff equals that extension length, so every transition in the window
+      // appended one of those entries and nothing was undone, redone or
+      // cleared in between. Any other burst (an undo folded into the window,
+      // a trim at the cap, churn the counters cannot enumerate) stays
+      // untagged and keeps the local snapshot undo it had. A playhead push
+      // published no command and names none either.
+      const revision = session.controller.getHistoryRevision();
+      const currentUndoIds = mainUndoIds(session);
+      const extension = contiguousExtension(lastSentUndoIds, currentUndoIds);
+      const revisionDiff = revision - lastSentRevision;
+      // A group is only offered when this window can actually extend the
+      // ledger prefix it reports: it must be the session's sole live window
+      // (a sibling holding the same group on top would veto a delegated undo
+      // of one member), and its latest report must adopt exactly the
+      // pre-burst stack (a window missing that base could never line its
+      // split report up against main, so its burst keeps the local snapshot
+      // undo instead). Members must also be ids allocated since the last
+      // send, which excludes a redone entry replayed inside the window: it
+      // extends the stack without being a new publish.
+      const liveWindows = [...session.windows.values()].filter((win) => !win.isDestroyed());
+      let groupEligible = liveWindows.length === 1;
+      if (groupEligible) {
+        const ledger = currentLedger(session);
+        const report = ledger.windows.get(liveWindows[0]!.id);
+        const adopted = report ? adoptedMainIds(report) : null;
+        // A diverged ledger (a window reloaded holding local work, say) makes
+        // the merged-order guard refuse every member from the start, and a
+        // closed window's frozen local branch on top of its report refuses
+        // the same way (its base can never be this burst's new top). Either
+        // state leaves grouped delegation dead while the untagged snapshot
+        // undo would have worked, so neither may stamp a group. The
+        // unregistered-write and unhistoryed-write barriers are not such
+        // states: they only withhold the stale-counter override, and burst
+        // members published after them still pass the version check.
+        const hasClosedBranch = [...ledger.windows.entries()].some(([windowId, entry]) => (
+          !session.windows.has(windowId)
+          && entry.undo[entry.undo.length - 1]?.kind === 'local'
+        ));
+        groupEligible = adopted !== null
+          && ledger.diverged === null
+          && !hasClosedBranch
+          && adopted.length === lastSentUndoIds.length
+          && adopted.every((id, index) => id === lastSentUndoIds[index]);
+      }
+      const mainEntryIds = collapsedKind === 'edit'
+        && groupEligible
+        && extension !== null
+        && extension.length >= 2
+        && revisionDiff === extension.length
+        && extension.every((id) => id >= lastSentNextEntryId)
+        ? extension
+        : null;
+      const mainEntryId = mainEntryIds !== null
+        ? mainEntryIds[mainEntryIds.length - 1]
+        : collapsedKind === 'edit' && revisionDiff === 1
+          ? session.controller.getUndoEntryId()
+          : null;
+      lastSentRevision = revision;
+      lastSentUndoIds = currentUndoIds;
+      lastSentNextEntryId = session.controller.getNextHistoryEntryId();
+      // One sequence per broadcast, drawn here inside the timer like the
+      // payload: a burst collapsed into this push draws exactly one, every
+      // window of the session gets that same value, and it interleaves with
+      // the values renderer broadcasts draw from the same counter.
+      const sequence = (rendererSyncSequences.get(session) ?? 0) + 1;
+      rendererSyncSequences.set(session, sequence);
+      // Read inside the timer like the payload and the path: a switch that
+      // lands inside the 30ms window is the first broadcast to carry its
+      // epoch, and every later broadcast of the new document carries the
+      // same value until the next switch draws another.
+      const documentEpoch = sessionDocumentEpochOf(session);
       const metadata = {
         source: MAIN_SYNC_SOURCE,
         kind: collapsedKind,
+        sequence,
+        ...(mainEntryId === null ? {} : { mainEntryId }),
+        ...(mainEntryIds === null ? {} : { mainEntryIds }),
         ...(filePath === undefined ? {} : { filePath }),
+        ...(documentEpoch > 0 ? { documentEpoch } : {}),
       };
       collapsedKind = 'playhead';
       const payload = JSON.stringify(session.controller.getProject());
