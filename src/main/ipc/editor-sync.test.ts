@@ -231,10 +231,56 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 
     expect(main.sent).toHaveLength(1);
     expect(JSON.parse(main.sent[0].payload as string).name).toBe('Three');
-    // Three commands collapsed into one push. The window adopts them as ONE
-    // entry, so naming only the last would let one UI undo reverse one command
-    // and drop the entry that stood for all three; the batch keeps the local
-    // snapshot undo until turn grouping lands.
+    // Three commands collapsed into one push, adopted by the window as ONE entry.
+    // Turn grouping (#331 phase 2b): the burst is a provable run of three
+    // publishes, so the one adopted window step now names every main entry
+    // it stands for, oldest first, with mainEntryId naming the top. A UI undo
+    // of the group delegates all three to main instead of reversing one
+    // command and dropping the entry that stood for them all.
+    expect(main.calls[0].args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 1, mainEntryId: 3, mainEntryIds: [1, 2, 3],
+    });
+  });
+
+  it('stamps a grouped burst that follows a settled single-command push', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    await settle();
+    expect(main.calls[0].args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
+    });
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+
+    expect(main.calls).toHaveLength(2);
+    expect(main.calls[1].args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 2, mainEntryId: 3, mainEntryIds: [2, 3],
+    });
+  });
+
+  it('leaves a burst that cannot be enumerated contiguously untagged', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    // An undo folded into the debounce window: the revision diff (4) no longer
+    // equals the stack extension (2), so the burst cannot be proven a run of
+    // publishes and keeps the untagged local-snapshot adoption it always had.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    session.controller.undo();
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+
+    expect(main.calls).toHaveLength(1);
+    expect(JSON.parse(main.calls[0].args[0] as string).name).toBe('Three');
     expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
   });
 

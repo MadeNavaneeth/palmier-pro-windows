@@ -1291,6 +1291,26 @@ export class EditorController {  private project: Project;
   }
 
   /**
+   * Expand the top grouped main step into single-id steps for a whole-group
+   * delegation; see `CommandHistory.splitTopMainGroup`. Returns the member
+   * ids in delegation order, or null when the top step is not a group.
+   */
+  splitTopMainGroup(direction: 'undo' | 'redo'): number[] | null {
+    return this.history.splitTopMainGroup(direction);
+  }
+
+  /**
+   * Fold a completed whole-group delegation back into one grouped step on
+   * the stack it settled onto; see `CommandHistory.collapseTopMainGroup`.
+   */
+  collapseTopMainGroup(
+    direction: 'undo' | 'redo',
+    ascendingIds: readonly number[],
+  ): number[] | null {
+    return this.history.collapseTopMainGroup(direction, ascendingIds);
+  }
+
+  /**
    * Reconcile this shadow stack with a main-side transition onto
    * `mainEntryId`; see `CommandHistory.reconcileMainEntry`. Silent, like the
    * settles it generalizes: the caller adopts the project the push carried.

@@ -58,13 +58,36 @@ function narrowEntry(value: unknown): HistorySnapshotEntry | null {
     id?: unknown;
     name?: unknown;
     mainEntryId?: unknown;
+    mainEntryIds?: unknown;
   };
   if (entry.kind === 'main') {
-    return typeof entry.mainEntryId === 'number'
-      && Number.isSafeInteger(entry.mainEntryId)
-      && entry.mainEntryId >= 1
-      ? { kind: 'main', mainEntryId: entry.mainEntryId }
-      : null;
+    if (typeof entry.mainEntryId !== 'number'
+      || !Number.isSafeInteger(entry.mainEntryId)
+      || entry.mainEntryId < 1) {
+      return null;
+    }
+    // Absent is the pre-grouping single-id form and stays exactly as it was.
+    // Present must be a whole ordered group: at least two distinct safe ids.
+    // Anything else is refused whole, like every other malformed report,
+    // rather than guessed into a single step.
+    if (entry.mainEntryIds !== undefined) {
+      const group = entry.mainEntryIds;
+      if (!Array.isArray(group)
+        || group.length < 2
+        || group.length > MAX_REPORTED_ENTRIES
+        || !group.every((id) => typeof id === 'number'
+          && Number.isSafeInteger(id)
+          && id >= 1)
+        || new Set(group).size !== group.length) {
+        return null;
+      }
+      return {
+        kind: 'main',
+        mainEntryId: entry.mainEntryId,
+        mainEntryIds: [...group] as number[],
+      };
+    }
+    return { kind: 'main', mainEntryId: entry.mainEntryId };
   }
   if (entry.kind === 'local') {
     return typeof entry.id === 'number'

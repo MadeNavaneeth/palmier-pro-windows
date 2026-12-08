@@ -961,6 +961,124 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  /** Deliver one collapsed agent turn naming every main entry it published. */
+  function pushAgentGroup(
+    window: Mounted,
+    project: Project,
+    mainEntryIds: number[],
+  ): void {
+    window.apply(JSON.stringify(project), {
+      source: 'main',
+      kind: 'edit',
+      mainEntryId: mainEntryIds[mainEntryIds.length - 1],
+      mainEntryIds,
+    });
+  }
+
+  it('delegates a grouped turn whole in both directions against the real main stack', async () => {
+    // Main owns one entry per command in the turn; the window holds one
+    // grouped step for all three.
+    const main = new EditorController(createEmptyProject('Main'));
+    main.adoptProject({ ...main.getProject(), name: 'One' });
+    main.adoptProject({ ...main.getProject(), name: 'Two' });
+    main.adoptProject({ ...main.getProject(), name: 'Three' });
+    const afterThree = main.getProject();
+    const ids = [1, 2, 3];
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => {
+      const success = direction === 'undo' ? main.undo() : main.redo();
+      const refusal = success ? null : main.undoRefusalMessage(direction);
+      return {
+        success,
+        data: main.getProject(),
+        ...(success && direction === 'redo' ? { entryId: main.getUndoEntryId() } : {}),
+        ...(refusal ? { error: refusal } : {}),
+      };
+    });
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    pushAgentGroup(window, afterThree, ids);
+    expect(controller().undoOrigin()).toEqual({
+      origin: 'main', mainEntryId: 3, mainEntryIds: [1, 2, 3],
+    });
+    expect(controller().getProject().name).toBe('Three');
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+
+    // One press, three delegated undos in reverse order, each naming the
+    // entry main must still hold on top for that call.
+    expect(requestMainHistory.mock.calls).toEqual([
+      ['undo', 3],
+      ['undo', 2],
+      ['undo', 1],
+    ]);
+    expect(controller().getProject().name).toBe('Main');
+    expect(main.canUndo()).toBe(false);
+    expect(controller().canUndo()).toBe(false);
+    expect(controller().canRedo()).toBe(true);
+    // The completed undo folds the settled singles back into one grouped
+    // redo step, so the reverse press below is again a whole-group step.
+    expect(controller().redoOrigin()).toEqual({
+      origin: 'main', mainEntryId: 3, mainEntryIds: [1, 2, 3],
+    });
+    expect(window.pushes).toEqual([]);
+
+    useTimelineStore.getState().redo();
+    await flushDelegation();
+
+    // Redo replays the same group forward, again as one press.
+    expect(requestMainHistory.mock.calls.slice(3)).toEqual([
+      ['redo', 1],
+      ['redo', 2],
+      ['redo', 3],
+    ]);
+    expect(controller().getProject().name).toBe('Three');
+    expect(controller().getProject()).toEqual(afterThree);
+    expect(controller().canUndo()).toBe(true);
+    expect(controller().canRedo()).toBe(false);
+    expect(controller().undoOrigin()).toEqual({
+      origin: 'main', mainEntryId: 3, mainEntryIds: [1, 2, 3],
+    });
+    window.sync.dispose();
+  });
+
+  it('stops a grouped delegation at a mid-group refusal and adopts main current project', async () => {
+    const afterTwo = projectWithWork('After two');
+    const afterThree = projectWithWork('After three');
+    const reason = 'Cannot undo: main refused the second step of the turn.';
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo', entryId?: number) => {
+      if (direction === 'undo' && entryId === 9) {
+        return { success: true, data: afterTwo };
+      }
+      return { success: false, data: afterTwo, error: reason };
+    });
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    pushAgentGroup(window, afterThree, [7, 8, 9]);
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+
+    // The third member was never delegated after the refusal.
+    expect(requestMainHistory.mock.calls).toEqual([['undo', 9], ['undo', 8]]);
+    // Main current project was adopted silently over the intermediate one,
+    // and both stacks name exactly the prefix main still holds: 8 remains to
+    // undo, 9 is the settled redo.
+    expect(controller().getProject()).toEqual(afterTwo);
+    expect(controller().getHistorySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+    ]);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 8 });
+    expect(controller().redoOrigin()).toEqual({ origin: 'main', mainEntryId: 9 });
+    expect(useProjectStore.getState().undoRefusal).toBe(reason);
+    expect(window.pushes).toEqual([]);
+    window.sync.dispose();
+  });
+
   it('leaves an ordinary UI edit on the local stack', async () => {
     const requestMainHistory = vi.fn(async () => ({
       success: true,

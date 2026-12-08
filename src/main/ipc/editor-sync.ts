@@ -30,6 +30,11 @@
  * entry it published (see `CommandHistory`). The window tags the one undoable
  * step it adopts with it, so a later UI undo can be handed back to the history
  * that owns the command instead of reversing the adopted snapshot locally.
+ * When the 30ms debounce collapsed several main commands into this one push,
+ * the tag instead carries `mainEntryIds`: every entry the burst published,
+ * oldest first, with `mainEntryId` naming the top one. The window adopts the
+ * burst as one grouped step; see the emission site for when a burst is
+ * provably enumerated that way and when it stays untagged.
  *
  * The main-side kind is the controller's own verdict, forwarded rather than
  * re-derived. The renderer already has `sameProjectExceptPlayhead` for the
@@ -83,6 +88,7 @@ import {
   narrowHistoryRegistration,
   type HistoryRegistration,
 } from '../../shared/editor/history-sync';
+import type { HistorySnapshotEntry } from '../../shared/editor/commands';
 import type { Project } from '../../shared/types/project';
 import {
   NO_SESSION_ERROR,
@@ -221,19 +227,51 @@ const MERGED_REDO_LOCAL =
 const MERGED_REDO_MOVED =
   'Cannot redo: a window expects a different step next, so replaying this one would put the '
   + 'two histories out of order.';
+const MERGED_GROUP_UNDO =
+  'Cannot undo: this step is part of a grouped agent turn a window holds as one step, so '
+  + 'undoing only this command would leave the window and the main process describing '
+  + 'different histories. Undo the whole group in that window first.';
+const MERGED_GROUP_REDO =
+  'Cannot redo: this step is part of a grouped agent turn a window holds as one step, so '
+  + 'replaying only this command would leave the window and the main process describing '
+  + 'different histories. Redo the whole group in that window first.';
+
+/**
+ * Every main id one reported entry stands for, oldest first: a whole group
+ * for a collapsed turn, or its single id. Expanding groups here is what lets
+ * the prefix check below treat a group as the contiguous segment of main
+ * stack it was adopted from, and refuse any partial overlap.
+ */
+function snapshotMainIds(entry: HistorySnapshotEntry): number[] {
+  if (entry.kind === 'local') return [entry.id];
+  const group = entry.mainEntryIds;
+  return group && group.length >= 2 ? [...group] : [entry.mainEntryId];
+}
 
 /** Main's undo stack as identity, oldest first. */
 function mainUndoIds(session: Session): number[] {
-  return session.controller.getHistorySnapshot().map((entry) => (
-    entry.kind === 'local' ? entry.id : entry.mainEntryId
-  ));
+  return session.controller.getHistorySnapshot().flatMap(snapshotMainIds);
 }
 
 /** The main steps a window has adopted, in its stack order. */
 function adoptedMainIds(report: HistoryRegistration): number[] {
-  return report.undo
-    .filter((entry) => entry.kind === 'main')
-    .map((entry) => entry.mainEntryId);
+  return report.undo.flatMap((entry) => (
+    entry.kind === 'main' ? snapshotMainIds(entry) : []
+  ));
+}
+
+/**
+ * The ids `after` extends `before` by, or null when `after` is not `before`
+ * with new entries appended in order. The prefix must survive intact: an
+ * undo, a clear or a cap trim inside the window all break it, and none of
+ * those bursts can be named as a contiguous group.
+ */
+function contiguousExtension(before: number[], after: number[]): number[] | null {
+  if (after.length < before.length) return null;
+  for (let index = 0; index < before.length; index += 1) {
+    if (after[index] !== before[index]) return null;
+  }
+  return after.slice(before.length);
 }
 
 /**
@@ -301,9 +339,7 @@ function mergedUndoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
 
 /** Main's redo stack as identity, bottom first (the top is the last). */
 function mainRedoIds(session: Session): number[] {
-  return session.controller.getHistoryRedoSnapshot().map((entry) => (
-    entry.kind === 'local' ? entry.id : entry.mainEntryId
-  ));
+  return session.controller.getHistoryRedoSnapshot().flatMap(snapshotMainIds);
 }
 
 /**
@@ -342,7 +378,7 @@ function mergedRedoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
     }
     const redoTop = report.redo[report.redo.length - 1];
     const shadowsRedoTip = report.redo.some((entry) => (
-      entry.kind === 'main' && entry.mainEntryId === redoTip
+      entry.kind === 'main' && snapshotMainIds(entry).includes(redoTip)
     ));
     if (!live) {
       // A closed window can publish no more, but the local steps it left
@@ -356,6 +392,16 @@ function mergedRedoTip(session: Session, ledger: SessionHistoryLedger): MergedTi
     }
     if (redoTop) {
       if (redoTop.kind === 'local') return { kind: 'refused', reason: MERGED_REDO_LOCAL };
+      const redoTopIds = snapshotMainIds(redoTop);
+      if (redoTopIds.length > 1) {
+        // A grouped step on top of the window redo stack can only be replayed
+        // whole, from the window. Main redoing one member would put the two
+        // histories on different steps.
+        return {
+          kind: 'refused',
+          reason: redoTopIds.includes(redoTip) ? MERGED_GROUP_REDO : MERGED_REDO_MOVED,
+        };
+      }
       if (redoTop.mainEntryId !== redoTip) {
         return { kind: 'refused', reason: MERGED_REDO_MOVED };
       }
@@ -411,6 +457,24 @@ function installHistoryGuard(session: Session): void {
       : mergedRedoTip(session, ledger);
     if (tip.kind === 'refused') return tip.reason;
     if (tip.kind === 'renderer') return MERGED_HISTORY_MOVED;
+    // A live window holding a grouped turn as the top step of the stack this
+    // direction would consume may only move that group whole, from the window
+    // (which expands it into singles and delegates them in order). Undoing or
+    // redoing one member here would strand the rest of the group describing a
+    // project main has moved off, so every main-side step into the group is
+    // refused, whoever asks. A step above the group is not a member and is
+    // ordered by the tip logic above as before.
+    for (const [windowId, report] of ledger.windows) {
+      if (!session.windows.has(windowId)) continue;
+      const stack = direction === 'undo' ? report.undo : report.redo;
+      const top = stack[stack.length - 1];
+      if (!top || top.kind !== 'main' || !top.mainEntryIds || top.mainEntryIds.length < 2) {
+        continue;
+      }
+      if (top.mainEntryIds.includes(entryId)) {
+        return direction === 'undo' ? MERGED_GROUP_UNDO : MERGED_GROUP_REDO;
+      }
+    }
     // An unregistered push may have written the project behind the history's
     // back, and a window may hold authored mutations no command covers, so
     // neither can be part of a proof. The counter keeps its veto; the ordinary
@@ -783,6 +847,7 @@ export function attachSessionEditorPush(session: Session): void {
   // how many main steps this window collapsed: a notification fires AFTER its
   // transition, so the window's start cannot be read when it opens.
   let lastSentRevision = session.controller.getHistoryRevision();
+  let lastSentUndoIds = mainUndoIds(session);
   session.controller.subscribe((_project, kind) => {
     if (kind === 'edit') collapsedKind = 'edit';
     if (pushTimer) clearTimeout(pushTimer);
@@ -795,18 +860,33 @@ export function attachSessionEditorPush(session: Session): void {
       // like the project above: a window that adopts the snapshot can hand its
       // undo back to the history that owns the command.
       //
-      // Named only when the window carries exactly ONE history step. A window
-      // that grouped several commands is still one adopted entry in the
-      // renderer, and delegating a single main undo for it would reverse one
-      // command while dropping the entry that stood for them all - worse than
-      // the local snapshot undo it replaced. Until turn grouping lands, a
-      // batch keeps that local undo. A playhead push published no command and
-      // names none either.
+      // A single-command window keeps the plain single-id tag, exactly as
+      // before. A multi-command window is named as a group only when the
+      // burst is provably a run of publishes: the undo stack extended the
+      // last sent stack by precisely the new ids, in order, and the revision
+      // diff equals that extension length, so every transition in the window
+      // appended one of those entries and nothing was undone, redone or
+      // cleared in between. Any other burst (an undo folded into the window,
+      // a trim at the cap, churn the counters cannot enumerate) stays
+      // untagged and keeps the local snapshot undo it had. A playhead push
+      // published no command and names none either.
       const revision = session.controller.getHistoryRevision();
-      const mainEntryId = collapsedKind === 'edit' && revision - lastSentRevision === 1
-        ? session.controller.getUndoEntryId()
+      const currentUndoIds = mainUndoIds(session);
+      const extension = contiguousExtension(lastSentUndoIds, currentUndoIds);
+      const revisionDiff = revision - lastSentRevision;
+      const mainEntryIds = collapsedKind === 'edit'
+        && extension !== null
+        && extension.length >= 2
+        && revisionDiff === extension.length
+        ? extension
         : null;
+      const mainEntryId = mainEntryIds !== null
+        ? mainEntryIds[mainEntryIds.length - 1]
+        : collapsedKind === 'edit' && revisionDiff === 1
+          ? session.controller.getUndoEntryId()
+          : null;
       lastSentRevision = revision;
+      lastSentUndoIds = currentUndoIds;
       // One sequence per broadcast, drawn here inside the timer like the
       // payload: a burst collapsed into this push draws exactly one, every
       // window of the session gets that same value, and it interleaves with
@@ -823,6 +903,7 @@ export function attachSessionEditorPush(session: Session): void {
         kind: collapsedKind,
         sequence,
         ...(mainEntryId === null ? {} : { mainEntryId }),
+        ...(mainEntryIds === null ? {} : { mainEntryIds }),
         ...(filePath === undefined ? {} : { filePath }),
         ...(documentEpoch > 0 ? { documentEpoch } : {}),
       };

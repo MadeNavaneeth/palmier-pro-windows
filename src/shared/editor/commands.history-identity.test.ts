@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import { EditorController } from './controller';
 import { AddTrackCommand, CommandHistory, ReplaceProjectCommand } from './commands';
+import { narrowHistoryRegistration } from './history-sync';
 import { createEmptyProject } from '../types/project';
 
 describe('history snapshots', () => {
@@ -35,6 +36,44 @@ describe('history snapshots', () => {
     expect(history.redoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 7 }]);
   });
 
+  it('reports a grouped adopted step by every main id it stands for', () => {
+    const history = new CommandHistory();
+    let project = history.execute(
+      new ReplaceProjectCommand(createEmptyProject('Grouped'), 'AI turn'),
+      createEmptyProject('P'),
+      { origin: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9] },
+    );
+    expect(history.historySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9] },
+    ]);
+    history.undo(project);
+    expect(history.redoSnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9] },
+    ]);
+    project = history.redo(createEmptyProject('P'))!;
+    expect(project.name).toBe('Grouped');
+  });
+
+  it('narrows a grouped report whole and refuses malformed groups whole', () => {
+    const base = { instanceId: 'w1', epoch: 0, redo: [], unhistoryedWrites: 0 };
+    const grouped = {
+      ...base,
+      undo: [{ kind: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9] }],
+    };
+    expect(narrowHistoryRegistration(grouped)?.undo).toEqual(grouped.undo);
+    const malformed: unknown[] = [
+      [{ kind: 'main', mainEntryId: 9, mainEntryIds: [9] }],
+      [{ kind: 'main', mainEntryId: 9, mainEntryIds: [7, 7, 9] }],
+      [{ kind: 'main', mainEntryId: 9, mainEntryIds: [7, '8', 9] }],
+      [{ kind: 'main', mainEntryId: 9, mainEntryIds: 'group' }],
+    ];
+    for (const undo of malformed) {
+      expect(narrowHistoryRegistration({ ...base, undo })).toBeNull();
+    }
+    // The pre-grouping single-id form narrows exactly as before.
+    const single = { ...base, undo: [{ kind: 'main', mainEntryId: 9 }] };
+    expect(narrowHistoryRegistration(single)?.undo).toEqual(single.undo);
+  });
   it('counts clears, not transitions, as epochs', () => {
     const history = new CommandHistory();
     const epoch = history.getEpoch();
@@ -128,6 +167,127 @@ describe('reconciling a main-side transition into a shadow stack', () => {
   it('reports an unknown main entry as a new step to adopt', () => {
     const history = shadow();
     expect(history.reconcileMainEntry(9)).toEqual({ kind: 'published' });
+  });
+
+  /** A window that adopted one collapsed turn of three main commands. */
+  function groupedShadow(): { history: CommandHistory; project: ReturnType<typeof createEmptyProject> } {
+    const history = new CommandHistory();
+    const project = history.execute(
+      new ReplaceProjectCommand(createEmptyProject('Turn'), 'AI turn'),
+      createEmptyProject('P'),
+      { origin: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9] },
+    );
+    return { history, project };
+  }
+
+  it('settles a main move back onto a group member below the group top', () => {
+    const { history } = groupedShadow();
+
+    expect(history.reconcileMainEntry(8)).toEqual({ kind: 'undone' });
+
+    // The group expanded so only the members above the target moved to redo,
+    // each as its own single-id step in main redo order.
+    expect(history.historySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+    ]);
+    expect(history.redoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 9 }]);
+
+    expect(history.reconcileMainEntry(9)).toEqual({ kind: 'redone' });
+    expect(history.historySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+      { kind: 'main', mainEntryId: 9 },
+    ]);
+  });
+
+  it('moves only the first group member back when main redoes onto a grouped redo', () => {
+    const { history, project } = groupedShadow();
+    history.undo(project);
+
+    // A member that is not the first redoable one is buried, and the blocked
+    // reconciliation moves nothing: the group stays grouped.
+    expect(history.reconcileMainEntry(8)).toMatchObject({ kind: 'blocked' });
+    expect(history.redoSnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9] },
+    ]);
+
+    expect(history.reconcileMainEntry(7)).toEqual({ kind: 'redone' });
+
+    expect(history.historySnapshot()).toEqual([{ kind: 'main', mainEntryId: 7 }]);
+    // Redo array order: the remaining members, first redoable on top.
+    expect(history.redoSnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 9 },
+      { kind: 'main', mainEntryId: 8 },
+    ]);
+  });
+
+  it('refuses to move back into a group under a local step, moving nothing', () => {
+    const { history, project } = groupedShadow();
+    history.execute(track('t1'), project);
+
+    expect(history.reconcileMainEntry(8)).toMatchObject({ kind: 'blocked' });
+    expect(history.historySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9] },
+      { kind: 'local', id: 2, name: 'addTrack' },
+    ]);
+    expect(history.redoSnapshot()).toEqual([]);
+  });
+
+  it('expands a top group into singles in delegation order for a whole-group step', () => {
+    const { history, project } = groupedShadow();
+
+    expect(history.splitTopMainGroup('undo')).toEqual([9, 8, 7]);
+    expect(history.historySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+      { kind: 'main', mainEntryId: 9 },
+    ]);
+    expect(history.undoOrigin()).toEqual({ origin: 'main', mainEntryId: 9 });
+
+    history.undo(project);
+    history.undo(project);
+    history.undo(project);
+    // The redo stack now holds the singles with the first member on top.
+    expect(history.splitTopMainGroup('redo')).toBeNull();
+    expect(history.redoOrigin()).toEqual({ origin: 'main', mainEntryId: 7 });
+  });
+
+  it('folds settled singles back into one group only as the exact top segment', () => {
+    const { history } = groupedShadow();
+    history.splitTopMainGroup('undo');
+    history.settleDelegatedUndo();
+    history.settleDelegatedUndo();
+    history.settleDelegatedUndo();
+
+    expect(history.collapseTopMainGroup('undo', [7, 8, 9])).toEqual([7, 8, 9]);
+    expect(history.redoSnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9] },
+    ]);
+    // A mismatched fold leaves the singles where they are.
+    history.splitTopMainGroup('redo');
+    expect(history.collapseTopMainGroup('redo', [7, 8])).toBeNull();
+    expect(history.redoSnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 9 },
+      { kind: 'main', mainEntryId: 8 },
+      { kind: 'main', mainEntryId: 7 },
+    ]);
+  });
+
+  it('expands a grouped redo top so the first member redoes first', () => {
+    const { history, project } = groupedShadow();
+    history.undo(project);
+
+    expect(history.redoOrigin()).toEqual({
+      origin: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9],
+    });
+    expect(history.splitTopMainGroup('redo')).toEqual([7, 8, 9]);
+    expect(history.redoOrigin()).toEqual({ origin: 'main', mainEntryId: 7 });
+    expect(history.redoSnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 9 },
+      { kind: 'main', mainEntryId: 8 },
+      { kind: 'main', mainEntryId: 7 },
+    ]);
   });
 });
 

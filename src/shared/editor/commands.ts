@@ -78,6 +78,14 @@ export interface HistoryEntryOrigin {
   origin: 'main';
   /** The main-process history entry this adopted step stands for. */
   mainEntryId: number;
+  /**
+   * Every main entry this adopted step stands for, oldest first, when main
+   * collapsed a multi-command turn into the one push this step adopted.
+   * mainEntryId is then the last (top) id, so a single-id consumer still
+   * names the step this entry settles onto. Absent for a single-command
+   * step, which is how every pre-grouping push is still read.
+   */
+  mainEntryIds?: readonly number[];
 }
 
 /**
@@ -104,8 +112,28 @@ interface HistoryEntry {
  * it names a snapshot here, and the step is the main command it stands for.
  */
 function entrySnapshot(entry: HistoryEntry): HistorySnapshotEntry {
-  if (entry.origin) return { kind: 'main', mainEntryId: entry.origin.mainEntryId };
+  if (entry.origin) {
+    const group = entry.origin.mainEntryIds;
+    return group && group.length >= 2
+      ? { kind: 'main', mainEntryId: entry.origin.mainEntryId, mainEntryIds: [...group] }
+      : { kind: 'main', mainEntryId: entry.origin.mainEntryId };
+  }
   return { kind: 'local', id: entry.id, name: entry.command.name };
+}
+
+/**
+ * Every main id an entry stands for, oldest first: the whole group for a
+ * collapsed turn, or the single id for an ordinary adopted step.
+ */
+function entryMainIds(entry: HistoryEntry): number[] {
+  if (!entry.origin) return [];
+  const group = entry.origin.mainEntryIds;
+  return group && group.length >= 2 ? [...group] : [entry.origin.mainEntryId];
+}
+
+/** Whether this entry stands for the named main entry (a group member counts). */
+function entryStandsFor(entry: HistoryEntry, mainEntryId: number): boolean {
+  return entryMainIds(entry).includes(mainEntryId);
 }
 
 /**
@@ -131,7 +159,7 @@ export type UndoRefusal = 'empty' | 'stale' | 'blocked';
  */
 export type HistorySnapshotEntry =
   | { kind: 'local'; id: number; name: string }
-  | { kind: 'main'; mainEntryId: number };
+  | { kind: 'main'; mainEntryId: number; mainEntryIds?: number[] };
 
 /**
  * What a tagged main-side push means for a window's shadow stack, from
@@ -444,6 +472,85 @@ export class CommandHistory {
   }
 
   /**
+   * Replace the group entry at an index with one single-id entry per member,
+   * sharing its snapshot command. The singles are only ever settled or
+   * delegated, never locally undone (a press with no main channel keeps the
+   * whole group and takes the local snapshot undo instead), so sharing the
+   * command cannot resurrect a wrong intermediate state. Undo order keeps
+   * the oldest member first; redo order reverses it, so the first member is
+   * the redo top main would replay next.
+   */
+  private expandGroupAt(stack: HistoryEntry[], index: number, redoOrder: boolean): void {
+    const entry = stack[index]!;
+    const ids = entryMainIds(entry);
+    if (ids.length < 2) return;
+    const singles: HistoryEntry[] = ids.map((mainEntryId) => ({
+      id: this.nextEntryId++,
+      command: entry.command,
+      version: entry.version,
+      origin: { origin: 'main' as const, mainEntryId },
+    }));
+    stack.splice(index, 1, ...(redoOrder ? singles.reverse() : singles));
+  }
+
+  /**
+   * Expand the top group entry of a stack into single-id entries so a
+   * whole-group delegation can address main one member at a time, in
+   * delegation order (undo: top member first; redo: first member first).
+   * Returns those ids, or null when the top entry is not a group. One stack
+   * rewrite is one revision, so a watcher reporting the stacks sees the
+   * singles replace the group before the first delegated call is made.
+   */
+  splitTopMainGroup(direction: 'undo' | 'redo'): number[] | null {
+    const stack = direction === 'undo' ? this.undoStack : this.redoStack;
+    const topIndex = stack.length - 1;
+    const top = stack[topIndex];
+    if (!top?.origin?.mainEntryIds || top.origin.mainEntryIds.length < 2) return null;
+    const ids = [...top.origin.mainEntryIds];
+    this.expandGroupAt(stack, topIndex, direction === 'redo');
+    this.revision += 1;
+    return direction === 'undo' ? ids.reverse() : ids;
+  }
+
+  /**
+   * Fold the top singles of the stack a completed group delegation settled
+   * onto back into one group entry, so the reverse press is again one whole
+   * group step. For an undo delegation the settled singles sit on redo in
+   * delegation order; for a redo delegation they sit on undo in group
+   * order. The fold is exact or nothing: any entry mismatch leaves the
+   * singles in place, which remain a consistent, delegable representation.
+   * Returns the group ids, or null when the top singles are not this group.
+   */
+  collapseTopMainGroup(direction: 'undo' | 'redo', ascendingIds: readonly number[]): number[] | null {
+    const stack = direction === 'undo' ? this.redoStack : this.undoStack;
+    if (ascendingIds.length < 2 || stack.length < ascendingIds.length) return null;
+    const expectedSegment = direction === 'undo'
+      ? [...ascendingIds].reverse()
+      : [...ascendingIds];
+    const segment = stack.slice(stack.length - ascendingIds.length);
+    const matches = segment.every((entry, index) => (
+      entry.origin !== undefined
+      && !entry.origin.mainEntryIds
+      && entry.origin.mainEntryId === expectedSegment[index]
+    ));
+    if (!matches) return null;
+    const [first] = segment;
+    const groupEntry: HistoryEntry = {
+      id: this.nextEntryId++,
+      command: first!.command,
+      version: first!.version,
+      origin: {
+        origin: 'main',
+        mainEntryId: ascendingIds[ascendingIds.length - 1]!,
+        mainEntryIds: [...ascendingIds],
+      },
+    };
+    stack.splice(stack.length - ascendingIds.length, ascendingIds.length, groupEntry);
+    this.revision += 1;
+    return [...ascendingIds];
+  }
+
+  /**
    * Line this shadow stack up with a main-side transition onto `mainEntryId`,
    * instead of appending yet another snapshot of it.
    *
@@ -466,19 +573,33 @@ export class CommandHistory {
   reconcileMainEntry(mainEntryId: number): MainEntryReconciliation {
     let undoIndex = -1;
     for (let i = this.undoStack.length - 1; i >= 0; i -= 1) {
-      if (this.undoStack[i]!.origin?.mainEntryId === mainEntryId) {
+      if (entryStandsFor(this.undoStack[i]!, mainEntryId)) {
         undoIndex = i;
         break;
       }
     }
     if (undoIndex !== -1) {
-      const above = this.undoStack.slice(undoIndex + 1);
+      let above = this.undoStack.slice(undoIndex + 1);
       if (above.some((entry) => !entry.origin)) {
         return {
           kind: 'blocked',
           reason: 'Cannot adopt the main process step: newer local edits sit above it '
             + 'in this window.',
         };
+      }
+      // Main moved back onto a member below a group top. The merged-order
+      // guard refuses that transition while the group is this window top step,
+      // so reaching it means a report raced the undo; either way the shadow
+      // must follow main exactly. Expanding the group into singles first lets
+      // the members above the target settle to redo individually, in main
+      // order, instead of stranding the whole group on the wrong stack.
+      const found = this.undoStack[undoIndex]!;
+      const foundIds = entryMainIds(found);
+      if (foundIds.length > 1 && foundIds[foundIds.length - 1] !== mainEntryId) {
+        const targetOffset = foundIds.indexOf(mainEntryId);
+        this.expandGroupAt(this.undoStack, undoIndex, false);
+        undoIndex += targetOffset;
+        above = this.undoStack.slice(undoIndex + 1);
       }
       // Top first, so the redo stack keeps main's LIFO order.
       for (let i = above.length - 1; i >= 0; i -= 1) this.redoStack.push(above[i]!);
@@ -488,12 +609,32 @@ export class CommandHistory {
     }
     let redoIndex = -1;
     for (let i = this.redoStack.length - 1; i >= 0; i -= 1) {
-      if (this.redoStack[i]!.origin?.mainEntryId === mainEntryId) {
+      if (entryStandsFor(this.redoStack[i]!, mainEntryId)) {
         redoIndex = i;
         break;
       }
     }
     if (redoIndex !== -1) {
+      // A group on redo expands to singles in redo order (first member on
+      // top) before the buried-check below, for the same reason as the undo
+      // expansion above: main can only have redone onto the first member, and
+      // any other member is then correctly buried under newer undone steps.
+      const foundRedo = this.redoStack[redoIndex]!;
+      const foundRedoIds = entryMainIds(foundRedo);
+      if (foundRedoIds.length > 1
+        && (mainEntryId !== foundRedoIds[0]
+          || redoIndex !== this.redoStack.length - 1)) {
+        return {
+          kind: 'blocked',
+          reason: 'Cannot adopt the main process redo: newer undone steps sit above it '
+            + 'in this window.',
+        };
+      }
+      if (foundRedoIds.length > 1) {
+        this.expandGroupAt(this.redoStack, redoIndex, true);
+        // The first member is now the top single of the expanded segment.
+        redoIndex += foundRedoIds.length - 1;
+      }
       if (redoIndex !== this.redoStack.length - 1) {
         return {
           kind: 'blocked',
