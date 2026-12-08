@@ -89,6 +89,13 @@ interface MainSyncMetadata {
    */
   mainEntryId?: number;
   filePath?: string | null;
+  /**
+   * The session sequence this broadcast drew from main's one counter. The
+   * same counter renderer broadcasts and the undo/redo reply watermark draw
+   * from, so a held push at or below the watermark predates the settled step
+   * and one above it followed it.
+   */
+  sequence?: number;
 }
 
 interface PendingLocalSync {
@@ -112,6 +119,7 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
     kind?: unknown;
     mainEntryId?: unknown;
     filePath?: unknown;
+    sequence?: unknown;
   };
   // A filePath that is neither a path nor absent is not a tag this window can
   // act on, so the whole tag is refused and the push falls back to the
@@ -129,8 +137,27 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
       || candidate.mainEntryId < 1)) {
     return false;
   }
+  // The sequence is different: an invalid one is treated as absent (see
+  // `mainPushSequence`), never as a reason to refuse the whole tag. Refusing
+  // it would downgrade a tagged edit to the untagged default over a field this
+  // window can simply do without, while the kind and entry id are still sound.
   return candidate.source === 'main'
     && (candidate.kind === 'edit' || candidate.kind === 'playhead');
+}
+
+/**
+ * The sequence a main push carries, or undefined when it carries none this
+ * window can act on: untagged pushes, and tags whose sequence is not a safe
+ * non-negative integer, are seq-absent and keep the legacy behaviour.
+ */
+function mainPushSequence(metadata: unknown): number | undefined {
+  if (!isMainSyncMetadata(metadata)) return undefined;
+  const sequence = metadata.sequence;
+  return typeof sequence === 'number'
+    && Number.isSafeInteger(sequence)
+    && sequence >= 0
+    ? sequence
+    : undefined;
 }
 
 /**
@@ -149,13 +176,14 @@ function mainOriginOf(metadata: unknown): HistoryEntryOrigin | undefined {
 
 /**
  * What `editor:undo` / `editor:redo` answer: a controller boolean, its
- * project, the renderer sync sequence main had accepted when it applied the
- * step, and a refusal reason.
+ * project, the session sequence main had reached when it applied the step,
+ * the session's held file path when its record has one, and a refusal reason.
  */
 interface MainHistoryReply {
   success?: unknown;
   data?: unknown;
   sequence?: unknown;
+  filePath?: unknown;
   /** The main entry a successful redo replayed, when the handler names it. */
   entryId?: unknown;
   error?: unknown;
@@ -163,6 +191,19 @@ interface MainHistoryReply {
 
 function asMainHistoryReply(value: unknown): MainHistoryReply {
   return typeof value === 'object' && value !== null ? value as MainHistoryReply : {};
+}
+
+/**
+ * The held file path a successful reply carries, or undefined when it carries
+ * none this window can act on. Null is a real answer — the session holds a
+ * document with no file — so only an absent or unusable value is undefined,
+ * and only undefined leaves the window's own path untouched.
+ */
+function mainHistoryReplyFilePath(reply: MainHistoryReply): string | null | undefined {
+  if (reply.filePath === null) return null;
+  return typeof reply.filePath === 'string' && reply.filePath.length > 0
+    ? reply.filePath
+    : undefined;
 }
 
 /**
@@ -347,6 +388,10 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // When true, the next controller change came from adopting a main push and
   // must NOT be re-synced back to main.
   let adopting = false;
+  // When true, this window is adopting a delegated reply's file path locally
+  // only: the store change that adoption makes must not be reported back to
+  // main as this window's own path (see adoptReplyFilePath).
+  let adoptingReplyPath = false;
   // The highest renderer-origin snapshot order this window has accepted,
   // either from a sibling event or from the sync acknowledgement.
   let rendererSequence = 0;
@@ -627,6 +672,16 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    */
   function applyMainPush(project: unknown, incoming: string, metadata?: unknown): void {
     try {
+      // A sequenced main push at or below the gate this window has already
+      // accepted (or been settled past, by a delegation reply) is stale: main
+      // broadcast the state it now holds after this snapshot, so adopting it
+      // would restore content that has already been superseded. This is the
+      // same gate sibling renderer pushes are held to, now fed by main's own
+      // broadcasts because both draw from the one session counter. A push
+      // with no usable sequence is seq-absent and passes, as it always did.
+      const sequence = mainPushSequence(metadata);
+      if (sequence !== undefined && sequence <= rendererSequence) return;
+
       // This window's own state, echoed back. Checked before the pending-local
       // guard below, because an echo is not a change from another editor: main
       // demonstrably already holds it, so refusing it costs nothing whatever
@@ -639,6 +694,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // announcement on applying the push, and skipping it here left the path
       // riding every later push for the life of the session.
       if (mirror.isEcho(incoming)) {
+        // An echo is still a broadcast on the session order: consume its
+        // sequence, or a later replay of a snapshot broadcast before it could
+        // be taken for newer than the state main demonstrably holds.
+        if (sequence !== undefined) {
+          rendererSequence = Math.max(rendererSequence, sequence);
+        }
         if (isMainSyncMetadata(metadata) && metadata.filePath !== undefined) {
           adoptSessionDocument(project, metadata.filePath, confirmSessionPath);
         }
@@ -673,6 +734,13 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (pendingLocal) {
         reportDroppedSync(isMainSyncMetadata(metadata) ? metadata.kind : 'edit');
         return;
+      }
+
+      // Taken in from here: consume the sequence, so a replay of any snapshot
+      // broadcast before this one is gated out above instead of being adopted
+      // a second time over the state it preceded.
+      if (sequence !== undefined) {
+        rendererSequence = Math.max(rendererSequence, sequence);
       }
 
       // Main demonstrably holds this state, so it need not be echoed back.
@@ -807,6 +875,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   //     panel never changes the path (it only ever mirrors the session's), so it
   //     reports nothing and cannot clear another window's document.
   const offPathReport = useProjectStore.subscribe((state, previous) => {
+    if (adoptingReplyPath) return;
     if (state.filePath === previous.filePath) return;
     // A window holding no project of its own has no standing to clear the
     // session's file. A reloading window's store comes back empty, and a read
@@ -890,14 +959,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     }
     if (reply) applyMainHistoryReply(direction, origin, reply, generation);
     // Held pushes are normally the echo of the state just adopted, and are
-    // dropped by the mirror. A held CURSOR push is the one that can be older
-    // than the reply: it may have been sent before main processed the step, and
-    // its snapshot then carries the pre-step content. A cursor is not work, so
-    // the position is dropped rather than applied over the settled project;
-    // telling a stale edit push from a newer one needs an ordering key, which
-    // is the follow-up sequence work.
+    // dropped by the mirror. A held sequenced push needs no content guess:
+    // the reply advanced the gate to main's sequence when it processed the
+    // step, so a held main push at or below it predates the step and is gated
+    // out in applyMainPush, and one above it followed the step and applies.
+    // The content heuristic below is the legacy fallback for seq-absent
+    // pushes only: a held CURSOR push with no sequence may have been sent
+    // before main processed the step, and its snapshot then carries the
+    // pre-step content. A cursor is not work, so the position is dropped
+    // rather than applied over the settled project.
     for (const held of queuedInboundPushes.splice(0)) {
       if (!isRendererSyncMetadata(held.metadata)
+        && mainPushSequence(held.metadata) === undefined
         && isMainSyncMetadata(held.metadata) && held.metadata.kind === 'playhead'
         && !sameProjectExceptPlayhead(controller.getProject(), held.project as Project)) {
         continue;
@@ -969,6 +1042,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // The settle moved the step to the other stack without notifying, so the
     // session would otherwise keep ordering against the pre-undo snapshot.
     reportHistory();
+    // The reply's held path, taken with the settled project it belongs to: a
+    // held push gated out at drain may be the broadcast that carried the path
+    // announcement, and another window applying it spends that announcement
+    // for the session, so this window cannot depend on that push for the path.
+    adoptReplyFilePath(reply);
     gateRendererSequence(reply);
     useProjectStore.getState().clearUndoRefusal();
   }
@@ -1008,18 +1086,47 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       reportHistory();
     }
     mirror.markConfirmed(JSON.stringify(reply.data));
+    adoptReplyFilePath(reply);
     gateRendererSequence(reply);
     useProjectStore.getState().clearUndoRefusal();
   }
 
   /**
-   * Advance the sibling-sequence gate by the reply's sequence.
+   * Adopt a successful reply's held file path together with its project, so
+   * the store names the file the settled project belongs to even when the
+   * held push that announced the path is gated out at drain.
+   */
+  function adoptReplyFilePath(reply: MainHistoryReply): void {
+    const filePath = mainHistoryReplyFilePath(reply);
+    if (filePath === undefined) return;
+    // Adopted locally only, never confirmed back: a settled reply's path was
+    // main's record when the reply was produced, and main may since have
+    // switched documents the held pushes have not delivered yet (a
+    // new_project clearing the record to null, say). Reporting this path
+    // back then would not spend an announcement — main's consume treats a
+    // report that does not match its record as this window's own authored
+    // write and arms it, pairing the old path with the new document's next
+    // push. So neither the same-path confirmation nor the store-change
+    // report fires for a reply path. The announcement stays pending in main
+    // until a push adoption confirms it as pushes do, or a later switch
+    // supersedes it; a genuine local path change still reports and arms.
+    adoptingReplyPath = true;
+    try {
+      adoptSessionDocument(reply.data, filePath, () => {});
+    } finally {
+      adoptingReplyPath = false;
+    }
+  }
+
+  /**
+   * Advance the session-sequence gate by the reply's sequence.
    *
-   * Main tells us how far its renderer-sync order had advanced when it applied
-   * the step. A held sibling snapshot at or below that sequence was accepted
+   * Main tells us how far its one session order had advanced when it applied
+   * the step. A held snapshot — a sibling's, or main's own broadcast, both of
+   * which draw from that order — at or below that sequence was broadcast
    * BEFORE the step and still carries the project as it was then; advancing
    * the gate makes its replay a no-op instead of restoring content main has
-   * already undone. A sibling edit accepted after the step carries a higher
+   * already undone. A push broadcast after the step carries a higher
    * sequence and still applies.
    */
   function gateRendererSequence(reply: MainHistoryReply): void {

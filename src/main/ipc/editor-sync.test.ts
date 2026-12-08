@@ -23,6 +23,7 @@ import {
   resetSessions,
   type SessionWindow,
 } from '../sessions';
+import { recordSessionProjectPath } from '../session-project-path';
 import type { EditorController } from '../../shared/editor/controller';
 
 type MockIpcHandler = (
@@ -120,7 +121,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     // cannot be mistaken for the renderer tag that selects the silent branch.
     // It names the main history entry it carries, so the window can delegate
     // that step's undo back here.
-    expect(mainA.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', mainEntryId: 1 });
+    expect(mainA.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1 });
   });
 
   it('tags a cursor move as a playhead, not an edit', async () => {
@@ -136,7 +137,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 
     expect(session.controller.canUndo()).toBe(false);
     expect(main.calls).toHaveLength(1);
-    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'playhead' });
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'playhead', sequence: 1 });
     expect(JSON.parse(main.calls[0].args[0] as string).timeline.playheadFrame).toBe(120);
   });
 
@@ -165,7 +166,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
       await settle();
 
       expect(main.calls).toHaveLength(1);
-      expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', mainEntryId: 1 });
+      expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1 });
       const pushed = JSON.parse(main.calls[0].args[0] as string);
       expect(pushed.name).toBe('Agent rename');
       expect(pushed.timeline.playheadFrame).toBe(90);
@@ -189,7 +190,81 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     // entry, so naming only the last would let one UI undo reverse one command
     // and drop the entry that stood for all three; the batch keeps the local
     // snapshot undo until turn grouping lands.
-    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit' });
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+  });
+
+  it('sequences consecutive main pushes with strictly increasing values', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    const panel = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, panel);
+    attachSessionEditorPush(session);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    await settle();
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+
+    expect(main.calls).toHaveLength(2);
+    const sequences = main.calls.map((call) => (call.args[1] as { sequence: number }).sequence);
+    expect(sequences).toEqual([1, 2]);
+    expect(sequences[1]).toBeGreaterThan(sequences[0]);
+    // One broadcast, one value: every window of the session gets the same tag.
+    expect(panel.calls.map((call) => call.args[1])).toEqual(main.calls.map((call) => call.args[1]));
+  });
+
+  it('draws exactly one sequence for a collapsed burst', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+
+    expect(main.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual(
+      expect.objectContaining({ source: 'main', kind: 'edit', sequence: 1 }),
+    );
+
+    // The next broadcast proves the burst consumed one increment, not three.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Four' });
+    await settle();
+    expect(main.calls).toHaveLength(2);
+    expect((main.calls[1].args[1] as { sequence: number }).sequence).toBe(2);
+  });
+
+  it('interleaves renderer accepts and main pushes on one counter', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    const detached = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, detached);
+    attachSessionEditorPush(session);
+
+    const rendererOne = await syncFrom(1, {
+      ...session.controller.getProject(),
+      name: 'Renderer one',
+    }) as { sequence: number };
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Agent one' });
+    await settle();
+    const rendererTwo = await syncFrom(2, {
+      ...session.controller.getProject(),
+      name: 'Renderer two',
+    }) as { sequence: number };
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Agent two' });
+    await settle();
+
+    const mainSequences = main.calls
+      .filter((call) => (call.args[1] as { source: string }).source === 'main')
+      .map((call) => (call.args[1] as { sequence: number }).sequence);
+    expect([rendererOne.sequence, mainSequences[0], rendererTwo.sequence, mainSequences[1]])
+      .toEqual([1, 2, 3, 4]);
+    expect(rendererOne.sequence).toBe(1);
+    expect(rendererTwo.sequence).toBe(3);
   });
 
   it('skips destroyed windows and leaves other sessions silent', async () => {
@@ -348,6 +423,7 @@ describe('editor:undo / editor:redo', () => {
     success: boolean;
     data: { name: string };
     error?: string;
+    filePath?: string | null;
   } {
     const handler = electronMocks.handlers.get(channel);
     if (!handler) throw new Error(`${channel} handler was not registered`);
@@ -355,6 +431,7 @@ describe('editor:undo / editor:redo', () => {
       success: boolean;
       data: { name: string };
       error?: string;
+      filePath?: string | null;
     };
   }
 
@@ -377,6 +454,18 @@ describe('editor:undo / editor:redo', () => {
     expect(response.data.name).toBe(original);
     expect(session.controller.getProject().name).toBe(original);
     expect(session.controller.canUndo()).toBe(false);
+  });
+
+  it('carries the held session file path on a successful undo/redo reply', () => {
+    const session = createSession();
+    addWindow(session.id, fakeWindow(1));
+    recordSessionProjectPath(session, 'C:\\projects\\held.vproj');
+    mainSideEdit(session.controller, 'Agent rename');
+
+    // A held push gated out at the window's drain may be the one broadcast
+    // that announced this path, so the settled reply must carry it.
+    expect(invoke('editor:undo', 1).filePath).toBe('C:\\projects\\held.vproj');
+    expect(invoke('editor:redo', 1).filePath).toBe('C:\\projects\\held.vproj');
   });
 
   it('re-applies the undone edit with redo', () => {
@@ -515,10 +604,12 @@ describe('editor:undo / editor:redo', () => {
       name: 'Edited in main',
     });
     await settle();
-    expect(response).toEqual({ success: true, sequence: 1 });
+    // One counter for the session: the main push above drew sequence 1, so
+    // this renderer broadcast is acknowledged with the next value.
+    expect(response).toEqual({ success: true, sequence: 2 });
     expect(main.calls).toHaveLength(1);
     expect(detached.calls).toHaveLength(2);
-    expect(detached.calls[1].args[1]).toEqual({ source: 'renderer', sequence: 1 });
+    expect(detached.calls[1].args[1]).toEqual({ source: 'renderer', sequence: 2 });
     expect(JSON.parse(detached.calls[1].args[0] as string).name).toBe('Edited in main');
     expect(otherMain.calls).toEqual([]);
 

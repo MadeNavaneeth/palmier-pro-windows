@@ -763,7 +763,8 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
 
     useTimelineStore.getState().undo();
     // Sent before main processed the undo: it carries the pre-undo document
-    // plus a cursor, and it is held until the reply.
+    // plus a cursor, and it is held until the reply. It carries no sequence,
+    // so the legacy seq-absent content heuristic is what drops it.
     const stale = new EditorController(controller().getProject());
     stale.setPlayhead(45);
     window.apply(JSON.stringify(stale.getProject()), { source: 'main', kind: 'playhead' });
@@ -773,6 +774,112 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     // A cursor is not work: the older document it came with is dropped, and
     // only the settled project stands.
     expect(controller().getProject().name).toBe('Settled');
+    window.sync.dispose();
+  });
+
+  it('does not apply a held main edit at or below the reply sequence', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Broadcast before main processed the undo, so it carries the pre-step
+    // document in an edit snapshot, held until the reply. Its sequence is the
+    // reply's own watermark: at the gate, therefore stale.
+    window.apply(JSON.stringify(projectWithWork('Stale held edit')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+    });
+    resolveReply!({ success: true, data: createEmptyProject('Settled'), sequence: 5 });
+    await flushDelegation();
+
+    // Only the settled project stands, and the held edit left no undo step.
+    expect(controller().getProject().name).toBe('Settled');
+    expect(controller().canUndo()).toBe(false);
+    expect(controller().canRedo()).toBe(true);
+    window.sync.dispose();
+  });
+
+  it('applies a held main edit above the reply sequence', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Broadcast after main processed the step, so it is newer than the reply
+    // and must survive the drain even though it arrived during the flight.
+    window.apply(JSON.stringify(projectWithWork('Newer held edit')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 6,
+    });
+    resolveReply!({ success: true, data: createEmptyProject('Settled'), sequence: 5 });
+    await flushDelegation();
+
+    expect(controller().getProject().name).toBe('Newer held edit');
+    expect(controller().canUndo()).toBe(true);
+    window.sync.dispose();
+  });
+
+  it('adopts the reply file path when the held push announcing it is gated out', async () => {
+    const resolvers: Array<(reply: unknown) => void> = [];
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolvers.push(resolve);
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // Settle the step onto the redo stack first, so the press under test is a
+    // delegated redo of the adopted main step.
+    useTimelineStore.getState().undo();
+    resolvers[0]({ success: true, data: createEmptyProject('Before agent') });
+    await flushDelegation();
+    expect(controller().canRedo()).toBe(true);
+    // A loaded window follows the session document; an unloaded one waits for
+    // its pull and would (correctly) not adopt the reply's path here.
+    useProjectStore.setState({ isLoaded: true, filePath: 'C:\\projects\\before.vproj' });
+    window.reports.length = 0;
+
+    useTimelineStore.getState().redo();
+    // Broadcast before main processed the redo: gated out at drain by the
+    // reply watermark, but it is the broadcast carrying the switched file's
+    // announcement — another window applying it would spend that announcement
+    // for the session, so the path must arrive with the reply instead.
+    window.apply(JSON.stringify(projectWithWork('Stale held edit')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+    resolvers[1]({
+      success: true,
+      data: createEmptyProject('Settled by redo'),
+      sequence: 5,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+    await flushDelegation();
+
+    // The settled project stands, named and filed as the reply's document,
+    // and the gated edit left no step of its own.
+    expect(controller().getProject().name).toBe('Settled by redo');
+    expect(useProjectStore.getState().filePath).toBe('C:\\projects\\switched.vproj');
+    expect(useProjectStore.getState().name).toBe('Settled by redo');
+    // Adopted locally only: the reply path was never reported back, so it
+    // cannot re-arm in main if the session record has since moved on (a
+    // new_project after the reply was produced, say). Local path changes
+    // still report and arm, as the path-reporting suites pin.
+    expect(window.reports).toEqual([]);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 7 });
     window.sync.dispose();
   });
 
