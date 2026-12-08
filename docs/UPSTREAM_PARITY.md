@@ -46,11 +46,11 @@ titles are discovery aids, not sufficient implementation specifications.
 
 - Upstream repository: `palmier-io/palmier-pro`
 - Upstream branch: `main`
-- Upstream baseline: `2b62304f44d83e2b5dd3d5f1fe23fa4fa5b399ef`
-- Baseline date: 2026-12-05
-- Windows audit date: 2026-12-06
-- Upstream release at baseline: v1.0.0 appcast (source development retired via PR #578; the `eeafde2` → `64b55e3` → `1f64f28` → `2b62304` moves are `appcast.xml` only, like `21f756e` → `eeafde2`, with no source, issue, or PR movement except #39's updated stamp)
-- Previous baseline: `64b55e398feabb8fbd04dddc2e1d06ecee6c1623` (v1.0.0-beta.7 appcast, 2026-12-01); before that `eeafde20086b1dffb01ccb59da80e470abadeda8` (v0.10.1 appcast, 2026-09-26); before that `21f756e0a018fa670a38b2c8b02d5ab25515ec53` (v0.10.0 appcast, 2026-09-23), `b4b1333f9404a2ca8a9509443955cd1c501de480` (v0.9.0, 2026-09-09), and `8805801fa4df8bc2dbc57cb0a854a1f5108f95c6` (v0.7.7+, 2026-08-24); the v0.7.0–v0.7.6 changes are triaged in the rows below
+- Upstream baseline: `23ea3053ec9e059ce5c4ad1cbd95a6aab4365df2`
+- Baseline date: 2026-12-07
+- Windows audit date: 2026-12-08
+- Upstream release at baseline: v1.0.1 appcast (source development retired via PR #578; the `eeafde2` → `64b55e3` → `1f64f28` → `2b62304` → `23ea305` moves are `appcast.xml` only, like `21f756e` → `eeafde2`, with no source or PR movement and no new issues; #593 closed upstream, taking the open-issue count from 73 to 72)
+- Previous baseline: `2b62304f44d83e2b5dd3d5f1fe23fa4fa5b399ef` (v1.0.0 appcast, 2026-12-05); before that `64b55e398feabb8fbd04dddc2e1d06ecee6c1623` (v1.0.0-beta.7 appcast, 2026-12-01); before that `eeafde20086b1dffb01ccb59da80e470abadeda8` (v0.10.1 appcast, 2026-09-26); before that `21f756e0a018fa670a38b2c8b02d5ab25515ec53` (v0.10.0 appcast, 2026-09-23), `b4b1333f9404a2ca8a9509443955cd1c501de480` (v0.9.0, 2026-09-09), and `8805801fa4df8bc2dbc57cb0a854a1f5108f95c6` (v0.7.7+, 2026-08-24); the v0.7.0–v0.7.6 changes are triaged in the rows below
 
 ## High-Priority Parity Ledger
 
