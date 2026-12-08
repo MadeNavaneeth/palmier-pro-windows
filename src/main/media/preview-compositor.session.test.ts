@@ -24,15 +24,17 @@ import {
   type PreviewCompositor,
 } from './preview-compositor';
 
+type IpcHandler = (...args: unknown[]) => unknown;
+
 const { ipcHandlers, fromWebContents, decodeWaiters } = vi.hoisted(() => ({
-  ipcHandlers: new Map<string, (...args: any[]) => any>(),
+  ipcHandlers: new Map<string, IpcHandler>(),
   fromWebContents: vi.fn(),
   decodeWaiters: [] as Array<(frame: unknown) => void>,
 }));
 
 vi.mock('electron', () => ({
   ipcMain: {
-    handle: (channel: string, listener: (...args: any[]) => any) => {
+    handle: (channel: string, listener: IpcHandler) => {
       ipcHandlers.set(channel, listener);
     },
   },

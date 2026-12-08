@@ -114,3 +114,40 @@ describe('loop region (upstream PR #428)', () => {
     expect(useTimelineStore.getState().isPlaying).toBe(false);
   });
 });
+
+describe('composition duration changes during playback', () => {
+  function seedClip(): string {
+    const { controller } = useTimelineStore.getState();
+    controller.addMedia({
+      id: 'v',
+      path: '/v.mp4',
+      filename: 'v.mp4',
+      type: 'video',
+      duration: 6000,
+      fileSize: 1,
+      addedAt: new Date().toISOString(),
+    });
+    return controller.addClip({ assetId: 'v', trackId: 'v1', startFrame: 0, durationFrames: 100 });
+  }
+
+  it('stops at the new end after a clip is shortened mid-playback', () => {
+    const clipId = seedClip();
+    const before = useTimelineStore.getState().getProjectDuration();
+    // 100 frames of material plus the store's 90-frame drop pad.
+    expect(before).toBe(190);
+
+    // Play from inside the old end but past the end the trim will leave.
+    startPlayback(1, before - 40);
+    const { controller } = useTimelineStore.getState();
+    controller.trimClipEdge(clipId, 'right', -90, false, 'single');
+
+    const after = useTimelineStore.getState().getProjectDuration();
+    expect(after).toBe(100);
+
+    advanceOneFrame();
+
+    // A stale cached extent would have let the playhead run on to 151.
+    expect(useTimelineStore.getState().getPlayhead()).toBe(after);
+    expect(engine?.isPlaying()).toBe(false);
+  });
+});

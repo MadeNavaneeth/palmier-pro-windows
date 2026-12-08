@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { Clip } from '../types/project';
+import { sanitizeMotion } from '../media/motion';
 import {
   sanitizeTitleText,
   escapeDrawtext,
@@ -20,6 +21,9 @@ import {
   sanitizeTitleVariationWdth,
   sanitizeTitleVariationWght,
   titleVariationSettings,
+  hasAnimatedTitleSize,
+  titleFontSizeExpression,
+  titleTextScaleAt,
 } from './title';
 
 describe('sanitizeTitleText', () => {
@@ -356,5 +360,97 @@ describe('isAdvancedTitle (the one bake gate)', () => {
     expect(isAdvancedTitle(plain)).toBe(false);
     expect(rendererBakeGate(plain)).toBe(false);
     expect(mainBakeGate(plain)).toBe(false);
+  });
+});
+
+describe('animated text size (#539: scale tracks reuse)', () => {
+  const scaleClip = (overrides: Partial<Clip> = {}): Clip => ({
+    type: 'title',
+    scaleX: 1,
+    scaleY: 1,
+    ...overrides,
+  } as Clip);
+
+  it('is 1 without a scale track and for non-title clips', () => {
+    expect(titleTextScaleAt(scaleClip(), 10)).toBe(1);
+    expect(hasAnimatedTitleSize(scaleClip())).toBe(false);
+    expect(titleTextScaleAt(scaleClip({
+      type: 'video',
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    }), 15)).toBe(1);
+  });
+
+  it('samples the minimum of the per-axis ratios against the static scale', () => {
+    const clip = scaleClip({
+      scaleX: 2,
+      scaleY: 1,
+      motionScaleX: [{ frame: 0, value: 2 }, { frame: 30, value: 6 }],
+      motionScaleY: [{ frame: 0, value: 1 }, { frame: 30, value: 1.5 }],
+    });
+    // Frame 15: sx ratio 4/2 = 2, sy ratio 1.25/1 = 1.25 — the minimum wins,
+    // mirroring upstream textScaleAt (matching ratios grow uniformly).
+    expect(titleTextScaleAt(clip, 15)).toBeCloseTo(1.25, 9);
+    expect(titleTextScaleAt(clip, 0)).toBe(1);
+    expect(titleTextScaleAt(clip, 30)).toBe(1.5);
+    // Clamped outside the ends, like evaluateMotion everywhere else.
+    expect(titleTextScaleAt(clip, 90)).toBe(1.5);
+  });
+
+  it('treats a missing axis track as ratio 1 and honors easing', () => {
+    const clip = scaleClip({
+      motionScaleX: sanitizeMotion([{ frame: 0, value: 1, easing: 'easeIn' }, { frame: 30, value: 3 }]),
+    });
+    // easeIn midpoint is 0.25 of the way: 1 + 2*0.25 = 1.5. The absent
+    // Y axis does not cap the factor at 1 (per-axis tracks, min over the
+    // animated axes only).
+    expect(titleTextScaleAt(clip, 15)).toBeCloseTo(1.5, 9);
+  });
+
+  it('degrades hostile tracks and static scales to static size', () => {
+    expect(titleTextScaleAt(scaleClip({
+      motionScaleX: [{ frame: 0, value: -1 }, { frame: 30, value: -2 }],
+    }), 15)).toBe(1);
+    expect(titleTextScaleAt(scaleClip({
+      scaleX: 0,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    }), 15)).toBe(1);
+  });
+
+  it('builds a quoted min-ratio fontsize expression, and none when static', () => {
+    const clip = scaleClip({
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      motionScaleY: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    });
+    const expr = titleFontSizeExpression(clip, 108, 1 / 30);
+    expect(expr).toBeDefined();
+    expect(expr).toContain('max(8,108.0000*('); // 8px floor mirrors drawTitle
+    expect(expr).toContain('min(');
+    expect(expr).toContain('if(lte(t,');
+    expect(expr).toContain('if(gt(');
+    expect(titleFontSizeExpression(scaleClip(), 108, 1 / 30)).toBeUndefined();
+    expect(titleFontSizeExpression(scaleClip({
+      scaleX: 0,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    }), 108, 1 / 30)).toBeUndefined();
+    const single = titleFontSizeExpression(scaleClip({
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    }), 108, 1 / 30);
+    expect(single).toBeDefined();
+    expect(single).not.toContain('min(');
+  });
+
+  it('clamps each axis to its first value before the first keyframe (preview parity)', () => {
+    // Keys (60,1),(90,2) at 30fps: at frame 45 (1.5s) preview clamps to
+    // factor 1, while the raw motionExpression first segment extrapolates
+    // to 0.5. The title expression must clamp per axis before 2.000000s
+    // and keep the segment interpolation between the keys unchanged.
+    const clip = scaleClip({
+      motionScaleX: [{ frame: 60, value: 1 }, { frame: 90, value: 2 }],
+    });
+    expect(titleTextScaleAt(clip, 45)).toBe(1);
+    const expr = titleFontSizeExpression(clip, 108, 1 / 30);
+    expect(expr).toBeDefined();
+    expect(expr).toContain('if(lt(t,2.000000),1.0000,if(lte(t,3.000000),1.0000+1.000000*');
+    expect(expr).toContain('max(8,');
   });
 });

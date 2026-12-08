@@ -5,6 +5,7 @@ import { EditorController } from '../../shared/editor/controller';
 import {
   generatedMediaAssetFromProbe,
   generationStartRequest,
+  groupModelsByCapability,
   referenceImageChoices,
 } from './GenerateDialog';
 
@@ -74,6 +75,46 @@ describe('GenerateDialog generated asset import', () => {
 
     expect(attached.generatedBy?.referenceImagePath).toBe('C:/library/still.png');
     expect(cleared.generatedBy).not.toHaveProperty('referenceImagePath');
+  });
+});
+
+describe('GenerateDialog model grouping', () => {
+  it('keeps the flat catalog when no model has metadata', () => {
+    const models = ['m1', 'm2'];
+    expect(groupModelsByCapability(models, undefined))
+      .toEqual([{ label: '', models }]);
+    expect(groupModelsByCapability(models, {}))
+      .toEqual([{ label: '', models }]);
+    // Entries only for models outside this type change nothing either.
+    expect(groupModelsByCapability(models, { other: { input: ['text'] } }))
+      .toEqual([{ label: '', models }]);
+  });
+
+  it('groups by documented input capability, preserving catalog order', () => {
+    expect(groupModelsByCapability(
+      ['txt2img', 'img2img', 'txt2video'],
+      {
+        txt2img: { input: ['text'], output: ['image'] },
+        img2img: { input: ['text', 'image'], output: ['image'] },
+        txt2video: { input: ['text'], output: ['video'] },
+      },
+    )).toEqual([
+      { label: 'Text only', models: ['txt2img', 'txt2video'] },
+      { label: 'Text + image', models: ['img2img'] },
+    ]);
+  });
+
+  it('keeps an omitted input list unknown and reserves Text only for an explicit one', () => {
+    expect(groupModelsByCapability(
+      ['described-only', 'undocumented', 'text-only'],
+      {
+        'described-only': { description: 'No input list published.' },
+        'text-only': { input: ['text'] },
+      },
+    )).toEqual([
+      { label: 'Other', models: ['described-only', 'undocumented'] },
+      { label: 'Text only', models: ['text-only'] },
+    ]);
   });
 });
 

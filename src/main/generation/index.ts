@@ -15,22 +15,32 @@ import type {
 import { pruneGenerationCache } from './util';
 import { FalProvider } from './provider-fal';
 import { ReplicateProvider } from './provider-replicate';
-import { HiggsFieldProvider } from './provider-higgsfield';
 import {
   cancelGeneration,
   GenerationTimeoutError,
   configureGenerationProvider,
   configuredProvidersFor,
+  getGenerationProvider,
   listGenerationProviders,
   registerGenerationProvider,
   runGeneration,
+  validateGenerationDuration,
 } from './manager';
 
 // Builtin providers are registered here rather than in the manager so the
 // executor-facing module stays import-clean of Electron transitives.
 registerGenerationProvider(new FalProvider());
 registerGenerationProvider(new ReplicateProvider());
-registerGenerationProvider(new HiggsFieldProvider());
+// Higgs Field is intentionally not registered: its diffuse-v1/diffuse-v1-turbo
+// models have no official-API counterpart (live-verified 2026-12-06) and the
+// old adapter contract (single Bearer key, POST /v1/generations, data.video_url)
+// mismatches the current official API (key id:secret auth, model-specific
+// paths, request_id/status_url, data.video.url) on every dimension. An empty
+// catalog was not a safe alternative: configuredProvidersFor would still
+// select a configured Higgs Field and getModels(type)[0] resolving to
+// undefined would resurrect the dead diffuse-v1 default in the manager and
+// executor. The adapter was removed with this de-registration; a rewrite
+// against the console-verified API must precede any return.
 
 // ─── Key storage ─────────────────────────────────────────────────────────────
 
@@ -104,6 +114,22 @@ export function registerGenerationHandlers(): void {
         success: false,
         error: `No configured generation provider supports ${requestData.type}.`,
       };
+    }
+
+    // Per-model duration limit, pre-validated synchronously for the same
+    // reason as the provider checks above: the invoke fails with the named
+    // limit instead of a generic start failure, and no request is started.
+    // (runGeneration enforces the same rule again as the shared backstop.)
+    const durationProvider = providerId
+      ? getGenerationProvider(providerId)
+      : configuredProvidersFor(requestData.type)[0];
+    if (durationProvider) {
+      const durationModelId = (typeof requestData.extra?.model === 'string' && requestData.extra.model)
+        || durationProvider.getModels(requestData.type)[0];
+      const durationError = validateGenerationDuration(
+        durationProvider, durationModelId, requestData.durationSeconds,
+      );
+      if (durationError) return { success: false, error: durationError };
     }
 
     void runGeneration(requestData, {

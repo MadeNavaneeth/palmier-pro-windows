@@ -65,14 +65,75 @@ interface TransactionScope {
 }
 
 /**
+ * Where a history entry came from, when it was not produced by this history's
+ * own command.
+ *
+ * An entry adopted from the main-process history stands for a step main still
+ * owns: main's controller executed the command, and this history holds only a
+ * snapshot of the result so the UI has an undoable step. The id belongs to
+ * main's history, not this one, and is what lets the UI hand an undo of that
+ * step back to the history that can actually reverse it.
+ */
+export interface HistoryEntryOrigin {
+  origin: 'main';
+  /** The main-process history entry this adopted step stands for. */
+  mainEntryId: number;
+  /**
+   * Every main entry this adopted step stands for, oldest first, when main
+   * collapsed a multi-command turn into the one push this step adopted.
+   * mainEntryId is then the last (top) id, so a single-id consumer still
+   * names the step this entry settles onto. Absent for a single-command
+   * step, which is how every pre-grouping push is still read.
+   */
+  mainEntryIds?: readonly number[];
+}
+
+/**
  * One history entry: the command, plus the project version it was applied at.
  * A command captures its inverse state when it first executes, so that capture
  * only describes the project while nothing else has changed it since.
+ *
+ * `id` is assigned when the entry is published and never changes, including
+ * when undo/redo moves it between the stacks. Main sends the id of the entry a
+ * push carried, so a window can name the step it adopted.
  */
 interface HistoryEntry {
+  id: number;
   command: Command;
   /** `CommandHistory`'s version counter at the moment this entry was applied. */
   version: number;
+  /** Set when this entry was adopted from the main-process history. */
+  origin?: HistoryEntryOrigin;
+}
+
+/**
+ * One entry as cross-process identity: the main id it shadows, or its own id
+ * and label. The local id of an adopted entry is deliberately not reported:
+ * it names a snapshot here, and the step is the main command it stands for.
+ */
+function entrySnapshot(entry: HistoryEntry): HistorySnapshotEntry {
+  if (entry.origin) {
+    const group = entry.origin.mainEntryIds;
+    return group && group.length >= 2
+      ? { kind: 'main', mainEntryId: entry.origin.mainEntryId, mainEntryIds: [...group] }
+      : { kind: 'main', mainEntryId: entry.origin.mainEntryId };
+  }
+  return { kind: 'local', id: entry.id, name: entry.command.name };
+}
+
+/**
+ * Every main id an entry stands for, oldest first: the whole group for a
+ * collapsed turn, or the single id for an ordinary adopted step.
+ */
+function entryMainIds(entry: HistoryEntry): number[] {
+  if (!entry.origin) return [];
+  const group = entry.origin.mainEntryIds;
+  return group && group.length >= 2 ? [...group] : [entry.origin.mainEntryId];
+}
+
+/** Whether this entry stands for the named main entry (a group member counts). */
+function entryStandsFor(entry: HistoryEntry, mainEntryId: number): boolean {
+  return entryMainIds(entry).includes(mainEntryId);
 }
 
 /**
@@ -82,8 +143,35 @@ interface HistoryEntry {
  * - `stale` — an entry exists, but the project has been written by something
  *   this history did not do since the entry was applied, so the command's
  *   captured inverse state describes a project that no longer exists.
+ * - `blocked` — the entry is not the top of the session's merged history, so
+ *   another process's newer step has to be undone first. The refuser supplies
+ *   the sentence, because only it knows what is on top.
  */
-export type UndoRefusal = 'empty' | 'stale';
+export type UndoRefusal = 'empty' | 'stale' | 'blocked';
+
+/**
+ * One entry of a history stack, in the form cross-process ordering needs.
+ *
+ * A `local` entry is a command this history owns. A `main` entry is a step
+ * this stack only shadows: the command lives in the main-process history and
+ * carries its id, so the two stacks can be lined up by identity rather than by
+ * position or label.
+ */
+export type HistorySnapshotEntry =
+  | { kind: 'local'; id: number; name: string }
+  | { kind: 'main'; mainEntryId: number; mainEntryIds?: number[] };
+
+/**
+ * What a tagged main-side push means for a window's shadow stack, from
+ * `CommandHistory.reconcileMainEntry`: a new step to adopt, a step main moved
+ * back to (settle the ones above), a step main redid (settle it forward), or a
+ * stack that cannot follow without guessing.
+ */
+export type MainEntryReconciliation =
+  | { kind: 'published' }
+  | { kind: 'undone' }
+  | { kind: 'redone' }
+  | { kind: 'blocked'; reason: string };
 
 export class CommandHistory {
   private undoStack: HistoryEntry[] = [];
@@ -102,8 +190,30 @@ export class CommandHistory {
    * it and no sequence of undos would ever get past the first.
    */
   private foreignWrites = 0;
+  /**
+   * Next entry id. Monotonic for the life of the history, like `foreignWrites`:
+   * a cleared history must never hand a new entry an id an older adopted step
+   * still names, or a stale tag would delegate to the wrong command.
+   */
+  private nextEntryId = 1;
+  /**
+   * Counts history transitions that changed what undo/redo can reach: a
+   * publish, an applied undo or redo, and a clear. A caller watching a window
+   * of activity can diff it to learn how many steps that window contains,
+   * which is what tells a single-command push from a collapsed batch.
+   */
+  private revision = 0;
   /** Why the most recent undo/redo produced nothing, or null if it succeeded. */
   private lastRefusal: UndoRefusal | null = null;
+  /** The sentence a `blocked` refusal should be reported with; see `noteBlocked`. */
+  private blockedRefusal: string | null = null;
+  /**
+   * Counts history clears. A cleared history is a new document's history:
+   * entry ids keep counting up, so an id from before the clear can never be
+   * mistaken for one after it, and a session ledger that orders entries from
+   * both documents can tell the two apart.
+   */
+  private epoch = 0;
 
   constructor(maxSize = 200) {
     this.maxSize = maxSize;
@@ -112,12 +222,17 @@ export class CommandHistory {
   /**
    * Execute one command. Outside a transaction it becomes one history entry;
    * inside the innermost open scope it is collected for that scope to publish.
+   *
+   * `origin` tags the entry as one adopted from the main-process history. It is
+   * honored only for a directly published entry: a transaction publishes one
+   * grouped command, and a delegation needs a one-to-one entry it can hand
+   * back, so an adopted step is never grouped.
    */
-  execute(command: Command, project: Project): Project {
+  execute(command: Command, project: Project, origin?: HistoryEntryOrigin): Project {
     const result = command.execute(project);
     const scope = this.scopes[this.scopes.length - 1];
     if (scope) scope.commands.push(command);
-    else this.publish(command);
+    else this.publish(command, origin);
     return result;
   }
 
@@ -180,8 +295,14 @@ export class CommandHistory {
   }
 
   /** Publish one committed history entry, clearing redo and trimming the cap. */
-  private publish(entry: Command): void {
-    this.undoStack.push({ command: entry, version: this.foreignWrites });
+  private publish(entry: Command, origin?: HistoryEntryOrigin): void {
+    this.revision += 1;
+    this.undoStack.push({
+      id: this.nextEntryId++,
+      command: entry,
+      version: this.foreignWrites,
+      ...(origin ? { origin } : {}),
+    });
     this.redoStack = []; // clear redo on new action
 
     // Trim if over max size
@@ -211,40 +332,81 @@ export class CommandHistory {
     return this.lastRefusal;
   }
 
-  undo(project: Project): Project | null {
+  /**
+   * `allowStale` is the one way past the version check, and only a caller that
+   * can PROVE the entry is current may pass it: the session ledger does when
+   * the merged history's top is this entry, meaning every write since was a
+   * registered step that has itself been undone. The counter cannot see an
+   * undone write, so without the proof a legitimate undo after "edit, then
+   * undo the edit" would stay refused forever.
+   */
+  undo(project: Project, allowStale = false): Project | null {
     const entry = this.undoStack[this.undoStack.length - 1];
     if (!entry) {
       this.lastRefusal = 'empty';
+      this.blockedRefusal = null;
       return null;
     }
     // Peek, then refuse, then pop: a refused entry stays where it is, so the
     // refusal neither consumes the stack nor corrupts what is on it. The
     // project is untouched either way, so the entry is still undoable once the
     // project lines up with the version it was applied at again.
-    if (entry.version !== this.foreignWrites) {
+    if (!allowStale && entry.version !== this.foreignWrites) {
       this.lastRefusal = 'stale';
+      this.blockedRefusal = null;
       return null;
     }
     this.undoStack.pop();
     this.redoStack.push(entry);
+    this.revision += 1;
     this.lastRefusal = null;
+    this.blockedRefusal = null;
     return entry.command.undo(project);
   }
 
-  redo(project: Project): Project | null {
+  /**
+   * The redo counterpart of `undo(project, allowStale)`: the same proof - the
+   * entry is the top of the merged history - makes the version check
+   * redundant, and only the session ledger can supply it.
+   */
+  redo(project: Project, allowStale = false): Project | null {
     const entry = this.redoStack[this.redoStack.length - 1];
     if (!entry) {
       this.lastRefusal = 'empty';
+      this.blockedRefusal = null;
       return null;
     }
-    if (entry.version !== this.foreignWrites) {
+    if (!allowStale && entry.version !== this.foreignWrites) {
       this.lastRefusal = 'stale';
+      this.blockedRefusal = null;
       return null;
     }
     this.redoStack.pop();
     this.undoStack.push(entry);
+    this.revision += 1;
     this.lastRefusal = null;
+    this.blockedRefusal = null;
     return entry.command.execute(project);
+  }
+
+  /**
+   * Record that an undo/redo was refused because the session's merged history
+   * has a newer step on top, supplying the sentence to report. The stacks are
+   * untouched, exactly as for a `stale` refusal.
+   */
+  noteBlocked(message: string): void {
+    this.lastRefusal = 'blocked';
+    this.blockedRefusal = message;
+  }
+
+  /** The sentence for the most recent `blocked` refusal, or null. */
+  blockedRefusalMessage(): string | null {
+    return this.lastRefusal === 'blocked' ? this.blockedRefusal : null;
+  }
+
+  /** This history's clear counter; see the field. */
+  getEpoch(): number {
+    return this.epoch;
   }
 
   canUndo(): boolean {
@@ -260,12 +422,309 @@ export class CommandHistory {
     return last ? last.command.name : null;
   }
 
+  /** The id of the entry an undo would apply, or null when there is none. */
+  undoEntryId(): number | null {
+    const entry = this.undoStack[this.undoStack.length - 1];
+    return entry ? entry.id : null;
+  }
+
+  /** The id of the entry a redo would apply, or null when there is none. */
+  redoEntryId(): number | null {
+    const entry = this.redoStack[this.redoStack.length - 1];
+    return entry ? entry.id : null;
+  }
+
+  /** The origin of the entry an undo would apply, or null for a local command. */
+  undoOrigin(): HistoryEntryOrigin | null {
+    return this.undoStack[this.undoStack.length - 1]?.origin ?? null;
+  }
+
+  /** The origin of the entry a redo would apply, or null for a local command. */
+  redoOrigin(): HistoryEntryOrigin | null {
+    return this.redoStack[this.redoStack.length - 1]?.origin ?? null;
+  }
+
+  /**
+   * Move the top undo entry to the redo stack WITHOUT executing it, for an undo
+   * that was performed in the main-process history instead.
+   *
+   * The entry is kept rather than discarded so the UI's redo can hand the step
+   * back to main as well: main's redo stack now holds the command this entry
+   * stands for, and dropping the entry here would leave the UI unable to redo
+   * what it just undid.
+   */
+  settleDelegatedUndo(): void {
+    const entry = this.undoStack.pop();
+    if (!entry) return;
+    this.redoStack.push(entry);
+    // A transition like any other: what undo/redo can reach has changed, and
+    // a watcher diffing the revision must see it even though no project
+    // changed and nothing notified.
+    this.revision += 1;
+  }
+
+  /** The redo counterpart of `settleDelegatedUndo`. */
+  settleDelegatedRedo(): void {
+    const entry = this.redoStack.pop();
+    if (!entry) return;
+    this.undoStack.push(entry);
+    this.revision += 1;
+  }
+
+  /**
+   * Replace the group entry at an index with one single-id entry per member,
+   * sharing its snapshot command. The singles are only ever settled or
+   * delegated, never locally undone (a press with no main channel keeps the
+   * whole group and takes the local snapshot undo instead), so sharing the
+   * command cannot resurrect a wrong intermediate state. Undo order keeps
+   * the oldest member first; redo order reverses it, so the first member is
+   * the redo top main would replay next.
+   */
+  private expandGroupAt(stack: HistoryEntry[], index: number, redoOrder: boolean): void {
+    const entry = stack[index]!;
+    const ids = entryMainIds(entry);
+    if (ids.length < 2) return;
+    const singles: HistoryEntry[] = ids.map((mainEntryId) => ({
+      id: this.nextEntryId++,
+      command: entry.command,
+      version: entry.version,
+      origin: { origin: 'main' as const, mainEntryId },
+    }));
+    stack.splice(index, 1, ...(redoOrder ? singles.reverse() : singles));
+  }
+
+  /**
+   * Expand the top group entry of a stack into single-id entries so a
+   * whole-group delegation can address main one member at a time, in
+   * delegation order (undo: top member first; redo: first member first).
+   * Returns those ids, or null when the top entry is not a group. One stack
+   * rewrite is one revision, so a watcher reporting the stacks sees the
+   * singles replace the group before the first delegated call is made.
+   */
+  splitTopMainGroup(direction: 'undo' | 'redo'): number[] | null {
+    const stack = direction === 'undo' ? this.undoStack : this.redoStack;
+    const topIndex = stack.length - 1;
+    const top = stack[topIndex];
+    if (!top?.origin?.mainEntryIds || top.origin.mainEntryIds.length < 2) return null;
+    const ids = [...top.origin.mainEntryIds];
+    this.expandGroupAt(stack, topIndex, direction === 'redo');
+    this.revision += 1;
+    return direction === 'undo' ? ids.reverse() : ids;
+  }
+
+  /**
+   * Fold the top singles of the stack a completed group delegation settled
+   * onto back into one group entry, so the reverse press is again one whole
+   * group step. For an undo delegation the settled singles sit on redo in
+   * delegation order; for a redo delegation they sit on undo in group
+   * order. The fold is exact or nothing: any entry mismatch leaves the
+   * singles in place, which remain a consistent, delegable representation.
+   * Returns the group ids, or null when the top singles are not this group.
+   */
+  collapseTopMainGroup(direction: 'undo' | 'redo', ascendingIds: readonly number[]): number[] | null {
+    const stack = direction === 'undo' ? this.redoStack : this.undoStack;
+    if (ascendingIds.length < 2 || stack.length < ascendingIds.length) return null;
+    const expectedSegment = direction === 'undo'
+      ? [...ascendingIds].reverse()
+      : [...ascendingIds];
+    const segment = stack.slice(stack.length - ascendingIds.length);
+    const matches = segment.every((entry, index) => (
+      entry.origin !== undefined
+      && !entry.origin.mainEntryIds
+      && entry.origin.mainEntryId === expectedSegment[index]
+    ));
+    if (!matches) return null;
+    const [first] = segment;
+    const groupEntry: HistoryEntry = {
+      id: this.nextEntryId++,
+      command: first!.command,
+      version: first!.version,
+      origin: {
+        origin: 'main',
+        mainEntryId: ascendingIds[ascendingIds.length - 1]!,
+        mainEntryIds: [...ascendingIds],
+      },
+    };
+    stack.splice(stack.length - ascendingIds.length, ascendingIds.length, groupEntry);
+    this.revision += 1;
+    return [...ascendingIds];
+  }
+
+  /**
+   * Fold the top singles of the stack a group was split on back into the
+   * group entry itself, undoing a split whose history report never reached
+   * main: the ledger still shows the group, so the restored entry is the
+   * stack both sides agree on. Exact-segment or nothing, like the collapse
+   * above. Returns the group ids, or null when the top singles are not
+   * this group in split order.
+   */
+  restoreTopMainGroup(direction: 'undo' | 'redo', ascendingIds: readonly number[]): number[] | null {
+    const stack = direction === 'undo' ? this.undoStack : this.redoStack;
+    if (ascendingIds.length < 2 || stack.length < ascendingIds.length) return null;
+    const expectedSegment = direction === 'undo'
+      ? [...ascendingIds]
+      : [...ascendingIds].reverse();
+    const segment = stack.slice(stack.length - ascendingIds.length);
+    const matches = segment.every((entry, index) => (
+      entry.origin !== undefined
+      && !entry.origin.mainEntryIds
+      && entry.origin.mainEntryId === expectedSegment[index]
+    ));
+    if (!matches) return null;
+    const [first] = segment;
+    const groupEntry: HistoryEntry = {
+      id: this.nextEntryId++,
+      command: first!.command,
+      version: first!.version,
+      origin: {
+        origin: 'main',
+        mainEntryId: ascendingIds[ascendingIds.length - 1]!,
+        mainEntryIds: [...ascendingIds],
+      },
+    };
+    stack.splice(stack.length - ascendingIds.length, ascendingIds.length, groupEntry);
+    this.revision += 1;
+    return [...ascendingIds];
+  }
+
+  /**
+   * Line this shadow stack up with a main-side transition onto `mainEntryId`,
+   * instead of appending yet another snapshot of it.
+   *
+   * A main push is not always a new step. After an agent undo, main pushes the
+   * project of the step it moved back to, tagged with that step's id - and
+   * this stack may already hold that entry with the undone ones above it.
+   * Appending it again would give `[A, B, A]` against main's `[A]`, which no
+   * prefix check can ever reconcile. So:
+   *
+   * - the id is in the undo stack: main moved BACK to it. Every step above it
+   *   is moved to redo, in main's redo order, ready for a delegated redo.
+   * - the id is on top of the redo stack: main moved FORWARD onto it. It moves
+   *   back to undo.
+   * - neither: a genuinely new step, adopted as one entry by the caller.
+   *
+   * Refused when a local step sits above the target (its inverse belongs to
+   * this window's project, not to main's transition) or when the id is buried
+   * in redo (main redid under newer undone steps).
+   */
+  reconcileMainEntry(mainEntryId: number): MainEntryReconciliation {
+    let undoIndex = -1;
+    for (let i = this.undoStack.length - 1; i >= 0; i -= 1) {
+      if (entryStandsFor(this.undoStack[i]!, mainEntryId)) {
+        undoIndex = i;
+        break;
+      }
+    }
+    if (undoIndex !== -1) {
+      let above = this.undoStack.slice(undoIndex + 1);
+      if (above.some((entry) => !entry.origin)) {
+        return {
+          kind: 'blocked',
+          reason: 'Cannot adopt the main process step: newer local edits sit above it '
+            + 'in this window.',
+        };
+      }
+      // Main moved back onto a member below a group top. The merged-order
+      // guard refuses that transition while the group is this window top step,
+      // so reaching it means a report raced the undo; either way the shadow
+      // must follow main exactly. Expanding the group into singles first lets
+      // the members above the target settle to redo individually, in main
+      // order, instead of stranding the whole group on the wrong stack.
+      const found = this.undoStack[undoIndex]!;
+      const foundIds = entryMainIds(found);
+      if (foundIds.length > 1 && foundIds[foundIds.length - 1] !== mainEntryId) {
+        const targetOffset = foundIds.indexOf(mainEntryId);
+        this.expandGroupAt(this.undoStack, undoIndex, false);
+        undoIndex += targetOffset;
+        above = this.undoStack.slice(undoIndex + 1);
+      }
+      // Top first, so the redo stack keeps main's LIFO order.
+      for (let i = above.length - 1; i >= 0; i -= 1) this.redoStack.push(above[i]!);
+      this.undoStack.length = undoIndex + 1;
+      this.revision += above.length;
+      return { kind: 'undone' };
+    }
+    let redoIndex = -1;
+    for (let i = this.redoStack.length - 1; i >= 0; i -= 1) {
+      if (entryStandsFor(this.redoStack[i]!, mainEntryId)) {
+        redoIndex = i;
+        break;
+      }
+    }
+    if (redoIndex !== -1) {
+      // A group on redo expands to singles in redo order (first member on
+      // top) before the buried-check below, for the same reason as the undo
+      // expansion above: main can only have redone onto the first member, and
+      // any other member is then correctly buried under newer undone steps.
+      const foundRedo = this.redoStack[redoIndex]!;
+      const foundRedoIds = entryMainIds(foundRedo);
+      if (foundRedoIds.length > 1
+        && (mainEntryId !== foundRedoIds[0]
+          || redoIndex !== this.redoStack.length - 1)) {
+        return {
+          kind: 'blocked',
+          reason: 'Cannot adopt the main process redo: newer undone steps sit above it '
+            + 'in this window.',
+        };
+      }
+      if (foundRedoIds.length > 1) {
+        this.expandGroupAt(this.redoStack, redoIndex, true);
+        // The first member is now the top single of the expanded segment.
+        redoIndex += foundRedoIds.length - 1;
+      }
+      if (redoIndex !== this.redoStack.length - 1) {
+        return {
+          kind: 'blocked',
+          reason: 'Cannot adopt the main process redo: newer undone steps sit above it '
+            + 'in this window.',
+        };
+      }
+      this.undoStack.push(this.redoStack.pop()!);
+      this.revision += 1;
+      return { kind: 'redone' };
+    }
+    return { kind: 'published' };
+  }
+
   clear(): void {
     this.undoStack = [];
     this.redoStack = [];
+    this.revision += 1;
+    this.epoch += 1;
+    this.lastRefusal = null;
+    this.blockedRefusal = null;
     // Dropping the stacks is what makes a cleared history safe, but the counter
     // only ever moves forward so an entry can never match a pre-clear version.
     this.foreignWrites += 1;
+  }
+
+  /** Monotonic count of history transitions; see the field. */
+  getRevision(): number {
+    return this.revision;
+  }
+
+  /**
+   * The id the next published entry will receive. Emission diffs a burst
+   * against this baseline so a replayed (redone) entry, whose id was
+   * allocated before the burst, can never be stamped as a newly published
+   * group member.
+   */
+  peekNextEntryId(): number {
+    return this.nextEntryId;
+  }
+
+  /**
+   * The undo stack as identity, oldest first: local entries by their own id,
+   * adopted main steps by the main id they shadow. This is what a renderer
+   * reports so the session can line the two histories up.
+   */
+  historySnapshot(): HistorySnapshotEntry[] {
+    return this.undoStack.map((entry) => entrySnapshot(entry));
+  }
+
+  /** The redo stack as identity, bottom first (the order the array holds). */
+  redoSnapshot(): HistorySnapshotEntry[] {
+    return this.redoStack.map((entry) => entrySnapshot(entry));
   }
 }
 
