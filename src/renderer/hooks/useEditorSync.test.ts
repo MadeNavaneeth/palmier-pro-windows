@@ -1275,6 +1275,34 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('undoes an untagged burst locally from its snapshot, without delegating', async () => {
+    // The eligibility fallback for bursts that cannot be stamped as a group
+    // (diverged ledger, missing base prefix, sibling windows): the adopted
+    // step carries no main origin, so Undo reverses the snapshot here and
+    // never asks main - the working path those bursts keep.
+    const requestMainHistory = vi.fn(async () => ({
+      success: true,
+      data: createEmptyProject('Never adopted'),
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    const before = controller().getProject();
+
+    window.apply(JSON.stringify(projectWithWork('Burst result')), {
+      source: 'main', kind: 'edit',
+    });
+    expect(controller().undoOrigin()).toBeNull();
+    expect(controller().getProject().name).toBe('Burst result');
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+
+    expect(requestMainHistory).not.toHaveBeenCalled();
+    expect(controller().getProject()).toEqual(before);
+    expect(controller().canRedo()).toBe(true);
+    window.sync.dispose();
+  });
+
   it('leaves an ordinary UI edit on the local stack', async () => {
     const requestMainHistory = vi.fn(async () => ({
       success: true,

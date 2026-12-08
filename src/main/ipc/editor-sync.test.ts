@@ -20,6 +20,7 @@ import {
   createSession,
   getSessionForSender,
   NO_SESSION_ERROR,
+  removeWindow,
   resetSessions,
   type SessionWindow,
 } from '../sessions';
@@ -92,12 +93,13 @@ function reportHistory(
   windowId: number,
   undo: unknown,
   redo: unknown = [],
+  instanceId: string = `window-${windowId}`,
 ): unknown {
   const handler = electronMocks.handlers.get('editor:report-history');
   if (!handler) throw new Error('editor report-history handler was not registered');
   return handler(
     { sender: { id: windowId } },
-    { instanceId: `window-${windowId}`, epoch: 0, undo, redo, unhistoryedWrites: 0 },
+    { instanceId, epoch: 0, undo, redo, unhistoryedWrites: 0 },
   );
 }
 
@@ -390,6 +392,51 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 
     expect(main.calls).toHaveLength(4);
     expect(main.calls[3].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 4 });
+  });
+
+  it('leaves a burst untagged when the ledger has diverged by a reload', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    // The window held a local edit, then reloaded onto an empty main stack:
+    // the new instance's empty report diverges the ledger for the rest of
+    // the document. Its adopted ids (none) still equal the pre-burst stack,
+    // so only the divergence itself can keep this burst untagged.
+    reportHistory(1, [{ kind: 'local', id: 1, name: 'addTrack' }], [], 'before-reload');
+    reportHistory(1, [], [], 'after-reload');
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+
+    // Delegated members would be refused by the diverged guard from the
+    // first step; untagged, the window keeps its working local snapshot undo.
+    expect(main.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+  });
+
+  it('leaves a burst untagged while a closed window branch report remains', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    const panel = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, panel);
+    attachSessionEditorPush(session);
+
+    // The panel held a local branch and closed; its frozen report stays in
+    // the ledger with the branch on top, refusing every main undo below it.
+    reportHistory(2, [{ kind: 'local', id: 9, name: 'addTrack' }]);
+    removeWindow(2);
+    reportHistory(1, []);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+
+    expect(main.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
   });
 
   it('sequences consecutive main pushes with strictly increasing values', async () => {

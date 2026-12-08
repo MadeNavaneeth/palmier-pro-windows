@@ -910,9 +910,25 @@ export function attachSessionEditorPush(session: Session): void {
       const liveWindows = [...session.windows.values()].filter((win) => !win.isDestroyed());
       let groupEligible = liveWindows.length === 1;
       if (groupEligible) {
-        const report = currentLedger(session).windows.get(liveWindows[0]!.id);
+        const ledger = currentLedger(session);
+        const report = ledger.windows.get(liveWindows[0]!.id);
         const adopted = report ? adoptedMainIds(report) : null;
+        // A diverged ledger (a window reloaded holding local work, say) makes
+        // the merged-order guard refuse every member from the start, and a
+        // closed window's frozen local branch on top of its report refuses
+        // the same way (its base can never be this burst's new top). Either
+        // state leaves grouped delegation dead while the untagged snapshot
+        // undo would have worked, so neither may stamp a group. The
+        // unregistered-write and unhistoryed-write barriers are not such
+        // states: they only withhold the stale-counter override, and burst
+        // members published after them still pass the version check.
+        const hasClosedBranch = [...ledger.windows.entries()].some(([windowId, entry]) => (
+          !session.windows.has(windowId)
+          && entry.undo[entry.undo.length - 1]?.kind === 'local'
+        ));
         groupEligible = adopted !== null
+          && ledger.diverged === null
+          && !hasClosedBranch
           && adopted.length === lastSentUndoIds.length
           && adopted.every((id, index) => id === lastSentUndoIds[index]);
       }
