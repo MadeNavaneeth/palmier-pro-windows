@@ -23,7 +23,10 @@ import {
   resetSessions,
   type SessionWindow,
 } from '../sessions';
-import { recordSessionProjectPath } from '../session-project-path';
+import {
+  markSessionDocumentSwitch,
+  recordSessionProjectPath,
+} from '../session-project-path';
 import type { EditorController } from '../../shared/editor/controller';
 
 type MockIpcHandler = (
@@ -171,6 +174,48 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
       expect(pushed.name).toBe('Agent rename');
       expect(pushed.timeline.playheadFrame).toBe(90);
     }
+  });
+
+  it('carries the document epoch only after a main-initiated switch, unchanged by ordinary edits and path writes', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    // An ordinary main edit before any switch carries no epoch at all.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    await settle();
+    expect(main.calls[0].args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
+    });
+
+    // The switch the agent's new_project / open_project perform: the path
+    // write and the epoch draw are one act. A later ordinary path write
+    // (a save, a window report) preserves the epoch instead of drawing one.
+    markSessionDocumentSwitch(session, 'C:\\projects\\switched.vproj');
+    recordSessionProjectPath(session, 'C:\\projects\\switched.vproj');
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Switched' });
+    await settle();
+    expect(main.calls[1].args[1]).toMatchObject({ documentEpoch: 1, sequence: 2 });
+
+    // An ordinary edit on the new document carries the same epoch: it is
+    // not a switch, and a window that applied the switch must not clear
+    // its new history for it.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Ordinary' });
+    await settle();
+    expect(main.calls[2].args[1]).toMatchObject({ documentEpoch: 1, sequence: 3 });
+
+    // The next switch draws the next epoch, and the session pull a reloaded
+    // window seeds from reports the epoch its project belongs to.
+    markSessionDocumentSwitch(session, null);
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'New Untitled' });
+    await settle();
+    expect(main.calls[3].args[1]).toMatchObject({ documentEpoch: 2, sequence: 4 });
+
+    const getState = electronMocks.handlers.get('editor:get-state');
+    if (!getState) throw new Error('editor:get-state handler was not registered');
+    const pulled = getState({ sender: { id: 1 } }) as { documentEpoch?: unknown };
+    expect(pulled.documentEpoch).toBe(2);
   });
 
   it('collapses a burst of edits into one push', async () => {

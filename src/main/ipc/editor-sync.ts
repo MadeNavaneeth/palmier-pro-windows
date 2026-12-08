@@ -42,6 +42,18 @@
  * it is, and the untagged form stays the conservative undoable default for any
  * push that arrives without one.
  *
+ * A main-side push also carries `documentEpoch`, drawn only by a true
+ * document switch in main (the agent's `new_project` / `open_project`, via
+ * `markSessionDocumentSwitch`). It rides every main broadcast once drawn --
+ * the same value on ordinary edits of the new document — so a window can
+ * tell the switch broadcast (and any later broadcast that reaches it first)
+ * from an ordinary edit by the epoch advancing past the one it last
+ * applied, and clear its history instead of adopting the replacement
+ * document on top of the old document's entries. A path comparison cannot
+ * say that: untitled-to-untitled is null to null and a same-path reopen
+ * changes nothing. Zero (no switch yet) is omitted, so a push from a
+ * session that never switched is byte-identical to the pre-epoch tag.
+ *
  * A main-side push also carries `filePath`, and only when the session's record
  * of the file it holds has not been announced to its windows yet — the agent's
  * `open_project` and `new_project` switch documents, and the project document
@@ -57,6 +69,7 @@ import { ToolExecutor } from '../ai/executor';
 import {
   hasSessionProjectPath,
   sessionProjectPathOf,
+  sessionDocumentEpochOf,
   takeSessionProjectPathAnnouncement,
   consumeSessionProjectPathAnnouncement,
   isSessionFilePath,
@@ -564,6 +577,10 @@ export function registerEditorSyncHandlers(
       success: true,
       data: session.controller.getProject(),
       filePath: sessionProjectPathOf(session),
+      // The document epoch this project belongs to, so a window seeding from
+      // this pull starts its switch detection at the current document
+      // instead of clearing its (empty) history on the next ordinary push.
+      documentEpoch: sessionDocumentEpochOf(session),
     };
   });
   // `success` is the controller's real boolean, never a constant: undo/redo
@@ -796,12 +813,18 @@ export function attachSessionEditorPush(session: Session): void {
       // the values renderer broadcasts draw from the same counter.
       const sequence = (rendererSyncSequences.get(session) ?? 0) + 1;
       rendererSyncSequences.set(session, sequence);
+      // Read inside the timer like the payload and the path: a switch that
+      // lands inside the 30ms window is the first broadcast to carry its
+      // epoch, and every later broadcast of the new document carries the
+      // same value until the next switch draws another.
+      const documentEpoch = sessionDocumentEpochOf(session);
       const metadata = {
         source: MAIN_SYNC_SOURCE,
         kind: collapsedKind,
         sequence,
         ...(mainEntryId === null ? {} : { mainEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
+        ...(documentEpoch > 0 ? { documentEpoch } : {}),
       };
       collapsedKind = 'playhead';
       const payload = JSON.stringify(session.controller.getProject());
