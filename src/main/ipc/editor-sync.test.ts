@@ -20,9 +20,14 @@ import {
   createSession,
   getSessionForSender,
   NO_SESSION_ERROR,
+  removeWindow,
   resetSessions,
   type SessionWindow,
 } from '../sessions';
+import {
+  markSessionDocumentSwitch,
+  recordSessionProjectPath,
+} from '../session-project-path';
 import type { EditorController } from '../../shared/editor/controller';
 
 type MockIpcHandler = (
@@ -83,6 +88,21 @@ function syncFrom(windowId: number, project: unknown): Promise<unknown> {
   return Promise.resolve(handler({ sender: { id: windowId } }, JSON.stringify(project)));
 }
 
+/** Report one window's stacks to the ledger, as its history subscriber does. */
+function reportHistory(
+  windowId: number,
+  undo: unknown,
+  redo: unknown = [],
+  instanceId: string = `window-${windowId}`,
+): unknown {
+  const handler = electronMocks.handlers.get('editor:report-history');
+  if (!handler) throw new Error('editor report-history handler was not registered');
+  return handler(
+    { sender: { id: windowId } },
+    { instanceId, epoch: 0, undo, redo, unhistoryedWrites: 0 },
+  );
+}
+
 beforeAll(() => {
   registerEditorSyncHandlers();
 });
@@ -118,7 +138,9 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     expect(JSON.parse(first.payload as string).name).toBe('From A agent');
     // The main-side push is the project plus a tag of its own shape, which
     // cannot be mistaken for the renderer tag that selects the silent branch.
-    expect(mainA.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit' });
+    // It names the main history entry it carries, so the window can delegate
+    // that step's undo back here.
+    expect(mainA.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1 });
   });
 
   it('tags a cursor move as a playhead, not an edit', async () => {
@@ -134,7 +156,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 
     expect(session.controller.canUndo()).toBe(false);
     expect(main.calls).toHaveLength(1);
-    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'playhead' });
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'playhead', sequence: 1 });
     expect(JSON.parse(main.calls[0].args[0] as string).timeline.playheadFrame).toBe(120);
   });
 
@@ -163,14 +185,282 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
       await settle();
 
       expect(main.calls).toHaveLength(1);
-      expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit' });
+      expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1 });
       const pushed = JSON.parse(main.calls[0].args[0] as string);
       expect(pushed.name).toBe('Agent rename');
       expect(pushed.timeline.playheadFrame).toBe(90);
     }
   });
 
+  it('carries the document epoch only after a main-initiated switch, unchanged by ordinary edits and path writes', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    // An ordinary main edit before any switch carries no epoch at all.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    await settle();
+    expect(main.calls[0].args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
+    });
+
+    // The switch the agent's new_project / open_project perform: the path
+    // write and the epoch draw are one act. A later ordinary path write
+    // (a save, a window report) preserves the epoch instead of drawing one.
+    markSessionDocumentSwitch(session, 'C:\\projects\\switched.vproj');
+    recordSessionProjectPath(session, 'C:\\projects\\switched.vproj');
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Switched' });
+    await settle();
+    expect(main.calls[1].args[1]).toMatchObject({ documentEpoch: 1, sequence: 2 });
+
+    // An ordinary edit on the new document carries the same epoch: it is
+    // not a switch, and a window that applied the switch must not clear
+    // its new history for it.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Ordinary' });
+    await settle();
+    expect(main.calls[2].args[1]).toMatchObject({ documentEpoch: 1, sequence: 3 });
+
+    // The next switch draws the next epoch, and the session pull a reloaded
+    // window seeds from reports the epoch its project belongs to.
+    markSessionDocumentSwitch(session, null);
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'New Untitled' });
+    await settle();
+    expect(main.calls[3].args[1]).toMatchObject({ documentEpoch: 2, sequence: 4 });
+
+    const getState = electronMocks.handlers.get('editor:get-state');
+    if (!getState) throw new Error('editor:get-state handler was not registered');
+    const pulled = getState({ sender: { id: 1 } }) as { documentEpoch?: unknown };
+    expect(pulled.documentEpoch).toBe(2);
+  });
+
   it('collapses a burst of edits into one push', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    // The window's last report adopts exactly the pre-burst (empty) stack,
+    // which is what makes this burst eligible for a group tag at all.
+    reportHistory(1, []);
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+
+    expect(main.sent).toHaveLength(1);
+    expect(JSON.parse(main.sent[0].payload as string).name).toBe('Three');
+    // Three commands collapsed into one push, adopted by the window as ONE entry.
+    // Turn grouping (#331 phase 2b): the burst is a provable run of three
+    // publishes, so the one adopted window step now names every main entry
+    // it stands for, oldest first, with mainEntryId naming the top. A UI undo
+    // of the group delegates all three to main instead of reversing one
+    // command and dropping the entry that stood for them all.
+    expect(main.calls[0].args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 1, mainEntryId: 3, mainEntryIds: [1, 2, 3],
+    });
+  });
+
+  it('stamps a grouped burst that follows a settled single-command push', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    await settle();
+    expect(main.calls[0].args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
+    });
+    reportHistory(1, [{ kind: 'main', mainEntryId: 1 }]);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+
+    expect(main.calls).toHaveLength(2);
+    expect(main.calls[1].args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 2, mainEntryId: 3, mainEntryIds: [2, 3],
+    });
+  });
+
+  it('leaves a burst that cannot be enumerated contiguously untagged', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    // An undo folded into the debounce window: the revision diff (4) no longer
+    // equals the stack extension (2), so the burst cannot be proven a run of
+    // publishes and keeps the untagged local-snapshot adoption it always had.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    session.controller.undo();
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+
+    expect(main.calls).toHaveLength(1);
+    expect(JSON.parse(main.calls[0].args[0] as string).name).toBe('Three');
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+  });
+
+  it('does not stamp a group when two windows receive the burst', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    const panel = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, panel);
+    attachSessionEditorPush(session);
+    reportHistory(1, []);
+    reportHistory(2, []);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+
+    // Both windows would adopt the group on top; either one's report would
+    // then veto the other's delegated undo as a mid-group step. With more
+    // than one receiving window the burst stays untagged and each window
+    // keeps the one-step local snapshot undo.
+    expect(main.calls).toHaveLength(1);
+    expect(panel.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+    expect(panel.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+  });
+
+  it('leaves a later clean burst untagged when the window lacks the adopted base prefix', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+    reportHistory(1, []);
+
+    // First burst cannot be enumerated (an undo folded in), so it lands
+    // untagged: main holds [1, 3], the window holds only a local snapshot
+    // entry and adopts no main ids.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    session.controller.undo();
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+    reportHistory(1, [{ kind: 'local', id: 1, name: 'replaceProject' }]);
+
+    // A clean [4, 5] burst now extends main provably, but splitting a group
+    // for it would report [4, 5], which can never line up as a prefix of
+    // [1, 3, 4, 5] - so it too stays untagged, preserving the working local
+    // snapshot undo instead of a delegation that can only refuse.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Four' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Five' });
+    await settle();
+
+    expect(main.calls).toHaveLength(2);
+    expect(JSON.parse(main.calls[1].args[0] as string).name).toBe('Five');
+    expect(main.calls[1].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 2 });
+  });
+
+  it('does not stamp a redone entry as a newly published group member', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    await settle();
+    reportHistory(1, [{ kind: 'main', mainEntryId: 1 }]);
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+    reportHistory(1, [
+      { kind: 'main', mainEntryId: 1 },
+      { kind: 'main', mainEntryId: 2 },
+    ]);
+    session.controller.undo();
+    await settle();
+    expect(main.calls[2].args[1]).toEqual(expect.objectContaining({ mainEntryId: 1, sequence: 3 }));
+    reportHistory(
+      1,
+      [{ kind: 'main', mainEntryId: 1 }],
+      [{ kind: 'main', mainEntryId: 2 }],
+    );
+
+    // Redoing 2 and publishing 3 in one collapsed window grows the stack by
+    // [2, 3] with a matching revision diff, but 2 was allocated long before
+    // this burst: a replayed entry is not a newly published group member.
+    session.controller.redo();
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
+    await settle();
+
+    expect(main.calls).toHaveLength(4);
+    expect(main.calls[3].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 4 });
+  });
+
+  it('leaves a burst untagged when the ledger has diverged by a reload', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+
+    // The window held a local edit, then reloaded onto an empty main stack:
+    // the new instance's empty report diverges the ledger for the rest of
+    // the document. Its adopted ids (none) still equal the pre-burst stack,
+    // so only the divergence itself can keep this burst untagged.
+    reportHistory(1, [{ kind: 'local', id: 1, name: 'addTrack' }], [], 'before-reload');
+    reportHistory(1, [], [], 'after-reload');
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+
+    // Delegated members would be refused by the diverged guard from the
+    // first step; untagged, the window keeps its working local snapshot undo.
+    expect(main.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+  });
+
+  it('leaves a burst untagged while a closed window branch report remains', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    const panel = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, panel);
+    attachSessionEditorPush(session);
+
+    // The panel held a local branch and closed; its frozen report stays in
+    // the ledger with the branch on top, refusing every main undo below it.
+    reportHistory(2, [{ kind: 'local', id: 9, name: 'addTrack' }]);
+    removeWindow(2);
+    reportHistory(1, []);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+
+    expect(main.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+  });
+
+  it('sequences consecutive main pushes with strictly increasing values', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    const panel = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, panel);
+    attachSessionEditorPush(session);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
+    await settle();
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Two' });
+    await settle();
+
+    expect(main.calls).toHaveLength(2);
+    const sequences = main.calls.map((call) => (call.args[1] as { sequence: number }).sequence);
+    expect(sequences).toEqual([1, 2]);
+    expect(sequences[1]).toBeGreaterThan(sequences[0]);
+    // One broadcast, one value: every window of the session gets the same tag.
+    expect(panel.calls.map((call) => call.args[1])).toEqual(main.calls.map((call) => call.args[1]));
+  });
+
+  it('draws exactly one sequence for a collapsed burst', async () => {
     const session = createSession();
     const main = fakeWindow(1);
     addWindow(session.id, main);
@@ -181,8 +471,46 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
     await settle();
 
-    expect(main.sent).toHaveLength(1);
-    expect(JSON.parse(main.sent[0].payload as string).name).toBe('Three');
+    expect(main.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual(
+      expect.objectContaining({ source: 'main', kind: 'edit', sequence: 1 }),
+    );
+
+    // The next broadcast proves the burst consumed one increment, not three.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Four' });
+    await settle();
+    expect(main.calls).toHaveLength(2);
+    expect((main.calls[1].args[1] as { sequence: number }).sequence).toBe(2);
+  });
+
+  it('interleaves renderer accepts and main pushes on one counter', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    const detached = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, detached);
+    attachSessionEditorPush(session);
+
+    const rendererOne = await syncFrom(1, {
+      ...session.controller.getProject(),
+      name: 'Renderer one',
+    }) as { sequence: number };
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Agent one' });
+    await settle();
+    const rendererTwo = await syncFrom(2, {
+      ...session.controller.getProject(),
+      name: 'Renderer two',
+    }) as { sequence: number };
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Agent two' });
+    await settle();
+
+    const mainSequences = main.calls
+      .filter((call) => (call.args[1] as { source: string }).source === 'main')
+      .map((call) => (call.args[1] as { sequence: number }).sequence);
+    expect([rendererOne.sequence, mainSequences[0], rendererTwo.sequence, mainSequences[1]])
+      .toEqual([1, 2, 3, 4]);
+    expect(rendererOne.sequence).toBe(1);
+    expect(rendererTwo.sequence).toBe(3);
   });
 
   it('skips destroyed windows and leaves other sessions silent', async () => {
@@ -337,17 +665,21 @@ describe('sender → controller resolution (handler half)', () => {
  * invoking undo/redo, so Agent/MCP undo reported success and changed nothing.
  */
 describe('editor:undo / editor:redo', () => {
-  function invoke(channel: 'editor:undo' | 'editor:redo', windowId: number): {
+  function invoke(channel: 'editor:undo' | 'editor:redo', windowId: number, entryId?: number): {
     success: boolean;
     data: { name: string };
     error?: string;
+    entryId?: number;
+    filePath?: string | null;
   } {
     const handler = electronMocks.handlers.get(channel);
     if (!handler) throw new Error(`${channel} handler was not registered`);
-    return handler({ sender: { id: windowId } }) as {
+    return handler({ sender: { id: windowId } }, entryId) as {
       success: boolean;
       data: { name: string };
       error?: string;
+      entryId?: number;
+      filePath?: string | null;
     };
   }
 
@@ -370,6 +702,18 @@ describe('editor:undo / editor:redo', () => {
     expect(response.data.name).toBe(original);
     expect(session.controller.getProject().name).toBe(original);
     expect(session.controller.canUndo()).toBe(false);
+  });
+
+  it('carries the held session file path on a successful undo/redo reply', () => {
+    const session = createSession();
+    addWindow(session.id, fakeWindow(1));
+    recordSessionProjectPath(session, 'C:\\projects\\held.vproj');
+    mainSideEdit(session.controller, 'Agent rename');
+
+    // A held push gated out at the window's drain may be the one broadcast
+    // that announced this path, so the settled reply must carry it.
+    expect(invoke('editor:undo', 1).filePath).toBe('C:\\projects\\held.vproj');
+    expect(invoke('editor:redo', 1).filePath).toBe('C:\\projects\\held.vproj');
   });
 
   it('re-applies the undone edit with redo', () => {
@@ -415,6 +759,35 @@ describe('editor:undo / editor:redo', () => {
     expect(undo).toHaveBeenCalledTimes(1);
     expect(response.success).toBe(false);
     expect(response.data.name).toBe('Agent rename');
+  });
+
+  it('refuses a step that is no longer main’s top, naming why', () => {
+    const session = createSession();
+    addWindow(session.id, fakeWindow(1));
+    mainSideEdit(session.controller, 'First');
+    const firstId = session.controller.getUndoEntryId();
+    mainSideEdit(session.controller, 'Second');
+    const secondId = session.controller.getUndoEntryId();
+    expect(firstId).not.toBe(secondId);
+
+    // The window still shows the first step, but main's top is the second.
+    const refused = invoke('editor:undo', 1, firstId!);
+    expect(refused.success).toBe(false);
+    expect(refused.error).toContain('history moved');
+    // A mismatch refusal names the entry the returned project sits on, so a
+    // window adopting that project can reconcile its shadow to the
+    // intervening step instead of suppressing its push as an echo.
+    expect(refused.entryId).toBe(secondId);
+    // Neither stack moved, and the project is untouched.
+    expect(session.controller.getProject().name).toBe('Second');
+    expect(session.controller.getUndoEntryId()).toBe(secondId);
+    expect(session.controller.canRedo()).toBe(false);
+
+    // The step main actually holds still goes through...
+    expect(invoke('editor:undo', 1, secondId!).success).toBe(true);
+    // ...and an id that cannot name any entry is refused the same way.
+    expect(invoke('editor:undo', 1, -1).success).toBe(false);
+    expect(invoke('editor:redo', 1, 999).success).toBe(false);
   });
 
   it('undoes only the sender’s session, leaving the other project untouched', () => {
@@ -483,10 +856,12 @@ describe('editor:undo / editor:redo', () => {
       name: 'Edited in main',
     });
     await settle();
-    expect(response).toEqual({ success: true, sequence: 1 });
+    // One counter for the session: the main push above drew sequence 1, so
+    // this renderer broadcast is acknowledged with the next value.
+    expect(response).toEqual({ success: true, sequence: 2 });
     expect(main.calls).toHaveLength(1);
     expect(detached.calls).toHaveLength(2);
-    expect(detached.calls[1].args[1]).toEqual({ source: 'renderer', sequence: 1 });
+    expect(detached.calls[1].args[1]).toEqual({ source: 'renderer', sequence: 2 });
     expect(JSON.parse(detached.calls[1].args[0] as string).name).toBe('Edited in main');
     expect(otherMain.calls).toEqual([]);
 

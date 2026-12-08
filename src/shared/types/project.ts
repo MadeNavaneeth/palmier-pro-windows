@@ -255,7 +255,9 @@ export interface Clip {
   };
   /**
    * Position motion tracks (keyframes v1): linear x/y over the timeline.
-   * Video/image/shape clips only; titles are static in v1. Absent = static x/y.
+   * Video/image/shape clips only; on titles only the sx/sy scale tracks
+   * apply, driving animated text size (#539, see titleTextScaleAt).
+   * Absent = static x/y.
    */
   motionX?: Array<{ frame: number; value: number }>;
   motionY?: Array<{ frame: number; value: number }>;

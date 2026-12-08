@@ -1,10 +1,11 @@
 // Palmier Compositor — GPU compositing shader with per-layer blend modes.
 //
-// Each layer is drawn as a transformed quad. The fragment shader reads the
-// current backdrop (the accumulated composite, supplied as a separate sampled
-// texture) and the layer texture, then applies a W3C blend function and the
-// standard compositing equation. Opacity scales the source alpha so it fades
-// the blended result (Photoshop/Premiere semantics).
+// Each layer is drawn as a full-screen quad into one of two ping-pong targets.
+// The fragment shader inverse-maps the pixel into layer space: outside the
+// layer's quad it returns the backdrop texel verbatim, inside it samples the
+// layer, applies a W3C blend function against the backdrop and the standard
+// compositing equation. Opacity scales the source alpha so it fades the
+// blended result (Photoshop/Premiere semantics).
 //
 // Blend mode indices MUST match src/shared/types/blend-mode.ts and lib.rs.
 const BLEND_NORMAL: u32      = 0u;
@@ -22,7 +23,6 @@ const BLEND_EXCLUSION: u32   = 11u;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
 };
 
 struct LayerUniforms {
@@ -46,31 +46,13 @@ var<private> QUAD_POS: array<vec2<f32>, 6> = array(
     vec2<f32>(0.0, 1.0),
 );
 
+// A full-screen triangle pair. The draw covers the whole target; the pass's
+// scissor decides which part of it is actually shaded.
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOutput {
     var out: VertexOutput;
     let pos = QUAD_POS[idx];
-    out.uv = pos;
-
-    let tex_size = vec2<f32>(textureDimensions(layer_texture));
-    let local = vec2<f32>(pos.x * tex_size.x, pos.y * tex_size.y);
-
-    let a = layer.transform_row0.x;
-    let b = layer.transform_row0.y;
-    let tx = layer.transform_row0.z;
-    let c = layer.transform_row1.x;
-    let d = layer.transform_row1.y;
-    let ty = layer.transform_row1.z;
-
-    let world_x = a * local.x + b * local.y + tx;
-    let world_y = c * local.x + d * local.y + ty;
-
-    let canvas_w = layer.params.y;
-    let canvas_h = layer.params.z;
-    let ndc_x = (world_x / canvas_w) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (world_y / canvas_h) * 2.0;
-
-    out.position = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.position = vec4<f32>(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
     return out;
 }
 
@@ -142,20 +124,15 @@ fn wipe_mask(mode: u32, progress: f32, softness: f32, uv: vec2<f32>) -> f32 {
     return 1.0;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let src = textureSample(layer_texture, layer_sampler, in.uv);
+// One layer's contribution at layer-space `uv`, composited over the
+// accumulated backdrop.
+fn shade(uv: vec2<f32>, src: vec4<f32>, backdrop: vec4<f32>) -> vec4<f32> {
     let opacity = layer.params.x;
     let mode = u32(layer.params.w + 0.5);
 
     // Wipe transition mask (alpha only).
     let wipe_m = u32(layer.params2.x + 0.5);
-    let mask = wipe_mask(wipe_m, layer.params2.y, layer.params2.z, in.uv);
-
-    // Backdrop (accumulated composite) at this pixel.
-    let canvas = vec2<f32>(layer.params.y, layer.params.z);
-    let screen_uv = in.position.xy / canvas;
-    let backdrop = textureSample(backdrop_texture, layer_sampler, screen_uv);
+    let mask = wipe_mask(wipe_m, layer.params2.y, layer.params2.z, uv);
 
     let cs = src.rgb;
     let cb = backdrop.rgb;
@@ -179,4 +156,51 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     return vec4<f32>(co / alpha_o, alpha_o);
+}
+
+// ─── Fragment stage ─────────────────────────────────────────────────────────
+//
+// The transform is inverse-mapped per fragment instead of applied to a layer
+// quad in the vertex stage. That is what lets the draw cover its whole scissor
+// and the pass write every pixel it scopes: outside the layer's quad the
+// backdrop is copied through verbatim, so a pass never depends on what its
+// target held before, and the accumulated result can ping-pong between two
+// textures instead of being snapshotted into a third one before every layer.
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    // Exact texel fetch, not a filtered sample: outside the layer quad this is
+    // the whole output, and it has to be the previous composite byte for byte.
+    let backdrop_exact = textureLoad(backdrop_texture, vec2<i32>(in.position.xy), 0);
+
+    let a = layer.transform_row0.x;
+    let b = layer.transform_row0.y;
+    let tx = layer.transform_row0.z;
+    let c = layer.transform_row1.x;
+    let d = layer.transform_row1.y;
+    let ty = layer.transform_row1.z;
+    let det = a * d - b * c;
+    if (!(abs(det) > 0.0)) {
+        // A singular transform rasterizes no quad, so the backdrop stands.
+        return backdrop_exact;
+    }
+    let px = in.position.x - tx;
+    let py = in.position.y - ty;
+    let local = vec2<f32>((d * px - b * py) / det, (a * py - c * px) / det);
+    let uv = local / vec2<f32>(textureDimensions(layer_texture));
+    // Half-open, matching the CPU fallback's coverage test (and the
+    // rasterizer's top-left fill rule it has to reproduce).
+    if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) {
+        return backdrop_exact;
+    }
+
+    // Explicit LOD 0 rather than an implicit-derivative sample: this runs
+    // after a per-pixel branch, which WGSL's uniformity analysis forbids for
+    // textureSample. Both textures have exactly one mip level, so the implicit
+    // LOD was clamped to 0 anyway and the filtered result is the same.
+    let src = textureSampleLevel(layer_texture, layer_sampler, uv, 0.0);
+    let canvas = vec2<f32>(layer.params.y, layer.params.z);
+    let screen_uv = in.position.xy / canvas;
+    let backdrop = textureSampleLevel(backdrop_texture, layer_sampler, screen_uv, 0.0);
+    return shade(uv, src, backdrop);
 }

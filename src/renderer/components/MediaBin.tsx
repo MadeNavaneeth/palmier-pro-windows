@@ -37,12 +37,20 @@ import { ASSET_DND_MIME, getDroppedFilePath, setDraggingAsset } from '../lib/dnd
 import { GenerateDialog } from './GenerateDialog';
 import { applyFcpxmlPlan, type ApplyFcpxmlResult } from '../../shared/fcpxml/apply';
 import { applyCaptionCues } from '../../shared/captions/apply';
+import { CaptionPrepQueue } from '../../shared/captions/prep';
 import {
   CAPTION_PLAN_LIMITS,
   normalizeCaptionPlanOptions,
   type CaptionPlanOptions,
 } from '../../shared/captions/planner';
 import { WHISPER_LANGUAGES } from '../../shared/stt/languages';
+import {
+  audioTrackSelectOptions,
+  narrowAudioTracks,
+  selectedAudioTrackIndex,
+  trackSelectionStillValid,
+  type AudioTrackChoice,
+} from '../lib/audio-track-picker';
 
 /** Minimum tile width in the media grid; must match the grid template below. */
 const MEDIA_TILE_MIN_WIDTH = 112;
@@ -1165,6 +1173,38 @@ interface LocalSttStatus {
   storage: { usedBytes: number; capBytes: number };
 }
 
+/**
+ * Audio-track select for the Captions tab (#429). Hidden entirely for a
+ * single-stream asset; "Default" omits trackIndex so each backend keeps its
+ * own default stream selection rather than being forced to stream 0.
+ */
+export function CaptionAudioTrackField({
+  tracks, value, onChange, disabled,
+}: {
+  tracks: readonly AudioTrackChoice[];
+  value: string;
+  onChange: (value: string) => void;
+  disabled: boolean;
+}) {
+  if (tracks.length <= 1) return null;
+  return (
+    <Field label="Audio track">
+      <select
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        disabled={disabled}
+        data-caption-track
+        aria-label="Audio track"
+        className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-[11px] text-text-primary focus:border-accent focus:outline-none"
+      >
+        {audioTrackSelectOptions(tracks).map((option) => (
+          <option key={option.value} value={option.value} className="bg-surface-2">{option.label}</option>
+        ))}
+      </select>
+    </Field>
+  );
+}
+
 function CaptionsPanel() {
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
@@ -1192,6 +1232,10 @@ function CaptionsPanel() {
   const [runProgress, setRunProgress] = useState<{
     completedSec: number; totalSec: number | null; ratio: number | null;
   } | null>(null);
+  // Embedded audio streams of the selected asset (#429). '' is "Default":
+  // trackIndex is omitted, keeping each backend's default stream selection.
+  const [audioTracks, setAudioTracks] = useState<AudioTrackChoice[]>([]);
+  const [audioTrack, setAudioTrack] = useState('');
 
   const refreshLocalStatus = useCallback(async () => {
     try {
@@ -1308,12 +1352,60 @@ function CaptionsPanel() {
   const showServer = engine !== 'local';
   const activeModelStatus = sttStatus?.models.find((m) => m.id === localModel);
 
+  // Latest-wins caption prep (#372): starting a run or pressing Cancel
+  // invalidates the previous one, and its result is applied only while the
+  // project revision is unchanged since the run's snapshot was taken.
+  const prepQueueRef = useRef<CaptionPrepQueue | null>(null);
+  if (prepQueueRef.current === null) {
+    prepQueueRef.current = new CaptionPrepQueue({
+      currentRevision: () => useTimelineStore.getState().project.updatedAt,
+    });
+  }
+
+  // Enumerate the active asset's embedded audio streams (#429). A late
+  // response for a previous asset is dropped, and a failed probe simply
+  // hides the picker - transcription itself reports the real error.
+  const activePath = activeAsset?.path ?? '';
+  useEffect(() => {
+    setAudioTracks([]);
+    setAudioTrack('');
+    if (!activePath) return;
+    let stale = false;
+    void window.palmier.media.listAudioTracks(activePath).then((res) => {
+      if (stale) return;
+      const out = res as { success?: boolean; tracks?: unknown };
+      setAudioTracks(out.success ? narrowAudioTracks(out.tracks) : []);
+    }).catch(() => {
+      if (!stale) setAudioTracks([]);
+    });
+    return () => { stale = true; };
+  }, [activePath]);
+
   const run = useCallback(async () => {
     if (!activeAsset) return;
+    const queue = prepQueueRef.current!;
+    const prep = queue.begin({ revision: useTimelineStore.getState().project.updatedAt });
     setBusy(true);
     setNotice(null);
     setRunProgress(null);
     try {
+      // A same-path remux can move a different stream into the selected
+      // position without changing the path, so the effect above never
+      // refreshes and main would accept the position as-is. Re-enumerate
+      // before transcribing and require a fresh choice if identity changed.
+      const trackIndex = selectedAudioTrackIndex(audioTrack);
+      if (trackIndex !== undefined) {
+        const freshRes = await window.palmier.media.listAudioTracks(activeAsset.path) as {
+          success?: boolean; tracks?: unknown;
+        };
+        const fresh = freshRes.success ? narrowAudioTracks(freshRes.tracks) : [];
+        if (!trackSelectionStillValid(audioTracks, fresh, trackIndex)) {
+          setAudioTracks(fresh);
+          setAudioTrack('');
+          setNotice({ kind: 'error', message: 'Audio tracks changed for this file - reselect the track.' });
+          return;
+        }
+      }
       // A custom server (#287) persists before the run so main routes there.
       if (showServer && serverUrl.trim()) {
         await window.palmier.media.setTranscribeConfig({
@@ -1323,16 +1415,23 @@ function CaptionsPanel() {
       }
       const res = await window.palmier.media.transcribe({
         path: activeAsset.path,
+        ...(trackIndex !== undefined ? { trackIndex } : {}),
         language: language.trim() || undefined,
         model: model.trim() || undefined,
         engine,
         plan,
       }) as {
-        success: boolean; error?: string; engine?: string;
+        success: boolean; error?: string; engine?: string; cancelled?: boolean;
         cues?: Array<{ startSec: number; endSec: number; text: string }>;
         words?: number;
       };
+      // A newer run (or Cancel) superseded this one while it was in flight:
+      // the newer owner of the panel state reports the outcome.
+      if (!queue.isCurrent(prep)) return;
       if (!res.success) {
+        // Supersession is reported as a cancellation; it is not an error the
+        // user needs to see from the request that lost.
+        if (res.cancelled) return;
         setNotice({ kind: 'error', message: res.error ?? 'Transcription failed.' });
         return;
       }
@@ -1340,21 +1439,36 @@ function CaptionsPanel() {
         setNotice({ kind: 'error', message: 'No speech detected in that asset.' });
         return;
       }
-      const applied = applyCaptionCues(controller, res.cues, { assetId: activeAsset.id });
+      // The revision captured at the start of the run is revalidated here,
+      // immediately before the cues are placed: an edit made while the
+      // transcription ran discards the stale plan instead of overwriting it.
+      const outcome = prep.commit(() => res.cues!);
+      if (outcome.status === 'stale') {
+        setNotice({ kind: 'error', message: 'The timeline changed while transcribing; captions were not placed.' });
+        return;
+      }
+      if (outcome.status === 'cancelled') return;
+      const applied = applyCaptionCues(controller, outcome.cues, { assetId: activeAsset.id });
       useProjectStore.getState().markDirty();
       setNotice({
         kind: 'ok',
         message: `Placed ${applied.count} caption clips on a new track${res.engine === 'local' ? ' (offline)' : ''}.`,
       });
     } catch (err) {
+      if (!queue.isCurrent(prep)) return;
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
-      setBusy(false);
-      setRunProgress(null);
+      // Only the newest run owns the busy/progress state; a superseded run
+      // must not clear the spinner of the run that replaced it.
+      if (queue.isCurrent(prep)) {
+        setBusy(false);
+        setRunProgress(null);
+      }
     }
-  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer]);
+  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer, audioTrack, audioTracks]);
 
   const cancelRun = useCallback(() => {
+    prepQueueRef.current?.cancel();
     void window.palmier.media.cancelTranscribe().catch(() => {});
   }, []);
 
@@ -1382,6 +1496,12 @@ function CaptionsPanel() {
                 ))}
               </select>
             </Field>
+            <CaptionAudioTrackField
+              tracks={audioTracks}
+              value={audioTrack}
+              onChange={setAudioTrack}
+              disabled={busy}
+            />
             <Field label="Engine">
               <select
                 value={engine}

@@ -18,6 +18,7 @@ import type { Clip } from '../../shared/types/project';
 import {
   TITLE_BACKGROUND_PADDING_DEFAULT,
   applyTitleFontCase,
+  titleTextScaleAt,
   titleTiltCorners,
   titleVariationSettings,
 } from '../../shared/editor/title';
@@ -89,11 +90,19 @@ export function drawTitle(
   ctx: Ctx2D,
   clip: Clip,
   settings: TitleCanvasSize,
+  frame?: number,
 ): void {
   if (!clip.text) return;
+  // Animated text size (#539): when the caller supplies the frame being
+  // rendered, the shared scale tracks scale the glyphs (upstream's
+  // textScaleAt translation — see titleTextScaleAt). Callers with no
+  // frame (the static export bake) render the unanimated size, exactly
+  // as before. Background padding and stroke width stay in project px,
+  // matching the drawtext border/box widths export emits.
+  const sizeFactor = frame !== undefined ? titleTextScaleAt(clip, frame) : 1;
   const fontSize = Math.max(
     8,
-    Math.round((clip.titleSizeRatio ?? 0.09) * settings.height),
+    Math.round((clip.titleSizeRatio ?? 0.09) * settings.height * sizeFactor),
   );
   const weight = clip.titleBold ? 'bold ' : '';
   const family = clip.titleFontFamily || 'system-ui, sans-serif';

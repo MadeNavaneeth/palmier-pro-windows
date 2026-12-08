@@ -17,14 +17,17 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
+import type { GpuInitResult } from './system';
+
+type IpcHandler = (...args: unknown[]) => unknown;
 
 const { ipcHandlers } = vi.hoisted(() => ({
-  ipcHandlers: new Map<string, (...args: any[]) => any>(),
+  ipcHandlers: new Map<string, IpcHandler>(),
 }));
 
 vi.mock('electron', () => ({
   ipcMain: {
-    handle: (channel: string, listener: (...args: any[]) => any) => {
+    handle: (channel: string, listener: IpcHandler) => {
       ipcHandlers.set(channel, listener);
     },
   },
@@ -117,7 +120,7 @@ describe('loadNativeAddon', () => {
     const addon = await loadNativeAddon();
     expect(addon).not.toBeNull();
     // The surface the preview compositor calls.
-    expect(typeof addon.compositeFrameGpu).toBe('function');
+    expect(typeof addon?.compositeFrameGpu).toBe('function');
   }, 30_000);
 });
 
@@ -161,14 +164,14 @@ describe('system:gpu-init', () => {
     const addon = await loadNativeAddon();
 
     registerSystemHandlers();
-    const result = await ipcHandlers.get('system:gpu-init')!({});
+    const result = (await ipcHandlers.get('system:gpu-init')!({})) as GpuInitResult;
 
     expect(result).toHaveProperty('success');
     if (addon) {
       expect(result.success).toBe(true);
     } else {
       expect(result.success).toBe(false);
-      expect((result as { error: string }).error.length).toBeGreaterThan(0);
+      expect((result as Extract<GpuInitResult, { success: false }>).error.length).toBeGreaterThan(0);
     }
   }, 30_000);
 });

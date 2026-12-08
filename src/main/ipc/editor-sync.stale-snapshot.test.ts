@@ -260,7 +260,7 @@ describe('the main-side push serializes the project main holds at send time', ()
     // So the fix is not "always send whatever is newest": with no intervening
     // change, newest and notified are the same project, and it is that one.
     expect(JSON.parse(pushed)).toEqual(JSON.parse(JSON.stringify(session.controller.getProject())));
-    expect(win.calls[before].args[1]).toEqual({ source: 'main', kind: 'edit' });
+    expect(win.calls[before].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 2, mainEntryId: 1 });
   });
 
   it('absorbs its own state when the renderer push is all that happened', async () => {
@@ -311,7 +311,7 @@ describe('the collapse window still collapses a whole turn', () => {
       // One push, and the tag describes the collapsed window rather than
       // whichever notification arrived last.
       expect(win.calls.length - before).toBe(1);
-      expect(win.calls[before].args[1]).toEqual({ source: 'main', kind: 'edit' });
+      expect(win.calls[before].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 2, mainEntryId: 1 });
       // The newest project, and the cursor the turn ended on.
       const pushed = JSON.parse(win.calls[before].args[0] as string);
       expect(pushed.name).toBe('Agent rename');
@@ -328,7 +328,7 @@ describe('the collapse window still collapses a whole turn', () => {
     session.controller.setPlayhead(120);
     await vi.advanceTimersByTimeAsync(MAIN_WINDOW_MS);
 
-    expect(win.calls[before].args[1]).toEqual({ source: 'main', kind: 'playhead' });
+    expect(win.calls[before].args[1]).toEqual({ source: 'main', kind: 'playhead', sequence: 2 });
     expect(JSON.parse(win.calls[before].args[0] as string).timeline.playheadFrame).toBe(120);
     // A view update is still free: the seed push armed no window, so the
     // cursor move published no history on either side.

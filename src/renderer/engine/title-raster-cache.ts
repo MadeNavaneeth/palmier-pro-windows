@@ -35,14 +35,20 @@
  * those to the box would truncate a tilt's projected overflow and scope an
  * inverted silhouette's blend to the wrong area, diverging from export.
  *
- * Neither case applies clip.rotation/scaleX/scaleY/anchor -- export's title
- * paths (drawtext and the baked overlay) never rotate or scale a title, so
- * the GPU layer built from this raster must use an identity transform too, or
- * preview would show a rotated/scaled title that exports unrotated.
+ * Neither case applies clip.rotation/scaleX/scaleY/anchor as a layer
+ * transform -- export's title paths (drawtext and the baked overlay) never
+ * rotate a title, so the GPU layer built from this raster must use an
+ * identity transform too, or preview would show a rotated title that
+ * exports unrotated. Animated text size (#539) is the one scale effect
+ * that does apply, and it applies inside the raster instead: drawTitle
+ * samples the scale tracks at the requested frame and draws larger or
+ * smaller glyphs (see titleTextScaleAt), the same translation upstream
+ * makes at its text-rendering boundary, while the layer transform stays
+ * identity so the glyphs are never scaled twice.
  */
 
 import type { Clip, Project } from '../../shared/types/project';
-import { isAdvancedTitle } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, titleTextScaleAt } from '../../shared/editor/title';
 import { drawTitle } from './title-render';
 
 export interface RasterizedTitle {
@@ -57,6 +63,24 @@ export interface RasterizedTitle {
 
 const cache = new Map<string, RasterizedTitle>();
 const MAX_ENTRIES = 64;
+
+/**
+ * Byte budget for retained rasters, alongside the entry cap. Animated
+ * text size (#539) keys one raster per sampled factor, and a grown
+ * factor forces a FULL-CANVAS raster (e.g. 3840x2160 RGBA is ~33MB):
+ * 64 such entries would retain ~2GiB. Cap total retained bytes at
+ * 256MiB — roughly eight 4K full-canvas rasters (a short scrub through
+ * grown frames) or ~32 1080p full-canvas rasters — evicting oldest
+ * first and never the just-inserted entry. Box-cropped plain titles are
+ * far smaller and are bounded by the entry cap in practice.
+ */
+export const TITLE_RASTER_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+let cacheBytes = 0;
+
+/** Retained size of one raster: its RGBA buffer (w*h*4 by construction). */
+function rasterBytes(value: RasterizedTitle): number {
+  return Math.max(value.data.byteLength, value.width * value.height * 4);
+}
 
 /** Every field drawTitle()/isAdvancedTitle() read, so the key can never miss a style change. */
 function styleKey(clip: Clip): string {
@@ -89,17 +113,37 @@ function styleKey(clip: Clip): string {
   ].join('|');
 }
 
-function cacheKey(clip: Clip, canvasWidth: number, canvasHeight: number): string {
-  return `${clip.id}|${canvasWidth}x${canvasHeight}|${styleKey(clip)}`;
+function cacheKey(clip: Clip, canvasWidth: number, canvasHeight: number, frame?: number): string {
+  // Animated text size (#539): the raster is a function of the sampled
+  // scale factor at the frame, so distinct factors cache distinctly and
+  // identical factors (clamped regions either side of the keyframes)
+  // reuse one raster. Frames are rounded only for key stability; the
+  // raster itself is drawn with the exact sampled factor.
+  const sizeSuffix = frame !== undefined && hasAnimatedTitleSize(clip)
+    ? `|ts=${titleTextScaleAt(clip, frame).toFixed(6)}`
+    : '';
+  return `${clip.id}|${canvasWidth}x${canvasHeight}|${styleKey(clip)}${sizeSuffix}`;
 }
 
-/** LRU-by-recency eviction, matching the shape of the other renderer media caches. */
+/**
+ * LRU-by-recency eviction under both caps (entries and total bytes),
+ * matching the shape of the other renderer media caches. The just-
+ * inserted entry is most-recently-used and is never evicted here, even
+ * if a single raster alone exceeds the byte budget: the caller is
+ * about to hand it to the compositor for the current frame.
+ */
 function remember(key: string, value: RasterizedTitle): void {
+  const existing = cache.get(key);
+  if (existing) cacheBytes -= rasterBytes(existing);
   cache.delete(key);
   cache.set(key, value);
-  while (cache.size > MAX_ENTRIES) {
-    const oldest = cache.keys().next().value as string;
-    cache.delete(oldest);
+  cacheBytes += rasterBytes(value);
+  while (cache.size > MAX_ENTRIES || cacheBytes > TITLE_RASTER_CACHE_MAX_BYTES) {
+    const oldestKey = cache.keys().next().value as string;
+    if (oldestKey === key) break;
+    const oldest = cache.get(oldestKey)!;
+    cache.delete(oldestKey);
+    cacheBytes -= rasterBytes(oldest);
   }
 }
 
@@ -114,10 +158,11 @@ export function rasterizeTitle(
   clip: Clip,
   canvasWidth: number,
   canvasHeight: number,
+  frame?: number,
 ): RasterizedTitle | null {
   if (clip.type !== 'title' || !clip.text) return null;
 
-  const key = cacheKey(clip, canvasWidth, canvasHeight);
+  const key = cacheKey(clip, canvasWidth, canvasHeight, frame);
   const cached = cache.get(key);
   if (cached) {
     // Re-insert to mark most-recently-used.
@@ -136,10 +181,17 @@ export function rasterizeTitle(
   // internal math (centerX/centerY, tilt corner projection) is written in
   // absolute canvas coordinates and must keep seeing the real canvas size.
   ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-  drawTitle(ctx, clip, { width: canvasWidth, height: canvasHeight });
+  drawTitle(ctx, clip, { width: canvasWidth, height: canvasHeight }, frame);
 
+  // Animated text size above static (#539) also stays full-canvas: glyphs
+  // grown past the clip box would be clipped by a box crop, while the
+  // canvas preview and the drawtext export draw them unclipped. A factor
+  // at or below 1 keeps the box crop (and its wipe-mask semantics).
+  const grownByAnimation = frame !== undefined
+    && hasAnimatedTitleSize(clip)
+    && titleTextScaleAt(clip, frame) > 1;
   let result: RasterizedTitle;
-  if (isAdvancedTitle(clip)) {
+  if (isAdvancedTitle(clip) || grownByAnimation) {
     // Matches the export bake path exactly: full canvas, placed at the origin.
     const imageData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
     result = { width: canvasWidth, height: canvasHeight, x: 0, y: 0, data: imageData.data };
@@ -162,6 +214,7 @@ export function rasterizeTitle(
 /** Drop every cached bitmap (project switch, or when memory pressure calls for it). */
 export function clearTitleRasterCache(): void {
   cache.clear();
+  cacheBytes = 0;
 }
 
 /** One rasterized title layer, shaped for the compositor IPC payload. */
@@ -221,7 +274,7 @@ function collectTitleRasters(
     if (!track || track.visible === false) continue;
     if (anySoloed && !track.soloed) continue;
     if (frame !== null && (frame < clip.startFrame || frame >= clip.startFrame + clip.durationFrames)) continue;
-    const rasterized = rasterizeTitle(clip as Clip, width, height);
+    const rasterized = rasterizeTitle(clip as Clip, width, height, frame ?? undefined);
     if (!rasterized) continue;
     results.push({
       clipId: clip.id,
