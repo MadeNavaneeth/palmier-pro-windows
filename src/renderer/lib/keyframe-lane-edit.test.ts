@@ -13,9 +13,11 @@ import { describe, expect, it } from 'vitest';
 import type { Clip } from '../../shared/types/project';
 import type { LaneSpec } from './keyframe-lane';
 import {
+  clampPlayheadFrameToLaneRange,
   commitLaneTrack,
   effectiveLaneTrack,
   planAddLaneKeyframe,
+  planInsertLaneKeyframeAtPlayhead,
   planMoveLaneKeyframe,
   planRemoveLaneKeyframe,
   type LaneTrackWriter,
@@ -94,6 +96,68 @@ describe('planAddLaneKeyframe', () => {
 
   it('is a no-op on an occupied frame, so a dot is never rewritten', () => {
     expect(planAddLaneKeyframe(lane({ id: 'x', track }), 30)).toBeUndefined();
+  });
+});
+
+describe('clampPlayheadFrameToLaneRange', () => {
+  const range = { start: 10, end: 60 };
+
+  it('keeps a playhead inside the range and rounds fractional frames', () => {
+    expect(clampPlayheadFrameToLaneRange(35, range)).toBe(35);
+    expect(clampPlayheadFrameToLaneRange(35.4, range)).toBe(35);
+    expect(clampPlayheadFrameToLaneRange(35.6, range)).toBe(36);
+  });
+
+  it('clamps a playhead outside the range to the nearer edge', () => {
+    expect(clampPlayheadFrameToLaneRange(-50, range)).toBe(10);
+    expect(clampPlayheadFrameToLaneRange(999, range)).toBe(60);
+  });
+});
+
+describe('planInsertLaneKeyframeAtPlayhead', () => {
+  const track = [{ frame: 0, value: 10 }, { frame: 30, value: 20 }, { frame: 60, value: 30 }];
+
+  it('adds at the playhead with the evaluated value and selects it', () => {
+    const plan = planInsertLaneKeyframeAtPlayhead(
+      lane({ id: 'x', track }), 45, { start: 0, end: 60 });
+    expect(plan?.next).toEqual([
+      { frame: 0, value: 10 },
+      { frame: 30, value: 20 },
+      { frame: 45, value: 25 },
+      { frame: 60, value: 30 },
+    ]);
+    expect(plan?.label).toBe('Add X keyframe');
+    expect(plan?.selection).toBe(45);
+  });
+
+  it('rounds a fractional playhead before adding', () => {
+    const plan = planInsertLaneKeyframeAtPlayhead(
+      lane({ id: 'x', track }), 44.6, { start: 0, end: 60 });
+    expect(plan?.selection).toBe(45);
+    expect(plan?.next).toContainEqual({ frame: 45, value: 25 });
+  });
+
+  it('clamps to the range edge, capturing the end-clamped evaluated value', () => {
+    const range = { start: 0, end: 100 };
+    // Past the last point: clamps to the range end and the evaluator holds the
+    // last value, so selection lands on the new point.
+    const after = planInsertLaneKeyframeAtPlayhead(lane({ id: 'x', track }), 999, range);
+    expect(after?.next.at(-1)).toEqual({ frame: 100, value: 30 });
+    expect(after?.selection).toBe(100);
+    // Before the first point on a range starting earlier still adds at the
+    // range start with the first point's clamped value.
+    const sparse = lane({ id: 'x', track: [{ frame: 20, value: 7 }, { frame: 40, value: 9 }] });
+    const before = planInsertLaneKeyframeAtPlayhead(sparse, -20, range);
+    expect(before?.next.at(0)).toEqual({ frame: 0, value: 7 });
+    expect(before?.selection).toBe(0);
+  });
+
+  it('is a no-op when the clamped playhead frame is occupied', () => {
+    expect(planInsertLaneKeyframeAtPlayhead(
+      lane({ id: 'x', track }), 30, { start: 0, end: 60 })).toBeUndefined();
+    // A playhead before the range clamps onto the occupied first point.
+    expect(planInsertLaneKeyframeAtPlayhead(
+      lane({ id: 'x', track }), -10, { start: 0, end: 60 })).toBeUndefined();
   });
 });
 

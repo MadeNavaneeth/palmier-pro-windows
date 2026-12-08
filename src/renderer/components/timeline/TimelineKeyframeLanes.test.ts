@@ -21,6 +21,8 @@ import { TimelineKeyframeLanes, TimelineLaneLabels } from './TimelineKeyframeLan
 // component renderable outside a whole seeded project.
 vi.mock('../../store/timeline', () => ({
   useTimelineStore: (selector: (state: unknown) => unknown) => selector({
+    // Insert-at-playhead reads the same scope playhead the Inspector does.
+    getScopeTimeline: () => ({ playheadFrame: 35, clips: [] }),
     controller: {
       setClipOpacityTrack: () => true,
       applyClipProperties: () => ({ changedClipIds: [], skippedClipIds: [] }),
@@ -83,7 +85,10 @@ describe('TimelineKeyframeLanes', () => {
     expect((html.match(/<button/g) ?? []).length).toBe(2);
     expect(html).toContain('aria-label="X keyframe at frame 10, 0 px"');
     expect(html).toContain('aria-pressed="false"');
-    expect(html).toContain('aria-keyshortcuts="Delete Backspace"');
+    expect(html).toContain('aria-keyshortcuts="Delete Backspace Insert"');
+    expect(html).toContain('press Insert to add a keyframe at the playhead');
+    expect(html).toContain('Insert adds at the playhead');
+    expect(html).toContain('Insert on a selected dot adds a keyframe at the playhead');
     expect(html).toContain('Alt+click or press Delete to remove this keyframe');
     expect(html).toContain('Alt+click or Delete to remove');
     expect(html).not.toContain('data-dragging');

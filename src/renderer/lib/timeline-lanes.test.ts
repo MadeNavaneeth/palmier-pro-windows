@@ -15,6 +15,7 @@ import {
   frameToLaneFraction,
   laneXToFrame,
 } from './keyframe-lane';
+import { planInsertLaneKeyframeAtPlayhead } from './keyframe-lane-edit';
 import {
   KEYFRAME_LANE_ROW_HEIGHT,
   TRACK_ROW_HEIGHT,
@@ -175,6 +176,47 @@ describe('timelineLaneDragSourceExists', () => {
       new Set(['clip-1']),
     );
     expect(timelineLaneDragSourceExists(changed, 'clip-1:x', 10)).toBe(true);
+  });
+});
+
+describe('timeline lane insert-at-playhead', () => {
+  it('inserts at the playhead clamped into the row range, with the evaluated value', () => {
+    // Row range spans the clip (10..60); its track starts at the clip start.
+    const [row] = timelineLaneRowsForTrack(
+      [clipWith({
+        startFrame: 10,
+        durationFrames: 50,
+        motionX: [{ frame: 10, value: 0 }, { frame: 40, value: 10 }, { frame: 60, value: 20 }],
+      })],
+      new Set(['clip-1']),
+    );
+    expect(row!.range).toEqual({ start: 10, end: 60 });
+    // Playhead inside: halfway between frame 10 (0) and 40 (10) is 5.
+    const inside = planInsertLaneKeyframeAtPlayhead(row!.lane, 25, row!.range);
+    expect(inside?.next).toContainEqual({ frame: 25, value: 5 });
+    expect(inside?.selection).toBe(25);
+    // Playhead past the range end clamps to the range end (occupied here, so
+    // the shared planner correctly refuses to rewrite that dot).
+    expect(planInsertLaneKeyframeAtPlayhead(row!.lane, 999, row!.range)).toBeUndefined();
+    // Playhead before the range start clamps to the start (also occupied).
+    expect(planInsertLaneKeyframeAtPlayhead(row!.lane, -100, row!.range)).toBeUndefined();
+  });
+
+  it('clamps to a widened row range when keyframes pass the clip span', () => {
+    const [row] = timelineLaneRowsForTrack(
+      [clipWith({
+        startFrame: 20,
+        durationFrames: 30,
+        motionY: [{ frame: 5, value: 0 }, { frame: 80, value: 10 }],
+      })],
+      new Set(['clip-1']),
+    );
+    expect(row!.range).toEqual({ start: 5, end: 80 });
+    // Inside the widened range but outside the clip span: still insertable,
+    // evaluated along the segment (5->0, 80->10; frame 35 is 3/7.5... 4).
+    const plan = planInsertLaneKeyframeAtPlayhead(row!.lane, 35, row!.range);
+    expect(plan?.selection).toBe(35);
+    expect(plan?.next).toContainEqual({ frame: 35, value: 4 });
   });
 });
 
