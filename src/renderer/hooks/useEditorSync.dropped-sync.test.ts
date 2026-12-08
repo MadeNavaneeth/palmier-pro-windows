@@ -625,6 +625,37 @@ describe('queue-not-drop: a held main push is ordered against the acknowledgemen
 
     window.sync.dispose();
   });
+  it('does not infer the same file from identical content when a sibling snapshot wins the drain', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+    window.reports.length = 0;
+
+    edit();
+    // The same project JSON arrives twice in the session order: first as a
+    // main push announcing another file, then as a sibling snapshot from a
+    // window still on this document's file. Identical content cannot tell
+    // the files apart — the sibling acceptance is what main last recorded —
+    // so the higher-sequence sibling snapshot wins and the announcement is
+    // not adopted over it.
+    const payload = agentEditOnCurrentProject(300);
+    window.apply(payload, {
+      source: 'main',
+      kind: 'edit',
+      sequence: 3,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+    window.apply(payload, { source: 'renderer', sequence: 4 });
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    expect(controller().getClips()[0].startFrame).toBe(300);
+    expect(useProjectStore.getState().filePath).toBe('C:\\projects\\reported.vproj');
+    expect(window.reports).not.toContain('C:\\projects\\switched.vproj');
+    expect(conflict()).toBeNull();
+
+    window.sync.dispose();
+  });
 });
 
 describe('droppedSyncNotice', () => {

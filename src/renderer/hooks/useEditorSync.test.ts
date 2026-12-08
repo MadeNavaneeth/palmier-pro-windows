@@ -510,10 +510,15 @@ describe('a main push never replaces the controller under a pending commit', () 
     expect(controller().undo()).toBe(true);
     expect(clipCount()).toBe(0);
 
-    // An agent push based on the in-flight snapshot arrives behind the undo.
-    // Sequenced 3 against the still-unknown ack (gate 1 here), it would be
-    // applied at the needsPush settle if that settle released the queue,
-    // resurrecting the clip the user just removed.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    // The needsPush settle ran and cleared pendingLocal, but the older
+    // transmission is still outstanding.
+    expect(clipCount()).toBe(0);
+
+    // An agent push based on the in-flight snapshot arrives now — after the
+    // settle, with pendingLocal null. Sequenced 3 against the still-unknown
+    // ack (gate 1 here), applying it at ingress would resurrect the clip
+    // the user just removed, so the outstanding transmission holds it too.
     const agent = new EditorController(withFolder.getProject());
     agent.moveClip(agent.getClips()[0].id, 99);
     window.apply(JSON.stringify(agent.getProject()), {
@@ -521,10 +526,6 @@ describe('a main push never replaces the controller under a pending commit', () 
       kind: 'edit',
       sequence: 3,
     });
-
-    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
-    // The needsPush settle ran, but the outstanding transmission holds the
-    // drain: nothing applied, nothing reported yet.
     expect(clipCount()).toBe(0);
     expect(useProjectStore.getState().droppedSync).toBeNull();
 
@@ -540,6 +541,80 @@ describe('a main push never replaces the controller under a pending commit', () 
     expect(clipCount()).toBe(0);
     expect(controller().getProject().name).toBe('Local');
     expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+    window.sync.dispose();
+  });
+
+  it('refuses held main pushes when the local write behind them is rejected, instead of queueing them indefinitely', async () => {
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        return calls === 2
+          ? { success: false, error: 'rejected' }
+          : { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+
+    controller().addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    window.apply(JSON.stringify(projectWithWork('Agent state')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 9,
+    });
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // The local write was refused, so no acknowledgement will ever order
+    // the held push: it is settled as refused at once — reported, and the
+    // unsent local edit stays in this window rather than being overwritten.
+    expect(controller().getProject().name).toBe('Local');
+    expect(clipStarts()).toEqual([42]);
+    expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+    window.sync.dispose();
+  });
+
+  it('serializes local transmissions so acknowledgements cannot reorder the confirmed snapshot', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    controller().addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    // A second edit settles while the first transmission is still awaiting
+    // its acknowledgement. It is not sent concurrently: main accepts writes
+    // before replying, so concurrent sends could be acknowledged out of
+    // acceptance order and the older reply would overwrite the newer
+    // confirmed snapshot.
+    controller().moveClip(controller().getClips()[0].id, 55);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    releaseFirst!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Sent once, in order, after the first ack — and no reconcile resend
+    // follows, because the confirmed snapshot never regressed.
+    expect(window.pushes).toHaveLength(2);
+    expect(clipStarts(JSON.parse(window.pushes[1]))).toEqual([55]);
+    expect(clipStarts()).toEqual([55]);
     window.sync.dispose();
   });
 
@@ -845,6 +920,74 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     replies[1]({ success: true, data: projectWithWork('After agent') });
     await flushDelegation();
     expect(controller().getProject().name).toBe('After agent');
+    window.sync.dispose();
+  });
+
+  it('reconciles the latest local snapshot when a delegation ends after a mid-flight ack deferred it', async () => {
+    let releaseWrite: (() => void) | null = null;
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseWrite = resolve;
+          });
+          return { success: true, sequence: 2 };
+        }
+        return { success: true, sequence: calls === 3 ? 10 : calls };
+      },
+      requestMainHistory,
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // The delegation starts, then a local write is sent and undone back to
+    // the exact confirmed snapshot while both its ack and the delegation
+    // reply are still outstanding.
+    useTimelineStore.getState().undo();
+    const withClip = new EditorController(controller().getProject());
+    withClip.addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    controller().adoptProject(withClip.getProject());
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(controller().undo()).toBe(true);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // A held main push based on the in-flight write, then its ack lands
+    // while the delegation is still in flight: reconcile defers.
+    const agent = new EditorController(withClip.getProject());
+    agent.moveClip(agent.getClips()[0].id, 99);
+    window.apply(JSON.stringify(agent.getProject()), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+    });
+    releaseWrite!();
+    await flushDelegation();
+
+    // The delegation is refused, so nothing adopts over the undone state —
+    // but main still holds the acknowledged write until the latest local
+    // snapshot is reconciled to it at delegation end.
+    resolveReply!({
+      success: false,
+      data: controller().getProject(),
+      error: 'Cannot undo: newer work is in the way.',
+    });
+    await flushDelegation();
+    await flushDelegation();
+
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[1]).timeline.clips[0].startFrame).toBe(30);
+    expect(controller().getProject().name).toBe('After agent');
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+    expect(useProjectStore.getState().undoRefusal).toBe('Cannot undo: newer work is in the way.');
     window.sync.dispose();
   });
 
