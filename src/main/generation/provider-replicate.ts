@@ -2,15 +2,22 @@
  * Replicate Generation Provider — runs open-source models via API.
  *
  * Supported (including free-tier open models):
- * - stability-ai/sdxl, flux-schnell, flux-dev, realvisxl, stable-diffusion-3 (image)
- * - stability-ai/stable-video-diffusion, minimax, luma (video)
+ * - stability-ai/sdxl, flux-schnell, flux-dev, stable-diffusion-3 (image)
+ * - minimax/video-01 (video)
  * - meta/musicgen, suno/bark (audio)
+ *
+ * Catalog verified live 2026-12-06: adirik/realvisxl-v3-multi-controlnet-lora,
+ * stability-ai/stable-video-diffusion:latest and luma/dream-machine now 404
+ * with no official successor and were removed. The :latest audio/image ids
+ * stay unchanged pending an authenticated check (see PR notes).
  *
  * Uses the Replicate HTTP API directly.
  */
 
 import type {
+  GenerationDurationLimits,
   GenerationExecutionContext,
+  GenerationModelCapabilities,
   GenerationProvider,
   GenerationRequest,
   GenerationResult,
@@ -21,6 +28,64 @@ import { downloadFile, sleep } from './util';
 import { encodeReferenceImage } from './reference-image';
 
 const REPLICATE_API = 'https://api.replicate.com/v1';
+
+/**
+ * MiniMax video-01. Its Replicate model page
+ * (https://replicate.com/minimax/video-01) describes 6-second videos
+ * ("generates 6-second videos" / "up to 6 seconds") while its schema
+ * exposes no duration input at all. Provisional limit below: pre-call
+ * requests over 6s are refused; the payload is unchanged.
+ */
+const MINIMAX_VIDEO_01 = 'minimax/video-01';
+
+/** Subset of a Replicate prediction document that this module reads. */
+interface ReplicatePrediction {
+  /** Prediction id, returned by the create call. */
+  id?: string;
+  /** Poll status: starting | processing | succeeded | failed | canceled. */
+  status?: string;
+  /** Failure detail, returned when the prediction fails. */
+  error?: string;
+  /** First output URL: Replicate returns a URL or an array of URLs. */
+  output?: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function firstOutputUrl(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return asString(value[0]);
+  return undefined;
+}
+
+/**
+ * Narrow parsed Replicate JSON to the fields this module reads.
+ *
+ * Replicate's prediction API crosses the network boundary and is parsed as
+ * unknown JSON, so every consumed field is checked here. Absent or
+ * wrongly-typed fields read as undefined, which is how Replicate already
+ * reports fields it has no value for.
+ */
+function parsePrediction(value: unknown): ReplicatePrediction | null {
+  // A null document is not a prediction: it stays null so callers fail fast
+  // instead of mistaking it for one that is still processing.
+  if (value === null || value === undefined) return null;
+  const record = asRecord(value) ?? {};
+  return {
+    id: asString(record.id),
+    status: asString(record.status),
+    error: asString(record.error),
+    output: firstOutputUrl(record.output),
+  };
+}
 
 export class ReplicateProvider implements GenerationProvider {
   readonly id = 'replicate';
@@ -44,16 +109,11 @@ export class ReplicateProvider implements GenerationProvider {
         'stability-ai/sdxl:latest',
         'black-forest-labs/flux-schnell',
         'black-forest-labs/flux-dev',
-        'adirik/realvisxl-v3-multi-controlnet-lora',
         'stability-ai/stable-diffusion-3',
       ];
     }
     if (type === 'video') {
-      return [
-        'stability-ai/stable-video-diffusion:latest',
-        'minimax/video-01',
-        'luma/dream-machine',
-      ];
+      return [MINIMAX_VIDEO_01];
     }
     if (type === 'audio') {
       return [
@@ -62,6 +122,36 @@ export class ReplicateProvider implements GenerationProvider {
       ];
     }
     return [];
+  }
+
+  getModelDurationLimits(model: string): GenerationDurationLimits | undefined {
+    // Provisional, from the model-page prose above: no duration input in
+    // the schema, so there is no minimum to enforce — only the ceiling.
+    return model === MINIMAX_VIDEO_01 ? { kind: 'range', maxSeconds: 6 } : undefined;
+  }
+
+  /**
+   * Conservative capabilities from what buildInput actually sends: only an
+   * image-type request can carry a reference (encodeReferenceImage refuses
+   * one for video and audio), so every video/audio model reads text only.
+   * Output types are exactly the getModels sections listing the model. The
+   * one description is the model-page fact already cited above.
+   */
+  getModelCapabilities(model: string): GenerationModelCapabilities | undefined {
+    if (this.getModels('image').includes(model)) {
+      return { input: ['text', 'image'], output: ['image'] };
+    }
+    if (model === MINIMAX_VIDEO_01) {
+      return {
+        input: ['text'],
+        output: ['video'],
+        description: 'Text-to-video; 6-second clips.',
+      };
+    }
+    if (this.getModels('audio').includes(model)) {
+      return { input: ['text'], output: ['audio'] };
+    }
+    return undefined;
   }
 
   async generate(
@@ -99,15 +189,15 @@ export class ReplicateProvider implements GenerationProvider {
         throw new Error(`Replicate create failed (${createResponse.status}): ${err}`);
       }
 
-      const prediction = await createResponse.json();
-      const predictionId = prediction.id;
+      const prediction = parsePrediction(await createResponse.json());
+      const predictionId = prediction?.id;
       if (typeof predictionId !== 'string' || predictionId.length === 0) {
         throw new Error('Replicate create response did not include a prediction id');
       }
       execution?.onProviderRequest(predictionId);
 
       // Poll for completion
-      let result: any = null;
+      let result: ReplicatePrediction | null = null;
       let attempts = 0;
       const maxAttempts = 600; // 10 min
 
@@ -121,7 +211,8 @@ export class ReplicateProvider implements GenerationProvider {
         });
 
         if (!pollResponse.ok) continue;
-        const pollData = await pollResponse.json();
+        const pollData = parsePrediction(await pollResponse.json());
+        if (!pollData) throw new Error('Replicate poll response was not a prediction document');
 
         if (pollData.status === 'succeeded') {
           result = pollData;
@@ -160,11 +251,11 @@ export class ReplicateProvider implements GenerationProvider {
         elapsedMs: Date.now() - startTime,
         metadata: { model, provider: 'replicate', predictionId },
       };
-    } catch (err: any) {
+    } catch (err) {
       return {
         id: request.id,
         status: 'failed',
-        error: err.message,
+        error: err instanceof Error ? err.message : String(err),
         elapsedMs: Date.now() - startTime,
       };
     }
@@ -206,10 +297,7 @@ export class ReplicateProvider implements GenerationProvider {
     return input;
   }
 
-  private extractOutput(result: any): string | null {
-    const output = result.output;
-    if (typeof output === 'string') return output;
-    if (Array.isArray(output) && output.length > 0) return output[0];
-    return null;
+  private extractOutput(result: ReplicatePrediction): string | null {
+    return result.output ?? null;
   }
 }

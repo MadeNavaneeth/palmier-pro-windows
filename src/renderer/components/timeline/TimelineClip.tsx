@@ -13,6 +13,7 @@ import {
   resolveClipHitZone,
   showsTrimHandles,
 } from '../../lib/timeline-clip-hit';
+import { visibleClipDetail } from '../../lib/timeline-clip-detail';
 import { clipTrimSeconds } from '../../../shared/media/source-time';
 import { slicePeaks } from '../../../shared/audio/waveform';
 import { getWaveformPeaks } from '../../lib/waveform-cache';
@@ -24,6 +25,8 @@ import { useMediaPanelStore } from '../../store/media-panel';
 import { useProjectStore } from '../../store/project';
 import { silenceSpanRects } from '../../../shared/editor/silence-scoping';
 import { getSilenceSpans } from '../../lib/silence-spans-cache';
+import { titleEditStartStyle, titleStyleWrites } from './title-edit';
+import type { TitleEditStartStyle } from './title-edit';
 import type { RippleRange } from '../../../shared/editor/ripple';
 import type { SilentRange } from '../../../shared/audio/silence-detector';
 
@@ -310,6 +313,9 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   // Position and size
   const left = (clip.startFrame - viewport.scrollFrame) * viewport.pixelsPerFrame;
   const width = clip.durationFrames * viewport.pixelsPerFrame;
+  // Text and overlays inside the clip body are width-gated; the clip rect,
+  // selection and hit-testing are not (#372).
+  const detail = visibleClipDetail(width);
 
   /** Visible filmstrip slots for the clip's trimmed window. */
   const stripSlots = useMemo(() => {
@@ -397,6 +403,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   const [titleFontSize, setTitleFontSize] = useState<string>('');
   const [titleColor, setTitleColor] = useState<string>('');
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const titleStartStyleRef = useRef<TitleEditStartStyle | null>(null);
 
   useEffect(() => {
     if (editingTitle !== null) {
@@ -406,25 +413,37 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   }, [editingTitle]);
 
   const startTitleEdit = useCallback(() => {
-    setEditingTitle(clip.text ?? 'Title');
-    setTitleFontSize(String(Math.round((clip.titleSizeRatio ?? 0.09) * settingsHeight)));
-    setTitleColor(clip.titleColor ?? '#ffffff');
-  }, [clip]);
+    const startStyle = titleEditStartStyle(clip);
+    titleStartStyleRef.current = startStyle;
+    setEditingTitle(clip.label ?? clip.text ?? 'Title');
+    setTitleFontSize(String(Math.round(startStyle.sizeRatio * settingsHeight)));
+    setTitleColor(startStyle.color);
+  }, [clip, settingsHeight]);
 
   const commitTitle = useCallback(() => {
     if (editingTitle === null) return;
     setTitleText(clip.id, editingTitle);
-    const ratio = parseFloat(titleFontSize) / settingsHeight;
-    if (Number.isFinite(ratio) && ratio > 0 && Math.abs(ratio - (clip.titleSizeRatio ?? 0)) > 0.001) {
-      useTimelineStore.getState().controller.applyClipProperties(
-        [clip.id], 'Resize title', (draft) => { draft.titleSizeRatio = ratio; return true; },
-      );
+    // Write back only the style fields the user changed since the edit
+    // started (see titleStyleWrites): a field left at its seeded value
+    // must not overwrite a concurrent change, and the seeded size's
+    // pixel rounding must not become a spurious resize undo step.
+    const startStyle = titleStartStyleRef.current;
+    if (startStyle) {
+      const writes = titleStyleWrites(startStyle, titleFontSize, titleColor, settingsHeight);
+      if (writes.sizeRatio !== undefined) {
+        const sizeRatio = writes.sizeRatio;
+        useTimelineStore.getState().controller.applyClipProperties(
+          [clip.id], 'Resize title', (draft) => { draft.titleSizeRatio = sizeRatio; return true; },
+        );
+      }
+      if (writes.color !== undefined) {
+        const color = writes.color;
+        useTimelineStore.getState().controller.applyClipProperties(
+          [clip.id], 'Recolor title', (draft) => { draft.titleColor = color; return true; },
+        );
+      }
     }
-    if (titleColor && /^#[0-9a-fA-F]{6}$/.test(titleColor) && titleColor !== (clip.titleColor ?? '')) {
-      useTimelineStore.getState().controller.applyClipProperties(
-        [clip.id], 'Recolor title', (draft) => { draft.titleColor = titleColor; return true; },
-      );
-    }
+    titleStartStyleRef.current = null;
     setEditingTitle(null);
   }, [editingTitle, titleFontSize, titleColor, clip, settingsHeight, setTitleText]);
 
@@ -492,7 +511,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       )}
 
       {/* Fade-in ramp */}
-      {fadeInPx > 0 && (
+      {detail.fades && fadeInPx > 0 && (
         <div
           className="absolute left-0 top-0 bottom-0 pointer-events-none"
           style={{
@@ -511,7 +530,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       )}
 
       {/* Fade-out ramp */}
-      {fadeOutPx > 0 && (
+      {detail.fades && fadeOutPx > 0 && (
         <div
           className="absolute right-0 top-0 bottom-0 pointer-events-none"
           style={{
@@ -606,7 +625,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       ))}
 
       {/* Edit-state badges: speed, pan, color grade visible at a glance */}
-      {(clip.speed !== undefined && clip.speed !== 1
+      {detail.badges && (clip.speed !== undefined && clip.speed !== 1
         || (clip.pan !== undefined && clip.pan !== 0)
         || clip.brightness !== undefined || clip.contrast !== undefined
         || clip.saturation !== undefined || clip.hueRotation !== undefined) && (
@@ -642,7 +661,10 @@ export function TimelineClip({ clip }: TimelineClipProps) {
             onBlur={commitTitle}
             onKeyDown={(event) => {
               if (event.key === 'Enter') commitTitle();
-              if (event.key === 'Escape') setEditingTitle(null);
+              if (event.key === 'Escape') {
+                titleStartStyleRef.current = null;
+                setEditingTitle(null);
+              }
             }}
             onMouseDown={(event) => event.stopPropagation()}
             onClick={(event) => event.stopPropagation()}
@@ -652,14 +674,14 @@ export function TimelineClip({ clip }: TimelineClipProps) {
           />
         ) : (
           <>
-            {width > 40 && (
+            {detail.label && (
               <span
                 className="block truncate text-2xs font-medium text-white/90"
                 onDoubleClick={
                   clip.type === 'title'
                     ? (event) => {
                         event.stopPropagation();
-                        setEditingTitle(clip.label ?? clip.text ?? 'Title');
+                        startTitleEdit();
                       }
                     : undefined
                 }
@@ -667,7 +689,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 {clip.type === 'title' ? (clip.text || clip.assetId) : (clip.label || clip.assetId)}
               </span>
             )}
-            {width > 80 && (
+            {detail.timecode && (
               <span className="block truncate text-2xs text-white/50">
                 {frameToTimecode(clip.durationFrames, fps)}
               </span>

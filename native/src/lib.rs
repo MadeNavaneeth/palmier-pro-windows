@@ -12,6 +12,7 @@ mod geometry;
 mod gpu;
 mod pipeline;
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use napi::bindgen_prelude::Buffer;
@@ -77,7 +78,7 @@ pub fn composite_frame_gpu(
     let gpu_layers: Vec<GpuLayer> = descriptors
         .into_iter()
         .zip(ranges)
-        .map(|(desc, range)| desc.into_gpu_layer(frame_buffers[range].to_vec()))
+        .map(|(desc, range)| desc.into_gpu_layer_ref(&frame_buffers[range]))
         .collect();
 
     // Try GPU path first, fall back to CPU
@@ -164,7 +165,20 @@ impl GpuLayerDesc {
     /// The GPU-side layer this describes, carrying its slice of the frame
     /// buffer. Split out from the napi entry point so the descriptor → layer
     /// mapping is testable without a device.
-    fn into_gpu_layer(self, rgba_data: Vec<u8>) -> GpuLayer {
+    fn into_gpu_layer(self, rgba_data: Vec<u8>) -> GpuLayer<'static> {
+        self.with_rgba_data(Cow::Owned(rgba_data))
+    }
+
+    /// The same layer, borrowing its pixels from a caller-owned buffer.
+    ///
+    /// The hot path uses this: the frame buffer is already one contiguous
+    /// allocation, so copying each layer out of it before the upload doubles
+    /// the CPU-side traffic of every frame for nothing.
+    fn into_gpu_layer_ref<'a>(self, rgba_data: &'a [u8]) -> GpuLayer<'a> {
+        self.with_rgba_data(Cow::Borrowed(rgba_data))
+    }
+
+    fn with_rgba_data<'a>(self, rgba_data: Cow<'a, [u8]>) -> GpuLayer<'a> {
         GpuLayer {
             rgba_data,
             width: self.width,
@@ -335,7 +349,7 @@ fn wipe_mask_cpu(mode: u32, progress: f32, softness: f32, u: f32, v: f32) -> f32
 /// so a rotated or scaled quad is resampled bilinearly on the GPU; a
 /// nearest-neighbour read here would put a second, subtler disagreement exactly
 /// where the transform is. Clamp-to-edge matches the sampler address mode.
-fn sample_layer_bilinear(layer: &GpuLayer, u: f32, v: f32) -> [f32; 4] {
+fn sample_layer_bilinear(layer: &GpuLayer<'_>, u: f32, v: f32) -> [f32; 4] {
     let fx = u * layer.width as f32 - 0.5;
     let fy = v * layer.height as f32 - 0.5;
     let x0 = fx.floor();
@@ -379,7 +393,7 @@ fn sample_layer_bilinear(layer: &GpuLayer, u: f32, v: f32) -> [f32; 4] {
 /// a corner case: `--mcp-server` mode never calls `gpuInit()`, so in MCP mode
 /// this function is the only compositor there is.
 fn cpu_composite_from_buffers(
-    layers: &[GpuLayer],
+    layers: &[GpuLayer<'_>],
     output_width: u32,
     output_height: u32,
 ) -> Result<Vec<u8>> {
@@ -436,10 +450,13 @@ fn cpu_composite_from_buffers(
         }
         // A pixel centre sits at `index + 0.5`; one can only be covered inside
         // the box, and the exact half-open decision belongs to the uv test below.
+        // The max edge is rounded up rather than to the last centre strictly
+        // inside it: a reflected quad's far edge is its uv `0` edge, so a
+        // centre exactly on it is covered, and only the uv test may decide.
         let first_x = (bounds[0] - 0.5).floor().max(0.0) as u32;
         let first_y = (bounds[1] - 0.5).floor().max(0.0) as u32;
-        let past_x = ((bounds[2] - 0.5).ceil().max(0.0) as u32).min(output_width);
-        let past_y = ((bounds[3] - 0.5).ceil().max(0.0) as u32).min(output_height);
+        let past_x = (bounds[2].ceil().max(0.0) as u32).min(output_width);
+        let past_y = (bounds[3].ceil().max(0.0) as u32).min(output_height);
 
         for dst_y in first_y..past_y {
             for dst_x in first_x..past_x {
@@ -912,6 +929,51 @@ mod tests {
         let frame = cpu_composite_from_buffers(&[collapsed, broken], 4, 4).unwrap();
 
         assert_eq!(frame, vec![0u8; 4 * 4 * 4]);
+    }
+
+    /// A reflected quad's far corner sits exactly on a pixel centre, and there
+    /// the uv test is `0.0` -- inside the half-open range -- because reflection
+    /// maps the quad's far edge to the layer's near edge. The bounding-box loop
+    /// applied the half-open bound unconditionally, so it dropped that boundary
+    /// column before the uv test could keep it.
+    #[test]
+    fn the_cpu_fallback_keeps_the_boundary_column_of_a_reflected_quad() {
+        // The quad spans x = -0.5..3.5, so pixel 3's centre (3.5) is exactly on
+        // its left edge, which reflection maps to u = 0.
+        let mut layer = desc(4, 4).into_gpu_layer(located(4, 4));
+        (layer.x, layer.scale_x) = (3.5, -1.0);
+
+        let frame = cpu_composite_from_buffers(&[layer], 8, 8).unwrap();
+
+        // u = 0 samples the first texel exactly: both bilinear taps clamp to
+        // column 0. A dropped boundary column leaves all four rows transparent.
+        for row in 0..4u32 {
+            assert_eq!(
+                pixel(&frame, 8, 3, row)[0],
+                located_id(0, row, 4),
+                "boundary column at row {row}"
+            );
+        }
+        assert_eq!(pixel(&frame, 8, 4, 0), [0, 0, 0, 0], "outside the quad");
+    }
+
+    /// The same boundary on the vertical axis: a reflected layer's bottom row
+    /// lands on the centre of the last covered pixel row, where v = 0.
+    #[test]
+    fn the_cpu_fallback_keeps_the_boundary_row_of_a_reflected_quad() {
+        let mut layer = desc(4, 4).into_gpu_layer(located(4, 4));
+        (layer.y, layer.scale_y) = (3.5, -1.0);
+
+        let frame = cpu_composite_from_buffers(&[layer], 8, 8).unwrap();
+
+        for col in 0..4u32 {
+            assert_eq!(
+                pixel(&frame, 8, col, 3)[0],
+                located_id(col, 0, 4),
+                "boundary row at column {col}"
+            );
+        }
+        assert_eq!(pixel(&frame, 8, 0, 4), [0, 0, 0, 0], "outside the quad");
     }
 
     // ── Blend channels ───────────────────────────────────────────────────────

@@ -160,7 +160,7 @@ export class PalmierAgent {
   private executor: ToolExecutor;
   private editor: EditorController;
   private config: AgentConfig | null = null;
-  private conversationHistory: any[] = [];
+  private conversationHistory: Anthropic.MessageParam[] = [];
   /** Skills root for the prompt index and `load_skill` (Track 2, L7). */
   private skillsDir: string | undefined;
   /** Non-null exactly while a turn is running (upstream #58). */
@@ -837,14 +837,14 @@ export class PalmierAgent {
         // turn while the following user turn answered only the first. Anthropic
         // rejects that outright, which meant any multi-tool response broke the
         // turn on its next round.
-        const assistantContent: any[] = [];
+        const assistantContent: Anthropic.ContentBlockParam[] = [];
         const toolResults: AnthropicToolResult[] = [];
         let cancelled = false;
 
         // Collected first, executed after: the assistant turn has to be recorded
         // verbatim and in order, and collecting lets the batch runner decide
         // which calls can overlap.
-        const pending: { block: any; cancelled: boolean }[] = [];
+        const pending: { block: Anthropic.ToolUseBlock; cancelled: boolean }[] = [];
         for (const block of response.content) {
           if (block.type === 'text') {
             fullResponse += block.text;
@@ -930,7 +930,7 @@ export class PalmierAgent {
 
       this.appendTranscript({ event: 'assistant', content: fullResponse });
       callbacks.onComplete(fullResponse);
-    } catch (err: any) {
+    } catch (err) {
       // The SDK surfaces an aborted request as APIUserAbortError; the signal is
       // the reliable discriminator across SDK versions.
       if (signal.aborted) {
@@ -938,7 +938,7 @@ export class PalmierAgent {
         callbacks.onCancelled(fullResponse);
         return;
       }
-      callbacks.onError(err.message || 'Unknown error during AI chat.');
+      callbacks.onError(err instanceof Error && err.message ? err.message : 'Unknown error during AI chat.');
     }
   }
 }
@@ -987,7 +987,7 @@ Read the project state first, then make edits using the tools below.
 
 **Titles:** add_texts places styled text overlays (fontSize, color, bold, fontFamily, align, backgroundColor + padding, lineSpacing, fontCase, fillMode "footage"/"inverted", blurRadius, tiltX/tiltY, variable-font axes variationWght/variationWdth/variationSlnt/variationItal). set_title_text updates existing title text and style.
 
-**Shapes:** add_shapes places vector tutorial overlays (rect/ellipse/line/arrow) with canvas-pixel geometry, stroke/fill styling, and animation presets (draw-on, slide-in-left, slide-in-right, slide-in-up, pop, spin, pulse — position/scale/rotation keyframes only; there is no opacity preset, use fades). set_shape_style restyles a shape clip. set_clip_motion animates video/image/shape clips per axis (x, y, r, sx, sy) with easing; titles stay static.
+**Shapes:** add_shapes places vector tutorial overlays (rect/ellipse/line/arrow) with canvas-pixel geometry, stroke/fill styling, and animation presets (draw-on, slide-in-left, slide-in-right, slide-in-up, pop, spin, pulse — position/scale/rotation keyframes only; there is no opacity preset, use fades). set_shape_style restyles a shape clip. set_clip_motion animates video/image/shape clips per axis (x, y, r, sx, sy) with easing; title clips accept sx/sy only, animating text size (matching ratios grow/shrink uniformly). 
 
 **Opacity animation:** set_clip_opacity_keyframes animates video/image/generated clip opacity with absolute-frame 0..1 keyframes and easing; points: [] clears the track. It is separate from fadeInFrames/fadeOutFrames, which remain independent.
 
@@ -1013,11 +1013,11 @@ Read the project state first, then make edits using the tools below.
 
 **Styling extras:** set_clip_blend_mode (multiply/screen/overlay/…), set_clip_fade, set_clip_transition (wipe/slide), cross_dissolve between adjacent clips, copy_clip_settings to copy style from one clip to others.
 
-**Generation:** generate_media creates an image/video/audio asset from a prompt via the configured providers (fal.ai, Replicate, HiggsField) and imports it into the library (pass referenceImagePath, an absolute path to a local image, to generate an image from an existing picture instead of the prompt alone; it is refused for video and audio) — then place it with add_clip like any other media. Requires the user to have set an API key in Settings → Media generation.
+**Generation:** generate_media creates an image/video/audio asset from a prompt via the configured providers (fal.ai, Replicate) and imports it into the library (pass referenceImagePath, an absolute path to a local image, to generate an image from an existing picture instead of the prompt alone; it is refused for video and audio) — then place it with add_clip like any other media. Requires the user to have set an API key in Settings → Media generation.
 
 **Model recommendations (upstream #572):** every model named below is in the live provider catalog, and model ids are written in quotes; only name these, and only when the user's provider exposes it.
-- **Images:** "fal-ai/flux-pro/v1.1" or "fal-ai/flux/dev" for quality; "fal-ai/ideogram/v2" and "fal-ai/recraft/v3" when the prompt has text to render; "fal-ai/flux/schnell" or "black-forest-labs/flux-schnell" for fast iteration. Every one of these accepts referenceImagePath.
-- **Video:** "fal-ai/kling-video/v1/standard/text-to-video" for motion; "fal-ai/minimax-video/video-01" for short clips; "fal-ai/luma-dream-machine" for a softer look; "stability-ai/stable-video-diffusion:latest" on Replicate. These are text to video only. To reframe an existing shot, inspect_frame the source to write a png, then generate an image from that file with referenceImagePath and cut the result in.
+- **Images:** "fal-ai/flux-pro/v1.1" or "fal-ai/flux/dev" for quality; "fal-ai/ideogram/v2" and "fal-ai/recraft/v3/text-to-image" when the prompt has text to render; "fal-ai/flux/schnell" or "black-forest-labs/flux-schnell" for fast iteration. Every one of these accepts referenceImagePath except "fal-ai/recraft/v3/text-to-image".
+- **Video:** "fal-ai/kling-video/v1/standard/text-to-video" for motion; "fal-ai/minimax/video-01" or "minimax/video-01" for short clips. These are text to video only. To reframe an existing shot, inspect_frame the source to write a png, then generate an image from that file with referenceImagePath and cut the result in.
 - **Audio:** "meta/musicgen:latest" for music, "suno-ai/bark:latest" for speech and effects.
 Choose the best available model from the configured providers. If a preferred model is unavailable, fall back to the provider default.
 

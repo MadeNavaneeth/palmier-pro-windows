@@ -9,6 +9,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2, X } from 'lucide-react';
 import { nanoid } from 'nanoid';
 import type { MediaProbeResult } from '../../main/ipc/media';
+import type { GenerationModelCapabilities } from '../../main/generation/types';
 import type { MediaAsset } from '../../shared/types/project';
 import { secondsToProjectFrames } from '../../shared/media/source-time';
 import { useTimelineStore } from '../store/timeline';
@@ -22,6 +23,7 @@ interface ProviderInfo {
   configured: boolean;
   cancellationSupport?: 'remote' | 'local-only';
   models: Record<GenType, string[]>;
+  modelCapabilities?: Record<string, GenerationModelCapabilities>;
 }
 
 const TYPE_LABELS: Record<GenType, string> = {
@@ -29,6 +31,47 @@ const TYPE_LABELS: Record<GenType, string> = {
   video: 'Video',
   audio: 'Audio',
 };
+
+export interface ModelGroup {
+  /** Optgroup heading; empty when the picker stays a flat list. */
+  label: string;
+  models: string[];
+}
+
+/**
+ * Group one type's model ids by the input capability their provider
+ * documents, for the model picker.
+ *
+ * An absent entry is unknown, never assumed to be text-only: providers
+ * without metadata (older adapters, fakes) keep the existing flat list, and a
+ * declaration that omits `input` is grouped as Other. Order is preserved
+ * inside a group and groups follow first occurrence, so the catalog head
+ * stays the default selection.
+ */
+export function groupModelsByCapability(
+  models: string[],
+  capabilities: Record<string, GenerationModelCapabilities> | undefined,
+): ModelGroup[] {
+  if (!capabilities || !models.some((model) => capabilities[model])) {
+    return [{ label: '', models }];
+  }
+  const groups = new Map<string, string[]>();
+  for (const model of models) {
+    const declared = capabilities[model];
+    const label = declared ? inputCapabilityLabel(declared) : 'Other';
+    const group = groups.get(label) ?? [];
+    group.push(model);
+    groups.set(label, group);
+  }
+  return [...groups].map(([label, grouped]) => ({ label, models: grouped }));
+}
+
+function inputCapabilityLabel(capabilities: GenerationModelCapabilities): string {
+  // Omitted input is unpublished information, not an implied text-only model.
+  if (!capabilities.input) return 'Other';
+  const extraInputs = capabilities.input.filter((input) => input !== 'text');
+  return extraInputs.length === 0 ? 'Text only' : `Text + ${extraInputs.join(' + ')}`;
+}
 
 /** Complete a successful provider result into the same frame-valued model as ordinary imports. */
 export function generatedMediaAssetFromProbe(
@@ -289,6 +332,13 @@ export function GenerateDialog({
     && Boolean(providerId)
     && Boolean(modelId);
 
+  const selectedProvider = providers.find((p) => p.id === providerId);
+  const modelGroups = groupModelsByCapability(
+    selectedProvider?.models[type] ?? [],
+    selectedProvider?.modelCapabilities,
+  );
+  const selectedCapabilities = selectedProvider?.modelCapabilities?.[modelId];
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
       <div
@@ -377,10 +427,21 @@ export function GenerateDialog({
                 onChange={(event) => setModelId(event.target.value)}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 font-mono text-[11px] text-text-primary focus:border-accent focus:outline-none"
               >
-                {(providers.find((p) => p.id === providerId)?.models[type] ?? []).map((m) => (
-                  <option key={m} value={m} className="bg-surface-2">{m}</option>
-                ))}
+                {modelGroups.map((group) => (group.label ? (
+                  <optgroup key={group.label} label={group.label}>
+                    {group.models.map((m) => (
+                      <option key={m} value={m} className="bg-surface-2">{m}</option>
+                    ))}
+                  </optgroup>
+                ) : (
+                  group.models.map((m) => (
+                    <option key={m} value={m} className="bg-surface-2">{m}</option>
+                  ))
+                )))}
               </select>
+              {selectedCapabilities?.description && (
+                <p className="mt-1 text-[10px] text-text-muted">{selectedCapabilities.description}</p>
+              )}
             </Field>
           )}
 
