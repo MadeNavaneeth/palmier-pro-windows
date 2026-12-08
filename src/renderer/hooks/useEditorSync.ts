@@ -766,6 +766,14 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       }
       return;
     }
+    // A snapshot superseded while it waited on the chain must not send at
+    // all: pendingLocal has moved on (a newer edit, a needsPush settle back
+    // to the confirmed snapshot, or a delegated history step that settled
+    // over it). Sending it would revert that newer state in main with a
+    // history registration main can no longer line up, diverging the
+    // merged ledger. The snapshot that owns pendingLocal now sends on its
+    // own chain slot and settles the queues.
+    if (pendingLocal !== pending || pending.json !== json) return;
     outstandingTransmissions += 1;
     let result: Awaited<ReturnType<typeof mirror.push>>;
     try {

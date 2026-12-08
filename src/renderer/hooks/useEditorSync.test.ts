@@ -1318,6 +1318,65 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('does not send a chain-queued snapshot superseded by a delegated undo', async () => {
+    let releaseCursor: (() => void) | null = null;
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseCursor = resolve;
+          });
+          return { success: true, sequence: 2 };
+        }
+        return { success: true, sequence: calls === 3 ? 10 : calls };
+      },
+      requestMainHistory,
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // Cursor 10 is in flight (ack held); cursor 20 queues behind it on the
+    // transmission chain with a history registration naming the shadow.
+    controller().setPlayhead(10);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    controller().setPlayhead(20);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    // Back to the confirmed playhead: pendingLocal clears, and the delegated
+    // undo can start and settle over the queued cursor-20 snapshot.
+    controller().setPlayhead(0);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    useTimelineStore.getState().undo();
+    resolveReply!({
+      success: true,
+      data: createEmptyProject('Before agent'),
+      sequence: 4,
+    });
+    await flushDelegation();
+
+    // The cursor-10 ack lands: reconcile pushes the undo result, and the
+    // superseded cursor-20 snapshot is never sent — main never sees the
+    // pre-undo project with a registration it can no longer line up.
+    releaseCursor!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[0]).timeline.playheadFrame).toBe(10);
+    expect(JSON.parse(window.pushes[1]).name).toBe('Before agent');
+    expect(JSON.parse(window.pushes[1]).timeline.playheadFrame).toBe(0);
+    expect(controller().getProject().name).toBe('Before agent');
+    window.sync.dispose();
+  });
+
   it('does not let a held cursor push restore content older than the settled undo', async () => {
     let resolveReply: ((reply: unknown) => void) | null = null;
     const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
