@@ -6,14 +6,21 @@
 
 import React, { useRef, useCallback, useEffect, useState } from 'react';
 import { useTimelineStore } from '../store/timeline';
+import { useUiStore } from '../store/ui';
 import { useDragHandler } from '../hooks/useDragHandler';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 import { TimelineToolbar } from './timeline/TimelineToolbar';
 import { TimelineRuler } from './timeline/TimelineRuler';
 import { TimelineTrack } from './timeline/TimelineTrack';
 import { TrackHeader } from './timeline/TrackHeader';
+import { TimelineKeyframeLanes, TimelineLaneLabels } from './timeline/TimelineKeyframeLanes';
 import { PlayheadIndicator } from './timeline/PlayheadIndicator';
 import { SnapLine } from './timeline/SnapLine';
+import {
+  timelineLaneRowsForTrack,
+  timelineTrackBlocks,
+  trackIndexAtY,
+} from '../lib/timeline-lanes';
 
 /**
  * @param fill Take all the height the parent offers instead of the fixed panel
@@ -26,6 +33,8 @@ import { SnapLine } from './timeline/SnapLine';
 export function Timeline({ fill = false, height }: { fill?: boolean; height?: number } = {}) {
   const tracks = useTimelineStore((s) => s.getTracks());
   const clips = useTimelineStore((s) => s.getClips());
+  const selectedClipIds = useTimelineStore((s) => s.selectedClipIds);
+  const expandedKeyframeTrackIds = useUiStore((s) => s.expandedKeyframeTrackIds);
   const addTrack = useTimelineStore((s) => s.addTrack);
   const viewport = useTimelineStore((s) => s.viewport);
   const scrollTo = useTimelineStore((s) => s.scrollTo);
@@ -41,8 +50,26 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
   // Sort tracks: video (higher order on top), audio at bottom. Display order
   // is what marquee row math maps against.
   const sortedTracks = [...tracks].sort((a, b) => b.order - a.order);
-  /** Lane row height — must match the h-12 track rows. */
-  const TRACK_ROW_HEIGHT = 48;
+
+  // Keyframe mini-lanes per track: one row per active motion/opacity/volume
+  // track of the selected clips on it. Computed once so the header labels,
+  // the lane stack and the marquee row offsets cannot disagree.
+  const laneRowsByTrack = new Map(
+    sortedTracks.map((track) => [
+      track.id,
+      timelineLaneRowsForTrack(
+        clips.filter((clip) => clip.trackId === track.id),
+        selectedClipIds,
+      ),
+    ]),
+  );
+  // Expanded tracks are taller than the fixed clip row; marquee hit-testing
+  // walks these cumulative offsets instead of assuming one row height.
+  const trackBlocks = timelineTrackBlocks(
+    sortedTracks.map((track) => track.id),
+    expandedKeyframeTrackIds,
+    new Map([...laneRowsByTrack].map(([trackId, rows]) => [trackId, rows.length])),
+  );
 
   // Rubber-band marquee state in client coordinates; the band can cross
   // tracks, so geometry lives here rather than in a single lane.
@@ -51,6 +78,12 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
   marqueeRef.current = marquee;
   const marqueeGeometry = useRef({ pixelsPerFrame: viewport.pixelsPerFrame, scrollFrame: viewport.scrollFrame });
   marqueeGeometry.current = { pixelsPerFrame: viewport.pixelsPerFrame, scrollFrame: viewport.scrollFrame };
+  // The band's own selection changes which clips are selected, and an expanded
+  // track's lane count follows that selection, so row heights can change while
+  // the drag is live. Map y through the latest layout, not the one captured
+  // when the drag began (the same reason horizontal scale reads the ref).
+  const trackBlocksRef = useRef(trackBlocks);
+  trackBlocksRef.current = trackBlocks;
 
   const handleLaneMouseDown = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -67,12 +100,15 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
           Math.max(0, Math.round((clientX - container.left) / pixelsPerFrame) + scrollFrame);
         const startFrame = Math.min(frameOf(m.x0), frameOf(m.x1));
         const endFrame = Math.max(frameOf(m.x0), frameOf(m.x1));
+        // One block snapshot per move, so the index and the slice it feeds
+        // can never disagree after a mid-drag layout change.
+        const blocks = trackBlocksRef.current;
         const rowIndex = (clientY: number) =>
-          Math.floor((clientY - container.top) / TRACK_ROW_HEIGHT);
+          trackIndexAtY(blocks, clientY - container.top);
         const from = Math.min(rowIndex(m.y0), rowIndex(m.y1));
         const to = Math.max(rowIndex(m.y0), rowIndex(m.y1));
         const trackIds = new Set(
-          sortedTracks.slice(Math.max(0, from), to + 1).map((track) => track.id),
+          blocks.slice(from, to + 1).map((block) => block.trackId),
         );
         applyMarqueeRegion(startFrame, Math.max(startFrame + 1, endFrame), trackIds);
       };
@@ -82,16 +118,21 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
         setMarquee(next);
         applyRegion(next);
       };
-      const onUp = () => {
+      // Ends the band and drops its Inspector anchor. Blur is a finish, not a
+      // revert: a window that loses focus mid-drag never delivers mouseup, and
+      // the current band selection is what the user last saw.
+      const finish = () => {
         window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('mouseup', finish);
+        window.removeEventListener('blur', finish);
         endMarquee();
         setMarquee(null);
       };
       window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      window.addEventListener('mouseup', finish);
+      window.addEventListener('blur', finish);
     },
-    [beginMarquee, applyMarqueeRegion, endMarquee, sortedTracks],
+    [beginMarquee, applyMarqueeRegion, endMarquee],
   );
 
   // Activate global hooks
@@ -199,9 +240,15 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
           {/* Ruler spacer */}
           <div className="h-6 border-b border-white/10" />
           {/* Track headers */}
-          {sortedTracks.map((track) => (
-            <TrackHeader key={track.id} track={track} />
-          ))}
+          {sortedTracks.map((track) => {
+            const rows = laneRowsByTrack.get(track.id) ?? [];
+            return (
+              <div key={track.id}>
+                <TrackHeader track={track} laneRowCount={rows.length} />
+                {expandedKeyframeTrackIds.has(track.id) && <TimelineLaneLabels rows={rows} />}
+              </div>
+            );
+          })}
           {/* Add track button */}
           <div className="flex items-center gap-1 px-2 py-1">
             <button
@@ -228,14 +275,27 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
 
           {/* Track lanes */}
           <div ref={lanesRef} className="relative">
-            {sortedTracks.map((track) => (
-              <TimelineTrack
-                key={track.id}
-                track={track}
-                clips={clips.filter((c) => c.trackId === track.id)}
-                onLaneMouseDown={handleLaneMouseDown}
-              />
-            ))}
+            {sortedTracks.map((track) => {
+              const rows = laneRowsByTrack.get(track.id) ?? [];
+              return (
+                <div key={track.id}>
+                  <TimelineTrack
+                    track={track}
+                    clips={clips.filter((c) => c.trackId === track.id)}
+                    onLaneMouseDown={handleLaneMouseDown}
+                  />
+                  <div id={`track-keyframe-lanes-${track.id}`}>
+                    {expandedKeyframeTrackIds.has(track.id) && (
+                      <TimelineKeyframeLanes
+                        rows={rows}
+                        viewport={viewport}
+                        locked={track.locked}
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })}
 
             {/* Rubber-band selection rect (R1 marquee). */}
             {marquee && lanesRef.current && (

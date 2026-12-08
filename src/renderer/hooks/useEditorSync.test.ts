@@ -20,6 +20,7 @@ import { createEmptyProject, type Project } from '../../shared/types/project';
 import { useProjectStore } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
 import { adoptRendererState, createEditorSync, type EditorSync } from './useEditorSync';
+import type { HistoryRegistration } from '../../shared/editor/history-sync';
 
 /** Same value as useEditorSync. */
 const PUSH_DEBOUNCE_MS = 300;
@@ -31,12 +32,18 @@ interface MountOptions {
   filePath?: string;
   /** Main's reply to a renderer push. */
   reply?: (payload: string) => Promise<unknown>;
+  /** Installs the main-history delegation the real hook wires to the IPC. */
+  requestMainHistory?: (direction: 'undo' | 'redo', entryId?: number) => Promise<unknown>;
+  /** Report this window's history stacks to the session, as identity. */
+  reportHistory?: (registration: HistoryRegistration) => Promise<unknown>;
 }
 
 interface Mounted {
   sync: EditorSync;
   /** Serialized snapshots this window sent to main, in order. */
   pushes: string[];
+  /** File path each push carried, in order. */
+  pushPaths: Array<string | null>;
   /** Project paths this window reported to the session, in order. */
   reports: Array<string | null>;
   /** Deliver a main -> renderer push to this window. */
@@ -45,6 +52,7 @@ interface Mounted {
 
 function mount(options: MountOptions = {}): Mounted {
   const pushes: string[] = [];
+  const pushPaths: Array<string | null> = [];
   const reports: Array<string | null> = [];
   const listeners: Array<(payload: unknown, metadata?: unknown) => void> = [];
   const sync = createEditorSync({
@@ -53,8 +61,9 @@ function mount(options: MountOptions = {}): Mounted {
       project: options.pull ? await options.pull() : null,
       filePath: options.filePath ?? null,
     }),
-    pushSnapshot: async (payload, _filePath) => {
+    pushSnapshot: async (payload, filePath) => {
       pushes.push(payload);
+      pushPaths.push(filePath);
       return options.reply ? options.reply(payload) : { success: true, sequence: pushes.length };
     },
     onApply: (listener) => {
@@ -67,10 +76,15 @@ function mount(options: MountOptions = {}): Mounted {
       reports.push(filePath);
       return { success: true };
     },
+    ...(options.requestMainHistory
+      ? { requestMainHistory: options.requestMainHistory }
+      : {}),
+    ...(options.reportHistory ? { reportHistory: options.reportHistory } : {}),
   });
   return {
     sync,
     pushes,
+    pushPaths,
     reports,
     apply: (payload, metadata) => {
       for (const listener of [...listeners]) listener(payload, metadata);
@@ -442,6 +456,332 @@ describe('a main push never replaces the controller under a pending commit', () 
     window.sync.dispose();
   });
 
+  it('applies a sequenced main push held behind the local write once the ack orders it newer', async () => {
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    controller().addClip({ assetId: 'dragged', trackId: 'v1', startFrame: 42 });
+    // Broadcast after main accepted the local write (acknowledged as
+    // sequence 2 by the harness), so its snapshot builds on the local edit.
+    // Held behind the pending write, never taken mid-flight.
+    window.apply(JSON.stringify(projectWithWork('Agent state')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 9,
+    });
+    expect(controller().getProject().name).toBe('Local');
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // Applied at drain, as one step, and not echoed back to main.
+    expect(controller().getProject().name).toBe('Agent state');
+    expect(window.pushes).toHaveLength(1);
+    expect(controller().undo()).toBe(true);
+    expect(controller().getProject().name).toBe('Local');
+    window.sync.dispose();
+  });
+
+  it('does not drain a held main push while an older local transmission is still in flight after an undo to the confirmed snapshot', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        // Call 1 is the mount push, call 2 the local edit held open, call 3
+        // the reconcile of the latest local snapshot — acknowledged past the
+        // held agent push's sequence 3.
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          return { success: true, sequence: 2 };
+        }
+        return { success: true, sequence: calls === 3 ? 10 : calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+
+    // The local edit is sent and its acknowledgement is still outstanding.
+    // adoptProject stands in for a command like folder creation: its undo
+    // restores the captured previous project object exactly.
+    const withFolder = new EditorController(controller().getProject());
+    withFolder.addClip({ assetId: 'folder', trackId: 'v1', startFrame: 42 });
+    controller().adoptProject(withFolder.getProject());
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    // Undoing it restores the exact snapshot main already confirmed, so the
+    // debounce finds nothing to send — but the edit's transmission is still
+    // in flight.
+    expect(controller().undo()).toBe(true);
+    expect(clipCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    // The needsPush settle ran and cleared pendingLocal, but the older
+    // transmission is still outstanding.
+    expect(clipCount()).toBe(0);
+
+    // An agent push based on the in-flight snapshot arrives now — after the
+    // settle, with pendingLocal null. Sequenced 3 against the still-unknown
+    // ack (gate 1 here), applying it at ingress would resurrect the clip
+    // the user just removed, so the outstanding transmission holds it too.
+    const agent = new EditorController(withFolder.getProject());
+    agent.moveClip(agent.getClips()[0].id, 99);
+    window.apply(JSON.stringify(agent.getProject()), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 3,
+    });
+    expect(clipCount()).toBe(0);
+    expect(useProjectStore.getState().droppedSync).toBeNull();
+
+    releaseFirst!();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The ack lands, the latest local snapshot (the undo state) is
+    // reconciled to main BEFORE the held queue is released, and only then
+    // does the drain order the agent push: sequenced below the reconcile's
+    // acknowledgement, it is superseded and reported — never applied.
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[1]).timeline.clips).toHaveLength(0);
+    expect(clipCount()).toBe(0);
+    expect(controller().getProject().name).toBe('Local');
+    expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+    window.sync.dispose();
+  });
+
+  it('refuses held main pushes when the local write behind them is rejected, instead of queueing them indefinitely', async () => {
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        return calls === 2
+          ? { success: false, error: 'rejected' }
+          : { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+
+    controller().addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    window.apply(JSON.stringify(projectWithWork('Agent state')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 9,
+    });
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // The local write was refused, so no acknowledgement will ever order
+    // the held push: it is settled as refused at once — reported, and the
+    // unsent local edit stays in this window rather than being overwritten.
+    expect(controller().getProject().name).toBe('Local');
+    expect(clipStarts()).toEqual([42]);
+    expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+    window.sync.dispose();
+  });
+
+  it('serializes local transmissions so acknowledgements cannot reorder the confirmed snapshot', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    controller().addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    // A second edit settles while the first transmission is still awaiting
+    // its acknowledgement. It is not sent concurrently: main accepts writes
+    // before replying, so concurrent sends could be acknowledged out of
+    // acceptance order and the older reply would overwrite the newer
+    // confirmed snapshot.
+    controller().moveClip(controller().getClips()[0].id, 55);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    releaseFirst!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Sent once, in order, after the first ack — and no reconcile resend
+    // follows, because the confirmed snapshot never regressed.
+    expect(window.pushes).toHaveLength(2);
+    expect(clipStarts(JSON.parse(window.pushes[1]))).toEqual([55]);
+    expect(clipStarts()).toEqual([55]);
+    window.sync.dispose();
+  });
+
+  it('does not send a queued snapshot after the document it belongs to was replaced while it waited on the chain', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    controller().addClip({ assetId: 'a-edit', trackId: 'v1', startFrame: 42 });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    // A second edit queues behind the in-flight transmission on the chain...
+    controller().moveClip(controller().getClips()[0].id, 55);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    // ...and the user opens another document before it is sent. loadProject
+    // arms the new document's own write behind it on the chain.
+    controller().loadProject(createEmptyProject('B'));
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    releaseFirst!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The queued A snapshot was never sent under B's path/history: the
+    // sends are the first A edit and then B's own write.
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[0]).name).toBe('Local');
+    expect(JSON.parse(window.pushes[1]).name).toBe('B');
+    expect(JSON.parse(window.pushes[1]).timeline.clips).toHaveLength(0);
+    expect(controller().getProject().name).toBe('B');
+    window.sync.dispose();
+  });
+
+  it('does not send a transmission queued on the chain after dispose', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    controller().addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    controller().moveClip(controller().getClips()[0].id, 55);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    window.sync.dispose();
+    releaseFirst!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(window.pushes).toHaveLength(1);
+  });
+
+  it('refuses a later main push at ingress while a local edit is unsent, instead of overwriting it or queueing without bound', async () => {
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) return { success: false, error: 'rejected' };
+        // Production-realistic: main issued sequence 9 before this retry is
+        // accepted, so the retry acknowledgement is sequence 10.
+        return { success: true, sequence: calls === 3 ? 10 : calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+
+    controller().addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(useProjectStore.getState().droppedSync).toBeNull();
+
+    // The write was refused: the edit is unsent, so a later main push is
+    // refused and reported at ingress — bounded, nothing retained — rather
+    // than overwriting the unsent edit or queueing behind it indefinitely.
+    window.apply(JSON.stringify(projectWithWork('Later agent')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 9,
+    });
+    expect(controller().getProject().name).toBe('Local');
+    expect(clipStarts()).toEqual([42]);
+    expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+
+    // The next local edit retries the snapshot first (acknowledged 10, past
+    // the refused push's 9 in any case); the local project stands.
+    controller().moveClip(controller().getClips()[0].id, 55);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(JSON.parse(window.pushes[1]).timeline.clips[0].startFrame).toBe(55);
+    expect(controller().getProject().name).toBe('Local');
+    expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+    window.sync.dispose();
+  });
+
+  it('sends the current path for a same-document snapshot queued behind a slow ack after a Save completes', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { success: true, sequence: calls };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    window.pushPaths.length = 0;
+
+    // Untitled document: the first edit captures a null path and is held.
+    controller().addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    controller().moveClip(controller().getClips()[0].id, 55);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // The user Saves before the queued snapshot sends: same document, same
+    // epoch, new path in the store.
+    useProjectStore.setState({ filePath: 'C:\\projects\\saved.vproj' });
+
+    releaseFirst!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The queued send carries the saved path, not the captured null that
+    // main would record as a path change to nothing.
+    expect(window.pushPaths).toEqual([null, 'C:\\projects\\saved.vproj']);
+    window.sync.dispose();
+  });
+
   it('ignores a sibling echo of this window’s own snapshot', async () => {
     const window = mount();
     await window.sync.ready;
@@ -527,6 +867,1184 @@ describe('the session is told which file this window holds', () => {
     useProjectStore.setState({ filePath: null, isLoaded: false });
 
     expect(window.reports).toEqual(['C:\\projects\\opened.vproj']);
+    window.sync.dispose();
+  });
+});
+
+/**
+ * A UI undo of an AI step belongs to main's history, not to this window's.
+ *
+ * The adopted "AI edit" entry is one snapshot of a main command; reversing it
+ * locally takes the whole snapshot back, while main holds the actual command
+ * and its captured inverse. So the press is delegated over the editor undo/redo
+ * IPC, and the result is adopted silently: the step moves across the stacks
+ * untouched instead of publishing a second entry.
+ */
+describe('a UI undo of an adopted AI step is delegated to main', () => {
+  /** Deliver main's edit push for `project`, naming its history entry. */
+  function pushAgentEdit(window: Mounted, project: Project, mainEntryId: number): void {
+    window.apply(JSON.stringify(project), { source: 'main', kind: 'edit', mainEntryId });
+  }
+
+  /** Let the delegated IPC promise chain settle under fake timers. */
+  async function flushDelegation(): Promise<void> {
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  beforeEach(() => {
+    useTimelineStore.setState({ delegateHistory: null });
+    useProjectStore.setState({ undoRefusal: null });
+  });
+
+  it('delegates undo and redo, adopting each result without a new entry', async () => {
+    const before = createEmptyProject('Before agent');
+    const after = projectWithWork('After agent');
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => (
+      direction === 'undo'
+        ? { success: true, data: before }
+        : { success: true, data: after }
+    ));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    pushAgentEdit(window, after, 7);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 7 });
+    // Saved by the user since the agent edit; the delegated undo changes the
+    // project again, so it must not keep reporting "saved".
+    useProjectStore.setState({ hasUnsavedChanges: false });
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', 7);
+    expect(controller().getProject().name).toBe('Before agent');
+    // The adoption is silent for the push channel but not for the dirty flag:
+    // the project changed again, so the title bar must not keep saying saved.
+    expect(useProjectStore.getState().hasUnsavedChanges).toBe(true);
+    // The step moved to redo rather than being consumed, so the UI's redo can
+    // hand the same step back to main...
+    expect(controller().canUndo()).toBe(false);
+    expect(controller().canRedo()).toBe(true);
+    // ...and the adoption published nothing: no second history entry, and no
+    // snapshot echoed back to main.
+    expect(window.pushes).toEqual([]);
+
+    useTimelineStore.getState().redo();
+    await flushDelegation();
+
+    expect(requestMainHistory).toHaveBeenLastCalledWith('redo', 7);
+    expect(controller().getProject().name).toBe('After agent');
+    expect(controller().canUndo()).toBe(true);
+    expect(controller().canRedo()).toBe(false);
+    window.sync.dispose();
+  });
+
+  it('keeps both stacks intact and shows main’s reason when it refuses', async () => {
+    const after = projectWithWork('After agent');
+    const reason = 'Cannot undo: the project changed since that step was applied, so undoing '
+      + 'it would overwrite work done since. Undo it from the window instead.';
+    const requestMainHistory = vi.fn(async () => (
+      { success: false, data: after, error: reason }
+    ));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+
+    pushAgentEdit(window, after, 7);
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', 7);
+    // Nothing was applied or moved: the refusal consumes nothing.
+    expect(controller().getProject()).toEqual(after);
+    expect(controller().canUndo()).toBe(true);
+    expect(controller().canRedo()).toBe(false);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 7 });
+    // The reason is main's own sentence, kept verbatim for the app notice.
+    expect(useProjectStore.getState().undoRefusal).toBe(reason);
+    window.sync.dispose();
+  });
+
+  /** Deliver one collapsed agent turn naming every main entry it published. */
+  function pushAgentGroup(
+    window: Mounted,
+    project: Project,
+    mainEntryIds: number[],
+  ): void {
+    window.apply(JSON.stringify(project), {
+      source: 'main',
+      kind: 'edit',
+      mainEntryId: mainEntryIds[mainEntryIds.length - 1],
+      mainEntryIds,
+    });
+  }
+
+  it('delegates a grouped turn whole in both directions against the real main stack', async () => {
+    // Main owns one entry per command in the turn; the window holds one
+    // grouped step for all three.
+    const main = new EditorController(createEmptyProject('Main'));
+    main.adoptProject({ ...main.getProject(), name: 'One' });
+    main.adoptProject({ ...main.getProject(), name: 'Two' });
+    main.adoptProject({ ...main.getProject(), name: 'Three' });
+    const afterThree = main.getProject();
+    const ids = [1, 2, 3];
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => {
+      const success = direction === 'undo' ? main.undo() : main.redo();
+      const refusal = success ? null : main.undoRefusalMessage(direction);
+      return {
+        success,
+        data: main.getProject(),
+        ...(success && direction === 'redo' ? { entryId: main.getUndoEntryId() } : {}),
+        ...(refusal ? { error: refusal } : {}),
+      };
+    });
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    pushAgentGroup(window, afterThree, ids);
+    expect(controller().undoOrigin()).toEqual({
+      origin: 'main', mainEntryId: 3, mainEntryIds: [1, 2, 3],
+    });
+    expect(controller().getProject().name).toBe('Three');
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+
+    // One press, three delegated undos in reverse order, each naming the
+    // entry main must still hold on top for that call.
+    expect(requestMainHistory.mock.calls).toEqual([
+      ['undo', 3],
+      ['undo', 2],
+      ['undo', 1],
+    ]);
+    expect(controller().getProject().name).toBe('Main');
+    expect(main.canUndo()).toBe(false);
+    expect(controller().canUndo()).toBe(false);
+    expect(controller().canRedo()).toBe(true);
+    // The completed undo folds the settled singles back into one grouped
+    // redo step, so the reverse press below is again a whole-group step.
+    expect(controller().redoOrigin()).toEqual({
+      origin: 'main', mainEntryId: 3, mainEntryIds: [1, 2, 3],
+    });
+    expect(window.pushes).toEqual([]);
+
+    useTimelineStore.getState().redo();
+    await flushDelegation();
+
+    // Redo replays the same group forward, again as one press.
+    expect(requestMainHistory.mock.calls.slice(3)).toEqual([
+      ['redo', 1],
+      ['redo', 2],
+      ['redo', 3],
+    ]);
+    expect(controller().getProject().name).toBe('Three');
+    expect(controller().getProject()).toEqual(afterThree);
+    expect(controller().canUndo()).toBe(true);
+    expect(controller().canRedo()).toBe(false);
+    expect(controller().undoOrigin()).toEqual({
+      origin: 'main', mainEntryId: 3, mainEntryIds: [1, 2, 3],
+    });
+    window.sync.dispose();
+  });
+
+  it('stops a grouped delegation at a mid-group refusal and adopts main current project', async () => {
+    const afterTwo = projectWithWork('After two');
+    const afterThree = projectWithWork('After three');
+    const reason = 'Cannot undo: main refused the second step of the turn.';
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo', entryId?: number) => {
+      if (direction === 'undo' && entryId === 9) {
+        return { success: true, data: afterTwo };
+      }
+      return { success: false, data: afterTwo, error: reason };
+    });
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    pushAgentGroup(window, afterThree, [7, 8, 9]);
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+
+    // The third member was never delegated after the refusal.
+    expect(requestMainHistory.mock.calls).toEqual([['undo', 9], ['undo', 8]]);
+    // Main current project was adopted silently over the intermediate one,
+    // and both stacks name exactly the prefix main still holds: 8 remains to
+    // undo, 9 is the settled redo.
+    expect(controller().getProject()).toEqual(afterTwo);
+    expect(controller().getHistorySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+    ]);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 8 });
+    expect(controller().redoOrigin()).toEqual({ origin: 'main', mainEntryId: 9 });
+    expect(useProjectStore.getState().undoRefusal).toBe(reason);
+    expect(window.pushes).toEqual([]);
+    window.sync.dispose();
+  });
+
+  it('aborts a grouped undo before any delegation when the split report cannot be delivered', async () => {
+    const after = projectWithWork('After turn');
+    const before = createEmptyProject('Before turn');
+    let failReports = true;
+    const reportHistory = vi.fn(async () => {
+      if (failReports) throw new Error('ipc down');
+      return { success: true };
+    });
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => (
+      direction === 'undo'
+        ? { success: true, data: before }
+        : { success: true, data: after }
+    ));
+    const window = mount({ requestMainHistory, reportHistory });
+    await window.sync.ready;
+    pushAgentGroup(window, after, [7, 8, 9]);
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    await flushDelegation();
+
+    // Main never accepted the split registration, so no member was ever
+    // sent: the group was folded back whole and the refusal says why.
+    expect(requestMainHistory).not.toHaveBeenCalled();
+    expect(controller().undoOrigin()).toEqual({
+      origin: 'main', mainEntryId: 9, mainEntryIds: [7, 8, 9],
+    });
+    expect(controller().getProject()).toEqual(after);
+    expect(useProjectStore.getState().undoRefusal).toContain('could not confirm its history');
+
+    // Failure rolled the dedup markers back, so the retry press resends the
+    // split report and only then delegates the whole group.
+    failReports = false;
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    await flushDelegation();
+
+    expect(requestMainHistory.mock.calls).toEqual([
+      ['undo', 9],
+      ['undo', 8],
+      ['undo', 7],
+    ]);
+    expect(controller().getProject().name).toBe('Before turn');
+    window.sync.dispose();
+  });
+
+  it('retries a rejected split report before sending the first grouped member', async () => {
+    const after = projectWithWork('After turn');
+    const before = createEmptyProject('Before turn');
+    let failNextReport = false;
+    const reportHistory = vi.fn(async () => {
+      if (failNextReport) {
+        failNextReport = false;
+        return { success: false };
+      }
+      return { success: true };
+    });
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => (
+      direction === 'undo'
+        ? { success: true, data: before }
+        : { success: true, data: after }
+    ));
+    const window = mount({ requestMainHistory, reportHistory });
+    await window.sync.ready;
+    pushAgentGroup(window, after, [7, 8, 9]);
+    reportHistory.mockClear();
+    requestMainHistory.mockClear();
+    failNextReport = true;
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    await flushDelegation();
+
+    // The { success: false } reply counts as non-delivery: the retry report
+    // lands before the first member call is issued.
+    expect(reportHistory.mock.invocationCallOrder[1]).toBeLessThan(
+      requestMainHistory.mock.invocationCallOrder[0],
+    );
+    expect(requestMainHistory.mock.calls).toEqual([
+      ['undo', 9],
+      ['undo', 8],
+      ['undo', 7],
+    ]);
+    expect(controller().getProject().name).toBe('Before turn');
+    window.sync.dispose();
+  });
+
+  it('keeps settled progress and stops when a mid-group settle report cannot be delivered', async () => {
+    const afterTwo = projectWithWork('After two');
+    const afterOne = projectWithWork('After one');
+    const before = createEmptyProject('Before turn');
+    const afterThree = projectWithWork('After three');
+    let failReports = false;
+    const reportHistory = vi.fn(async () => {
+      if (failReports) throw new Error('ipc down');
+      return { success: true };
+    });
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo', entryId?: number) => {
+      if (direction !== 'undo') return { success: false, data: afterThree };
+      if (entryId === 9) {
+        // Delivery starts failing exactly at this member's settle report.
+        failReports = true;
+        return { success: true, data: afterTwo };
+      }
+      if (entryId === 8) return { success: true, data: afterOne };
+      return { success: true, data: before };
+    });
+    const window = mount({ requestMainHistory, reportHistory });
+    await window.sync.ready;
+    pushAgentGroup(window, afterThree, [7, 8, 9]);
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    await flushDelegation();
+
+    // Only the first member was delegated; its settlement stands, the rest
+    // stay on the stack, and no further member was sent against a stale
+    // ledger.
+    expect(requestMainHistory.mock.calls).toEqual([['undo', 9]]);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 8 });
+    expect(controller().redoOrigin()).toEqual({ origin: 'main', mainEntryId: 9 });
+    expect(controller().getProject()).toEqual(afterTwo);
+    expect(useProjectStore.getState().undoRefusal).toContain('only partly undone');
+
+    failReports = false;
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    expect(requestMainHistory.mock.calls).toEqual([['undo', 9], ['undo', 8]]);
+    expect(controller().getProject()).toEqual(afterOne);
+    window.sync.dispose();
+  });
+
+  it('reconciles an intervening main entry named by a mid-group mismatch refusal', async () => {
+    const afterTwo = projectWithWork('After two');
+    const afterThree = projectWithWork('After three');
+    const afterTen = projectWithWork('After ten');
+    const reason = 'Cannot undo: main history moved since that step was shown.';
+    const holder: { window: Mounted | null } = { window: null };
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo', entryId?: number) => {
+      if (direction === 'undo' && entryId === 9) {
+        // An intervening publish lands while the delegation is in flight:
+        // its push is held behind the delegation, exactly as in production.
+        holder.window!.apply(JSON.stringify(afterTen), {
+          source: 'main', kind: 'edit', mainEntryId: 10,
+        });
+        return { success: true, data: afterTwo };
+      }
+      if (direction === 'undo' && entryId === 8) {
+        return { success: false, data: afterTen, error: reason, entryId: 10 };
+      }
+      if (direction === 'undo' && entryId === 10) {
+        return { success: true, data: afterTwo };
+      }
+      return { success: false, data: afterTwo, error: reason };
+    });
+    const window = mount({ requestMainHistory });
+    holder.window = window;
+    await window.sync.ready;
+    pushAgentGroup(window, afterThree, [7, 8, 9]);
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    await flushDelegation();
+
+    expect(requestMainHistory.mock.calls).toEqual([['undo', 9], ['undo', 8]]);
+    expect(controller().getProject()).toEqual(afterTen);
+    // Entry 10 was registered from the refusal identity, so the held push
+    // replayed as an echo without duplicating it - and the next undo targets
+    // entry 10, not the refused member 8.
+    expect(controller().getHistorySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: 7 },
+      { kind: 'main', mainEntryId: 8 },
+      { kind: 'main', mainEntryId: 10 },
+    ]);
+    // The intervening publish truncates redo on both sides (main's redo
+    // stack clears on publish, and adopting entry 10 mirrors that here).
+    expect(controller().redoOrigin()).toBeNull();
+    expect(controller().canRedo()).toBe(false);
+    expect(useProjectStore.getState().undoRefusal).toBe(reason);
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    expect(requestMainHistory.mock.calls).toEqual([
+      ['undo', 9],
+      ['undo', 8],
+      ['undo', 10],
+    ]);
+    expect(controller().getProject()).toEqual(afterTwo);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 8 });
+    window.sync.dispose();
+  });
+
+  it('undoes an untagged burst locally from its snapshot, without delegating', async () => {
+    // The eligibility fallback for bursts that cannot be stamped as a group
+    // (diverged ledger, missing base prefix, sibling windows): the adopted
+    // step carries no main origin, so Undo reverses the snapshot here and
+    // never asks main - the working path those bursts keep.
+    const requestMainHistory = vi.fn(async () => ({
+      success: true,
+      data: createEmptyProject('Never adopted'),
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    const before = controller().getProject();
+
+    window.apply(JSON.stringify(projectWithWork('Burst result')), {
+      source: 'main', kind: 'edit',
+    });
+    expect(controller().undoOrigin()).toBeNull();
+    expect(controller().getProject().name).toBe('Burst result');
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+
+    expect(requestMainHistory).not.toHaveBeenCalled();
+    expect(controller().getProject()).toEqual(before);
+    expect(controller().canRedo()).toBe(true);
+    window.sync.dispose();
+  });
+
+  it('leaves an ordinary UI edit on the local stack', async () => {
+    const requestMainHistory = vi.fn(async () => ({
+      success: true,
+      data: createEmptyProject('Never adopted'),
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+
+    const before = controller().getTracks().map((track) => track.id);
+    controller().addTrack('video', 'Local edit');
+    expect(controller().getTracks()).toHaveLength(before.length + 1);
+
+    useTimelineStore.getState().undo();
+
+    expect(requestMainHistory).not.toHaveBeenCalled();
+    expect(controller().getTracks().map((track) => track.id)).toEqual(before);
+    expect(controller().canRedo()).toBe(true);
+    window.sync.dispose();
+  });
+
+  it('does not resurrect a stale main snapshot after a UI edit followed the agent', async () => {
+    // Main's real history, so the guard that refuses is the one under test and
+    // not a stub.
+    const main = new EditorController(createEmptyProject('Main'));
+    main.addClip({ assetId: 'asset-1', trackId: 'v1', startFrame: 0, durationFrames: 30 });
+    const preAgent = main.getProject();
+    main.adoptProject({ ...main.getProject(), name: 'Agent edit' });
+    const agentState = main.getProject();
+    const agentEntryId = main.getUndoEntryId()!;
+
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => {
+      const success = direction === 'undo' ? main.undo() : main.redo();
+      const refusal = success ? null : main.undoRefusalMessage(direction);
+      return { success, data: main.getProject(), ...(refusal ? { error: refusal } : {}) };
+    });
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, agentState, agentEntryId);
+
+    // The user edits after the agent, and the edit reaches main as the mirror
+    // write it is: main's agent entry now holds an inverse of a project that
+    // no longer exists.
+    controller().addTrack('video', 'User edit');
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    main.setProjectFromMirror(JSON.parse(window.pushes[window.pushes.length - 1]));
+
+    // The first press undoes the user's own edit locally, and is mirrored too.
+    useTimelineStore.getState().undo();
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    main.setProjectFromMirror(JSON.parse(window.pushes[window.pushes.length - 1]));
+
+    // The second reaches the agent step, and main refuses it.
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', agentEntryId);
+    expect(main.getUndoRefusal()).toBe('stale');
+    expect(useProjectStore.getState().undoRefusal).toBe(main.undoRefusalMessage('undo'));
+    // The pre-agent project was NOT adopted over the live one...
+    expect(controller().getProject()).toEqual(main.getProject());
+    expect(controller().getProject().name).not.toBe(preAgent.name);
+    // ...and the step is still there, unconsumed.
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: agentEntryId });
+    window.sync.dispose();
+  });
+
+  it('applies nothing when the window is disposed during the round trip', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Torn down while main is still answering: the reply must not reach the
+    // store, whose controller may already belong to a later mount.
+    window.sync.dispose();
+    resolveReply!({ success: true, data: createEmptyProject('Never adopted') });
+    await flushDelegation();
+
+    expect(controller().getProject().name).toBe('After agent');
+    expect(controller().canUndo()).toBe(true);
+  });
+
+  it('queues a second press behind the delegated one instead of running it locally', async () => {
+    const replies: Array<(reply: unknown) => void> = [];
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      replies.push(resolve);
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // A local step sits on redo, so a naive redo press would reapply it while
+    // the delegated undo is still in flight.
+    controller().addTrack('video', 'Local redoable');
+    controller().undo();
+    const localRedoTop = controller().getProject();
+    expect(controller().canRedo()).toBe(true);
+    // Let the local push settle: the press waits for it by design.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    useTimelineStore.getState().undo();
+    useTimelineStore.getState().redo();
+    replies[0]({ success: true, data: createEmptyProject('After delegated undo') });
+    await flushDelegation();
+
+    // The AI step moved to redo, and the queued press delegated it rather than
+    // replaying the local step underneath.
+    expect(requestMainHistory).toHaveBeenCalledTimes(2);
+    expect(requestMainHistory).toHaveBeenNthCalledWith(1, 'undo', 7);
+    expect(requestMainHistory).toHaveBeenNthCalledWith(2, 'redo', 7);
+    expect(controller().getProject()).not.toEqual(localRedoTop);
+
+    replies[1]({ success: true, data: projectWithWork('After agent') });
+    await flushDelegation();
+    expect(controller().getProject().name).toBe('After agent');
+    window.sync.dispose();
+  });
+
+  it('reconciles the latest local snapshot when a delegation ends after a mid-flight ack deferred it', async () => {
+    let releaseWrite: (() => void) | null = null;
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseWrite = resolve;
+          });
+          return { success: true, sequence: 2 };
+        }
+        return { success: true, sequence: calls === 3 ? 10 : calls };
+      },
+      requestMainHistory,
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // The delegation starts, then a local write is sent and undone back to
+    // the exact confirmed snapshot while both its ack and the delegation
+    // reply are still outstanding.
+    useTimelineStore.getState().undo();
+    const withClip = new EditorController(controller().getProject());
+    withClip.addClip({ assetId: 'local', trackId: 'v1', startFrame: 42 });
+    controller().adoptProject(withClip.getProject());
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(controller().undo()).toBe(true);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // A held main push based on the in-flight write, then its ack lands
+    // while the delegation is still in flight: reconcile defers.
+    const agent = new EditorController(withClip.getProject());
+    agent.moveClip(agent.getClips()[0].id, 99);
+    window.apply(JSON.stringify(agent.getProject()), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+    });
+    releaseWrite!();
+    await flushDelegation();
+
+    // The delegation is refused, so nothing adopts over the undone state —
+    // but main still holds the acknowledged write until the latest local
+    // snapshot is reconciled to it at delegation end.
+    resolveReply!({
+      success: false,
+      data: controller().getProject(),
+      error: 'Cannot undo: newer work is in the way.',
+    });
+    await flushDelegation();
+    await flushDelegation();
+
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[1]).timeline.clips[0].startFrame).toBe(30);
+    expect(controller().getProject().name).toBe('After agent');
+    expect(controller().getClips()[0].startFrame).toBe(30);
+    expect(useProjectStore.getState().droppedSync).toEqual({ kind: 'edit', dropped: 1 });
+    expect(useProjectStore.getState().undoRefusal).toBe('Cannot undo: newer work is in the way.');
+    window.sync.dispose();
+  });
+
+  it('cancels a press queued behind a cursor write that fails, instead of replaying it after a later delegation', async () => {
+    let calls = 0;
+    const requestMainHistory = vi.fn(async () => ({
+      success: true,
+      data: createEmptyProject('Before agent'),
+      sequence: 5,
+    }));
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        return calls === 2
+          ? { success: false, error: 'rejected' }
+          : { success: true, sequence: calls };
+      },
+      requestMainHistory,
+    });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // A cursor write is outstanding; the undo press queues behind it.
+    controller().setPlayhead(10);
+    useTimelineStore.getState().undo();
+    expect(requestMainHistory).not.toHaveBeenCalled();
+
+    // The cursor write fails: the queued press is settled visibly with it.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(useProjectStore.getState().undoRefusal).toContain('cancelled');
+
+    // A fresh press delegates exactly once — the cancelled press is not
+    // replayed behind it to move a second step.
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledTimes(1);
+    expect(controller().getProject().name).toBe('Before agent');
+
+    // The successful reply superseded the failed cursor snapshot: the
+    // unsent hold is released, so a newer main edit now applies at once.
+    window.apply(JSON.stringify(projectWithWork('Later agent')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 9,
+    });
+    expect(controller().getProject().name).toBe('Later agent');
+    window.sync.dispose();
+  });
+
+  it('applies a held agent edit broadcast after a delegated undo instead of reconciling the undo result over it', async () => {
+    let releaseCursor: (() => void) | null = null;
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseCursor = resolve;
+          });
+          return { success: true, sequence: 2 };
+        }
+        return { success: true, sequence: calls };
+      },
+      requestMainHistory,
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // A cursor write goes out and its ack is held; moving back to the
+    // confirmed playhead clears pendingLocal through the needsPush settle.
+    controller().setPlayhead(10);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    controller().setPlayhead(0);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // The delegated undo settles while the cursor ack is still outstanding,
+    // and a further agent edit broadcast after the reply is held behind
+    // the delegation.
+    useTimelineStore.getState().undo();
+    const agent = new EditorController(projectWithWork('After agent'));
+    agent.moveClip(agent.getClips()[0].id, 99);
+    window.apply(JSON.stringify(agent.getProject()), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+    });
+    resolveReply!({
+      success: true,
+      data: createEmptyProject('Before agent'),
+      sequence: 4,
+    });
+    await flushDelegation();
+
+    // The late cursor ack lands: its recorded snapshot must not turn the
+    // settled undo result into an unconfirmed snapshot to push over the
+    // held agent edit. The held edit applies first; nothing is re-pushed.
+    releaseCursor!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(window.pushes).toHaveLength(1);
+    expect(controller().getProject().name).toBe('After agent');
+    expect(controller().getClips()[0].startFrame).toBe(99);
+    expect(useProjectStore.getState().droppedSync).toBeNull();
+    window.sync.dispose();
+  });
+
+  it('applies a held sibling snapshot sequenced after a delegated undo instead of reconciling the undo result over it', async () => {
+    let releaseCursor: (() => void) | null = null;
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseCursor = resolve;
+          });
+          return { success: true, sequence: 2 };
+        }
+        return { success: true, sequence: calls };
+      },
+      requestMainHistory,
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    useProjectStore.setState({ droppedSync: null });
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    controller().setPlayhead(10);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    controller().setPlayhead(0);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    // Delegated undo settles (sequence 4) while the cursor ack is held; a
+    // sibling snapshot sequenced after it (5) is held behind the delegation.
+    useTimelineStore.getState().undo();
+    const sibling = new EditorController(createEmptyProject('Before agent'));
+    sibling.setPlayhead(77);
+    window.apply(JSON.stringify(sibling.getProject()), { source: 'renderer', sequence: 5 });
+    resolveReply!({
+      success: true,
+      data: createEmptyProject('Before agent'),
+      sequence: 4,
+    });
+    await flushDelegation();
+
+    // The late cursor ack lands: the held sibling snapshot drains before
+    // any reconcile push, so nothing resends the undo result over it.
+    releaseCursor!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(window.pushes).toHaveLength(1);
+    expect(controller().getProject().name).toBe('Before agent');
+    expect(controller().getPlayhead()).toBe(77);
+    expect(useProjectStore.getState().droppedSync).toBeNull();
+    window.sync.dispose();
+  });
+
+  it('does not send a chain-queued snapshot superseded by a delegated undo', async () => {
+    let releaseCursor: (() => void) | null = null;
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    let calls = 0;
+    const window = mount({
+      reply: async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseCursor = resolve;
+          });
+          return { success: true, sequence: 2 };
+        }
+        return { success: true, sequence: calls === 3 ? 10 : calls };
+      },
+      requestMainHistory,
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // Cursor 10 is in flight (ack held); cursor 20 queues behind it on the
+    // transmission chain with a history registration naming the shadow.
+    controller().setPlayhead(10);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    controller().setPlayhead(20);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+
+    // Back to the confirmed playhead: pendingLocal clears, and the delegated
+    // undo can start and settle over the queued cursor-20 snapshot.
+    controller().setPlayhead(0);
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    useTimelineStore.getState().undo();
+    resolveReply!({
+      success: true,
+      data: createEmptyProject('Before agent'),
+      sequence: 4,
+    });
+    await flushDelegation();
+
+    // The cursor-10 ack lands: reconcile pushes the undo result, and the
+    // superseded cursor-20 snapshot is never sent — main never sees the
+    // pre-undo project with a registration it can no longer line up.
+    releaseCursor!();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[0]).timeline.playheadFrame).toBe(10);
+    expect(JSON.parse(window.pushes[1]).name).toBe('Before agent');
+    expect(JSON.parse(window.pushes[1]).timeline.playheadFrame).toBe(0);
+    expect(controller().getProject().name).toBe('Before agent');
+    window.sync.dispose();
+  });
+
+  it('does not let a held cursor push restore content older than the settled undo', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Sent before main processed the undo: it carries the pre-undo document
+    // plus a cursor, and it is held until the reply. It carries no sequence,
+    // so the legacy seq-absent content heuristic is what drops it.
+    const stale = new EditorController(controller().getProject());
+    stale.setPlayhead(45);
+    window.apply(JSON.stringify(stale.getProject()), { source: 'main', kind: 'playhead' });
+    resolveReply!({ success: true, data: createEmptyProject('Settled') });
+    await flushDelegation();
+
+    // A cursor is not work: the older document it came with is dropped, and
+    // only the settled project stands.
+    expect(controller().getProject().name).toBe('Settled');
+    window.sync.dispose();
+  });
+
+  it('does not apply a held main edit at or below the reply sequence', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Broadcast before main processed the undo, so it carries the pre-step
+    // document in an edit snapshot, held until the reply. Its sequence is the
+    // reply's own watermark: at the gate, therefore stale.
+    window.apply(JSON.stringify(projectWithWork('Stale held edit')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+    });
+    resolveReply!({ success: true, data: createEmptyProject('Settled'), sequence: 5 });
+    await flushDelegation();
+
+    // Only the settled project stands, and the held edit left no undo step.
+    expect(controller().getProject().name).toBe('Settled');
+    expect(controller().canUndo()).toBe(false);
+    expect(controller().canRedo()).toBe(true);
+    window.sync.dispose();
+  });
+
+  it('applies a held main edit above the reply sequence', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Broadcast after main processed the step, so it is newer than the reply
+    // and must survive the drain even though it arrived during the flight.
+    window.apply(JSON.stringify(projectWithWork('Newer held edit')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 6,
+    });
+    resolveReply!({ success: true, data: createEmptyProject('Settled'), sequence: 5 });
+    await flushDelegation();
+
+    expect(controller().getProject().name).toBe('Newer held edit');
+    expect(controller().canUndo()).toBe(true);
+    window.sync.dispose();
+  });
+
+  it('adopts the reply file path when the held push announcing it is gated out', async () => {
+    const resolvers: Array<(reply: unknown) => void> = [];
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolvers.push(resolve);
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // Settle the step onto the redo stack first, so the press under test is a
+    // delegated redo of the adopted main step.
+    useTimelineStore.getState().undo();
+    resolvers[0]({ success: true, data: createEmptyProject('Before agent') });
+    await flushDelegation();
+    expect(controller().canRedo()).toBe(true);
+    // A loaded window follows the session document; an unloaded one waits for
+    // its pull and would (correctly) not adopt the reply's path here.
+    useProjectStore.setState({ isLoaded: true, filePath: 'C:\\projects\\before.vproj' });
+    window.reports.length = 0;
+
+    useTimelineStore.getState().redo();
+    // Broadcast before main processed the redo: gated out at drain by the
+    // reply watermark, but it is the broadcast carrying the switched file's
+    // announcement — another window applying it would spend that announcement
+    // for the session, so the path must arrive with the reply instead.
+    window.apply(JSON.stringify(projectWithWork('Stale held edit')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+    resolvers[1]({
+      success: true,
+      data: createEmptyProject('Settled by redo'),
+      sequence: 5,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+    await flushDelegation();
+
+    // The settled project stands, named and filed as the reply's document,
+    // and the gated edit left no step of its own.
+    expect(controller().getProject().name).toBe('Settled by redo');
+    expect(useProjectStore.getState().filePath).toBe('C:\\projects\\switched.vproj');
+    expect(useProjectStore.getState().name).toBe('Settled by redo');
+    // Adopted locally only: the reply path was never reported back, so it
+    // cannot re-arm in main if the session record has since moved on (a
+    // new_project after the reply was produced, say). Local path changes
+    // still report and arm, as the path-reporting suites pin.
+    expect(window.reports).toEqual([]);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 7 });
+    window.sync.dispose();
+  });
+
+  it('keeps a sibling edit that arrives while the undo is in flight', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // Main accepted another window's edit after processing the undo, and that
+    // snapshot reaches this window before the undo reply does.
+    window.apply(JSON.stringify(createEmptyProject('Sibling edit')), {
+      source: 'renderer',
+      sequence: 9,
+    });
+    resolveReply!({ success: true, data: createEmptyProject('Post undo') });
+    await flushDelegation();
+
+    // The reply predates the sibling snapshot, so it must not replace it.
+    expect(controller().getProject().name).toBe('Sibling edit');
+    window.sync.dispose();
+  });
+
+  it('rejects a held sibling snapshot that predates the delegated step', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    // The mount push is acknowledged as sequence 1.
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // A sibling cursor snapshot main accepted BEFORE it processed the undo:
+    // it still carries the clip the undo removes.
+    window.apply(JSON.stringify(projectWithWork('Stale sibling')), {
+      source: 'renderer',
+      sequence: 2,
+    });
+    // Main had accepted up to sequence 5 when it applied the step.
+    resolveReply!({ success: true, data: createEmptyProject('Post undo'), sequence: 5 });
+    await flushDelegation();
+
+    expect(controller().getProject().name).toBe('Post undo');
+
+    // A sibling edit accepted AFTER the step is newer, and still applies.
+    window.apply(JSON.stringify(createEmptyProject('Newer sibling')), {
+      source: 'renderer',
+      sequence: 6,
+    });
+    expect(controller().getProject().name).toBe('Newer sibling');
+    window.sync.dispose();
+  });
+
+  it('does not raise a refusal for a step the document no longer holds', async () => {
+    let resolveReply: ((reply: unknown) => void) | null = null;
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveReply = resolve;
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    useTimelineStore.getState().undo();
+    // The user opens another project while the press is in flight.
+    controller().loadProject(createEmptyProject('Other document'));
+    resolveReply!({
+      success: false,
+      data: projectWithWork('After agent'),
+      error: 'Cannot undo: the project changed since that step was applied.',
+    });
+    await flushDelegation();
+
+    // The refusal belongs to the document that was replaced, not this one.
+    expect(useProjectStore.getState().undoRefusal).toBeNull();
+    window.sync.dispose();
+  });
+
+  it('restores a delegated agent step exactly once on redo', async () => {
+    const main = new EditorController(createEmptyProject('Main'));
+    main.adoptProject({ ...main.getProject(), name: 'Agent edit' });
+    const agentState = main.getProject();
+    const agentEntryId = main.getUndoEntryId()!;
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => {
+      const success = direction === 'undo' ? main.undo() : main.redo();
+      const refusal = success ? null : main.undoRefusalMessage(direction);
+      return {
+        success,
+        data: main.getProject(),
+        entryId: success ? main.getUndoEntryId() : undefined,
+        ...(refusal ? { error: refusal } : {}),
+      };
+    });
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, agentState, agentEntryId);
+
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    useTimelineStore.getState().redo();
+    await flushDelegation();
+
+    expect(requestMainHistory).toHaveBeenNthCalledWith(1, 'undo', agentEntryId);
+    expect(requestMainHistory).toHaveBeenNthCalledWith(2, 'redo', agentEntryId);
+    expect(controller().getProject()).toEqual(main.getProject());
+    // One shadow entry, not a duplicate appended by the redo.
+    expect(controller().getHistorySnapshot()).toEqual([
+      { kind: 'main', mainEntryId: agentEntryId },
+    ]);
+    window.sync.dispose();
+  });
+
+  it('queues an empty-stack redo behind the pending push and surfaces main’s refusal', async () => {
+    const reason = 'Cannot redo: newer edits or undone steps are in the way.';
+    let calls = 0;
+    const requestMainHistory = vi.fn(async (
+      direction: 'undo' | 'redo',
+      entryId?: number,
+    ) => {
+      calls += 1;
+      if (calls === 1) return { success: true, data: createEmptyProject('After delegated undo') };
+      expect(direction).toBe('redo');
+      expect(entryId).toBeUndefined();
+      return { success: false, data: controller().getProject(), error: reason };
+    });
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledTimes(1);
+
+    // A local edit clears this window's redo, but main still holds the step.
+    controller().addTrack('video', 'Local edit');
+    useTimelineStore.getState().redo();
+    // The push is still pending, so the press waits for it instead of racing it.
+    expect(requestMainHistory).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    await flushDelegation();
+
+    expect(requestMainHistory).toHaveBeenCalledTimes(2);
+    expect(requestMainHistory).toHaveBeenNthCalledWith(2, 'redo', undefined);
+    // Main's reason reaches the app-level notice, and nothing moved locally.
+    expect(useProjectStore.getState().undoRefusal).toBe(reason);
+    expect(controller().canUndo()).toBe(true);
+    expect(controller().canRedo()).toBe(false);
+    window.sync.dispose();
+  });
+
+  it('rejects an empty-redo reply after a newer local edit', async () => {
+    const replies: Array<(reply: unknown) => void> = [];
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      replies.push(resolve);
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    const before = controller().getTracks().length;
+
+    // Nothing local to redo, so the press asks main.
+    useTimelineStore.getState().redo();
+    expect(requestMainHistory).toHaveBeenCalledTimes(1);
+
+    // The user edits while main is answering: the reply describes a state
+    // this window has already left.
+    controller().addTrack('video', 'Local edit');
+    replies[0]({ success: true, data: createEmptyProject('Redone by main'), entryId: 9 });
+    await flushDelegation();
+
+    expect(controller().getProject().name).not.toBe('Redone by main');
+    expect(controller().getTracks()).toHaveLength(before + 1);
+    // No main step was appended from the stale reply.
+    expect(controller().getHistorySnapshot()).toEqual([
+      expect.objectContaining({ kind: 'local' }),
+    ]);
+    window.sync.dispose();
+  });
+
+  it('redoes a local entry locally, without asking main', async () => {
+    const requestMainHistory = vi.fn(async () => ({
+      success: true,
+      data: createEmptyProject('Never adopted'),
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    const before = controller().getTracks().length;
+
+    controller().addTrack('video', 'Local edit');
+    controller().undo();
+    useTimelineStore.getState().redo();
+
+    expect(requestMainHistory).not.toHaveBeenCalled();
+    expect(controller().getTracks()).toHaveLength(before + 1);
     window.sync.dispose();
   });
 });

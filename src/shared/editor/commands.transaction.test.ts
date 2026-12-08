@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { CommandHistory, AddTrackCommand, type Command } from './commands';
+import { CommandHistory, AddTrackCommand, type Command, type HistoryEntryOrigin } from './commands';
 import { createEmptyProject, type Project, type Track } from '../types/project';
 
 function videoTrack(id: string): Track {
@@ -266,5 +266,64 @@ describe('CommandHistory transactions', () => {
     for (let index = 0; index < 3; index++) project = history.undo(project)!;
     expect(history.canUndo()).toBe(false);
     expect(trackIds(project)).toEqual(['solo-0', 'solo-1']);
+  });
+});
+
+describe('history entry ids and origins', () => {
+  it('counts up, keeps an id across undo/redo, and never reuses one after clear', () => {
+    const history = new CommandHistory();
+    let project = fresh();
+
+    project = history.execute(addTrackCommand('t1'), project);
+    const first = history.undoEntryId();
+    project = history.execute(addTrackCommand('t2'), project);
+    const second = history.undoEntryId();
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(second).not.toBe(first);
+
+    // Undo moves the entry, not its identity: the same id comes back on redo.
+    expect(history.undo(project)).not.toBeNull();
+    expect(history.undoEntryId()).toBe(first);
+    expect(history.redoEntryId()).toBe(second);
+    expect(history.redo(project)).not.toBeNull();
+    expect(history.undoEntryId()).toBe(second);
+
+    // A cleared history never hands an old id out again: an adopted step
+    // still naming one must not delegate to a different command.
+    history.clear();
+    project = history.execute(addTrackCommand('t3'), project);
+    expect(history.undoEntryId()).not.toBe(first);
+    expect(history.undoEntryId()).not.toBe(second);
+  });
+
+  it('keeps an origin tag with its entry across undo and delegation', () => {
+    const history = new CommandHistory();
+    let project = fresh();
+    const origin: HistoryEntryOrigin = { origin: 'main', mainEntryId: 41 };
+
+    history.execute(addTrackCommand('t1'), project, origin);
+    expect(history.undoOrigin()).toEqual(origin);
+    expect(history.redoOrigin()).toBeNull();
+
+    // What a delegated undo does: main performed it, so the entry moves
+    // without executing here, and its tag is what the redo delegates on.
+    history.settleDelegatedUndo();
+    expect(history.undoOrigin()).toBeNull();
+    expect(history.redoOrigin()).toEqual(origin);
+
+    history.settleDelegatedRedo();
+    expect(history.undoOrigin()).toEqual(origin);
+  });
+
+  it('does not tag an entry published by a transaction', () => {
+    // An adopted step is never grouped: delegation needs a one-to-one entry to
+    // hand back, so the transaction's grouped entry carries no origin.
+    const history = new CommandHistory();
+    let project = fresh();
+    history.beginTransaction('Group');
+    history.execute(addTrackCommand('t1'), project, { origin: 'main', mainEntryId: 1 });
+    history.commitTransaction();
+    expect(history.undoOrigin()).toBeNull();
   });
 });

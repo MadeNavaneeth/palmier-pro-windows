@@ -68,8 +68,8 @@ export function initAutoUpdater(win: BrowserWindow): void {
     try {
       const result = await autoUpdater.checkForUpdates();
       return { success: true, updateInfo: result?.updateInfo };
-    } catch (err: any) {
-      return { success: false, error: err.message };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 
@@ -77,8 +77,8 @@ export function initAutoUpdater(win: BrowserWindow): void {
     try {
       await autoUpdater.downloadUpdate();
       return { success: true };
-    } catch (err: any) {
-      return { success: false, error: err.message };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 

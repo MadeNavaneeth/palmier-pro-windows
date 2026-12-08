@@ -300,20 +300,23 @@ describe('a refused push leaves the announcement pending', () => {
     const { mirror } = await openA(dir);
 
     // The agent switches documents, and the push lands inside the window's
-    // debounce, so the window refuses it and never reads the path.
+    // debounce, so the window holds it behind its local write: neither
+    // applied nor yet refused, and the path announcement unspent.
     armPendingLocalWrite();
     expect(await agent('open_project', { path: b })).toMatchObject({ success: true });
     await settle();
 
-    // The refused push did carry the path — it was offered and not applied.
-    expect(window1.pushes.some((p) => p.filePath === b)).toBe(true);
-    expect(useProjectStore.getState().droppedSync).toMatchObject({ kind: 'edit' });
-
     // Nothing spent it: the next main-side push still carries it.
-    window1.pushes.length = 0;
     expect(await agent('set_project_settings', { fps: 48 })).toMatchObject({ success: true });
     await settle();
     expect(window1.pushes.map((p) => p.filePath)).toContain(b);
+
+    // When the local write settles, both held pushes are sequenced at or
+    // below its acknowledgement — main accepted the local snapshot after
+    // broadcasting them — so the drain refuses them and records the loss.
+    await delay(MIRROR_SETTLE_MS);
+    expect(window1.pushes.some((p) => p.filePath === b)).toBe(true);
+    expect(useProjectStore.getState().droppedSync).toMatchObject({ kind: 'edit' });
     mirror.dispose();
   });
 
@@ -354,11 +357,22 @@ describe('the M10 sequence: a refused push across a reload', () => {
     expect(await agent('open_project', { path: b })).toMatchObject({ success: true });
     await settle();
 
-    // The refusal happened: the window never applied the project, so main still
-    // holds the agent's document and the announcement is still pending.
-    expect(useProjectStore.getState().droppedSync).toMatchObject({ kind: 'edit' });
+    // Held, not yet refused or applied: the window never applied the project,
+    // so main still holds the agent's document and the announcement is still
+    // pending.
+    expect(useProjectStore.getState().droppedSync).toBeNull();
     expect(useTimelineStore.getState().project.name).toBe('A Original');
     expect(sessionFilePath()).toBe(b);
+
+    // The local write then settles: its acknowledgement sequences after the
+    // switch broadcast, so the drain refuses the held push, records the loss,
+    // and main holding the window's snapshot is reconciled to the window's
+    // own file by that snapshot's push.
+    await delay(MIRROR_SETTLE_MS);
+    expect(useProjectStore.getState().droppedSync).toMatchObject({ kind: 'edit' });
+    expect(useTimelineStore.getState().project.name).toBe('A Original');
+    expect(sessionFilePath()).toBe(useProjectStore.getState().filePath);
+    expect(sessionFilePath()).not.toBe(b);
 
     // The window reloads BEFORE the pending announcement could be re-delivered,
     // which is the sequence that used to strand it: a pull pairs whatever main
@@ -470,6 +484,9 @@ describe('the renderer push reconciles the record with the project it carries', 
     armPendingLocalWrite();
     expect(await agent('open_project', { path: b })).toMatchObject({ success: true });
     await settle();
+    // The held switch push is refused at drain, when the local write settles
+    // and its acknowledgement sequences after the switch broadcast.
+    await delay(MIRROR_SETTLE_MS);
     expect(useProjectStore.getState().droppedSync).toMatchObject({ kind: 'edit' });
 
     // The window's own pending snapshot lands and wins the session back. That

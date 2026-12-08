@@ -7,9 +7,12 @@
  * operation (upstream PR #419).
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/shallow';
 import { Pipette } from 'lucide-react';
 import { useTimelineStore, type SilenceRemovalOutcome } from '../store/timeline';
+import { deferredSelectionIds, primarySelectedClip, selectedRegion } from '../lib/selection';
+import { timelineExtent } from '../../shared/editor/edit-points';
 import { useProjectStore } from '../store/project';
 import { BLEND_MODES, BLEND_MODE_LABELS, type BlendMode } from '../../shared/types/blend-mode';
 import { DEFAULT_SILENCE_CONFIG, SILENCE_LIMITS } from '../../shared/audio/silence-detector';
@@ -86,8 +89,19 @@ import {
   removeOpacityKeyframe,
   withOpacityEasing,
 } from '../lib/opacity-track';
+import {
+  titleSizeAt,
+  titleSizeEasing,
+  titleSizeFrames,
+  titleSizeTracksOf,
+  withTitleSizeEasing,
+  withTitleSizeKeyframe,
+  withoutTitleSizeKeyframe,
+  writeTitleSizeEdit,
+} from '../lib/title-size-track';
 import { curveForEditing } from '../lib/curve-editor';
 import { CurveEditor } from './CurveEditor';
+import { KeyframeLanes } from './KeyframeLanes';
 import { wheelsForEditing } from '../lib/color-wheels';
 import { ColorWheels } from './ColorWheels';
 import { hueCurvesForEditing } from '../lib/hue-curves';
@@ -123,10 +137,13 @@ import {
 } from '../../shared/project/aspect-ratio';
 
 export function Inspector() {
-  // Re-render on project changes so the controls reflect the selected clip.
-  useTimelineStore((s) => s.project);
-  const selectedClipIds = useTimelineStore((s) => s.selectedClipIds);
-  const getSelectedClip = useTimelineStore((s) => s.getSelectedClip);
+  // Region-limited: re-render when the selected clips change, not on every
+  // project edit. The region is compared shallowly, so a change to an
+  // unrelated clip leaves its clip objects untouched and this panel alone.
+  // While a marquee drag is live it follows the pre-drag selection, so the
+  // panel syncs once at drag end instead of on every mousemove.
+  const selectedClips = useTimelineStore(useShallow(selectedRegion));
+  const selectedClipIds = useTimelineStore(deferredSelectionIds);
   const setClipBlendMode = useTimelineStore((s) => s.setClipBlendMode);
   const setClipOpacity = useTimelineStore((s) => s.setClipOpacity);
   const setClipFade = useTimelineStore((s) => s.setClipFade);
@@ -134,13 +151,17 @@ export function Inspector() {
   const removeSilenceForClip = useTimelineStore((s) => s.removeSilenceForClip);
   const controller = useTimelineStore((s) => s.controller);
   const fps = useTimelineStore((s) => s.project.settings.fps);
-  const project = useTimelineStore((s) => s.project);
+  // The empty-selection branch's duration; -1 (never displayed) with a
+  // selection, so unrelated edits do not re-render that case either.
+  const projectDurationFrames = useTimelineStore((s) =>
+    selectedRegion(s).length === 0 ? timelineExtent(s.project.timeline.clips) : -1,
+  );
   const projectName = useProjectStore((s) => s.name);
 
   const [silenceStatus, setSilenceStatus] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
 
-  const clip = getSelectedClip();
+  const clip = primarySelectedClip(selectedClips);
 
   const handleBlendChange = useCallback(
     (e: React.ChangeEvent<HTMLSelectElement>) => {
@@ -198,10 +219,7 @@ export function Inspector() {
     if (selectedClipIds.size > 1) {
       return <MultiClipInspector />;
     }
-    const totalFrames = project.timeline.clips.reduce(
-      (maximum, item) => Math.max(maximum, item.startFrame + item.durationFrames),
-      0,
-    );
+
     return (
       <div className="flex flex-1 flex-col overflow-y-auto">
         <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
@@ -211,7 +229,7 @@ export function Inspector() {
           <InspectorValue label="Name" value={projectName} />
           <InspectorValue
             label="Duration"
-            value={`${(totalFrames / project.settings.fps).toFixed(1)} s`}
+            value={`${(projectDurationFrames / fps).toFixed(1)} s`}
           />
         </InspectorSection>
         <ProjectSettingsSection />
@@ -365,6 +383,10 @@ export function Inspector() {
               <TitleVariationControls clipId={clip.id} clip={clip} controller={controller} />
             )}
 
+             {/* Paired Size keyframes (upstream #535-541's Inspector Size row):
+                 one scalar size written to both scale axes as one undo step. */}
+            {clip.type === 'title' && <TitleSizeKeyframeControls clipId={clip.id} />}
+
              {/* Media stages below (grade, effects, chroma, edges) operate on
                  decoded frames. Title, shape, and compound clips use separate
                  render paths and bypass them; generated clips stay eligible. */}
@@ -474,6 +496,11 @@ export function Inspector() {
         {(clip.type === 'video' || clip.type === 'image' || clip.type === 'shape') && (
           <MotionControls clipId={clip.id} />
         )}
+
+        {/* Keyframe lanes: the compact visual summary of every active track on
+            the clip (motion axes, opacity, volume). Select-only in this slice;
+            edits stay in the controls above. Renders nothing without tracks. */}
+        <KeyframeLanes key={clip.id} clipId={clip.id} />
 
         {/* Audio tools — available for audio and video clips (both can carry sound). */}
         {clip.type !== 'image' && clip.type !== 'title' && clip.type !== 'shape' && (
@@ -1713,6 +1740,145 @@ function TitleVariationControls({
   );
 }
 
+/**
+ * Paired Size keyframes for title clips (upstream #535-541's Inspector Size
+ * row).
+ *
+ * Upstream animates text size as ONE scalar; this model stores scale per axis
+ * and the title renderer takes the minimum ratio over the animated axes
+ * (`titleTextScaleAt`). The Size control shows that factor (1 = the static
+ * size) and writes it to BOTH axes in one `applyClipProperties` call - each
+ * axis stores the factor times its own static scale, so the first keyframe
+ * never changes the rendered size even when the static axes differ. One
+ * visible size, one undo step, and the union of both axes' frames listed as
+ * removable chips. MotionControls keeps its independent per-axis chips for
+ * non-title clips. The number field commits on Enter/blur rather than per
+ * keystroke: every committed write is a history entry, so a half-typed value
+ * must not become one, and Escape discards it.
+ */
+export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
+  const clip = useTimelineStore((s) =>
+    s.getScopeTimeline().clips.find((candidate) => candidate.id === clipId));
+  const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
+  const controller = useTimelineStore((s) => s.controller);
+  const [draft, setDraft] = useState<string | null>(null);
+  // Set by Escape before it blurs the field: onBlur still sees the last
+  // render's draft, so the cancellation has to be recorded out-of-band or
+  // Escape would commit the typed value it was meant to discard.
+  const cancelled = useRef(false);
+
+  // The field edits the keyframe at the playhead, so a moved playhead (or a
+  // new clip) must drop a half-typed value and show that frame's size again.
+  useEffect(() => {
+    setDraft(null);
+  }, [clipId, playhead]);
+
+  const tracks = clip ? titleSizeTracksOf(clip) : null;
+  if (!clip || !tracks) return null;
+
+  const frames = titleSizeFrames(tracks);
+  const current = titleSizeAt(tracks, clip.scaleX, clip.scaleY, playhead);
+  const format = (value: number) => String(Math.round(value * 1000) / 1000);
+
+  const setValue = (value: number) => {
+    // Same positive-factor rule as the Agent's title size writes: zero or a
+    // negative factor renders nothing, so it is not stored.
+    if (!Number.isFinite(value) || value <= 0) return;
+    writeTitleSizeEdit(
+      controller,
+      clipId,
+      withTitleSizeKeyframe(tracks, playhead, value, clip.scaleX, clip.scaleY),
+      'Set title size keyframe',
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-title-size-keyframes>
+      <div className="rounded border border-surface-3 bg-surface-2 px-2 py-1">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-medium text-text-secondary">Size</span>
+          <div className="flex items-center gap-1">
+            {frames.map((frame) => {
+              const value = titleSizeAt(tracks, clip.scaleX, clip.scaleY, frame);
+              return (
+                <button
+                  key={frame}
+                  title={`Frame ${frame}: ×${format(value)} - click to remove`}
+                  onClick={() =>
+                    writeTitleSizeEdit(
+                      controller,
+                      clipId,
+                      withoutTitleSizeKeyframe(tracks, frame),
+                      'Remove title size keyframe',
+                    )}
+                  data-title-size-chip={frame}
+                  className="rounded bg-surface-4/60 px-1 py-0.5 font-mono text-[8px] text-text-secondary hover:bg-red-500/20 hover:text-red-300"
+                >
+                  f{frame}:{format(value)}×
+                </button>
+              );
+            })}
+            <button
+              onClick={() => setValue(current)}
+              data-add-keyframe="title-size"
+              className="rounded border border-surface-4 px-1 py-0.5 text-[9px] text-text-secondary hover:bg-white/10 hover:text-text-primary"
+            >
+              + Keyframe
+            </button>
+          </div>
+        </div>
+        <input
+          type="number"
+          min={0.01}
+          step={0.01}
+          value={draft ?? format(current)}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => {
+            if (cancelled.current) {
+              cancelled.current = false;
+              return;
+            }
+            if (draft === null) return;
+            setValue(parseFloat(draft));
+            setDraft(null);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') event.currentTarget.blur();
+            if (event.key === 'Escape') {
+              cancelled.current = true;
+              setDraft(null);
+              event.currentTarget.blur();
+            }
+          }}
+          aria-label="Title size at the playhead"
+          data-title-size-input
+          className="mt-1 w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none"
+        />
+        {frames.length >= 2 && (
+          <select
+            value={titleSizeEasing(tracks)}
+            onChange={(event) =>
+              writeTitleSizeEdit(
+                controller,
+                clipId,
+                withTitleSizeEasing(tracks, event.target.value as MotionEasing),
+                'Title size keyframe easing',
+              )}
+            data-easing="title-size"
+            aria-label="Title size keyframe easing"
+            className="mt-1 w-full rounded border border-surface-3 bg-surface-1 px-1 py-0.5 text-[9px] text-text-secondary focus:border-accent focus:outline-none"
+          >
+            <option value="linear">Linear</option>
+            <option value="easeIn">Ease in</option>
+            <option value="easeOut">Ease out</option>
+            <option value="easeInOut">Ease in-out</option>
+          </select>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ChromaKeyControls({  clipId,
   chromaKey,
   controller,
@@ -2132,9 +2298,9 @@ function MotionControls({ clipId }: { clipId: string }) {
     const motionField = axis === 'x' ? 'motionX' : axis === 'y' ? 'motionY' : axis === 'sx' ? 'motionScaleX' : axis === 'sy' ? 'motionScaleY' : 'motionRot';
     applyClipProperties([clipId], `Motion ${axis.toUpperCase()}`, (draft) => {
       if (points) {
-        (draft as any)[motionField] = points;
+        draft[motionField] = points;
       } else {
-        delete (draft as any)[motionField];
+        delete draft[motionField];
       }
       return true;
     });
@@ -2152,7 +2318,7 @@ function MotionControls({ clipId }: { clipId: string }) {
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-motion-controls>
       <label className="text-2xs uppercase tracking-wide text-text-muted">Motion</label>
       <Hint>Keyframes interpolate position, rotation, and scale between frames.</Hint>
-      {axes.map(({ axis, label, track, base }) => (
+      {axes.map(({ axis, label, track, base: _base }) => (
         <div key={axis} className="rounded border border-surface-3 bg-surface-2 px-2 py-1">
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-medium text-text-secondary">{label}</span>
@@ -2472,14 +2638,18 @@ function SilenceSlider({
  * upstream's multi-select behaviour rather than pretending one clip is authoritative.
  */
 function MultiClipInspector() {
-  const getSelectedClips = useTimelineStore((s) => s.getSelectedClips);
   const setSelectedClipsBlendMode = useTimelineStore((s) => s.setSelectedClipsBlendMode);
   const setSelectedClipsOpacity = useTimelineStore((s) => s.setSelectedClipsOpacity);
   const setSelectedClipsFade = useTimelineStore((s) => s.setSelectedClipsFade);
   const controller = useTimelineStore((s) => s.controller);
   const fps = useTimelineStore((s) => s.project.settings.fps);
+  // A marquee drag freezes this panel on the pre-drag selection while the band
+  // keeps updating the live one. The bulk setters below read that live set, so
+  // they would write to clips the panel does not show; keep them inert until
+  // the drag ends and the two selections agree again.
+  const marqueeActive = useTimelineStore((s) => s.marqueeAnchorIds !== null);
 
-  const clips = getSelectedClips();
+  const clips = useTimelineStore(useShallow(selectedRegion));
   const visualClips = clips.filter((item) => item.type !== 'audio');
   const userPresets = useGradePresetsStore((state) => state.presets);
   const sharedBlendMode = sharedValue(visualClips.map((item) => item.blendMode ?? 'normal'));
@@ -2505,6 +2675,7 @@ function MultiClipInspector() {
               <label className="text-2xs text-text-muted uppercase tracking-wide">Blend Mode</label>
               <select
                 value={sharedBlendMode ?? 'mixed'}
+                disabled={marqueeActive}
                 onChange={(e) => {
                   if (e.target.value !== 'mixed') {
                     setSelectedClipsBlendMode(e.target.value as BlendMode);
@@ -2535,6 +2706,7 @@ function MultiClipInspector() {
                 min={0}
                 max={100}
                 value={sharedOpacity === undefined ? 100 : Math.round(sharedOpacity * 100)}
+                disabled={marqueeActive}
                 onChange={(e) => setSelectedClipsOpacity(parseInt(e.target.value, 10) / 100)}
                 aria-label="Opacity for the selected clips"
                 className="w-full accent-accent"
@@ -2601,6 +2773,7 @@ function MultiClipInspector() {
                 min={0}
                 step={0.1}
                 value={sharedFadeIn === undefined ? '' : (sharedFadeIn / fps).toFixed(1)}
+                disabled={marqueeActive}
                 onChange={(e) =>
                   setSelectedClipsFade(Math.round(parseFloat(e.target.value || '0') * fps), undefined)
                 }
@@ -2615,6 +2788,7 @@ function MultiClipInspector() {
                 min={0}
                 step={0.1}
                 value={sharedFadeOut === undefined ? '' : (sharedFadeOut / fps).toFixed(1)}
+                disabled={marqueeActive}
                 onChange={(e) =>
                   setSelectedClipsFade(undefined, Math.round(parseFloat(e.target.value || '0') * fps))
                 }

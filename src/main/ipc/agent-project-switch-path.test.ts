@@ -105,6 +105,13 @@ function settle(): Promise<void> {
   return delay(SETTLE_MS);
 }
 
+/** useEditorSync's own push debounce, plus scheduling slack. */
+const MIRROR_SETTLE_MS = 400;
+
+function windowController() {
+  return useTimelineStore.getState().controller;
+}
+
 interface FakeWindow extends SessionWindow {
   onSend: ((payload: unknown, metadata: unknown) => void) | null;
 }
@@ -165,6 +172,8 @@ const windowBridge = {
   editor: {
     getState: () => Promise.resolve(invoke('editor:get-state', 1)),
     syncState: (payload: string) => Promise.resolve(invoke('editor:sync-from-renderer', 1, payload)),
+    reportHistory: (registration: unknown) =>
+      Promise.resolve(invoke('editor:report-history', 1, registration)),
   },
 };
 
@@ -192,6 +201,7 @@ function mountWindow(): EditorSync {
         target.onSend = null;
       };
     },
+    reportHistory: async (registration) => windowBridge.editor.reportHistory(registration),
     reportSessionPath: async (filePath) => invoke('project:set-session-path', target.id, filePath),
   });
 }
@@ -331,6 +341,98 @@ describe('an Agent-initiated project switch', () => {
     expect((await readProject(electronState.savePath!)).name).toBe('Agent scratch');
     // The project the agent replaced is still the project it was.
     expect((await readProject(opened)).name).toBe('Before project');
+    mirror.dispose();
+  });
+});
+
+describe('a main-initiated switch clears both histories', () => {
+  it('new_project from an untitled window (null to null) leaves nothing to undo on either side', async () => {
+    const main = session();
+    useTimelineStore.getState().controller.loadProject(createEmptyProject('Window Untitled'));
+    useProjectStore.setState({ isLoaded: true, name: 'Window Untitled', filePath: null });
+    const mirror = mountWindow();
+    await mirror.ready;
+
+    windowController().addTrack('video', 'Local edit');
+    await delay(MIRROR_SETTLE_MS);
+    expect(windowController().canUndo()).toBe(true);
+    expect(useProjectStore.getState().filePath).toBeNull();
+
+    expect(await agent('new_project', { name: 'Agent Scratch' })).toMatchObject({ success: true });
+    // Before any window could report the switch (the push has not even been
+    // broadcast yet), main already holds nothing to undo: an agent undo
+    // issued in the gap must fail, not restore the replaced document.
+    expect(main.controller.canUndo()).toBe(false);
+    expect(await agent('undo', {})).toMatchObject({ success: false });
+    await settle();
+
+    // The window took the new document entry-free: its local entry went
+    // with the replaced document, and the cleared-history report dropped
+    // main's history too, so the switch entry itself is not undoable.
+    expect(windowController().getProject().name).toBe('Agent Scratch');
+    expect(windowController().getHistorySnapshot()).toEqual([]);
+    expect(windowController().canUndo()).toBe(false);
+    await delay(MIRROR_SETTLE_MS);
+    expect(main.controller.canUndo()).toBe(false);
+    expect(await agent('undo', {})).toMatchObject({ success: false });
+
+    expect(windowController().undo()).toBe(false);
+    expect(windowController().getProject().name).toBe('Agent Scratch');
+    mirror.dispose();
+  });
+
+  it('reopening the same file clears both histories', async () => {
+    const dir = scratchDirs[scratchDirs.length - 1]!;
+    const a = await writeVprojFile(dir, 'same-path.vproj', 'Same Path Original');
+    const main = session();
+    electronState.openPath = a;
+    await useProjectStore.getState().openExisting();
+    const mirror = mountWindow();
+    await mirror.ready;
+
+    windowController().addTrack('video', 'Local edit');
+    await delay(MIRROR_SETTLE_MS);
+    expect(windowController().canUndo()).toBe(true);
+
+    // Same path, same project name: nothing a filePath comparison could
+    // ever see. Only the explicit epoch says the document was replaced.
+    expect(await agent('open_project', { path: a })).toMatchObject({ success: true });
+    await settle();
+
+    expect(windowController().getProject().name).toBe('Same Path Original');
+    expect(useProjectStore.getState().filePath).toBe(a);
+    expect(windowController().getHistorySnapshot()).toEqual([]);
+    expect(windowController().canUndo()).toBe(false);
+    await delay(MIRROR_SETTLE_MS);
+    expect(main.controller.canUndo()).toBe(false);
+    expect(await agent('undo', {})).toMatchObject({ success: false });
+    expect(windowController().undo()).toBe(false);
+    mirror.dispose();
+  });
+
+  it('an ordinary agent edit does not clear the window history', async () => {
+    const dir = scratchDirs[scratchDirs.length - 1]!;
+    const a = await writeVprojFile(dir, 'ordinary.vproj', 'Ordinary Original');
+    session();
+    electronState.openPath = a;
+    await useProjectStore.getState().openExisting();
+    const mirror = mountWindow();
+    await mirror.ready;
+
+    windowController().addTrack('video', 'Local edit');
+    await delay(MIRROR_SETTLE_MS);
+    const fpsBefore = windowController().getProject().settings.fps;
+
+    expect(await agent('set_project_settings', { fps: 48 })).toMatchObject({ success: true });
+    await settle();
+
+    // The local entry and the adopted agent entry are both on the stack,
+    // and one window undo reverses only the agent edit.
+    expect(windowController().getProject().settings.fps).toBe(48);
+    expect(windowController().getHistorySnapshot()).toHaveLength(2);
+    expect(windowController().undo()).toBe(true);
+    expect(windowController().getProject().settings.fps).toBe(fpsBefore);
+    expect(windowController().getProject().name).toBe('Ordinary Original');
     mirror.dispose();
   });
 });
