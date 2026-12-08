@@ -848,6 +848,7 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     // A loaded window follows the session document; an unloaded one waits for
     // its pull and would (correctly) not adopt the reply's path here.
     useProjectStore.setState({ isLoaded: true, filePath: 'C:\\projects\\before.vproj' });
+    window.reports.length = 0;
 
     useTimelineStore.getState().redo();
     // Broadcast before main processed the redo: gated out at drain by the
@@ -873,6 +874,11 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     expect(controller().getProject().name).toBe('Settled by redo');
     expect(useProjectStore.getState().filePath).toBe('C:\\projects\\switched.vproj');
     expect(useProjectStore.getState().name).toBe('Settled by redo');
+    // Adopted locally only: the reply path was never reported back, so it
+    // cannot re-arm in main if the session record has since moved on (a
+    // new_project after the reply was produced, say). Local path changes
+    // still report and arm, as the path-reporting suites pin.
+    expect(window.reports).toEqual([]);
     expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 7 });
     window.sync.dispose();
   });

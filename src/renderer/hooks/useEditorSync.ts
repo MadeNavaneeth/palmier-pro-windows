@@ -388,6 +388,10 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // When true, the next controller change came from adopting a main push and
   // must NOT be re-synced back to main.
   let adopting = false;
+  // When true, this window is adopting a delegated reply's file path locally
+  // only: the store change that adoption makes must not be reported back to
+  // main as this window's own path (see adoptReplyFilePath).
+  let adoptingReplyPath = false;
   // The highest renderer-origin snapshot order this window has accepted,
   // either from a sibling event or from the sync acknowledgement.
   let rendererSequence = 0;
@@ -871,6 +875,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   //     panel never changes the path (it only ever mirrors the session's), so it
   //     reports nothing and cannot clear another window's document.
   const offPathReport = useProjectStore.subscribe((state, previous) => {
+    if (adoptingReplyPath) return;
     if (state.filePath === previous.filePath) return;
     // A window holding no project of its own has no standing to clear the
     // session's file. A reloading window's store comes back empty, and a read
@@ -1093,8 +1098,23 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    */
   function adoptReplyFilePath(reply: MainHistoryReply): void {
     const filePath = mainHistoryReplyFilePath(reply);
-    if (filePath !== undefined) {
-      adoptSessionDocument(reply.data, filePath, confirmSessionPath);
+    if (filePath === undefined) return;
+    // Adopted locally only, never confirmed back: a settled reply's path was
+    // main's record when the reply was produced, and main may since have
+    // switched documents the held pushes have not delivered yet (a
+    // new_project clearing the record to null, say). Reporting this path
+    // back then would not spend an announcement — main's consume treats a
+    // report that does not match its record as this window's own authored
+    // write and arms it, pairing the old path with the new document's next
+    // push. So neither the same-path confirmation nor the store-change
+    // report fires for a reply path. The announcement stays pending in main
+    // until a push adoption confirms it as pushes do, or a later switch
+    // supersedes it; a genuine local path change still reports and arms.
+    adoptingReplyPath = true;
+    try {
+      adoptSessionDocument(reply.data, filePath, () => {});
+    } finally {
+      adoptingReplyPath = false;
     }
   }
 
