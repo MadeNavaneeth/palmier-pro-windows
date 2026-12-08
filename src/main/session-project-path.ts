@@ -61,6 +61,17 @@ export function sessionProjectPathOf(session: Session): string | null {
   return sessionProjectPaths.get(session)?.filePath ?? null;
 }
 
+/**
+ * Whether the session record holds a path at all, as opposed to holding none
+ * (which also reads as null above). A reply that must carry the held path
+ * only when there is one to carry needs the distinction: with no record the
+ * window's own path is the only word on it, and overwriting it with a null
+ * this session never chose would unpoint it from its file.
+ */
+export function hasSessionProjectPath(session: Session): boolean {
+  return sessionProjectPaths.has(session);
+}
+
 /** A reported or chosen path is a plain path string or nothing at all. */
 export function isSessionFilePath(value: unknown): value is string {
   return typeof value === 'string'

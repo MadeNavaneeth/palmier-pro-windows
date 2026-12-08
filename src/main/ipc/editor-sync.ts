@@ -55,6 +55,7 @@
 import { ipcMain, BrowserWindow } from 'electron';
 import { ToolExecutor } from '../ai/executor';
 import {
+  hasSessionProjectPath,
   sessionProjectPathOf,
   takeSessionProjectPathAnnouncement,
   consumeSessionProjectPathAnnouncement,
@@ -581,6 +582,14 @@ export function registerEditorSyncHandlers(
   // sequence is what lets the window reject it on replay instead of restoring
   // content main has already undone. Pushes broadcast after the step carry a
   // higher sequence and still apply.
+  //
+  // A successful reply also carries the session's held file path, when its
+  // record has one. A held push gated out by the sequence above may be the
+  // one broadcast that carried the path announcement, and another window
+  // applying that broadcast spends the announcement for the whole session —
+  // so the settled window must learn the path from the reply that settles its
+  // project, taken together with that project, rather than depend on a push
+  // the gate discards. No record, no field: the window's own path stands.
   ipcMain.handle('editor:undo', (event, expectedEntryId?: unknown) => {
     const session = getSessionForSender(event.sender);
     if (!session) return { success: false, error: NO_SESSION_ERROR };
@@ -593,6 +602,9 @@ export function registerEditorSyncHandlers(
       success,
       data: controller.getProject(),
       ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
+      ...(success && hasSessionProjectPath(session)
+        ? { filePath: sessionProjectPathOf(session) }
+        : {}),
       ...(refusal ? { error: refusal } : {}),
     };
   });
@@ -609,6 +621,9 @@ export function registerEditorSyncHandlers(
       success,
       data: controller.getProject(),
       ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
+      ...(success && hasSessionProjectPath(session)
+        ? { filePath: sessionProjectPathOf(session) }
+        : {}),
       // Which main step was replayed, so a window that had no shadow of it can
       // reconcile instead of appending a second copy.
       ...(entryId === null ? {} : { entryId }),

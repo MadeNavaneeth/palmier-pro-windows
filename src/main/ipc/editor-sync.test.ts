@@ -23,6 +23,7 @@ import {
   resetSessions,
   type SessionWindow,
 } from '../sessions';
+import { recordSessionProjectPath } from '../session-project-path';
 import type { EditorController } from '../../shared/editor/controller';
 
 type MockIpcHandler = (
@@ -422,6 +423,7 @@ describe('editor:undo / editor:redo', () => {
     success: boolean;
     data: { name: string };
     error?: string;
+    filePath?: string | null;
   } {
     const handler = electronMocks.handlers.get(channel);
     if (!handler) throw new Error(`${channel} handler was not registered`);
@@ -429,6 +431,7 @@ describe('editor:undo / editor:redo', () => {
       success: boolean;
       data: { name: string };
       error?: string;
+      filePath?: string | null;
     };
   }
 
@@ -451,6 +454,18 @@ describe('editor:undo / editor:redo', () => {
     expect(response.data.name).toBe(original);
     expect(session.controller.getProject().name).toBe(original);
     expect(session.controller.canUndo()).toBe(false);
+  });
+
+  it('carries the held session file path on a successful undo/redo reply', () => {
+    const session = createSession();
+    addWindow(session.id, fakeWindow(1));
+    recordSessionProjectPath(session, 'C:\\projects\\held.vproj');
+    mainSideEdit(session.controller, 'Agent rename');
+
+    // A held push gated out at the window's drain may be the one broadcast
+    // that announced this path, so the settled reply must carry it.
+    expect(invoke('editor:undo', 1).filePath).toBe('C:\\projects\\held.vproj');
+    expect(invoke('editor:redo', 1).filePath).toBe('C:\\projects\\held.vproj');
   });
 
   it('re-applies the undone edit with redo', () => {

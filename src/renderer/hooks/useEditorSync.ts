@@ -176,13 +176,14 @@ function mainOriginOf(metadata: unknown): HistoryEntryOrigin | undefined {
 
 /**
  * What `editor:undo` / `editor:redo` answer: a controller boolean, its
- * project, the renderer sync sequence main had accepted when it applied the
- * step, and a refusal reason.
+ * project, the session sequence main had reached when it applied the step,
+ * the session's held file path when its record has one, and a refusal reason.
  */
 interface MainHistoryReply {
   success?: unknown;
   data?: unknown;
   sequence?: unknown;
+  filePath?: unknown;
   /** The main entry a successful redo replayed, when the handler names it. */
   entryId?: unknown;
   error?: unknown;
@@ -190,6 +191,19 @@ interface MainHistoryReply {
 
 function asMainHistoryReply(value: unknown): MainHistoryReply {
   return typeof value === 'object' && value !== null ? value as MainHistoryReply : {};
+}
+
+/**
+ * The held file path a successful reply carries, or undefined when it carries
+ * none this window can act on. Null is a real answer — the session holds a
+ * document with no file — so only an absent or unusable value is undefined,
+ * and only undefined leaves the window's own path untouched.
+ */
+function mainHistoryReplyFilePath(reply: MainHistoryReply): string | null | undefined {
+  if (reply.filePath === null) return null;
+  return typeof reply.filePath === 'string' && reply.filePath.length > 0
+    ? reply.filePath
+    : undefined;
 }
 
 /**
@@ -1023,6 +1037,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // The settle moved the step to the other stack without notifying, so the
     // session would otherwise keep ordering against the pre-undo snapshot.
     reportHistory();
+    // The reply's held path, taken with the settled project it belongs to: a
+    // held push gated out at drain may be the broadcast that carried the path
+    // announcement, and another window applying it spends that announcement
+    // for the session, so this window cannot depend on that push for the path.
+    adoptReplyFilePath(reply);
     gateRendererSequence(reply);
     useProjectStore.getState().clearUndoRefusal();
   }
@@ -1062,8 +1081,21 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       reportHistory();
     }
     mirror.markConfirmed(JSON.stringify(reply.data));
+    adoptReplyFilePath(reply);
     gateRendererSequence(reply);
     useProjectStore.getState().clearUndoRefusal();
+  }
+
+  /**
+   * Adopt a successful reply's held file path together with its project, so
+   * the store names the file the settled project belongs to even when the
+   * held push that announced the path is gated out at drain.
+   */
+  function adoptReplyFilePath(reply: MainHistoryReply): void {
+    const filePath = mainHistoryReplyFilePath(reply);
+    if (filePath !== undefined) {
+      adoptSessionDocument(reply.data, filePath, confirmSessionPath);
+    }
   }
 
   /**

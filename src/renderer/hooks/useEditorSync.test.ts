@@ -830,6 +830,53 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('adopts the reply file path when the held push announcing it is gated out', async () => {
+    const resolvers: Array<(reply: unknown) => void> = [];
+    const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolvers.push(resolve);
+    }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    pushAgentEdit(window, projectWithWork('After agent'), 7);
+
+    // Settle the step onto the redo stack first, so the press under test is a
+    // delegated redo of the adopted main step.
+    useTimelineStore.getState().undo();
+    resolvers[0]({ success: true, data: createEmptyProject('Before agent') });
+    await flushDelegation();
+    expect(controller().canRedo()).toBe(true);
+    // A loaded window follows the session document; an unloaded one waits for
+    // its pull and would (correctly) not adopt the reply's path here.
+    useProjectStore.setState({ isLoaded: true, filePath: 'C:\\projects\\before.vproj' });
+
+    useTimelineStore.getState().redo();
+    // Broadcast before main processed the redo: gated out at drain by the
+    // reply watermark, but it is the broadcast carrying the switched file's
+    // announcement — another window applying it would spend that announcement
+    // for the session, so the path must arrive with the reply instead.
+    window.apply(JSON.stringify(projectWithWork('Stale held edit')), {
+      source: 'main',
+      kind: 'edit',
+      sequence: 5,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+    resolvers[1]({
+      success: true,
+      data: createEmptyProject('Settled by redo'),
+      sequence: 5,
+      filePath: 'C:\\projects\\switched.vproj',
+    });
+    await flushDelegation();
+
+    // The settled project stands, named and filed as the reply's document,
+    // and the gated edit left no step of its own.
+    expect(controller().getProject().name).toBe('Settled by redo');
+    expect(useProjectStore.getState().filePath).toBe('C:\\projects\\switched.vproj');
+    expect(useProjectStore.getState().name).toBe('Settled by redo');
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 7 });
+    window.sync.dispose();
+  });
+
   it('keeps a sibling edit that arrives while the undo is in flight', async () => {
     let resolveReply: ((reply: unknown) => void) | null = null;
     const requestMainHistory = vi.fn(() => new Promise<unknown>((resolve) => {
