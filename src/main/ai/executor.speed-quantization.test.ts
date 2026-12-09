@@ -184,6 +184,27 @@ describe('speed-quantization delta notes in trim_clips receipts', () => {
     expect(notes).not.toContain('end edge source move quantized');
   });
 
+  it('reports the residual when a partner move matches the lead but quantizes differently', async () => {
+    const ctrl = controllerWithLinkedPair(1.01);
+    const executor = new ToolExecutor(ctrl);
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: 'v', endFrame: 75 }],
+    });
+
+    expect(result.success).toBe(true);
+    const partner = ctrl.getClips().find((c) => c.id === 'au')!;
+    expect(partner.durationFrames).toBe(75);
+    // Both halves move 25 source frames (round(75 * 1.01) - round(100 * 1.01)
+    // = 76 - 101), but the partner snapped from the exact 25.25.
+    expect(partner.outPoint - partner.inPoint).toBe(76);
+    const notes = notesOf(result).join('\n');
+    expect(notes).toContain(
+      'linked partner au end edge source move quantized to 25 of the exact 25.25 source frames at 1.01x (speed rounding) where v moves 25.',
+    );
+    expect(notes).not.toContain('moved by different amounts');
+  });
+
   it('reports no partner drift note for same-speed partners', async () => {
     const ctrl = controllerWithLinkedPair();
     const executor = new ToolExecutor(ctrl);

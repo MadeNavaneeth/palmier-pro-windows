@@ -721,6 +721,16 @@ export class ToolExecutor {
             const partnerDelta = partnerApplied - partnerExact;
             if (Math.abs(partnerDelta - leadDelta) <= QUANTIZATION_EPSILON) continue;
             if (Math.abs(partnerDelta) > 1 + QUANTIZATION_EPSILON || Math.abs(leadDelta) > 1 + QUANTIZATION_EPSILON) continue;
+            if (Math.abs(partnerApplied) === Math.abs(leadApplied)) {
+              // Same applied move, different rounding residual (e.g. a
+              // partner at 1.01x trimming 25 frames: exact 25.25, applied
+              // 25): report the partner's exact expectation instead of
+              // claiming the moves themselves differ.
+              notes.push(
+                `${planned.path}: linked partner ${partnerId} ${planned.edgeName} edge source move quantized to ${Math.abs(partnerApplied)} of the exact ${formatExactFrames(Math.abs(partnerExact))} source frames at ${formatExactFrames(effectiveSpeed(partnerBefore.speed))}x (speed rounding) where ${planned.clipId} moves ${Math.abs(leadApplied)}.`,
+              );
+              continue;
+            }
             notes.push(
               `${planned.path}: linked partner ${partnerId} moves ${Math.abs(partnerApplied)} source frames where ${planned.clipId} moves ${Math.abs(leadApplied)} (speed rounding or partner source limits) — their ${planned.edgeName} source windows moved by different amounts.`,
             );
