@@ -63,7 +63,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function harness(opts: { local?: boolean } = {}) {
+function harness(opts: { local?: boolean; onSetup?: () => void } = {}) {
   const editor = new EditorController();
   editor.addMedia({
     id: 'speechA', path: wavA, filename: 'a.wav', type: 'audio',
@@ -82,9 +82,10 @@ function harness(opts: { local?: boolean } = {}) {
     audioPath: string; audioStreamIndex?: number; audioTrackId?: string;
   }): Promise<TranscriptionResult> => cloudResult(WORDS_A, 'Welcome back.'));
   const executor = new ToolExecutor(editor, {
-    getTranscriptionRuntime: vi.fn().mockResolvedValue(
-      opts.local ? null : { baseUrl: 'https://x/v1', apiKey: 'k' },
-    ),
+    getTranscriptionRuntime: vi.fn().mockImplementation(async () => {
+      opts.onSetup?.();
+      return opts.local ? null : { baseUrl: 'https://x/v1', apiKey: 'k' };
+    }),
     getLocalSttDir: () => (opts.local ? sttDir : null),
     runLocalTranscription,
     probeAudioTracks,
@@ -261,6 +262,54 @@ describe('transcribe_audio timeline-track scope (#429)', () => {
 
     expect(mocks.transcribeAudio).not.toHaveBeenCalled();
     expect(h.probeAudioTracks).not.toHaveBeenCalled();
+  });
+
+  it('maps words through a trimmed clip source window (no whole-asset replay)', async () => {
+    const h = harness();
+    const clipId = h.place('speechA', 900);
+    // Play source [0.5s, 6.5s): \'Welcome\' (0-0.5s) ends at the window
+    // start and is excluded; \'back.\' (0.6-1.0s) lands (0.6-0.5)s into the
+    // clip — frame 903, not the asset-relative frame 918.
+    h.editor.trimClip(clipId, 15, 195);
+
+    const result = await h.executor.execute('transcribe_audio', {
+      timelineTrackIndex: h.audioTrackIndex,
+    });
+    expect(result.success).toBe(true);
+    const data = result.data as { cues: number; trackId: string };
+    expect(data.cues).toBe(1);
+    expect(captionFrames(h.editor, data.trackId)).toEqual([
+      { text: 'back.', startFrame: 903, durationFrames: 12 },
+    ]);
+  });
+
+  it('discards placements when the timeline moved during engine setup (#372)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+    try {
+      const h = harness({
+        onSetup: () => {
+          // A concurrent edit during runtime setup, after the scope (and
+          // its retained clip positions) were resolved.
+          vi.setSystemTime(new Date('2026-01-01T00:00:01.000Z'));
+          h.editor.addMedia({
+            id: 'other', path: wavA, filename: 'other.wav', type: 'audio',
+            duration: 1, fileSize: 1, addedAt: new Date().toISOString(),
+          });
+        },
+      });
+      h.place('speechA', 900);
+      const clipsBefore = h.editor.getClips().length;
+
+      const result = await h.executor.execute('transcribe_audio', {
+        timelineTrackIndex: h.audioTrackIndex,
+      });
+      expect(result.success).toBe(false);
+      expect((result as { error?: string }).error).toMatch(/timeline changed/i);
+      expect(h.editor.getClips()).toHaveLength(clipsBefore);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('rejects a negative timelineTrackIndex at schema validation, before any engine', async () => {

@@ -32,7 +32,7 @@ import {
   resolveAudioTrack,
   type AudioTrackInfo,
 } from '../media/probe';
-import { effectiveSpeed, secondsToProjectFrames } from '../../shared/media/source-time';
+import { clipTrimSeconds, effectiveSpeed, secondsToProjectFrames, timelineFrameForSourceSeconds } from '../../shared/media/source-time';
 import {
   configuredProvidersFor,
   listGenerationProviders,
@@ -3166,6 +3166,11 @@ export class ToolExecutor {
         if (!hasTimelineScope && args.assetId === undefined) {
           return { success: false, error: 'assetId is required unless timelineTrackIndex is passed.' };
         }
+        // The prep revision is captured with the scope, before any await:
+        // the timeline scope retains clip objects, so an edit during engine
+        // setup (another request moving a clip) must stale the commit below
+        // rather than place cues at the retained positions (#372, #429).
+        const revisionAtStart = this.editor.getProject().updatedAt;
         let timelineScope: TimelineTranscriptionScope | null = null;
         if (hasTimelineScope) {
           try {
@@ -3278,10 +3283,9 @@ export class ToolExecutor {
           return { success: false, error: resolution.error };
         }
 
-        // The prep snapshot is taken immediately before the long phase: the
-        // revision must not move between the words being produced and the
-        // cues being placed, or the result is stale (upstream #372).
-        const revisionAtStart = this.editor.getProject().updatedAt;
+        // The prep snapshot was taken with the scope above: the revision
+        // must not move between the words being produced and the cues being
+        // placed, or the result is stale (upstream #372).
         // One transcription per DISTINCT source asset: the asset scope has
         // exactly one; the timeline scope transcribes each clip's asset
         // once even when the same asset sits on the track twice (upstream
@@ -3393,9 +3397,36 @@ export class ToolExecutor {
             // closure because the prep queue's commit is cue-typed.
             const allCues: ReturnType<typeof planCaptions> = [];
             placements = timelineScope!.targets.flatMap((target) => {
-              const cues = planCaptions(timelineTranscriptions.get(target.asset.id)!.words, planOptions);
+              // Map this clip's words through its own source window (trim
+              // inPoint + speed, via the shared source-time model): select
+              // words overlapping the played window, express them in
+              // clip-local seconds, plan, then clamp each placement into
+              // the clip's played range. Without this a trimmed or repeated
+              // fragment would receive the whole asset's words at the clip
+              // start — duplicated and misaligned captions. The asset path
+              // above keeps its long-standing base-frame anchoring; the
+              // timeline scope is per-clip by construction (upstream maps
+              // per fragment the same way).
+              const { clip } = target;
+              const window = clipTrimSeconds(clip, fps);
+              const clipEnd = clip.startFrame + clip.durationFrames;
+              const localWords = (timelineTranscriptions.get(target.asset.id)!.words)
+                .filter((word) => word.endSec > window.start && word.startSec < window.end)
+                .map((word) => ({
+                  word: word.word,
+                  startSec: Math.max(0, (timelineFrameForSourceSeconds(clip, word.startSec, fps) - clip.startFrame) / fps),
+                  endSec: Math.max(0, (timelineFrameForSourceSeconds(clip, word.endSec, fps) - clip.startFrame) / fps),
+                }));
+              const cues = planCaptions(localWords, planOptions);
               allCues.push(...cues);
-              return resolveCaptionPlacements(target.clip.startFrame, cues, fps);
+              return resolveCaptionPlacements(clip.startFrame, cues, fps)
+                .map((placement) => {
+                  const startFrame = Math.max(placement.startFrame, clip.startFrame);
+                  const endFrame = Math.min(placement.startFrame + placement.durationFrames, clipEnd);
+                  return { ...placement, startFrame, durationFrames: Math.max(1, endFrame - startFrame) };
+                })
+                .filter((placement) => placement.startFrame < clipEnd
+                  && placement.startFrame + placement.durationFrames > clip.startFrame);
             });
             return allCues;
           });
