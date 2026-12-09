@@ -358,6 +358,24 @@ export const tools = {
     }),
   },
 
+  removeWords: {
+    name: 'remove_words',
+    description:
+      'Cut speech by the word, Descript-style — the primary tool for text-based editing (filler words, flubbed sentences, dropped retakes, tightening a ramble). Pass words for precise indices/ranges from a timeline-scoped transcribe_audio receipt (its transcriptWords rows), or matches for exact filler tokens like "um" and "uh". This resolves them to frames, removes the surrounding pause so survivors don\'t end up double-spaced, merges adjacent removals, cuts linked A/V partners, and closes the gaps in one undoable edit. You never deal in frame numbers — that\'s the whole point versus ripple_delete_ranges.\n\nWorkflow: run transcribe_audio with timelineTrackIndex, read its transcriptWords as prose, then pass the indices of the words to drop. Index-based removal is gated by the transcript session that call remembered (provider, track, and per-clip start/duration/trim/speed): if the timeline sources changed since, the call refuses and asks for a fresh timeline transcribe; text-match (matches) removal instead recomputes against the current sources. Words across multiple clips on ONE track are handled in a single undoable action, and any linked A/V partner (e.g. the video paired with this audio) is cut automatically. Edit one track at a time: if your selection spans multiple unlinked tracks (e.g. two separate mics), the call is refused — cut each track in its own call, or link the tracks into one unit first. After it runs, indices have shifted — re-run the timeline transcribe before another index-based remove_words.\n\nWhen to use which: words for selective edits after reading the transcript; matches for removing every exact filler token; ripple_delete_ranges only for spans that aren\'t word-aligned.',
+    parameters: z.object({
+      words: z.array(z.union([
+        z.number().int().describe('A single word index from the transcriptWords rows.'),
+        z.tuple([
+          z.number().int().describe('Inclusive start word index.'),
+          z.number().int().describe('Inclusive end word index.'),
+        ]).describe('An inclusive [start, end] word-index range.'),
+      ])).optional().describe('Word indices/ranges to remove, from the timeline transcribe_audio receipt. Pass either words or matches, not both.'),
+      matches: z.array(z.string()).optional().describe('Exact words to remove everywhere (case/punctuation-insensitive, e.g. ["um", "uh"]). Pass either words or matches, not both.'),
+      cutAggressiveness: z.enum(['tight', 'balanced', 'loose']).optional().describe('How much of the pause around a cut to keep: tight keeps 60 ms total, balanced (default) 150 ms, loose 320 ms.'),
+      language: z.string().max(12).optional().describe('ISO-639-1 language hint, used when remove_words must transcribe fresh (no remembered transcript). Omit to reuse the remembered transcript\'s provider/language.'),
+    }),
+  },
+
   setClipFade: {
     name: 'set_clip_fade',
     description:
