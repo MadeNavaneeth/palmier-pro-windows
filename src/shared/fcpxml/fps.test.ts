@@ -184,6 +184,29 @@ describe('cross-rate FCPXML import rescale', () => {
     expect(clip.opacityTrack).toBeUndefined();
   });
 
+  it('keeps the last value when downscaling collapses transform keys', () => {
+    const source = sourceAt(60);
+    const sourceClip = source.getClips().find((clip) => clip.type === 'video')!;
+    source.applyClipProperties([sourceClip.id], 'keys', (draft) => {
+      draft.motionScaleX = sanitizeMotion([
+        { frame: 20, value: 1 },
+        { frame: 21, value: 2 },
+      ]);
+      draft.motionScaleY = sanitizeMotion([
+        { frame: 20, value: 1 },
+        { frame: 21, value: 2 },
+      ]);
+      return true;
+    });
+    const plan = parseFcpxml(exportFcpxml(source.getProject()));
+    const target = targetAt(24);
+    applyFcpxmlPlan(target, plan, new Map([[PATH, 'imported']]), DIMS);
+
+    const clip = video(target);
+    expect(clip.motionScaleX).toEqual([{ frame: 8, value: 2 }]);
+    expect(clip.motionScaleY).toEqual([{ frame: 8, value: 2 }]);
+  });
+
   it('rescales exactly when the ratio is a whole number', () => {
     // 24 -> 60: ratio 2.5, so no rounding at all.
     const plan = parseFcpxml(exportFcpxml(sourceAt(24).getProject()));

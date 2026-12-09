@@ -281,6 +281,34 @@ describe('exportFcpxml (#154)', () => {
     );
   });
 
+  it('samples interior minimum switches with matching endpoint signs (#539)', () => {
+    // X linear 1->9 against Y easeInOut 1.5->9.5: both endpoint gaps are
+    // -0.5, yet frame 15 reads min(3, 2.5) = 2.5 — the minimum axis
+    // switches twice inside the segment. Sampling captures the bulge.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Switch',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 60, value: 9 }],
+      motionScaleY: [{ frame: 0, value: 1.5, easing: 'easeInOut' }, { frame: 60, value: 9.5 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="2.5 2.5"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="5 5"/>'
+      + '<keyframe time="1.500000s" curve="linear" value="7 7"/>'
+      + '<keyframe time="2.000000s" curve="linear" value="9 9"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
   it('keeps a constant-size title byte-identical to the no-track export (#539)', () => {
     const p = baseProject();
     const clip = {

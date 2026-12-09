@@ -351,8 +351,9 @@ function keyframeParam(
  * Between consecutive union frames, when the axis-ratio ordering flips,
  * bisect for the crossing (each axis is monotone within a segment, so a
  * sign change brackets exactly the switch) and add the rounded frame.
- * A non-linear crossing segment is sampled instead (see below), because
- * restarting its easing per subsegment would bend the envelope.
+ * A non-linear segment is sampled instead (see below), because restarting
+ * its easing per subsegment would bend the envelope and a non-linear gap
+ * can switch the minimum axis twice between matching endpoint signs.
  * Single-axis tracks have no envelope to cross and pass through untouched.
  */
 function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
@@ -411,20 +412,21 @@ function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
       }
     }
     // Restarting a non-linear easing on each subsegment would bend the
-    // envelope (easeInOut halves renormalize to different curves): when a
-    // crossing segment's easing is not linear, sample the evaluated
-    // envelope at <=15-frame steps with linear pieces instead, so values
-    // between endpoints and crossing track titleTextScaleAt. Linear
-    // segments keep the single exact crossing point.
-    const sampled = crossing !== null && next !== undefined
+    // envelope (easeInOut halves renormalize to different curves), and a
+    // non-linear segment can switch the minimum axis twice with matching
+    // endpoint signs (linear X against eased Y bulges across and back).
+    // So EVERY non-linear two-axis segment is sampled at <=15-frame steps
+    // with linear pieces, capturing interior switches and crossings
+    // alike; linear segments keep the single exact crossing point (a
+    // linear gap crosses at most once, and only on a sign flip).
+    const sampled = next !== undefined
       && (segmentEasing(clip.motionScaleX! as MotionTrack, point.frame) !== 'linear'
         || segmentEasing(clip.motionScaleY! as MotionTrack, point.frame) !== 'linear');
     push(sampled ? { ...point, easing: 'linear' } : point);
     if (!next) break;
-    if (crossing === null) continue;
     if (sampled) {
       const steps = Math.min(32, Math.max(2, Math.ceil((next.frame - point.frame) / 15)));
-      const interior: number[] = [crossing];
+      const interior: number[] = crossing !== null ? [crossing] : [];
       for (let s = 1; s < steps; s += 1) {
         interior.push(Math.round(point.frame + ((next.frame - point.frame) * s) / steps));
       }
@@ -434,7 +436,7 @@ function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
           push({ frame, value: 0, easing: 'linear' });
         }
       }
-    } else {
+    } else if (crossing !== null) {
       push({ frame: crossing, value: 0, ...(point.easing ? { easing: point.easing } : {}) });
     }
   }

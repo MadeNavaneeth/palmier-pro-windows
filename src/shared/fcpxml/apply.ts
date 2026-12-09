@@ -556,6 +556,23 @@ export function frameRescaler(projectFps: number, sourceFps: number): (frames: n
  * and leaves the plan untouched. Identity rescale (matched rates) maps
  * each frame to itself.
  */
+/**
+ * Last key in document order wins a frame collision, matching
+ * sanitizeMotion's duplicate rule. Rescaling a faster document down can
+ * map neighbouring keys onto one project frame; keeping both would let
+ * the exporter emit the first value for that frame while the editor
+ * renders the last.
+ */
+function dedupeLastByFrame<T extends { frame: number }>(points: T[]): T[] {
+  const deduped: T[] = [];
+  for (const point of points) {
+    const last = deduped[deduped.length - 1];
+    if (last && last.frame === point.frame) deduped[deduped.length - 1] = point;
+    else deduped.push(point);
+  }
+  return deduped;
+}
+
 export function withProjectKeyframeFrames<T extends ImportedClipFields>(
   clip: T,
   toFrames: (frames: number) => number,
@@ -574,13 +591,13 @@ export function withProjectKeyframeFrames<T extends ImportedClipFields>(
       ? {
           transformKeyframes: {
             ...(trackframes.position?.length
-              ? { position: trackframes.position.map((point) => ({ ...point, frame: toFrames(point.frame) })) }
+              ? { position: dedupeLastByFrame(trackframes.position.map((point) => ({ ...point, frame: toFrames(point.frame) }))) }
               : {}),
             ...(trackframes.scale?.length
-              ? { scale: trackframes.scale.map((point) => ({ ...point, frame: toFrames(point.frame) })) }
+              ? { scale: dedupeLastByFrame(trackframes.scale.map((point) => ({ ...point, frame: toFrames(point.frame) }))) }
               : {}),
             ...(trackframes.rotation?.length
-              ? { rotation: trackframes.rotation.map((point) => ({ ...point, frame: toFrames(point.frame) })) }
+              ? { rotation: dedupeLastByFrame(trackframes.rotation.map((point) => ({ ...point, frame: toFrames(point.frame) }))) }
               : {}),
           },
         }
