@@ -722,6 +722,10 @@ export class ToolExecutor {
             if (Math.abs(partnerDelta - leadDelta) <= QUANTIZATION_EPSILON) continue;
             if (Math.abs(partnerDelta) > 1 + QUANTIZATION_EPSILON || Math.abs(leadDelta) > 1 + QUANTIZATION_EPSILON) continue;
             if (Math.abs(partnerApplied) === Math.abs(leadApplied)) {
+              // Only the partner's own quantization is reported here: when
+              // the partner moved exactly and the LEAD quantized (trimming
+              // the retimed half), the lead note already carries it.
+              if (Math.abs(partnerDelta) <= QUANTIZATION_EPSILON) continue;
               // Same applied move, different rounding residual (e.g. a
               // partner at 1.01x trimming 25 frames: exact 25.25, applied
               // 25): report the partner's exact expectation instead of

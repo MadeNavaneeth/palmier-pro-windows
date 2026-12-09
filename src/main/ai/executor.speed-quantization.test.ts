@@ -205,6 +205,24 @@ describe('speed-quantization delta notes in trim_clips receipts', () => {
     expect(notes).not.toContain('moved by different amounts');
   });
 
+  it('does not label an exact partner move as quantized when the lead quantizes', async () => {
+    const ctrl = controllerWithLinkedPair(1.01);
+    const executor = new ToolExecutor(ctrl);
+
+    // Trim the retimed half: only its move snaps (exact 25.25, applied 25);
+    // the 1x partner moves exactly 25 and must not be called quantized.
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: 'au', endFrame: 75 }],
+    });
+
+    expect(result.success).toBe(true);
+    const notes = notesOf(result).join('\n');
+    expect(notes).toContain(
+      'end edge source move quantized to 25 of the exact 25.25 source frames at 1.01x',
+    );
+    expect(notes).not.toContain('linked partner v');
+  });
+
   it('reports no partner drift note for same-speed partners', async () => {
     const ctrl = controllerWithLinkedPair();
     const executor = new ToolExecutor(ctrl);
