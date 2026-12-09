@@ -131,18 +131,48 @@ describe('remove_words session creation at timeline transcribe (#429)', () => {
 
   it('caps receipt transcriptWords at upstream 10000 rows', async () => {
     const h = harness();
-    h.place('speechA', 900);
+    h.editor.addClip({ assetId: 'speechA', trackId: h.audioTrack.id, startFrame: 0, durationFrames: 400000 });
     const many = Array.from({ length: 10005 }, (_, i) => ({
-      word: 'w' + i, startSec: i * 0.0005, endSec: i * 0.0005 + 0.0004,
+      word: 'w' + i, startSec: i / 30, endSec: i / 30 + 0.02,
     }));
     mocks.transcribeAudio.mockImplementation(async () => cloudResult(many, 'many'));
 
-    const result = await h.transcribeTimeline();
+    const result = await h.executor.execute('transcribe_audio', {
+      timelineTrackIndex: h.audioTrackIndex, transcriptOnly: true,
+    });
     expect(result.success).toBe(true);
     expect(transcriptWords(result)).toHaveLength(10000);
     expect(result.data).toMatchObject({
       transcriptWordsNote: 'First 10000 of 10005 words. Use matches removal for words beyond the cap.',
     });
+  });
+
+  it('transcriptOnly refreshes the session without placing a caption track', async () => {
+    const h = harness();
+    h.place('speechA', 900);
+    const tracksBefore = h.editor.getTracks().length;
+
+    const result = await h.executor.execute('transcribe_audio', {
+      timelineTrackIndex: h.audioTrackIndex, transcriptOnly: true,
+    });
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({ cues: 0 });
+    expect(transcriptWords(result)).toHaveLength(4);
+    expect(h.editor.getTracks()).toHaveLength(tracksBefore);
+
+    // The session is remembered: index removal works against it.
+    const removed = await h.executor.execute('remove_words', { words: [1] });
+    expect(removed.success).toBe(true);
+  });
+
+  it('refuses transcriptOnly on the asset-scoped form', async () => {
+    const h = harness();
+    h.place('speechA', 900);
+    const result = await h.executor.execute('transcribe_audio', {
+      assetId: 'speechA', transcriptOnly: true,
+    });
+    expect(result.success).toBe(false);
+    expect(errorOf(result)).toContain('transcriptOnly requires timelineTrackIndex');
   });
 
   it('asset-scoped transcribe returns no transcriptWords (no session)', async () => {
@@ -204,6 +234,19 @@ describe('remove_words index removal', () => {
       expect(errorOf(result), label).toContain('Run transcribe_audio with timelineTrackIndex again');
       expect(h.clipsOn(h.audioTrack.id), label).toEqual(before);
     }
+  });
+
+  it('rejects stale indices after the source file is relinked', async () => {
+    const h = harness();
+    h.place('speechA', 900);
+    await h.transcribeTimeline();
+    const wavC = path.join(tmpDir, 'c.wav');
+    await fs.writeFile(wavC, Buffer.alloc(64));
+    h.editor.relinkAssetsBatch({ speechA: wavC });
+
+    const result = await h.executor.execute('remove_words', { words: [0] });
+    expect(result.success).toBe(false);
+    expect(errorOf(result)).toContain('timeline sources from the previous transcribe have changed');
   });
 
   it('rejects a remembered session from another timeline for indices', async () => {
@@ -298,6 +341,28 @@ describe('remove_words text-match removal', () => {
     ]);
   });
 
+  it('retranscribes a newly added clip with the session model on a cache miss', async () => {
+    const h = harness();
+    h.place('speechA', 900);
+    const first = await h.executor.execute('transcribe_audio', {
+      timelineTrackIndex: h.audioTrackIndex, model: 'whisper-large-v3',
+    });
+    expect(first.success).toBe(true);
+    const second = h.place('speechB', 3600);
+    mocks.transcribeAudio.mockClear();
+
+    const result = await h.executor.execute('remove_words', { matches: ['again'] });
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({ removedWords: 1 });
+    const missCall = mocks.transcribeAudio.mock.calls.find((call) => call[1] === wavB);
+    expect(missCall).toBeDefined();
+    expect((missCall![2] as { model?: string }).model).toBe('whisper-large-v3');
+    // 'again' (3612-3624) cut as [3611, 3626) with the balanced gap.
+    expect(h.clipsOn(h.audioTrack.id)).toContainEqual(
+      { id: second, startFrame: 3600, durationFrames: 11, inPoint: 0, outPoint: 11 },
+    );
+  });
+
   it('falls back to a fresh automatic transcript after a timeline switch', async () => {
     const h = harness();
     h.place('speechA', 900);
@@ -335,6 +400,29 @@ describe('remove_words text-match removal', () => {
     expect(h.clipsOn(secondTrackId)).toEqual([
       { id: second, startFrame: 900, durationFrames: 180, inPoint: 0, outPoint: 180 },
     ]);
+  });
+
+  it('refuses a linked unit whose clips do not share the same span', async () => {
+    const h = harness();
+    h.editor.addMedia({
+      id: 'speechV', path: wavB, filename: 'v.mp4', type: 'video',
+      duration: 6, fileSize: 64, addedAt: new Date().toISOString(),
+    });
+    const videoTrack = h.editor.getTracks().find((t) => t.type === 'video')!;
+    const videoId = h.editor.addClip({ assetId: 'speechV', trackId: videoTrack.id, startFrame: 900, durationFrames: 180 });
+    const secondTrackId = h.editor.addTrack('audio', 'Mic 2');
+    const first = h.place('speechA', 900);
+    const second = h.place('speechB', 950, secondTrackId);
+    const linked = await h.executor.execute('manage_clip_links', {
+      action: 'link', clipIds: [videoId, first, second],
+    });
+    expect(linked.success).toBe(true);
+
+    const result = await h.executor.execute('remove_words', { matches: ['um'] });
+    expect(result.success).toBe(false);
+    expect(errorOf(result)).toContain('do not share the same timeline span');
+    expect(h.clipsOn(h.audioTrack.id).find((c) => c.id === first)?.durationFrames).toBe(180);
+    expect(h.clipsOn(secondTrackId).find((c) => c.id === second)?.durationFrames).toBe(180);
   });
 
   it('refuses a match with no hits specifically', async () => {

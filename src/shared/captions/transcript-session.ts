@@ -38,6 +38,13 @@ export interface SourceWord {
 export interface TranscriptTargetSnapshot {
   clipId: string;
   assetId: string;
+  /**
+   * The asset's source path at snapshot time. A relink swaps the file behind
+   * the same asset id without touching clip geometry, so the path is part of
+   * the fingerprint: remembered timings from the old file must not cut the
+   * new one.
+   */
+  assetPath: string;
   startFrame: Frame;
   durationFrames: Frame;
   inPoint: Frame;
@@ -45,10 +52,11 @@ export interface TranscriptTargetSnapshot {
   speed: number;
 }
 
-export function snapshotTarget(clip: Clip): TranscriptTargetSnapshot {
+export function snapshotTarget(clip: Clip, asset: Pick<MediaAsset, 'path'>): TranscriptTargetSnapshot {
   return {
     clipId: clip.id,
     assetId: clip.assetId,
+    assetPath: asset.path,
     startFrame: clip.startFrame,
     durationFrames: clip.durationFrames,
     inPoint: clip.inPoint,
@@ -65,6 +73,7 @@ export function sameTargetSnapshot(
     const other = b[i]!;
     return target.clipId === other.clipId
       && target.assetId === other.assetId
+      && target.assetPath === other.assetPath
       && target.startFrame === other.startFrame
       && target.durationFrames === other.durationFrames
       && target.inPoint === other.inPoint
@@ -103,12 +112,21 @@ export interface TranscriptSession {
   fps: number;
   /** Resolved transcription provider/engine kind ('local' | 'custom' | 'cloud'). */
   provider: string;
+  /**
+   * The model the remembered transcript was resolved with, when the engine
+   * has one (local model id, or the cloud/custom model as requested). A
+   * later cache-miss transcription reuses it instead of re-resolving the
+   * configured default, which may not even be downloaded.
+   */
+  model?: string;
   language?: string;
   scope: TranscriptSessionScope;
   targets: TranscriptTargetSnapshot[];
   words: SessionWord[];
   /** Per-asset source words, for text-match recompute over current clips. */
   sourceWordsByAssetId: Map<string, SourceWord[]>;
+  /** Per-asset source path those words were transcribed from (relink guard). */
+  sourcePathsByAssetId: Map<string, string>;
 }
 
 /**
@@ -166,6 +184,13 @@ export function resolveAutomaticTranscriptionTargets(
   return clips
     .filter((clip) => {
       if (!isTranscribableTarget(clip, assetsById.get(clip.assetId))) return false;
+      // A video asset with no audio stream (the import probe records
+      // audioCodec only when one exists — the same signal linked-audio
+      // placement trusts) cannot be transcribed; sending it to the engine
+      // would fail the whole automatic pass. Upstream's caption targets
+      // make the same hasAudio exclusion.
+      const asset = assetsById.get(clip.assetId)!;
+      if (asset.type === 'video' && !asset.audioCodec) return false;
       if (clip.type === 'video' && clip.linkGroupId && linkGroupsWithAudio.has(clip.linkGroupId)) {
         return false;
       }
@@ -218,6 +243,10 @@ export function buildSessionWords(
     const sourceWords = sourceWordsByAssetId.get(asset.id);
     if (!sourceWords) continue;
     for (const mapped of mapSourceWordsToClip(clip, sourceWords, fps)) {
+      // Session indices are for cutting: a word that rounds to an empty
+      // frame span at this fps (a sub-frame blip) has nothing to remove,
+      // so it gets no index instead of a selectable row the planner drops.
+      if (mapped.endFrame <= mapped.startFrame) continue;
       words.push({
         index: words.length,
         clipId: clip.id,
@@ -241,7 +270,15 @@ export function parseWordSpans(raw: readonly (number | readonly [number, number]
 
 /** Upstream `normalizedWordMatch`: trim whitespace+punctuation, lowercase. */
 export function normalizedWordMatch(text: string): string {
-  return text.replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, '').toLowerCase();
+  // Scan inward from both ends (linear): a trimming regex retries at every
+  // character of a long interior punctuation run before a trailing token.
+  const chars = [...text];
+  const isTrimChar = (c: string) => /[\s\p{P}]/u.test(c);
+  let start = 0;
+  let end = chars.length;
+  while (start < end && isTrimChar(chars[start]!)) start += 1;
+  while (end > start && isTrimChar(chars[end - 1]!)) end -= 1;
+  return chars.slice(start, end).join('').toLowerCase();
 }
 
 /** Upstream `parseWordMatches`: normalized exact-match tokens. */
@@ -294,10 +331,17 @@ export function wordCutRanges(
     if (!kept[k]!.selected) { k += 1; continue; }
     let l = k;
     while (l + 1 < kept.length && kept[l + 1]!.selected) l += 1;
-    const left = k > 0 ? kept[k - 1]!.endFrame : clipStart;
+    // Pause expansion is bounded by the latest preceding SPEECH end, not
+    // just the previous row's end: start-sorted rows can overlap, and the
+    // previous row may end before an earlier unselected word does.
+    let left = clipStart;
+    for (let j = 0; j < k; j += 1) left = Math.max(left, kept[j]!.endFrame);
     const right = l + 1 < kept.length ? kept[l + 1]!.startFrame : clipEnd;
     const runStart = kept[k]!.startFrame;
-    const runEnd = kept[l]!.endFrame;
+    // The run's end is its MAXIMUM end frame: a selected word that starts
+    // early but ends late must be fully inside the cut.
+    let runEnd = kept[k]!.endFrame;
+    for (let j = k + 1; j <= l; j += 1) runEnd = Math.max(runEnd, kept[j]!.endFrame);
     const keepBefore = Math.min(Math.max(0, runStart - left), half);
     const keepAfter = Math.min(Math.max(0, right - runEnd), half);
     const start = Math.max(clipStart, Math.min(left + keepBefore, runStart));

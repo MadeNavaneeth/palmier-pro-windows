@@ -12,6 +12,7 @@ import {
   normalizedWordMatch,
   parseWordMatches,
   parseWordSpans,
+  buildSessionWords,
   resolveAutomaticTranscriptionTargets,
   snapshotTarget,
   wordCutRanges,
@@ -79,6 +80,30 @@ describe('wordCutRanges (upstream WordCutPlanner)', () => {
     expect(wordCutRanges(run, 0, 100, 6)).toEqual([{ start: 15, end: 45 }]);
   });
 
+  it('pause expansion is bounded by the latest preceding speech end', () => {
+    // Unselected [0,40) and [10,20) overlap; selected [45,50), keepGap 6:
+    // the cut starts 3 frames before the selected word (42), not 17 frames
+    // into the earlier unselected word.
+    const words = [
+      { startFrame: 0, endFrame: 40, selected: false },
+      { startFrame: 10, endFrame: 20, selected: false },
+      { startFrame: 45, endFrame: 50, selected: true },
+      { startFrame: 60, endFrame: 70, selected: false },
+    ];
+    expect(wordCutRanges(words, 0, 100, 6)).toEqual([{ start: 43, end: 57 }]);
+  });
+
+  it('a selected run ends at its maximum end frame', () => {
+    // Selected [10,40) and [20,25), next word at 30: the cut must cover
+    // frame 40 (the first word's end), not stop at the last row's end.
+    const words = [
+      { startFrame: 10, endFrame: 40, selected: true },
+      { startFrame: 20, endFrame: 25, selected: true },
+      { startFrame: 30, endFrame: 35, selected: false },
+    ];
+    expect(wordCutRanges(words, 10, 100, 0)).toEqual([{ start: 10, end: 40 }]);
+  });
+
   it('gap conversions follow upstream milliseconds', () => {
     expect(CUT_AGGRESSIVENESS_KEPT_GAP_MS).toEqual({ tight: 60, balanced: 150, loose: 320 });
     expect(msToFrames(150, 30)).toBe(5);
@@ -102,11 +127,17 @@ describe('word span/match parsing (upstream)', () => {
   it('normalizes match tokens', () => {
     expect(normalizedWordMatch('  "Um." ')).toBe('um');
   });
+
+  it('preserves interior punctuation on a long token (linear scan)', () => {
+    const token = 'a' + ','.repeat(10000) + 'b';
+    expect(normalizedWordMatch(token)).toBe(token);
+    expect(normalizedWordMatch('..' + token + ',, ')).toBe(token);
+  });
 });
 
 describe('word mapping snapshot (TranscriptSession fingerprint)', () => {
   const target = (partial: Partial<Clip> = {}): TranscriptTargetSnapshot =>
-    snapshotTarget(clip(partial));
+    snapshotTarget(clip(partial), asset({}));
   const session = (targets: TranscriptTargetSnapshot[], over: Partial<{ timelineId: string | null; fps: number }> = {}) => ({
     timelineId: null as string | null,
     fps: 30,
@@ -123,6 +154,11 @@ describe('word mapping snapshot (TranscriptSession fingerprint)', () => {
     expect(hasSameWordMapping(base, { timelineId: null, fps: 30, targets: [target({ durationFrames: 181 })] })).toBe(false);
     expect(hasSameWordMapping(base, { timelineId: null, fps: 30, targets: [target({ speed: 2 })] })).toBe(false);
     expect(hasSameWordMapping(base, { timelineId: null, fps: 30, targets: [target({ assetId: 'a2' })] })).toBe(false);
+    // A relinked source file (same asset id, new path) stales the mapping.
+    expect(hasSameWordMapping(base, {
+      timelineId: null, fps: 30,
+      targets: [snapshotTarget(clip({}), asset({ path: '/other.wav' }))],
+    })).toBe(false);
     expect(hasSameWordMapping(base, { timelineId: null, fps: 30, targets: [] })).toBe(false);
   });
 
@@ -156,10 +192,24 @@ describe('mapSourceWordsToClip (#146 mapping)', () => {
   });
 });
 
+describe('buildSessionWords', () => {
+  it('assigns no index to a word that rounds to an empty frame span', () => {
+    const words = buildSessionWords(
+      [{ clip: clip({ startFrame: 0 }), asset: asset({}) }],
+      new Map([['a1', [
+        { word: 'blip', startSec: 1.0, endSec: 1.01 },
+        { word: 'real', startSec: 2.0, endSec: 2.5 },
+      ]]]),
+      30,
+    );
+    expect(words.map((w) => [w.index, w.text])).toEqual([[0, 'real']]);
+  });
+});
+
 describe('resolveAutomaticTranscriptionTargets', () => {
   it('takes audio clips and unlinked video clips, skips the linked video side', () => {
     const audioAsset = asset({ id: 'aa.wav' });
-    const videoAsset = asset({ id: 'vv.mp4', type: 'video' });
+    const videoAsset = asset({ id: 'vv.mp4', type: 'video', audioCodec: 'aac' });
     const audio = clip({ id: 'a1c', assetId: audioAsset.id, linkGroupId: 'g1' });
     const linkedVideo = clip({ id: 'v1c', assetId: videoAsset.id, type: 'video', trackId: 'v1', linkGroupId: 'g1' });
     const soloVideo = clip({ id: 'v2c', assetId: videoAsset.id, type: 'video', trackId: 'v1', startFrame: 2000 });
@@ -169,5 +219,11 @@ describe('resolveAutomaticTranscriptionTargets', () => {
       [audioAsset, videoAsset],
     );
     expect(targets.map((t) => t.clip.id)).toEqual(['a1c', 'v2c']);
+  });
+
+  it('excludes a video asset known to have no audio', () => {
+    const silentVideo = asset({ id: 'silent.mp4', type: 'video' });
+    const clipOnly = clip({ id: 'sv', assetId: silentVideo.id, type: 'video', trackId: 'v1' });
+    expect(resolveAutomaticTranscriptionTargets([clipOnly], [silentVideo])).toEqual([]);
   });
 });

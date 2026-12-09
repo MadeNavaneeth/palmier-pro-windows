@@ -43,6 +43,8 @@ import type { GenerationProvider, GenerationType } from '../generation/types';
 
 /** Bounded wait for a provider render; video gens can be minutes. */
 const GENERATION_TIMEOUT_MS = 600_000;
+/** Deadline for one remote transcription request/response (executor paths). */
+const TRANSCRIPTION_TIMEOUT_MS = 600_000;
 import { resolveSilenceConfig, type SilenceConfig, type SilentRange } from '../../shared/audio/silence-detector';
 import {
   mapSilenceRangesToTimeline,
@@ -3197,6 +3199,9 @@ export class ToolExecutor {
         if (!hasTimelineScope && args.assetId === undefined) {
           return { success: false, error: 'assetId is required unless timelineTrackIndex is passed.' };
         }
+        if (args.transcriptOnly && !hasTimelineScope) {
+          return { success: false, error: 'transcriptOnly requires timelineTrackIndex: it refreshes the remembered timeline transcript (and places no captions); the asset-scoped form has no timeline words to return.' };
+        }
         // The prep revision is captured with the scope, before any await:
         // the timeline scope retains clip objects, so an edit during engine
         // setup (another request moving a clip) must stale the commit below
@@ -3262,6 +3267,7 @@ export class ToolExecutor {
         let transcription: TranscriptionResult;
         const timelineTranscriptions = new Map<string, TranscriptionResult>();
         let transcriptionProvider = '';
+        let transcriptionModel: string | undefined;
         try {
           const assetsToTranscribe = timelineScope
             ? [...new Map(timelineScope.targets.map((target) => [target.asset.id, target.asset])).values()]
@@ -3273,6 +3279,7 @@ export class ToolExecutor {
             selectedTrack,
           });
           transcriptionProvider = run.provider;
+          transcriptionModel = run.model;
           for (const [assetId, result] of run.byAssetId) timelineTranscriptions.set(assetId, result);
           transcription = timelineScope
             ? timelineTranscriptions.get(timelineScope.targets[0]!.asset.id)!
@@ -3285,18 +3292,25 @@ export class ToolExecutor {
           // Upstream stores the session even for an empty transcript; the
           // timeline scope does the same here (with no words to index).
           if (timelineScope) {
+            // A slow empty result must not overwrite a newer session: the
+            // revision captured with the scope gates publishing, exactly
+            // as the placement commit gates cues.
+            if (this.editor.getProject().updatedAt !== revisionAtStart) {
+              return { success: false, error: 'The timeline changed while the asset was being transcribed; captions were not placed. Run transcribe_audio again.' };
+            }
             this.rememberTranscriptSession({
               scopeTrackId: timelineScope.track.id,
               targets: timelineScope.targets,
               transcriptionsByAssetId: timelineTranscriptions,
               provider: transcriptionProvider,
+              model: transcriptionModel,
               language: typeof args.language === 'string' ? args.language : undefined,
               fps: this.editor.getProject().settings.fps,
             });
           }
           return {
             success: true,
-            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt, ...timelineReceipt, ...(timelineScope ? { transcriptWords: [] } : {}) },
+            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt, ...timelineReceipt, ...(timelineScope ? this.transcriptWordsReceipt([]) : {}) },
           };
         }
 
@@ -3313,6 +3327,38 @@ export class ToolExecutor {
         const staleError = (status: string) => (status === 'stale'
           ? 'The timeline changed while the asset was being transcribed; captions were not placed. Run transcribe_audio again.'
           : 'Caption preparation was cancelled; nothing was placed.');
+        if (args.transcriptOnly) {
+          // Transcript-only refresh (upstream get_transcript is read-only):
+          // remember the session and return its words without placing a
+          // caption track, so refreshing indices after a cut does not stack
+          // duplicate captions. The revision captured with the scope gates
+          // publishing, exactly as the placement commit below gates cues.
+          if (this.editor.getProject().updatedAt !== revisionAtStart) {
+            return { success: false, error: staleError('stale') };
+          }
+          const sessionWords = this.rememberTranscriptSession({
+            scopeTrackId: timelineScope!.track.id,
+            targets: timelineScope!.targets,
+            transcriptionsByAssetId: timelineTranscriptions,
+            provider: transcriptionProvider,
+            model: transcriptionModel,
+            language: typeof args.language === 'string' ? args.language : undefined,
+            fps: this.editor.getProject().settings.fps,
+          });
+          return {
+            success: true,
+            data: {
+              cues: 0,
+              trackId: '',
+              words: [...timelineTranscriptions.values()].reduce((total, entry) => total + entry.words.length, 0),
+              model: [...new Set([...timelineTranscriptions.values()].map((entry) => entry.model))].join(', '),
+              previewText: sessionWords[0]?.text ?? '',
+              ...trackReceipt,
+              ...timelineReceipt,
+              ...this.transcriptWordsReceipt(sessionWords),
+            },
+          };
+        }
         let applied: ReturnType<typeof applyCaptionCues>;
         let previewText = '';
         let wordCount = transcription.words.length;
@@ -3394,6 +3440,7 @@ export class ToolExecutor {
               targets: timelineScope.targets,
               transcriptionsByAssetId: timelineTranscriptions,
               provider: transcriptionProvider,
+              model: transcriptionModel,
               language: typeof args.language === 'string' ? args.language : undefined,
               fps: this.editor.getProject().settings.fps,
             })
@@ -3408,17 +3455,7 @@ export class ToolExecutor {
             previewText,
             ...trackReceipt,
             ...timelineReceipt,
-            ...(sessionWords ? {
-              // Upstream caps a transcript response at 10000 words; the
-              // session keeps every word, the receipt carries the first
-              // 10000 rows (matches removal still reaches the rest).
-              transcriptWords: sessionWords.slice(0, 10000).map((w) => ({
-                index: w.index, clipId: w.clipId, text: w.text, startFrame: w.startFrame, endFrame: w.endFrame,
-              })),
-              ...(sessionWords.length > 10000 ? {
-                transcriptWordsNote: `First 10000 of ${sessionWords.length} words. Use matches removal for words beyond the cap.`,
-              } : {}),
-            } : {}),
+            ...(sessionWords ? this.transcriptWordsReceipt(sessionWords) : {}),
           },
         };
       }
@@ -3691,7 +3728,7 @@ export class ToolExecutor {
       model?: string;
       selectedTrack?: AudioTrackInfo | null;
     },
-  ): Promise<{ byAssetId: Map<string, TranscriptionResult>; provider: string }> {
+  ): Promise<{ byAssetId: Map<string, TranscriptionResult>; provider: string; model?: string }> {
     const selectedTrack = opts.selectedTrack ?? null;
     // Engine resolution (#39 local half / #287).
     let transcribeConfig: {
@@ -3748,6 +3785,14 @@ export class ToolExecutor {
     if (resolution.kind === 'refusal') {
       throw new Error(resolution.error);
     }
+    // The model this run resolves to, remembered with a transcript session
+    // so a later cache-miss transcription reuses it (the configured default
+    // may be a different, possibly undownloaded, local model).
+    const resolvedModel = resolution.kind === 'local'
+      ? resolution.modelId
+      : resolution.kind === 'custom'
+        ? (opts.model ?? transcribeConfig.model)
+        : opts.model;
 
     // One transcription per DISTINCT source asset (upstream caches per
     // source URL the same way). Failures throw with the messages the
@@ -3797,6 +3842,7 @@ export class ToolExecutor {
           return await transcribeAudio(runtime, extractedPath ?? targetAsset.path, {
             model: cloudModel,
             language: typeof opts.language === 'string' ? opts.language : undefined,
+            signal: AbortSignal.timeout(TRANSCRIPTION_TIMEOUT_MS),
           });
         } catch (err: unknown) {
           throw err instanceof Error ? err : new Error(String(err));
@@ -3811,7 +3857,7 @@ export class ToolExecutor {
       if (byAssetId.has(targetAsset.id)) continue;
       byAssetId.set(targetAsset.id, await transcribeTarget(targetAsset));
     }
-    return { byAssetId, provider: resolution.kind };
+    return { byAssetId, provider: resolution.kind, model: resolvedModel };
   }
 
   /**
@@ -3825,6 +3871,7 @@ export class ToolExecutor {
     targets: readonly { clip: Clip; asset: MediaAsset }[];
     transcriptionsByAssetId: ReadonlyMap<string, TranscriptionResult>;
     provider: string;
+    model?: string;
     language?: string;
     fps: number;
   }): SessionWord[] {
@@ -3835,17 +3882,38 @@ export class ToolExecutor {
       })));
     }
     const words = buildSessionWords(args.targets, sourceWordsByAssetId, args.fps);
+    const sourcePathsByAssetId = new Map<string, string>();
+    for (const target of args.targets) sourcePathsByAssetId.set(target.asset.id, target.asset.path);
     this.lastTranscriptSession = {
       timelineId: this.editor.getActiveTimelineId(),
       fps: args.fps,
       provider: args.provider,
+      model: args.model,
       language: args.language,
       scope: { kind: 'track', trackId: args.scopeTrackId },
-      targets: args.targets.map((target) => snapshotTarget(target.clip)),
+      targets: args.targets.map((target) => snapshotTarget(target.clip, target.asset)),
       words,
       sourceWordsByAssetId,
+      sourcePathsByAssetId,
     };
     return words;
+  }
+
+  /**
+   * The transcriptWords receipt rows for a remembered session. Upstream
+   * caps a transcript response at 10000 words; the session keeps every
+   * word, the receipt carries the first 10000 rows (matches removal still
+   * reaches the rest).
+   */
+  private transcriptWordsReceipt(words: readonly SessionWord[]): Record<string, unknown> {
+    return {
+      transcriptWords: words.slice(0, 10000).map((w) => ({
+        index: w.index, clipId: w.clipId, text: w.text, startFrame: w.startFrame, endFrame: w.endFrame,
+      })),
+      ...(words.length > 10000 ? {
+        transcriptWordsNote: `First 10000 of ${words.length} words. Use matches removal for words beyond the cap.`,
+      } : {}),
+    };
   }
 
   /**
@@ -3893,15 +3961,23 @@ export class ToolExecutor {
       ? resolveTrackTranscriptionTargets(this.editor.getClips(), this.editor.getMedia(), session.scope.trackId)
       : resolveAutomaticTranscriptionTargets(this.editor.getClips(), this.editor.getMedia());
     const sourceWordsByAssetId = new Map(session.sourceWordsByAssetId);
+    // A cache hit requires the same source file: a relink can swap the file
+    // behind an asset id without touching any clip, and the remembered
+    // words belong to the old file.
     const missing = [...new Map(
-      targets.filter((target) => !sourceWordsByAssetId.has(target.asset.id))
-        .map((target) => [target.asset.id, target.asset]),
+      targets.filter((target) => {
+        const storedPath = session.sourcePathsByAssetId.get(target.asset.id);
+        return !sourceWordsByAssetId.has(target.asset.id)
+          || (storedPath !== undefined && storedPath !== target.asset.path);
+      }).map((target) => [target.asset.id, target.asset]),
     ).values()];
     if (missing.length > 0) {
       const revisionAtStart = this.editor.getProject().updatedAt;
+      const effectiveLanguage = opts.language ?? session.language;
       const run = await this.transcribeAssets(missing, {
-        language: opts.language ?? session.language,
+        language: effectiveLanguage,
         engine: session.provider,
+        model: session.model,
       });
       if (this.editor.getProject().updatedAt !== revisionAtStart) {
         throw new Error('The timeline changed while transcribing for remove_words; nothing was removed. Try again.');
@@ -3911,7 +3987,13 @@ export class ToolExecutor {
           word: w.word, startSec: w.startSec, endSec: w.endSec,
         }));
         sourceWordsByAssetId.set(assetId, sourceWords);
-        session.sourceWordsByAssetId.set(assetId, sourceWords);
+        // Only session-language results become the session default; an
+        // override-language transcription stays local to this call.
+        if (effectiveLanguage === session.language) {
+          session.sourceWordsByAssetId.set(assetId, sourceWords);
+          const asset = missing.find((candidate) => candidate.id === assetId);
+          if (asset) session.sourcePathsByAssetId.set(assetId, asset.path);
+        }
       }
     }
     return buildSessionWords(targets, sourceWordsByAssetId, this.editor.getProject().settings.fps);
@@ -3976,15 +4058,15 @@ export class ToolExecutor {
           const current = {
             timelineId,
             fps,
-            targets: currentTargets.map((target) => snapshotTarget(target.clip)),
+            targets: currentTargets.map((target) => snapshotTarget(target.clip, target.asset)),
           };
           if (!hasSameWordMapping(remembered, current)) {
-            return refuse('The timeline sources from the previous transcribe have changed. Run transcribe_audio with timelineTrackIndex again before remove_words.');
+            return refuse('The timeline sources from the previous transcribe have changed. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.');
           }
           words = remembered.words;
           provider = remembered.provider;
         } else if (remembered) {
-          return refuse('The previous transcribe belongs to a different timeline. Run transcribe_audio with timelineTrackIndex again before remove_words.');
+          return refuse('The previous transcribe belongs to a different timeline. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.');
         } else {
           const fresh = await this.freshAutomaticTranscriptWords({ language: args.language });
           words = fresh.words;
@@ -4016,15 +4098,28 @@ export class ToolExecutor {
       } catch (err: unknown) {
         return refuse(err instanceof Error ? err.message : String(err));
       }
+      // Clamp to the valid transcript range so an out-of-range span can't
+      // iterate billions of times (upstream), then merge the clamped
+      // intervals before expanding: 10000 copies of [0, 9999] must not do
+      // 100M Set adds. Ignored reporting stays based on the original spans.
+      const clamped: Array<[number, number]> = [];
       for (const [a, b] of spans) {
         const lo = Math.min(a, b);
         const hi = Math.max(a, b);
-        // Clamp to the valid transcript range so an out-of-range span
-        // can't iterate billions of times (upstream).
         if (hi < 0 || lo > maxIndex) { ignored.push(lo); continue; }
         if (lo < 0) ignored.push(lo);
         if (hi > maxIndex) ignored.push(hi);
-        for (let idx = Math.max(0, lo); idx <= Math.min(maxIndex, hi); idx += 1) selected.add(idx);
+        clamped.push([Math.max(0, lo), Math.min(maxIndex, hi)]);
+      }
+      clamped.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+      const mergedSpans: Array<[number, number]> = [];
+      for (const [lo, hi] of clamped) {
+        const last = mergedSpans.at(-1);
+        if (last && lo <= last[1] + 1) last[1] = Math.max(last[1], hi);
+        else mergedSpans.push([lo, hi]);
+      }
+      for (const [lo, hi] of mergedSpans) {
+        for (let idx = lo; idx <= hi; idx += 1) selected.add(idx);
       }
       if (selected.size === 0) {
         return refuse(`None of the requested word indices are in range 0...${maxIndex}. Re-run transcribe_audio with timelineTrackIndex.`);
@@ -4047,37 +4142,34 @@ export class ToolExecutor {
     const rangesByTrackIndex = new Map<number, RippleRange[]>();
     const involvedClipIds: string[] = [];
     const removedTexts: string[] = [];
-    let group: SessionWord[] = [];
-    const flushGroup = (): boolean => {
-      if (group.length === 0) return true;
-      const clip = clipsById.get(group[0]!.clipId);
-      if (!clip) { group = []; return true; }
-      const sorted = [...group].sort((a, b) => (a.startFrame - b.startFrame) || (a.endFrame - b.endFrame));
+    // Group explicitly by clip (first-appearance order), so the planner
+    // never depends on one clip's words being contiguous in the list.
+    const groupsByClip = new Map<string, SessionWord[]>();
+    for (const word of words) {
+      const list = groupsByClip.get(word.clipId);
+      if (list) list.push(word);
+      else groupsByClip.set(word.clipId, [word]);
+    }
+    for (const groupWords of groupsByClip.values()) {
+      const clip = clipsById.get(groupWords[0]!.clipId);
+      if (!clip) continue;
+      const sorted = [...groupWords].sort((a, b) => (a.startFrame - b.startFrame) || (a.endFrame - b.endFrame));
       const ranges = wordCutRanges(
         sorted.map((w) => ({ startFrame: w.startFrame, endFrame: w.endFrame, selected: selected.has(w.index) })),
         clip.startFrame,
         clip.startFrame + clip.durationFrames,
         keepGapFrames,
       );
-      group = [];
-      if (ranges.length === 0) return true;
+      if (ranges.length === 0) continue;
       involvedClipIds.push(clip.id);
       for (const w of sorted) {
         if (selected.has(w.index) && w.endFrame > w.startFrame) removedTexts.push(w.text);
       }
       const trackIndex = tracks.findIndex((track) => track.id === clip.trackId);
-      if (trackIndex < 0) return false;
-      rangesByTrackIndex.set(trackIndex, [...(rangesByTrackIndex.get(trackIndex) ?? []), ...ranges]);
-      return true;
-    };
-    for (const word of words) {
-      if (group.length > 0 && group[0]!.clipId !== word.clipId && !flushGroup()) {
-        return refuse('The selected words belong to a clip whose track no longer exists. Re-run transcribe_audio with timelineTrackIndex.');
+      if (trackIndex < 0) {
+        return refuse('The selected words belong to a clip whose track no longer exists. Re-run transcribe_audio with timelineTrackIndex (transcriptOnly: true).');
       }
-      group.push(word);
-    }
-    if (!flushGroup()) {
-      return refuse('The selected words belong to a clip whose track no longer exists. Re-run transcribe_audio with timelineTrackIndex.');
+      rangesByTrackIndex.set(trackIndex, [...(rangesByTrackIndex.get(trackIndex) ?? []), ...ranges]);
     }
     if (rangesByTrackIndex.size === 0) {
       return refuse('The selected words resolved to no removable frames. Re-run transcribe_audio with timelineTrackIndex.');
@@ -4093,13 +4185,27 @@ export class ToolExecutor {
     }
 
     // Cut on the primary track only; the ripple engine cuts linked
-    // partners (and shifts sync-locked tracks) across the same span.
+    // partners (and shifts sync-locked tracks) across the same span. That
+    // is only sound when every other involved track's ranges lie inside
+    // the submitted primary ranges — a linked unit whose parts sit at
+    // different timeline positions would keep its non-primary words while
+    // the receipt counted them removed, so refuse that plan up front.
     const primaryTrackIndex = Math.min(...rangesByTrackIndex.keys());
     const primaryTrack = tracks[primaryTrackIndex]!;
-    const report = this.editor.rippleDeleteRanges(
-      primaryTrack.id,
-      mergeRippleRanges(rangesByTrackIndex.get(primaryTrackIndex)!),
-    );
+    const primaryRanges = mergeRippleRanges(rangesByTrackIndex.get(primaryTrackIndex)!);
+    if (rangesByTrackIndex.size > 1) {
+      let uncovered = false;
+      for (const [trackIndex, ranges] of rangesByTrackIndex) {
+        if (trackIndex === primaryTrackIndex) continue;
+        for (const range of ranges) {
+          if (!primaryRanges.some((p) => range.start >= p.start && range.end <= p.end)) uncovered = true;
+        }
+      }
+      if (uncovered) {
+        return refuse('Selected words span a linked unit whose clips do not share the same timeline span. Remove words on each track in its own call instead.');
+      }
+    }
+    const report = this.editor.rippleDeleteRanges(primaryTrack.id, primaryRanges);
     if (!report) {
       const reason = this.editor.getLastRippleRefusal()?.message;
       return refuse(reason ? `Ripple delete refused: ${reason}` : 'Ripple delete refused.');
@@ -4118,7 +4224,7 @@ export class ToolExecutor {
         ...(ignored.length > 0 ? { indicesIgnored: [...new Set(ignored)].sort((a, b) => a - b) } : {}),
         shiftedMarkers: report.shiftedMarkers,
         removedMarkerIds: report.removedMarkerIds,
-        notes: ['Word indices shifted — re-run transcribe_audio with timelineTrackIndex for a fresh transcript before another remove_words.'],
+        notes: ['Word indices shifted — re-run transcribe_audio with timelineTrackIndex (transcriptOnly: true) for a fresh transcript before another remove_words.'],
       },
     };
   }
