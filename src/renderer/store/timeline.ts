@@ -1260,12 +1260,20 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         if (!result.ranges || result.ranges.length === 0) {
           return { removed: 0, error: 'No silence detected' };
         }
+        // Detection was awaited: the clip may have been deleted (or retargeted)
+        // meanwhile. Re-resolve before mapping or reading a refusal — the
+        // controller's removeSilence returns 0 for a missing clip WITHOUT
+        // touching its last refusal, so the recorded reason could be an
+        // unrelated earlier ripple refusal and must never surface as this
+        // clip's error.
+        const liveClip = get().getClips().find((c) => c.id === clipId);
+        if (!liveClip) return { removed: 0, error: 'Clip not found' };
         // The controller maps these same spans for the cut; mapping here too is
         // what makes the omissions reportable, and the mapped count is what
         // became a cut. A 0 return means the ripple refused (locked anchor), so
         // nothing was cut even when spans mapped.
         const mapping = mapSilenceRangesToTimeline(
-          clip,
+          liveClip,
           get().project.settings.fps,
           result.ranges,
         );

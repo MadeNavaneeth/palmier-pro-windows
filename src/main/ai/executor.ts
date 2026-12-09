@@ -3588,11 +3588,18 @@ export class ToolExecutor {
         // The anchor was pre-checked; null here means the engine refused or
         // nothing changed. A locked sync-locked track elsewhere blocks the
         // shift for every pass, which must surface rather than skip quietly.
-        const shiftsLockedTrack = [...tracksById.values()].some(
-          (candidate) => candidate.locked && candidate.syncLocked !== false && candidate.id !== scope.trackId,
-        );
+        // The recorded refusal is read first: a locked LINKED track that
+        // opted out of sync lock still blocks the ripple (the engine expands
+        // linked partners into the cut), but the sync-lock inference below
+        // cannot see it — without the recorded code this refusal used to be
+        // skipped and the sweep reported "No dead air" over found silence.
+        const refusal = this.editor.getLastRippleRefusal();
+        const shiftsLockedTrack = refusal?.code === 'track-locked'
+          || [...tracksById.values()].some(
+            (candidate) => candidate.locked && candidate.syncLocked !== false && candidate.id !== scope.trackId,
+          );
         if (!shiftsLockedTrack) continue;
-        const reason = this.editor.getLastRippleRefusal()?.message.replace(/\.$/, '')
+        const reason = refusal?.message.replace(/\.$/, '')
           ?? 'the ripple shifts a locked track';
         if (editedAnyTrack) {
           notes.push(`A later track refused: ${reason}. Earlier tracks were already edited.`);
