@@ -161,6 +161,29 @@ describe('cross-rate FCPXML import rescale', () => {
     expect(clip.motionScaleY).toEqual(clip.motionScaleX);
   });
 
+  it('keeps the final opacity when downscaling collapses every key', () => {
+    // 60 fps opacity keys one frame apart (0 -> 1 over frames 20-21) both
+    // round to project frame 8 at 24 fps. The collapsed singleton must
+    // land as its final value (opaque), not revert to the static base 0.
+    const source = sourceAt(60);
+    const sourceClip = source.getClips().find((clip) => clip.type === 'video')!;
+    source.applyClipProperties([sourceClip.id], 'fade', (draft) => {
+      draft.opacity = 0;
+      draft.opacityTrack = sanitizeMotion([
+        { frame: 20, value: 0 },
+        { frame: 21, value: 1 },
+      ]);
+      return true;
+    });
+    const plan = parseFcpxml(exportFcpxml(source.getProject()));
+    const target = targetAt(24);
+    applyFcpxmlPlan(target, plan, new Map([[PATH, 'imported']]), DIMS);
+
+    const clip = video(target);
+    expect(clip.opacity).toBe(1);
+    expect(clip.opacityTrack).toBeUndefined();
+  });
+
   it('rescales exactly when the ratio is a whole number', () => {
     // 24 -> 60: ratio 2.5, so no rounding at all.
     const plan = parseFcpxml(exportFcpxml(sourceAt(24).getProject()));

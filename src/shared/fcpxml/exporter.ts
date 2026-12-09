@@ -351,6 +351,8 @@ function keyframeParam(
  * Between consecutive union frames, when the axis-ratio ordering flips,
  * bisect for the crossing (each axis is monotone within a segment, so a
  * sign change brackets exactly the switch) and add the rounded frame.
+ * A non-linear crossing segment is sampled instead (see below), because
+ * restarting its easing per subsegment would bend the envelope.
  * Single-axis tracks have no envelope to cross and pass through untouched.
  */
 function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
@@ -369,6 +371,17 @@ function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
     const ry = axisRatio(clip.motionScaleY!, clip.scaleY, frame);
     return rx === null || ry === null ? null : rx - ry;
   };
+  const segmentEasing = (
+    track: MotionTrack,
+    frame: number,
+  ): string => {
+    let easing: string | undefined;
+    for (const point of track) {
+      if (point.frame > frame) break;
+      easing = point.easing;
+    }
+    return normalizeEasing(easing);
+  };
   const points: MotionPoint[] = [];
   const seen = new Set<number>();
   const push = (point: MotionPoint): void => {
@@ -378,23 +391,50 @@ function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
   };
   for (let i = 0; i < frames.length; i += 1) {
     const point = frames[i]!;
-    push(point);
     const next = frames[i + 1];
-    if (!next) break;
-    const g0 = gapAt(point.frame);
-    const g1 = gapAt(next.frame);
-    if (g0 === null || g1 === null || g0 === 0 || g1 === 0 || (g0 > 0) === (g1 > 0)) continue;
-    let lo = point.frame;
-    let hi = next.frame;
-    for (let iter = 0; iter < 40; iter += 1) {
-      const mid = (lo + hi) / 2;
-      const gm = gapAt(mid);
-      if (gm === null || gm === 0) { lo = mid; hi = mid; break; }
-      if ((gm > 0) === (g0 > 0)) lo = mid;
-      else hi = mid;
+    let crossing: number | null = null;
+    if (next) {
+      const g0 = gapAt(point.frame);
+      const g1 = gapAt(next.frame);
+      if (g0 !== null && g1 !== null && g0 !== 0 && g1 !== 0 && (g0 > 0) !== (g1 > 0)) {
+        let lo = point.frame;
+        let hi = next.frame;
+        for (let iter = 0; iter < 40; iter += 1) {
+          const mid = (lo + hi) / 2;
+          const gm = gapAt(mid);
+          if (gm === null || gm === 0) { lo = mid; hi = mid; break; }
+          if ((gm > 0) === (g0 > 0)) lo = mid;
+          else hi = mid;
+        }
+        const rounded = Math.round((lo + hi) / 2);
+        if (rounded > point.frame && rounded < next.frame) crossing = rounded;
+      }
     }
-    const crossing = Math.round((lo + hi) / 2);
-    if (crossing > point.frame && crossing < next.frame) {
+    // Restarting a non-linear easing on each subsegment would bend the
+    // envelope (easeInOut halves renormalize to different curves): when a
+    // crossing segment's easing is not linear, sample the evaluated
+    // envelope at <=15-frame steps with linear pieces instead, so values
+    // between endpoints and crossing track titleTextScaleAt. Linear
+    // segments keep the single exact crossing point.
+    const sampled = crossing !== null && next !== undefined
+      && (segmentEasing(clip.motionScaleX! as MotionTrack, point.frame) !== 'linear'
+        || segmentEasing(clip.motionScaleY! as MotionTrack, point.frame) !== 'linear');
+    push(sampled ? { ...point, easing: 'linear' } : point);
+    if (!next) break;
+    if (crossing === null) continue;
+    if (sampled) {
+      const steps = Math.min(32, Math.max(2, Math.ceil((next.frame - point.frame) / 15)));
+      const interior: number[] = [crossing];
+      for (let s = 1; s < steps; s += 1) {
+        interior.push(Math.round(point.frame + ((next.frame - point.frame) * s) / steps));
+      }
+      interior.sort((a, b) => a - b);
+      for (const frame of interior) {
+        if (frame > point.frame && frame < next.frame) {
+          push({ frame, value: 0, easing: 'linear' });
+        }
+      }
+    } else {
       push({ frame: crossing, value: 0, ...(point.easing ? { easing: point.easing } : {}) });
     }
   }

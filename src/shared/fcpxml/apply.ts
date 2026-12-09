@@ -217,6 +217,23 @@ export function importedClipPatch(
     const bounded = track?.filter((point) => point.value >= 0 && point.value <= 1) ?? [];
     if (bounded.length >= 2) {
       sets.push((draft) => { draft.opacityTrack = bounded; });
+    } else {
+      // Rescaling a faster document DOWN can collapse every key onto one
+      // target frame (60 fps keys at frames 0/1 land together at 24 fps);
+      // sanitizeMotion then rejects the singleton and the clip would keep
+      // the unrelated static base opacity — an outgoing fade to opaque
+      // would import as permanently invisible. The collapsed track's
+      // whole animation fits inside one target frame, so its final value
+      // is the defined outcome: land it as the static opacity instead.
+      const usable = clip.opacityTrack.filter(
+        (point) => Number.isFinite(point.frame) && Number.isFinite(point.value)
+          && point.value >= 0 && point.value <= 1,
+      );
+      const final = usable[usable.length - 1];
+      if (final) {
+        const value = final.value;
+        sets.push((draft) => { draft.opacity = value; });
+      }
     }
   }
   // Level and speed stay in the same undoable batch as the rest of the

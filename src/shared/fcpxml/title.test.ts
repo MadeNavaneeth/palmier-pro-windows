@@ -331,6 +331,46 @@ describe('animated title size transport (#539)', () => {
     ]);
   });
 
+  it('round-trips sampled easing values between endpoints and crossing', () => {
+    const source = titleEditor({
+      motionScaleX: sanitizeMotion([
+        { frame: 0, value: 1, easing: 'easeInOut' },
+        { frame: 60, value: 3 },
+      ]),
+      motionScaleY: sanitizeMotion([
+        { frame: 0, value: 3, easing: 'easeInOut' },
+        { frame: 60, value: 1 },
+      ]),
+    });
+    const xml = exportFcpxml(source.editor.getProject());
+
+    const target = new EditorController();
+    applyFcpxmlPlan(target, parseFcpxml(xml), new Map());
+    const restored = target.getClips().find((clip) => clip.type === 'title')!;
+    // Frame 15/45 sit between the endpoints and the crossing: the sampled
+    // envelope lands on the original 1.25 there, not the 1.5 a restarted
+    // easeInOut half-segment would read.
+    expect(titleTextScaleAt(restored, 15)).toBeCloseTo(1.25, 9);
+    expect(titleTextScaleAt(restored, 45)).toBeCloseTo(1.25, 9);
+    expect(titleTextScaleAt(restored, 30)).toBe(2);
+  });
+
+  it('reports unreadable title transform keyframes instead of dropping them silently', () => {
+    const plain = exportFcpxml(titleEditor().editor.getProject());
+    const xml = plain.replace(
+      '<adjust-conform type="fit"/></title>',
+      '<adjust-conform type="fit"/>'
+      + '<adjust-transform scale="1 1" anchor="0 0" position="0 0">'
+      + '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="bad" curve="linear" value="1 1"/>'
+      + '<keyframe time="also-bad" curve="linear" value="2 2"/>'
+      + '</keyframeAnimation></param></adjust-transform></title>',
+    );
+    const plan = parseFcpxml(xml);
+    expect(plan.unsupported.some((note) => /Title .*unreadable transform keyframes/i.test(note))).toBe(true);
+    expect(importedTitle(xml).transformKeyframes).toBeUndefined();
+  });
+
   it('reports title position keyframes without applying them', () => {
     const plain = exportFcpxml(titleEditor().editor.getProject());
     const xml = plain.replace(

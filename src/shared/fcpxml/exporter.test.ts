@@ -252,6 +252,35 @@ describe('exportFcpxml (#154)', () => {
     );
   });
 
+  it('samples a non-linear crossing segment instead of restarting its easing (#539)', () => {
+    // easeInOut X 1->3 / Y 3->1 over 0-60: the true envelope reads 1.25 at
+    // frame 15 and 45. Splitting at the crossing alone (frame 30) with the
+    // original easing restarted per half would read 1.5 there, so the
+    // segment is sampled with linear pieces at the evaluated values.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Eased',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeInOut' }, { frame: 60, value: 3 }],
+      motionScaleY: [{ frame: 0, value: 3, easing: 'easeInOut' }, { frame: 60, value: 1 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="1.25 1.25"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="2 2"/>'
+      + '<keyframe time="1.500000s" curve="linear" value="1.25 1.25"/>'
+      + '<keyframe time="2.000000s" curve="linear" value="1 1"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
   it('keeps a constant-size title byte-identical to the no-track export (#539)', () => {
     const p = baseProject();
     const clip = {

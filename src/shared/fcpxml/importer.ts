@@ -1320,7 +1320,17 @@ function parseTitleTag(
   // opacity (adjust-blend amount) keyframes stay reported, not applied:
   // upstream never emits the former on titles, and local titles author no
   // position/rotation tracks either.
+  const notesBeforeTransform = unsupported.length;
   const allTransformKeyframes = transformKeyframesOf(tag, startFrame, fps, label, unsupported);
+  if (!allTransformKeyframes && unsupported.length === notesBeforeTransform
+    && adjustBlock(tag, 'adjust-transform')?.includes('<keyframeAnimation')) {
+    // Every keyframe was unreadable (e.g. invalid times) and the shared
+    // parser had nothing to report: the claimed-block check below would
+    // otherwise swallow the loss silently.
+    unsupported.push(
+      `Title "${label}" has unreadable transform keyframes; they are not imported.`,
+    );
+  }
   if (allTransformKeyframes?.position || allTransformKeyframes?.rotation) {
     unsupported.push(
       `Title "${label}" animates position or rotation; title position and rotation keyframes are not imported.`,
