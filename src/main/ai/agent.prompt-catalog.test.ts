@@ -69,6 +69,11 @@ describe('agent model recommendations match the live catalog', () => {
     }
   });
 
+  it('documents speed-quantization delta notes in trim and speed receipts', () => {
+    expect(SYSTEM_PROMPT).toContain('speed-quantization delta');
+    expect(SYSTEM_PROMPT).toContain('snaps the source window to whole frames');
+  });
+
   it('documents the reference image as an image-only, optional argument', () => {
     expect(SYSTEM_PROMPT).toContain('referenceImagePath');
     expect(SYSTEM_PROMPT).toMatch(/refused for video and audio/);

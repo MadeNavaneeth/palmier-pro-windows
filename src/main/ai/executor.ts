@@ -32,7 +32,7 @@ import {
   resolveAudioTrack,
   type AudioTrackInfo,
 } from '../media/probe';
-import { secondsToProjectFrames } from '../../shared/media/source-time';
+import { effectiveSpeed, secondsToProjectFrames } from '../../shared/media/source-time';
 import {
   configuredProvidersFor,
   listGenerationProviders,
@@ -228,6 +228,31 @@ function omissionNote(
   return removedSomething
     ? `${total} detected ${spans} produced no cut: ${why}.`
     : `The detector found ${total} ${spans}, but ${why} — nothing was removed.`;
+}
+
+/**
+ * Speed-quantization delta notes (upstream trim_clips 46b297e).
+ *
+ * Upstream quantizes each clip's timeline delta through its source window
+ * (`sourceDelta = round(delta * speed)`, then back with
+ * `round(sourceShift / speed)`) and notes a linked partner whose quantized
+ * move differs from the lead's. Windows applies ONE timeline delta to a
+ * linked group and rebuilds every source window as
+ * `inPoint + round(durationFrames * speed)` (`sourceWindowForSlice`, and
+ * `setClipSpeed` for the speed setter), so the quantity that snaps here is
+ * the SOURCE span change: measured before/after, against the exact
+ * `durationDelta * effectiveSpeed(speed)`. Receipt-layer only — these
+ * helpers read clips, they never write them.
+ */
+const QUANTIZATION_EPSILON = 1e-9;
+
+/** An exact (pre-rounding) frame count, without float noise such as 86.249999. */
+function formatExactFrames(value: number): string {
+  return String(Math.round(value * 1000) / 1000);
+}
+
+function sourceSpanFrames(clip: { inPoint: number; outPoint: number }): number {
+  return clip.outPoint - clip.inPoint;
 }
 
 /**
@@ -640,6 +665,16 @@ export class ToolExecutor {
           notes.push(`${planned.path}: clip was removed when an earlier edit extended over it — this trim was skipped.`);
           continue;
         }
+        // Snapshot the group's source windows so the receipt can measure
+        // each clip's source-span change for this edge (see the
+        // speed-quantization helpers above).
+        const groupIds = this.editor.expandLinkedClipIds([planned.clipId]);
+        const clipsBefore = new Map(
+          groupIds.flatMap((id) => {
+            const clip = this.editor.getClips().find((c) => c.id === id);
+            return clip ? [[id, clip] as const] : [];
+          }),
+        );
         const report = this.editor.trimClipEdge(planned.clipId, planned.edge, planned.delta, ripple);
         if (!report) {
           // In ripple mode the controller recorded why; say that instead of
@@ -654,6 +689,42 @@ export class ToolExecutor {
           notes.push(
             `${planned.path}: ${planned.edgeName} edge clamped to ${Math.abs(report.durationDelta)} of the requested ${Math.abs(planned.requestedDurationDelta)} frames.`,
           );
+        }
+
+        // Speed-quantization delta: the applied source-span change snapped
+        // to whole frames differs from the exact durationDelta * speed.
+        // The lead note states requested-vs-applied; a partner whose own
+        // quantization delta differs from the lead's gets upstream's
+        // partner-drift note (46b297e), in source frames. Rounding a span
+        // change to whole frames moves it by under one source frame, so a
+        // larger measured delta is a stale window being rebuilt, not
+        // quantization, and stays unnoted here.
+        const leadBefore = clipsBefore.get(planned.clipId);
+        const leadAfter = this.editor.getClips().find((c) => c.id === planned.clipId);
+        if (leadBefore && leadAfter) {
+          const leadApplied = sourceSpanFrames(leadAfter) - sourceSpanFrames(leadBefore);
+          const leadSpeed = effectiveSpeed(leadBefore.speed);
+          const leadExact = report.durationDelta * leadSpeed;
+          const leadDelta = leadApplied - leadExact;
+          if (Math.abs(leadDelta) > QUANTIZATION_EPSILON && Math.abs(leadDelta) <= 1 + QUANTIZATION_EPSILON) {
+            notes.push(
+              `${planned.path}: ${planned.edgeName} edge source move quantized to ${Math.abs(leadApplied)} of the exact ${formatExactFrames(Math.abs(leadExact))} source frames at ${formatExactFrames(leadSpeed)}x (speed rounding).`,
+            );
+          }
+          for (const partnerId of groupIds) {
+            if (partnerId === planned.clipId) continue;
+            const partnerBefore = clipsBefore.get(partnerId);
+            const partnerAfter = this.editor.getClips().find((c) => c.id === partnerId);
+            if (!partnerBefore || !partnerAfter) continue;
+            const partnerApplied = sourceSpanFrames(partnerAfter) - sourceSpanFrames(partnerBefore);
+            const partnerExact = report.durationDelta * effectiveSpeed(partnerBefore.speed);
+            const partnerDelta = partnerApplied - partnerExact;
+            if (Math.abs(partnerDelta - leadDelta) <= QUANTIZATION_EPSILON) continue;
+            if (Math.abs(partnerDelta) > 1 + QUANTIZATION_EPSILON || Math.abs(leadDelta) > 1 + QUANTIZATION_EPSILON) continue;
+            notes.push(
+              `${planned.path}: linked partner ${partnerId} moves ${Math.abs(partnerApplied)} source frames where ${planned.clipId} moves ${Math.abs(leadApplied)} (speed rounding or partner source limits) — their ${planned.edgeName} source windows moved by different amounts.`,
+            );
+          }
         }
 
         // ripple=false contract (upstream): extending overwrites whatever the
@@ -937,10 +1008,33 @@ export class ToolExecutor {
       case 'set_clip_speed': {
         const args = toolArgs('set_clip_speed', rawArgs);
         try {
+          const clipsBefore = new Map(this.editor.getClips().map((c) => [c.id, c]));
           const ok = this.editor.setClipSpeed(args.clipId, args.speed);
-          return ok
-            ? { success: true, data: { clipId: args.clipId, speed: args.speed } }
-            : { success: false, error: 'Clip not found, is audio/title (visual clips only), or speed is out of range.' };
+          if (!ok) {
+            return { success: false, error: 'Clip not found, is audio/title (visual clips only), or speed is out of range.' };
+          }
+          // Speed-quantization delta: setClipSpeed keeps the timeline
+          // duration and writes the source window as round(duration * speed),
+          // so the applied span can snap away from the exact product. Note
+          // each target (lead and linked partners) whose span snapped;
+          // the receipt shape is unchanged when nothing quantized.
+          const notes: string[] = [];
+          for (const id of this.editor.expandLinkedClipIds([args.clipId])) {
+            const before = clipsBefore.get(id);
+            const after = this.editor.getClips().find((c) => c.id === id);
+            if (!before || !after) continue;
+            const applied = sourceSpanFrames(after);
+            const exact = before.durationFrames * effectiveSpeed(args.speed);
+            if (Math.abs(applied - exact) <= QUANTIZATION_EPSILON) continue;
+            const who = id === args.clipId ? id : `linked partner ${id}`;
+            notes.push(
+              `${who}: source window quantized to ${applied} of the exact ${formatExactFrames(exact)} source frames at ${formatExactFrames(args.speed)}x (speed rounding).`,
+            );
+          }
+          return {
+            success: true,
+            data: { clipId: args.clipId, speed: args.speed, ...(notes.length > 0 ? { notes } : {}) },
+          };
         } catch (err) {
           return {
             success: false,
