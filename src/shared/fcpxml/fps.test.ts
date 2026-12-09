@@ -11,6 +11,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { EditorController } from '../editor/controller';
+import { sanitizeMotion } from '../media/motion';
 import { exportFcpxml } from './exporter';
 import { parseFcpxml, type ParsedFcpxml } from './importer';
 import { applyFcpxmlPlan } from './apply';
@@ -130,6 +131,34 @@ describe('cross-rate FCPXML import rescale', () => {
     });
     expect((video(target).outPoint as number) - (video(target).inPoint as number))
       .toBe(Math.round((video(target).durationFrames as number) * 2));
+  });
+
+  it('rescales media transform keyframes with the placement', () => {
+    // Keyframe tracks carry absolute document frames like the placement;
+    // a 24 -> 30 import must move the 1 s scale key to project frame 30.
+    const source = sourceAt(24);
+    const sourceClip = source.getClips().find((clip) => clip.type === 'video')!;
+    source.applyClipProperties([sourceClip.id], 'keys', (draft) => {
+      draft.motionScaleX = sanitizeMotion([
+        { frame: 20, value: 1 },
+        { frame: 44, value: 2 },
+      ]);
+      draft.motionScaleY = sanitizeMotion([
+        { frame: 20, value: 1 },
+        { frame: 44, value: 2 },
+      ]);
+      return true;
+    });
+    const plan = parseFcpxml(exportFcpxml(source.getProject()));
+    const target = targetAt(30);
+    applyFcpxmlPlan(target, plan, new Map([[PATH, 'imported']]), DIMS);
+
+    const clip = video(target);
+    expect(clip.motionScaleX).toEqual([
+      { frame: 25, value: 1 },
+      { frame: 55, value: 2 },
+    ]);
+    expect(clip.motionScaleY).toEqual(clip.motionScaleX);
   });
 
   it('rescales exactly when the ratio is a whole number', () => {

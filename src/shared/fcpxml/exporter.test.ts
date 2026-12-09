@@ -226,6 +226,32 @@ describe('exportFcpxml (#154)', () => {
     expect(plain).not.toContain('<adjust-transform');
   });
 
+  it('preserves the minimum-envelope crossing between title axis keyframes (#539)', () => {
+    // X grows 1->3 while Y shrinks 3->1: the uniform (minimum) ratio is 1
+    // at both endpoints but 2 at the midpoint. Endpoints alone would
+    // flatten the growth preview renders, so the crossing frame is emitted.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Cross',
+      startFrame: 30, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 30, value: 1 }, { frame: 60, value: 3 }],
+      motionScaleY: [{ frame: 30, value: 3 }, { frame: 60, value: 1 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="2 2"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="1 1"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
   it('keeps a constant-size title byte-identical to the no-track export (#539)', () => {
     const p = baseProject();
     const clip = {

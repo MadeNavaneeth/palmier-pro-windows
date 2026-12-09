@@ -342,6 +342,66 @@ function keyframeParam(
 }
 
 /**
+ * Keyframe points for a title's uniform scale param, with minimum-envelope
+ * crossings inserted. The uniform ratio is the MINIMUM of the animated
+ * axes' sampled/static ratios (titleTextScaleAt), so independently
+ * authored axes can cross between keyframes: linear X 1->3 against
+ * Y 3->1 reads 1 at both endpoints but 2 at the midpoint, and emitting
+ * only the endpoints would silently flatten the growth preview renders.
+ * Between consecutive union frames, when the axis-ratio ordering flips,
+ * bisect for the crossing (each axis is monotone within a segment, so a
+ * sign change brackets exactly the switch) and add the rounded frame.
+ * Single-axis tracks have no envelope to cross and pass through untouched.
+ */
+function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
+  if (!clip.motionScaleX?.length || !clip.motionScaleY?.length) return frames;
+  const axisRatio = (
+    track: NonNullable<Clip['motionScaleX']>,
+    staticValue: number,
+    frame: number,
+  ): number | null => {
+    if (!Number.isFinite(staticValue) || staticValue <= 0) return null;
+    const ratio = (evaluateMotion(track, frame) ?? staticValue) / staticValue;
+    return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
+  };
+  const gapAt = (frame: number): number | null => {
+    const rx = axisRatio(clip.motionScaleX!, clip.scaleX, frame);
+    const ry = axisRatio(clip.motionScaleY!, clip.scaleY, frame);
+    return rx === null || ry === null ? null : rx - ry;
+  };
+  const points: MotionPoint[] = [];
+  const seen = new Set<number>();
+  const push = (point: MotionPoint): void => {
+    if (seen.has(point.frame)) return;
+    seen.add(point.frame);
+    points.push(point);
+  };
+  for (let i = 0; i < frames.length; i += 1) {
+    const point = frames[i]!;
+    push(point);
+    const next = frames[i + 1];
+    if (!next) break;
+    const g0 = gapAt(point.frame);
+    const g1 = gapAt(next.frame);
+    if (g0 === null || g1 === null || g0 === 0 || g1 === 0 || (g0 > 0) === (g1 > 0)) continue;
+    let lo = point.frame;
+    let hi = next.frame;
+    for (let iter = 0; iter < 40; iter += 1) {
+      const mid = (lo + hi) / 2;
+      const gm = gapAt(mid);
+      if (gm === null || gm === 0) { lo = mid; hi = mid; break; }
+      if ((gm > 0) === (g0 > 0)) lo = mid;
+      else hi = mid;
+    }
+    const crossing = Math.round((lo + hi) / 2);
+    if (crossing > point.frame && crossing < next.frame) {
+      push({ frame: crossing, value: 0, ...(point.easing ? { easing: point.easing } : {}) });
+    }
+  }
+  return points.sort((a, b) => a.frame - b.frame);
+}
+
+/**
  * `<adjust-transform>`: FCPXML geometry is center-based — `position` is the
  * anchor point relative to the canvas center in percent of canvas height
  * (+x right, +y up), `scale` a multiplier with 1 = native, `rotation`
@@ -396,7 +456,7 @@ function transformElement(
     // track emits no param at all, so a constant-size title stays
     // byte-identical to the pre-transport output.
     if (clip.type === 'title' && hasAnimatedTitleSize(clip)) {
-      params.push(keyframeParam('scale', scaleBase, scaleFrames, clip, fps, (frame) => {
+      params.push(keyframeParam('scale', scaleBase, titleScalePoints(clip, scaleFrames), clip, fps, (frame) => {
         const ratio = titleTextScaleAt(clip, frame);
         return `${formatNumber(scaleX * ratio)} ${formatNumber(scaleY * ratio)}`;
       }));

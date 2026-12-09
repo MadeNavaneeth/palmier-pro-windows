@@ -529,6 +529,49 @@ export function frameRescaler(projectFps: number, sourceFps: number): (frames: n
 }
 
 /**
+ * A plan clip with every keyframe track's frames converted from document
+ * frames to project frames. Placements already rescale via frameRescaler
+ * at every surface; keyframe tracks (transform position/scale/rotation
+ * and opacity automation) carry absolute timeline frames in the plan, so
+ * without this a cross-rate import lands the animation at the wrong
+ * wall-clock time while the clip itself lands correctly. The parsed plan
+ * stays in document units: this copies the clip fields that carry frames
+ * and leaves the plan untouched. Identity rescale (matched rates) maps
+ * each frame to itself.
+ */
+export function withProjectKeyframeFrames<T extends ImportedClipFields>(
+  clip: T,
+  toFrames: (frames: number) => number,
+): T {
+  const trackframes = clip.transformKeyframes;
+  const hasTransform = Boolean(
+    trackframes?.position?.length || trackframes?.scale?.length || trackframes?.rotation?.length,
+  );
+  if (!hasTransform && !clip.opacityTrack?.length) return clip;
+  return {
+    ...clip,
+    ...(clip.opacityTrack?.length
+      ? { opacityTrack: clip.opacityTrack.map((point) => ({ ...point, frame: toFrames(point.frame) })) }
+      : {}),
+    ...(hasTransform && trackframes
+      ? {
+          transformKeyframes: {
+            ...(trackframes.position?.length
+              ? { position: trackframes.position.map((point) => ({ ...point, frame: toFrames(point.frame) })) }
+              : {}),
+            ...(trackframes.scale?.length
+              ? { scale: trackframes.scale.map((point) => ({ ...point, frame: toFrames(point.frame) })) }
+              : {}),
+            ...(trackframes.rotation?.length
+              ? { rotation: trackframes.rotation.map((point) => ({ ...point, frame: toFrames(point.frame) })) }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+/**
  * @param plan          Parsed plan (see importer).
  * @param assetIdByPath Library asset id per absolute asset path; entries the
  *                      caller could not add are treated as offline/skipped.
@@ -576,6 +619,7 @@ export function applyFcpxmlPlan(
   for (const clip of plan.clips) {
     const startFrame = toFrames(clip.startFrame);
     const durationFrames = Math.max(1, toFrames(clip.durationFrames));
+    const placedClip = withProjectKeyframeFrames(clip, toFrames);
 
     if (clip.kind === 'title') {
       const trackId = videoLaneTrack.get(clip.lane);
@@ -586,7 +630,7 @@ export function applyFcpxmlPlan(
         startFrame,
         durationFrames,
       });
-      applyImportedTitleStyle(editor, titleId, clip);
+      applyImportedTitleStyle(editor, titleId, placedClip);
       titles += 1;
       continue;
     }
@@ -624,7 +668,7 @@ export function applyFcpxmlPlan(
     // The batch carries the linked twin's share of the speed and the level off
     // the dropped audio element too.
     const dims = sourceDimsByPath.get(clip.assetPath);
-    applyImportedAdjustments(editor, clipId, clip, {
+    applyImportedAdjustments(editor, clipId, placedClip, {
       canvasWidth,
       canvasHeight,
       sourceWidth: dims?.width,
@@ -852,7 +896,7 @@ function materializeCompoundFcpxmlPlan(
         sourceWidth: sourceDimsByPath.get(clip.assetPath)?.width,
         sourceHeight: sourceDimsByPath.get(clip.assetPath)?.height,
       };
-    const adjustment = importedClipPatch(clip, ctx, placedDurationFrames);
+    const adjustment = importedClipPatch(withProjectKeyframeFrames(clip, toFrames), ctx, placedDurationFrames);
     if (!adjustment) return;
     rootPatches.set(clipId, (draft) => {
       adjustment(draft);
@@ -890,7 +934,7 @@ function materializeCompoundFcpxmlPlan(
         durationFrames,
       });
       if (titleId) {
-        const adjustment = importedClipPatch(clip, {
+        const adjustment = importedClipPatch(withProjectKeyframeFrames(clip, toFrames), {
           canvasWidth,
           canvasHeight,
           sourceWidth: canvasWidth,
@@ -923,7 +967,7 @@ function materializeCompoundFcpxmlPlan(
         durationFrames,
       });
       if (!clipId) continue;
-      const adjustment = importedClipPatch(clip, {
+      const adjustment = importedClipPatch(withProjectKeyframeFrames(clip, toFrames), {
         canvasWidth,
         canvasHeight,
         sourceWidth: canvasWidth,
@@ -1065,7 +1109,8 @@ function materializeCompoundFcpxmlPlan(
       return created;
     };
 
-    for (const imported of sequence.clips) {
+    for (const sourceImported of sequence.clips) {
+      const imported = withProjectKeyframeFrames(sourceImported, toFrames);
       const lane = importedLane(imported);
       const startFrame = toFrames(imported.startFrame);
       const durationFrames = Math.max(1, toFrames(imported.durationFrames));

@@ -1320,9 +1320,7 @@ function parseTitleTag(
   // opacity (adjust-blend amount) keyframes stay reported, not applied:
   // upstream never emits the former on titles, and local titles author no
   // position/rotation tracks either.
-  const notesBefore = unsupported.length;
   const allTransformKeyframes = transformKeyframesOf(tag, startFrame, fps, label, unsupported);
-  const transformReported = unsupported.length > notesBefore;
   if (allTransformKeyframes?.position || allTransformKeyframes?.rotation) {
     unsupported.push(
       `Title "${label}" animates position or rotation; title position and rotation keyframes are not imported.`,
@@ -1334,8 +1332,11 @@ function parseTitleTag(
       `Title "${label}" animates opacity; title opacity keyframes are not imported.`,
     );
   }
-  if (!allTransformKeyframes?.scale && !allTransformKeyframes?.position && !allTransformKeyframes?.rotation
-    && !transformReported && !blendAnimated && tag.includes('<keyframeAnimation')) {
+  // Recognized scale must not mask animation elsewhere on the title:
+  // keyframes outside the two elements handled above (adjust-transform
+  // via transformKeyframesOf, adjust-blend via the opacity note) are
+  // still reported, exactly as the pre-transport title-wide check did.
+  if (hasUnclaimedKeyframes(tag, ['adjust-transform', 'adjust-blend'])) {
     unsupported.push(`Title "${label}" animates a parameter; title keyframes are not imported.`);
   }
   const transformKeyframes = allTransformKeyframes?.scale

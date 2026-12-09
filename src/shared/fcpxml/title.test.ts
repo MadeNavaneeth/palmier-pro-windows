@@ -244,6 +244,93 @@ describe('animated title size transport (#539)', () => {
     );
   });
 
+  it('round-trips the midpoint of a crossing uniform envelope', () => {
+    const source = titleEditor({
+      motionScaleX: sanitizeMotion([
+        { frame: 0, value: 1 },
+        { frame: 30, value: 3, easing: 'linear' },
+      ]),
+      motionScaleY: sanitizeMotion([
+        { frame: 0, value: 3 },
+        { frame: 30, value: 1, easing: 'linear' },
+      ]),
+    });
+    const xml = exportFcpxml(source.editor.getProject());
+    expect(xml).toContain('<keyframe time="0.500000s" curve="linear" value="2 2"/>');
+
+    const target = new EditorController();
+    applyFcpxmlPlan(target, parseFcpxml(xml), new Map());
+    const restored = target.getClips().find((clip) => clip.type === 'title')!;
+    expect(restored.motionScaleX).toEqual([
+      { frame: 0, value: 1 },
+      { frame: 15, value: 2 },
+      { frame: 30, value: 1 },
+    ]);
+    expect(titleTextScaleAt(restored, 15)).toBe(2);
+    expect(titleTextScaleAt(restored, 0)).toBe(1);
+    expect(titleTextScaleAt(restored, 30)).toBe(1);
+  });
+
+  it('rescales title scale keyframes on cross-rate import', () => {
+    // 24 fps document into a 30 fps project: the 1 s keyframe must land at
+    // project frame 30, not document frame 24.
+    const source = new EditorController();
+    source.applyProjectSettings({ fps: 24 });
+    const sourceId = source.addTitleClip({
+      trackId: 'v1', text: 'Rate', startFrame: 0, durationFrames: 48,
+    });
+    source.applyClipProperties([sourceId], 'keys', (draft) => {
+      draft.motionScaleX = sanitizeMotion([
+        { frame: 0, value: 1 },
+        { frame: 24, value: 2 },
+      ]);
+      draft.motionScaleY = sanitizeMotion([
+        { frame: 0, value: 1 },
+        { frame: 24, value: 2 },
+      ]);
+      return true;
+    });
+    const plan = parseFcpxml(exportFcpxml(source.getProject()));
+    expect(plan.fps).toBe(24);
+    expect(importedTitle(exportFcpxml(source.getProject())).transformKeyframes?.scale?.map((k) => k.frame))
+      .toEqual([0, 24]);
+
+    const target = new EditorController();
+    target.applyProjectSettings({ fps: 30 });
+    applyFcpxmlPlan(target, plan, new Map());
+    const restored = target.getClips().find((clip) => clip.type === 'title')!;
+    expect(restored.startFrame).toBe(0);
+    expect(restored.durationFrames).toBe(60);
+    expect(restored.motionScaleX).toEqual([
+      { frame: 0, value: 1 },
+      { frame: 30, value: 2 },
+    ]);
+    expect(titleTextScaleAt(restored, 30)).toBe(2);
+  });
+
+  it('still reports unclaimed title animation beside a recognized scale param', () => {
+    const plain = exportFcpxml(titleEditor().editor.getProject());
+    const xml = plain.replace(
+      '<adjust-conform type="fit"/></title>',
+      '<adjust-conform type="fit"/>'
+      + '<adjust-transform scale="1 1" anchor="0 0" position="0 0">'
+      + '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0s" curve="linear" value="1 1"/>'
+      + '<keyframe time="1s" curve="linear" value="2 2"/>'
+      + '</keyframeAnimation></param></adjust-transform>'
+      + '<adjust-volume amount="0dB"><param name="amount" value="0"><keyframeAnimation>'
+      + '<keyframe time="0s" value="0"/><keyframe time="1s" value="-6"/>'
+      + '</keyframeAnimation></param></adjust-volume></title>',
+    );
+    const plan = parseFcpxml(xml);
+    expect(plan.unsupported.some((note) => /Title .*animates a parameter/i.test(note))).toBe(true);
+    const parsed = importedTitle(xml);
+    expect(parsed.transformKeyframes?.scale).toEqual([
+      { frame: 0, a: 1, b: 1, easing: 'linear' },
+      { frame: 30, a: 2, b: 2, easing: 'linear' },
+    ]);
+  });
+
   it('reports title position keyframes without applying them', () => {
     const plain = exportFcpxml(titleEditor().editor.getProject());
     const xml = plain.replace(
