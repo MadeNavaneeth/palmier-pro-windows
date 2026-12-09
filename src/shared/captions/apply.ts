@@ -84,6 +84,37 @@ function captionBaseFrame(editor: EditorController, assetId?: string): Frame {
   return clampFrame(editor.getPlayhead());
 }
 
+/**
+ * Resolve cues to placements from one base frame: the shared sanitize +
+ * placeCaptionCue rule, for callers anchoring per source clip (the
+ * timeline-track scope) rather than per asset. Cues that do not survive
+ * sanitization are dropped, exactly as in applyCaptionCues.
+ */
+export function resolveCaptionPlacements(
+  base: Frame,
+  cues: readonly CaptionCue[],
+  fps: number,
+): Array<{ text: string; startFrame: Frame; durationFrames: Frame }> {
+  return cues
+    .filter((cue) => sanitizeTitleText(cue.text) !== '')
+    .map((cue) => ({ text: cue.text, ...placeCaptionCue(base, cue, fps) }));
+}
+
+/**
+ * Land pre-resolved placements on ONE fresh video track as one assignment
+ * (one undo step). applyCaptionCues is the single-source form; this is the
+ * multi-source form the timeline-track scope needs so clips transcribed
+ * from several anchors still land together or not at all.
+ */
+export function applyCaptionPlacements(
+  editor: EditorController,
+  placements: ReadonlyArray<{ text: string; startFrame: Frame; durationFrames: Frame }>,
+): AppliedCaptions {
+  const surviving = placements.filter((entry) => sanitizeTitleText(entry.text) !== '');
+  const { trackId, clipIds } = editor.addTitleClipsOnNewTrack(surviving);
+  return { trackId, count: clipIds.length };
+}
+
 export interface ApplyCaptionCuesOptions {
   /**
    * Library asset the cues describe. Anchors the cues over that asset's own
@@ -105,10 +136,5 @@ export function applyCaptionCues(
   // controller assignment: the fresh track and every clip land together or
   // not at all (#372 bulk placement). No per-clip add can leave partial state,
   // and the reported count is exactly what the assignment created.
-  const placements = cues
-    .filter((cue) => sanitizeTitleText(cue.text) !== '')
-    .map((cue) => ({ text: cue.text, ...placeCaptionCue(base, cue, fps) }));
-
-  const { trackId, clipIds } = editor.addTitleClipsOnNewTrack(placements);
-  return { trackId, count: clipIds.length };
+  return applyCaptionPlacements(editor, resolveCaptionPlacements(base, cues, fps));
 }

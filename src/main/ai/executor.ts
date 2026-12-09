@@ -140,7 +140,8 @@ import { normalizePlan, planSummary, type PlanStep } from '../../shared/editor/p
 import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
 import { normalizeCaptionPlanOptions, planCaptions } from '../../shared/captions/planner';
 import { CaptionPrepQueue } from '../../shared/captions/prep';
-import { applyCaptionCues } from '../../shared/captions/apply';
+import { applyCaptionCues, applyCaptionPlacements, resolveCaptionPlacements } from '../../shared/captions/apply';
+import { resolveTimelineTrackTranscriptionScope, type TimelineTranscriptionScope } from '../../shared/captions/track-scope';
 import type { TranscriptionResult } from './transcribe';
 import {
   DEFAULT_LOCAL_MODEL,
@@ -166,7 +167,7 @@ import {
   resolutionForQuality,
 } from '../../shared/project/aspect-ratio';
 import { createEmptyProject } from '../../shared/types/project';
-import type { ProjectSettings } from '../../shared/types/project';
+import type { MediaAsset, ProjectSettings } from '../../shared/types/project';
 import type { ExportEventSink, ExportOptions } from '../media/exporter';
 import { EditorController } from '../../shared/editor/controller';
 import { markSessionDocumentSwitch } from '../session-project-path';
@@ -3146,9 +3147,40 @@ export class ToolExecutor {
       }
 
       case 'transcribe_audio': {
-        let args = toolArgs('transcribe_audio', rawArgs);
-        const asset = this.editor.getMedia().find((m) => m.id === args.assetId);
-        if (!asset) return { success: false, error: 'Asset not found.' };
+        const args = toolArgs('transcribe_audio', rawArgs);
+        // Source scope (#429): asset-scoped (assetId, optional embedded
+        // trackIndex) XOR timeline-track-scoped (timelineTrackIndex).
+        // Upstream rejects clipId+trackIndex together; here the embedded
+        // trackIndex likewise cannot combine with the timeline scope,
+        // because a timeline clip plays its asset's default stream.
+        const hasTimelineScope = args.timelineTrackIndex !== undefined;
+        if (hasTimelineScope && args.assetId !== undefined) {
+          return { success: false, error: 'Pass either assetId or timelineTrackIndex, not both.' };
+        }
+        if (hasTimelineScope && args.trackIndex !== undefined) {
+          return {
+            success: false,
+            error: 'timelineTrackIndex cannot be combined with trackIndex (the embedded-stream selection). A timeline track resolves each clip to its asset with the backend default stream selection; to transcribe a non-default embedded stream, pass assetId with trackIndex instead.',
+          };
+        }
+        if (!hasTimelineScope && args.assetId === undefined) {
+          return { success: false, error: 'assetId is required unless timelineTrackIndex is passed.' };
+        }
+        let timelineScope: TimelineTranscriptionScope | null = null;
+        if (hasTimelineScope) {
+          try {
+            timelineScope = resolveTimelineTrackTranscriptionScope(
+              this.editor.getTracks(), this.editor.getClips(), this.editor.getMedia(),
+              args.timelineTrackIndex!,
+            );
+          } catch (err: unknown) {
+            return { success: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+        const asset: MediaAsset | null = timelineScope
+          ? null
+          : (this.editor.getMedia().find((m) => m.id === args.assetId) ?? null);
+        if (!timelineScope && !asset) return { success: false, error: 'Asset not found.' };
 
         // Audio-track selection (#429): validate the positional trackIndex
         // once against the asset's ffprobe audio streams and resolve it to
@@ -3156,21 +3188,21 @@ export class ToolExecutor {
         // engines below consume only that resolution. Omitted preserves
         // each backend's existing default stream selection, with no probe.
         let selectedTrack: AudioTrackInfo | null = null;
-        if (args.trackIndex !== undefined) {
+        if (!timelineScope && args.trackIndex !== undefined) {
           let available: AudioTrackInfo[];
           try {
-            available = await (this.deps.probeAudioTracks ?? probeAudioTracks)(asset.path);
+            available = await (this.deps.probeAudioTracks ?? probeAudioTracks)(asset!.path);
           } catch (err: unknown) {
             return {
               success: false,
-              error: 'Could not enumerate audio tracks of "' + asset.filename + '" to validate trackIndex ' + String(args.trackIndex) + ': ' + (err instanceof Error ? err.message : String(err)),
+              error: 'Could not enumerate audio tracks of "' + asset!.filename + '" to validate trackIndex ' + String(args.trackIndex) + ': ' + (err instanceof Error ? err.message : String(err)),
             };
           }
           selectedTrack = resolveAudioTrack(available, args.trackIndex) ?? null;
           if (!selectedTrack) {
             return {
               success: false,
-              error: 'Audio track ' + String(args.trackIndex) + ' does not exist in "' + asset.filename + '". Available audio tracks: ' + describeAudioTracks(available) + '. Omit trackIndex to use the backend default stream selection.',
+              error: 'Audio track ' + String(args.trackIndex) + ' does not exist in "' + asset!.filename + '". Available audio tracks: ' + describeAudioTracks(available) + '. Omit trackIndex to use the backend default stream selection.',
             };
           }
         }
@@ -3178,6 +3210,13 @@ export class ToolExecutor {
           audioTrackIndex: selectedTrack.trackIndex,
           audioTrackId: audioTrackStableId(selectedTrack),
           audioStreamIndex: selectedTrack.streamIndex,
+        } : {};
+        const timelineReceipt = timelineScope ? {
+          timelineTrackIndex: timelineScope.trackIndex,
+          timelineTrackId: timelineScope.track.id,
+          timelineTrackName: timelineScope.track.name,
+          sourceClipIds: timelineScope.targets.map((target) => target.clip.id),
+          sourceAssetIds: [...new Set(timelineScope.targets.map((target) => target.asset.id))],
         } : {};
 
         // Engine resolution (#39 local half / #287): per-job `engine`, else
@@ -3243,7 +3282,12 @@ export class ToolExecutor {
         // revision must not move between the words being produced and the
         // cues being placed, or the result is stale (upstream #372).
         const revisionAtStart = this.editor.getProject().updatedAt;
-        let transcription: TranscriptionResult;
+        // One transcription per DISTINCT source asset: the asset scope has
+        // exactly one; the timeline scope transcribes each clip's asset
+        // once even when the same asset sits on the track twice (upstream
+        // caches per source URL the same way). Failures throw with the
+        // exact messages the inline branches returned before.
+        const transcribeTarget = async (targetAsset: MediaAsset): Promise<TranscriptionResult> => {
         if (resolution.kind === 'local') {
           const runLocal = this.deps.runLocalTranscription ?? ((input) => runWhisperLocal({
             userDataDir: localDir,
@@ -3254,8 +3298,8 @@ export class ToolExecutor {
             audioStreamIndex: input.audioStreamIndex,
           }));
           try {
-            transcription = await runLocal({
-              audioPath: asset.path,
+            return await runLocal({
+              audioPath: targetAsset.path,
               language: typeof args.language === 'string' ? args.language : undefined,
               modelId: resolution.modelId,
               ...(selectedTrack ? {
@@ -3264,46 +3308,58 @@ export class ToolExecutor {
               } : {}),
             });
           } catch (err: unknown) {
-            return { success: false, error: err instanceof Error ? err.message : String(err) };
+            throw err instanceof Error ? err : new Error(String(err));
           }
         } else {
           const runtime = resolution.kind === 'custom' ? customRuntime : cloudRuntime;
           if (!runtime) {
-            return { success: false, error: 'The transcription runtime became unavailable — try again.' };
+            throw new Error('The transcription runtime became unavailable — try again.');
           }
-          if (resolution.kind === 'custom') {
-            args = { ...args, model: args.model ?? transcribeConfig.model };
-          }
+          const cloudModel = resolution.kind === 'custom' ? (args.model ?? transcribeConfig.model) : args.model;
           // Cloud/custom endpoints receive one file and pick its default
           // stream, so a selected track (#429) is extracted to a temp WAV
           // first; the extracted file is removed on every outcome.
           let extractedPath: string | null = null;
           if (selectedTrack) {
             try {
-              extractedPath = await (this.deps.extractAudioTrack ?? extractAudioTrack)(asset.path, selectedTrack);
+              extractedPath = await (this.deps.extractAudioTrack ?? extractAudioTrack)(targetAsset.path, selectedTrack);
             } catch (err: unknown) {
-              return {
-                success: false,
-                error: 'Could not extract audio track ' + selectedTrack.trackIndex + ' (' + audioTrackStableId(selectedTrack) + ') from "' + asset.filename + '": ' + (err instanceof Error ? err.message : String(err)),
-              };
+              throw new Error('Could not extract audio track ' + selectedTrack.trackIndex + ' (' + audioTrackStableId(selectedTrack) + ') from "' + targetAsset.filename + '": ' + (err instanceof Error ? err.message : String(err)));
             }
           }
           try {
             const { transcribeAudio } = await import('./transcribe');
-            transcription = await transcribeAudio(runtime, extractedPath ?? asset.path, {
-              model: args.model,
+            return await transcribeAudio(runtime, extractedPath ?? targetAsset.path, {
+              model: cloudModel,
               language: args.language,
             });
           } catch (err: unknown) {
-            return { success: false, error: err instanceof Error ? err.message : String(err) };
+            throw err instanceof Error ? err : new Error(String(err));
           } finally {
             if (extractedPath) await fs.rm(extractedPath, { force: true }).catch(() => undefined);
           }
         }
-        if (transcription.words.length === 0 && transcription.segments.length === 0) {
+        };
+        let transcription: TranscriptionResult;
+        const timelineTranscriptions = new Map<string, TranscriptionResult>();
+        try {
+          if (timelineScope) {
+            for (const target of timelineScope.targets) {
+              if (timelineTranscriptions.has(target.asset.id)) continue;
+              timelineTranscriptions.set(target.asset.id, await transcribeTarget(target.asset));
+            }
+            transcription = timelineTranscriptions.get(timelineScope.targets[0]!.asset.id)!;
+          } else {
+            transcription = await transcribeTarget(asset!);
+          }
+        } catch (err: unknown) {
+          return { success: false, error: err instanceof Error ? err.message : String(err) };
+        }
+        const allTranscriptions = timelineScope ? [...timelineTranscriptions.values()] : [transcription];
+        if (allTranscriptions.every((entry) => entry.words.length === 0 && entry.segments.length === 0)) {
           return {
             success: true,
-            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt },
+            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt, ...timelineReceipt },
           };
         }
 
@@ -3317,32 +3373,64 @@ export class ToolExecutor {
         // revalidates the revision captured above, so a project edited during
         // transcription (a user in the window, another agent tool) cannot be
         // overwritten with cues anchored to the old state.
-        const prepared = new CaptionPrepQueue({
-          currentRevision: () => this.editor.getProject().updatedAt,
-        }).begin({ revision: revisionAtStart }).commit(
-          () => planCaptions(transcription.words, planOptions),
-        );
-        if (prepared.status !== 'current') {
-          return {
-            success: false,
-            error: prepared.status === 'stale'
-              ? 'The timeline changed while the asset was being transcribed; captions were not placed. Run transcribe_audio again.'
-              : 'Caption preparation was cancelled; nothing was placed.',
-          };
+        const staleError = (status: string) => (status === 'stale'
+          ? 'The timeline changed while the asset was being transcribed; captions were not placed. Run transcribe_audio again.'
+          : 'Caption preparation was cancelled; nothing was placed.');
+        let applied: ReturnType<typeof applyCaptionCues>;
+        let previewText = '';
+        let wordCount = transcription.words.length;
+        let modelName = transcription.model;
+        if (timelineScope) {
+          const fps = this.editor.getProject().settings.fps;
+          let placements: ReturnType<typeof resolveCaptionPlacements> = [];
+          const preparedTl = new CaptionPrepQueue({
+            currentRevision: () => this.editor.getProject().updatedAt,
+          }).begin({ revision: revisionAtStart }).commit(() => {
+            // Per-clip anchoring with the SAME placement math as the asset
+            // path (placeCaptionCue from the clip's start frame): the
+            // timeline scope changes which clips are sources, not how a
+            // cue is laid out over its source. Placements ride in this
+            // closure because the prep queue's commit is cue-typed.
+            const allCues: ReturnType<typeof planCaptions> = [];
+            placements = timelineScope!.targets.flatMap((target) => {
+              const cues = planCaptions(timelineTranscriptions.get(target.asset.id)!.words, planOptions);
+              allCues.push(...cues);
+              return resolveCaptionPlacements(target.clip.startFrame, cues, fps);
+            });
+            return allCues;
+          });
+          if (preparedTl.status !== 'current') {
+            return { success: false, error: staleError(preparedTl.status) };
+          }
+          applied = applyCaptionPlacements(this.editor, placements);
+          previewText = placements[0]?.text ?? '';
+          wordCount = [...timelineTranscriptions.values()].reduce((total, entry) => total + entry.words.length, 0);
+          modelName = [...new Set([...timelineTranscriptions.values()].map((entry) => entry.model))].join(', ');
+        } else {
+          const prepared = new CaptionPrepQueue({
+            currentRevision: () => this.editor.getProject().updatedAt,
+          }).begin({ revision: revisionAtStart }).commit(
+            () => planCaptions(transcription.words, planOptions),
+          );
+          if (prepared.status !== 'current') {
+            return { success: false, error: staleError(prepared.status) };
+          }
+          // Anchored on the source asset, so cues land over the clip the speech
+          // is in rather than at frame 0 (see shared/captions/apply.ts).
+          applied = applyCaptionCues(this.editor, prepared.cues, { assetId: asset!.id });
+          previewText = prepared.cues[0]?.text ?? '';
         }
-        // Anchored on the source asset, so cues land over the clip the speech
-        // is in rather than at frame 0 (see shared/captions/apply.ts).
-        const applied = applyCaptionCues(this.editor, prepared.cues, { assetId: asset.id });
 
         return {
           success: true,
           data: {
             cues: applied.count,
             trackId: applied.trackId,
-            words: transcription.words.length,
-            model: transcription.model,
-            previewText: prepared.cues[0]?.text ?? '',
+            words: wordCount,
+            model: modelName,
+            previewText,
             ...trackReceipt,
+            ...timelineReceipt,
           },
         };
       }
