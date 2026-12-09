@@ -371,6 +371,28 @@ describe('animated title size transport (#539)', () => {
     expect(importedTitle(xml).transformKeyframes).toBeUndefined();
   });
 
+  it('round-trips a paired eased curve between its sample frames', () => {
+    const source = titleEditor({
+      motionScaleX: sanitizeMotion([
+        { frame: 0, value: 1, easing: 'easeInOut' },
+        { frame: 10, value: 9 },
+      ]),
+      motionScaleY: sanitizeMotion([
+        { frame: 0, value: 1, easing: 'easeInOut' },
+        { frame: 10, value: 9 },
+      ]),
+    });
+    const xml = exportFcpxml(source.editor.getProject());
+
+    const target = new EditorController();
+    applyFcpxmlPlan(target, parseFcpxml(xml), new Map());
+    const restored = target.getClips().find((clip) => clip.type === 'title')!;
+    // easeInOut(0.2) = 0.08, so the preserved curve reads 1.64 at frame 2;
+    // sampled linear pieces would read 2.6 there.
+    expect(titleTextScaleAt(restored, 2)).toBeCloseTo(1.64, 9);
+    expect((restored.motionScaleX?.[0] as { easing?: string } | undefined)?.easing).toBe('easeInOut');
+  });
+
   it('reports title position keyframes without applying them', () => {
     const plain = exportFcpxml(titleEditor().editor.getProject());
     const xml = plain.replace(

@@ -309,6 +309,32 @@ describe('exportFcpxml (#154)', () => {
     );
   });
 
+  it('preserves the original easing when both title axes share one curve (#539)', () => {
+    // Paired authoring (the Inspector Size control writes both axes
+    // together): identical easeInOut ratios, so the envelope IS that
+    // curve and must export with its easing intact, not sampled linear.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Paired',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeInOut' }, { frame: 10, value: 9 }],
+      motionScaleY: [{ frame: 0, value: 1, easing: 'easeInOut' }, { frame: 10, value: 9 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" value="1 1"/>'
+      + '<keyframe time="0.333333s" curve="linear" value="9 9"/>'
+      + '</keyframeAnimation></param>',
+    );
+    expect(xml).not.toContain('time="0.166667s"');
+  });
+
   it('keeps a constant-size title byte-identical to the no-track export (#539)', () => {
     const p = baseProject();
     const clip = {

@@ -415,17 +415,27 @@ function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
     // envelope (easeInOut halves renormalize to different curves), and a
     // non-linear segment can switch the minimum axis twice with matching
     // endpoint signs (linear X against eased Y bulges across and back).
-    // So EVERY non-linear two-axis segment is sampled at <=15-frame steps
-    // with linear pieces, capturing interior switches and crossings
-    // alike; linear segments keep the single exact crossing point (a
-    // linear gap crosses at most once, and only on a sign flip).
-    const sampled = next !== undefined
+    // So every non-linear two-axis segment whose axes actually diverge
+    // is sampled at <=15-frame steps with linear pieces, capturing
+    // interior switches and crossings alike; linear segments keep the
+    // single exact crossing point (a linear gap crosses at most once,
+    // and only on a sign flip).
+    // Identical ratio curves need no conversion: the minimum IS either
+    // curve, so preserve its original easing (the paired-authoring case).
+    // Sampling is only for segments where the axes actually diverge.
+    const sameCurve = next !== undefined && [0, 0.25, 0.5, 0.75, 1].every((fraction) => {
+      const frame = point.frame + (next.frame - point.frame) * fraction;
+      const rx = axisRatio(clip.motionScaleX!, clip.scaleX, frame);
+      const ry = axisRatio(clip.motionScaleY!, clip.scaleY, frame);
+      return rx !== null && ry !== null && Math.abs(rx - ry) <= 1e-9;
+    });
+    const sampled = next !== undefined && !sameCurve
       && (segmentEasing(clip.motionScaleX! as MotionTrack, point.frame) !== 'linear'
         || segmentEasing(clip.motionScaleY! as MotionTrack, point.frame) !== 'linear');
     push(sampled ? { ...point, easing: 'linear' } : point);
     if (!next) break;
     if (sampled) {
-      const steps = Math.min(32, Math.max(2, Math.ceil((next.frame - point.frame) / 15)));
+      const steps = Math.max(2, Math.ceil((next.frame - point.frame) / 15));
       const interior: number[] = crossing !== null ? [crossing] : [];
       for (let s = 1; s < steps; s += 1) {
         interior.push(Math.round(point.frame + ((next.frame - point.frame) * s) / steps));
