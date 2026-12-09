@@ -7,7 +7,7 @@
  * (FCPXMLExporter.swift at b4b1333), keyframed position/scale/rotation ride
  * child <param>/<keyframeAnimation> elements under <adjust-transform>; what
  * upstream does NOT transport is not invented here either: keyframed audio
- * volume and audio fades, crop keyframes, title rotation/scale, color grades
+ * volume and audio fades, crop keyframes, title rotation, color grades
  * and effects, edge softness/rounding, and crop/volume keyframes remain
  * unrepresented. Shape clips have no FCPXML form either and
  * are skipped with an explicit unsupported note, as are generated clips
@@ -30,6 +30,8 @@
  *   - opacity < 1                 → <adjust-blend amount>
  *   - keyframed opacity           → <adjust-blend amount> with an amount
  *                                   <param>/<keyframeAnimation> child
+ *   - animated title size (#539)  → upstream's uniform title `scale` param
+ *                                  (see titleTransformNodes in transformElement)
  *   - non-identity geometry       → <adjust-transform scale/rotation/position>
  *   - keyframed transform         → <param name="scale|position|rotation">
  *                                   children with <keyframeAnimation>; `time`
@@ -54,6 +56,7 @@ import { colorGradeOf } from '../editor/color-grade';
 import { hasEffects } from '../editor/effects';
 import { hasEdgeEffects } from '../editor/edge-effects';
 import { evaluateMotion, normalizeEasing, type MotionPoint, type MotionTrack } from '../media/motion';
+import { hasAnimatedTitleSize, titleTextScaleAt } from '../editor/title';
 import { aspectFit } from './geometry';
 
 const SEC_PRECISION = 6;
@@ -380,11 +383,30 @@ function transformElement(
 
   const params: string[] = [];
   if (scaleFrames.length > 0) {
-    params.push(keyframeParam('scale', scaleBase, scaleFrames, clip, fps, (frame) => {
-      const sx = evaluateMotion(clip.motionScaleX, frame) ?? clip.scaleX;
-      const sy = evaluateMotion(clip.motionScaleY, frame) ?? clip.scaleY;
-      return `${formatNumber((clip.width * sx) / fittedW)} ${formatNumber((clip.height * sy) / fittedH)}`;
-    }));
+    // Titles are upstream's special case (FCPXMLExporter.titleTransformNodes
+    // at 23ea305, pinned by its textScaleExportsAsIndependentTitleTransform
+    // test): the one scale param carries style width/height scales times a
+    // UNIFORM ratio, textScaleAt / staticFontScale, never per-axis values.
+    // Locally the style scales have no field of their own, so the static box
+    // scale components are that base and titleTextScaleAt is the ratio: a
+    // paired-axis animation round-trips the old per-axis values exactly, a
+    // single-axis (Agent) or divergent animation grows glyphs uniformly at
+    // the sampled minimum, which is what preview renders. Media clips keep
+    // the independent per-axis box values below. A title with no scale
+    // track emits no param at all, so a constant-size title stays
+    // byte-identical to the pre-transport output.
+    if (clip.type === 'title' && hasAnimatedTitleSize(clip)) {
+      params.push(keyframeParam('scale', scaleBase, scaleFrames, clip, fps, (frame) => {
+        const ratio = titleTextScaleAt(clip, frame);
+        return `${formatNumber(scaleX * ratio)} ${formatNumber(scaleY * ratio)}`;
+      }));
+    } else {
+      params.push(keyframeParam('scale', scaleBase, scaleFrames, clip, fps, (frame) => {
+        const sx = evaluateMotion(clip.motionScaleX, frame) ?? clip.scaleX;
+        const sy = evaluateMotion(clip.motionScaleY, frame) ?? clip.scaleY;
+        return `${formatNumber((clip.width * sx) / fittedW)} ${formatNumber((clip.height * sy) / fittedH)}`;
+      }));
+    }
   }
   if (positionFrames.length > 0) {
     params.push(keyframeParam('position', positionBase, positionFrames, clip, fps, (frame) => {

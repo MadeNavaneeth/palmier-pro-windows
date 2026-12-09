@@ -183,6 +183,81 @@ describe('exportFcpxml (#154)', () => {
     expect(xml).toContain('</text-style-def></fcpxml>');
   });
 
+  it('exports animated title size as upstream uniform scale param (#539)', () => {
+    // Upstream titleTransformNodes (FCPXMLExporter.swift at 23ea305): one
+    // scale param whose values are the static style scales times the
+    // uniform ratio textScaleAt/staticFontScale at each keyframe — never
+    // the per-axis box values. Locally the static box scale components are
+    // the base and titleTextScaleAt is the ratio.
+    const animatedTitle = (motionScaleX: unknown, motionScaleY?: unknown) => {
+      const p = baseProject();
+      p.timeline.clips.push({
+        id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+        label: 'Title', text: 'Grow',
+        startFrame: 30, durationFrames: 60, inPoint: 0, outPoint: 60,
+        x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+        opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+        motionScaleX, motionScaleY,
+      } as Project['timeline']['clips'][number]);
+      return exportFcpxml(p);
+    };
+    const linear = (points: Array<[number, number]>) => points.map(([frame, value]) => ({ frame, value, easing: 'linear' as const }));
+
+    // Divergent axes: the font ratio is the minimum sampled/static ratio
+    // (2), applied to BOTH components — the old box transport wrote 2 3.
+    const divergent = animatedTitle(linear([[30, 1], [60, 2]]), linear([[30, 1], [60, 3]]));
+    expect(divergent).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="2 2"/>'
+      + '</keyframeAnimation></param>',
+    );
+    expect(divergent).not.toContain('value="2 3"');
+
+    // Single-axis authoring (the Agent sets one axis per call) still grows
+    // uniformly, matching titleTextScaleAt over the animated axes only.
+    const singleAxis = animatedTitle(linear([[30, 1], [60, 2]]));
+    expect(singleAxis).toContain('<keyframe time="1.000000s" curve="linear" value="2 2"/>');
+
+    // Paired matching ratios keep the old box values: ratio 2 on both axes
+    // over a half-size box is the same 1 1 base animated to 2 2*base.
+    const plain = animatedTitle(undefined);
+    expect(plain).not.toContain('<param name="scale"');
+    expect(plain).not.toContain('<adjust-transform');
+  });
+
+  it('keeps a constant-size title byte-identical to the no-track export (#539)', () => {
+    const p = baseProject();
+    const clip = {
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Still',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+    } as Project['timeline']['clips'][number];
+    p.timeline.clips.push(clip);
+
+    // No animated title size: titleTextScaleAt is the constant 1, no scale
+    // param is emitted, and the title tag is byte-identical to the golden
+    // pre-transport shape. Adding then clearing the track round-trips to
+    // exactly those bytes (the opacity-transport precedent).
+    const before = exportFcpxml(p);
+    expect(before).toContain(
+      '<title name="Still" lane="0" offset="0.000000s" duration="2.000000s" ref="ts1" start="0.000000s">'
+      + '<text><text-style ref="ts1">Still</text-style></text>'
+      + '<adjust-conform type="fit"/></title>',
+    );
+    (clip as { motionScaleX?: Array<{ frame: number; value: number }> }).motionScaleX = [
+      { frame: 0, value: 1 },
+      { frame: 30, value: 2 },
+    ];
+    expect(exportFcpxml(p)).not.toBe(before);
+    delete (clip as { motionScaleX?: Array<{ frame: number; value: number }> }).motionScaleX;
+    const after = exportFcpxml(p);
+    expect(after).toBe(before);
+    expect(after).not.toContain('<param name="scale"');
+  });
+
   it('writes a source timecode child when the asset carries one (#154)', () => {
     const p = baseProject();
     addMedia(p, 'a', 'X:/clip.mp4', 'video', 'aac');

@@ -426,7 +426,7 @@ describe('unsupported keyframed inputs (#154)', () => {
     expect(audio.volume).toBeCloseTo(0.5, 4);
   });
 
-  it('reports unsupported curves, malformed values, title keyframes and effects', () => {
+  it('reports unsupported curves, malformed values, title position keyframes and effects', () => {
     const plan = parseFcpxml(framesDoc(
       '<adjust-transform scale="1 1" anchor="0 0" position="0 0"><param name="position" value="0 0">'
       + '<keyframeAnimation><keyframe time="0s" curve="hold" value="0 0"/>'
@@ -440,6 +440,9 @@ describe('unsupported keyframed inputs (#154)', () => {
     expect(plan.unsupported.some((note) => /effect/i.test(note))).toBe(true);
     expect(plan.unsupported.some((note) => /filter-video/i.test(note))).toBe(true);
 
+    // Title scale rides the same parser as media transform keyframes:
+    // the uniform pair is carried (no curve attribute reads as the
+    // easeInOut default), while title position keyframes stay reported.
     const titlePlan = parseFcpxml(framesDoc('').replace(
       '<asset-clip name="Clip" offset="0s" duration="2s" start="0s" ref="2"></asset-clip>',
       '<title name="T" offset="0s" duration="2s" ref="ts1"><text><text-style ref="ts1">Hi</text-style></text>'
@@ -447,6 +450,23 @@ describe('unsupported keyframed inputs (#154)', () => {
       + '<keyframeAnimation><keyframe time="0s" value="1 1"/><keyframe time="1s" value="2 2"/>'
       + '</keyframeAnimation></param></adjust-transform></title>',
     ));
-    expect(titlePlan.unsupported.some((note) => /title/i.test(note))).toBe(true);
+    const titleClip = titlePlan.clips.find((clip) => clip.kind === 'title');
+    expect(titleClip?.kind).toBe('title');
+    if (titleClip?.kind === 'title') {
+      expect(titleClip.transformKeyframes?.scale).toEqual([
+        { frame: 0, a: 1, b: 1, easing: 'easeInOut' },
+        { frame: 30, a: 2, b: 2, easing: 'easeInOut' },
+      ]);
+    }
+    expect(titlePlan.unsupported.some((note) => /Title .*position or rotation/i.test(note))).toBe(false);
+
+    const titlePositionPlan = parseFcpxml(framesDoc('').replace(
+      '<asset-clip name="Clip" offset="0s" duration="2s" start="0s" ref="2"></asset-clip>',
+      '<title name="T" offset="0s" duration="2s" ref="ts1"><text><text-style ref="ts1">Hi</text-style></text>'
+      + '<adjust-transform scale="1 1" anchor="0 0" position="0 0"><param name="position" value="0 0">'
+      + '<keyframeAnimation><keyframe time="0s" value="0 0"/><keyframe time="1s" value="10 0"/>'
+      + '</keyframeAnimation></param></adjust-transform></title>',
+    ));
+    expect(titlePositionPlan.unsupported.some((note) => /Title .*position or rotation/i.test(note))).toBe(true);
   });
 });

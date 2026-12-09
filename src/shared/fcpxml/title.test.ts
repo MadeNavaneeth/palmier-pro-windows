@@ -7,6 +7,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import { EditorController } from '../editor/controller';
+import { titleTextScaleAt } from '../editor/title';
+import { sanitizeMotion } from '../media/motion';
 import { applyFcpxmlPlan } from './apply';
 import { exportFcpxml, exportFcpxmlWithReport } from './exporter';
 import { parseFcpxml, type ImportedTitle } from './importer';
@@ -146,6 +148,123 @@ describe('title FCPXML geometry and opacity (#154/#289)', () => {
       + '<text><text-style ref="ts1">Title</text-style></text>'
       + '<adjust-conform type="fit"/></title>',
     );
+  });
+});
+
+describe('animated title size transport (#539)', () => {
+  it('exports the uniform scale param and round-trips it through parse and apply', () => {
+    const source = titleEditor({
+      motionScaleX: sanitizeMotion([
+        { frame: 0, value: 1 },
+        { frame: 30, value: 2, easing: 'linear' },
+      ]),
+      motionScaleY: sanitizeMotion([
+        { frame: 0, value: 1 },
+        { frame: 30, value: 3, easing: 'linear' },
+      ]),
+    });
+    const xml = exportFcpxml(source.editor.getProject());
+
+    // Upstream titleTransformNodes: divergent axes collapse to the
+    // minimum uniform ratio on BOTH components.
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="2 2"/>'
+      + '</keyframeAnimation></param>',
+    );
+
+    const plan = parseFcpxml(xml);
+    const parsed = importedTitle(xml);
+    expect(parsed.transformKeyframes?.scale).toEqual([
+      { frame: 0, a: 1, b: 1, easing: 'linear' },
+      { frame: 30, a: 2, b: 2, easing: 'linear' },
+    ]);
+    expect(plan.unsupported.some((note) => /title.*(keyframe|animates)/i.test(note))).toBe(false);
+
+    const target = new EditorController();
+    applyFcpxmlPlan(target, plan, new Map());
+    const restored = target.getClips().find((clip) => clip.type === 'title')!;
+    expect(restored.motionScaleX).toEqual([
+      { frame: 0, value: 1 },
+      { frame: 30, value: 2 },
+    ]);
+    expect(restored.motionScaleY).toEqual(restored.motionScaleX);
+    expect(titleTextScaleAt(restored, 30)).toBe(2);
+    expect(target.getLastCommandDescription()).toBe('setClipProperties');
+
+    // Re-export carries the identical uniform param, and one undo reverts
+    // the style batch (geometry plus motion) together.
+    expect(exportFcpxml(target.getProject())).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="2 2"/>',
+    );
+    expect(target.undo()).toBe(true);
+    const reverted = target.getClips().find((clip) => clip.type === 'title')!;
+    expect(reverted.motionScaleX).toBeUndefined();
+    expect(reverted.motionScaleY).toBeUndefined();
+  });
+
+  it('imports the upstream-shaped uniform param (style scales as base)', () => {
+    // Mirrors upstream textScaleExportsAsIndependentTitleTransform at
+    // 23ea305: base "1.5 0.75" (style width/height scales), keyframes
+    // scaled uniformly to "3 1.5" at twice the size.
+    const plain = exportFcpxml(titleEditor().editor.getProject());
+    const xml = plain.replace(
+      '<adjust-conform type="fit"/></title>',
+      '<adjust-conform type="fit"/>'
+      + '<adjust-transform scale="1.5 0.75" anchor="0 0" position="0 0">'
+      + '<param name="scale" value="1.5 0.75"><keyframeAnimation>'
+      + '<keyframe time="0s" curve="linear" value="1.5 0.75"/>'
+      + '<keyframe time="1s" curve="linear" value="3 1.5"/>'
+      + '</keyframeAnimation></param></adjust-transform></title>',
+    );
+    expect(xml).not.toBe(plain);
+
+    const parsed = importedTitle(xml);
+    expect(parsed.transformKeyframes?.scale).toEqual([
+      { frame: 0, a: 1.5, b: 0.75, easing: 'linear' },
+      { frame: 30, a: 3, b: 1.5, easing: 'linear' },
+    ]);
+
+    const target = new EditorController();
+    applyFcpxmlPlan(target, parseFcpxml(xml), new Map());
+    const restored = target.getClips().find((clip) => clip.type === 'title')!;
+    expect(restored.motionScaleX).toEqual([
+      { frame: 0, value: 1 },
+      { frame: 30, value: 2 },
+    ]);
+    expect(restored.motionScaleY).toEqual(restored.motionScaleX);
+    expect(titleTextScaleAt(restored, 30)).toBe(2);
+    expect(exportFcpxml(target.getProject())).toContain(
+      '<param name="scale" value="1.5 0.75"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1.5 0.75"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="3 1.5"/>',
+    );
+  });
+
+  it('reports title position keyframes without applying them', () => {
+    const plain = exportFcpxml(titleEditor().editor.getProject());
+    const xml = plain.replace(
+      '<adjust-conform type="fit"/></title>',
+      '<adjust-conform type="fit"/>'
+      + '<adjust-transform scale="1 1" anchor="0 0" position="0 0">'
+      + '<param name="position" value="0 0"><keyframeAnimation>'
+      + '<keyframe time="0s" curve="linear" value="0 0"/>'
+      + '<keyframe time="1s" curve="linear" value="10 0"/>'
+      + '</keyframeAnimation></param></adjust-transform></title>',
+    );
+    const plan = parseFcpxml(xml);
+    expect(plan.unsupported.some((note) => /Title .*position or rotation/i.test(note))).toBe(true);
+    const parsed = importedTitle(xml);
+    expect(parsed.transformKeyframes).toBeUndefined();
+
+    const target = new EditorController();
+    applyFcpxmlPlan(target, plan, new Map());
+    const restored = target.getClips().find((clip) => clip.type === 'title')!;
+    expect(restored.motionX).toBeUndefined();
+    expect(restored.motionY).toBeUndefined();
   });
 });
 

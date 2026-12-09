@@ -19,7 +19,9 @@
  * position/scale/rotation (`<param>`/`<keyframeAnimation>` children, mapped
  * to the motion tracks), crop (`adjust-crop` **in `trim` mode only** — see
  * `cropTrimOf` for why every other mode is refused rather than read) and volume
- * (title keyframes remain explicitly reported rather than partially applied)
+ * (on titles only the scale param is transported — upstream's own title
+ * shape — while position/rotation/opacity title keyframes remain
+ * explicitly reported rather than partially applied)
  * (`adjust-volume`) as the exporter writes them — plus the same elements from
  * third-party files, narrowed on read. Gaps are implicit —
  * absolute clip offsets already encode spacing. Everything else lands in
@@ -165,6 +167,14 @@ export interface ImportedTitle {
   opacity?: number;
   /** FCPXML-native title geometry. */
   transform?: FcpxmlTransform;
+  /**
+   * FCPXML-native title scale keyframes (absolute timeline frames), the
+   * uniform param upstream's titleTransformNodes emits. Scale only:
+   * position/rotation title keyframes are reported, not carried here, and
+   * apply.ts converts the pair onto motionScaleX/Y through the shared
+   * geometry bridge, so titleTextScaleAt reads the ratio back.
+   */
+  transformKeyframes?: FcpxmlTransformKeyframes;
 }
 
 export type ImportedCompoundClip = ImportedVideoClip & {
@@ -1284,6 +1294,7 @@ function parseTitleTag(
   lane: number,
   startFrame: number,
   durationFrames: number,
+  fps: number,
   stylesById: ReadonlyMap<string, ReturnType<typeof titleStyleOf>>,
   unsupported: string[],
 ): ImportedTitle {
@@ -1298,9 +1309,38 @@ function parseTitleTag(
     ?? '';
   const opacity = blendOf(tag);
   const transform = transformOf(tag);
-  if (tag.includes('<keyframeAnimation')) {
+  // Title scale is the one keyframed title parameter upstream transports
+  // (titleTransformNodes: a single uniform scale param under
+  // adjust-transform), so it rides the same transformKeyframesOf parser
+  // media clips use and apply.ts folds it into the title's single style
+  // batch. Upstream ships exporters only, so there is no upstream importer
+  // shape to mirror here: the shared geometry bridge is the local analogue,
+  // and a uniform pair lands as equal motionScaleX/Y ratios, which is
+  // exactly what titleTextScaleAt samples. Title position/rotation and
+  // opacity (adjust-blend amount) keyframes stay reported, not applied:
+  // upstream never emits the former on titles, and local titles author no
+  // position/rotation tracks either.
+  const notesBefore = unsupported.length;
+  const allTransformKeyframes = transformKeyframesOf(tag, startFrame, fps, label, unsupported);
+  const transformReported = unsupported.length > notesBefore;
+  if (allTransformKeyframes?.position || allTransformKeyframes?.rotation) {
+    unsupported.push(
+      `Title "${label}" animates position or rotation; title position and rotation keyframes are not imported.`,
+    );
+  }
+  const blendAnimated = adjustBlock(tag, 'adjust-blend')?.includes('<keyframeAnimation') ?? false;
+  if (blendAnimated) {
+    unsupported.push(
+      `Title "${label}" animates opacity; title opacity keyframes are not imported.`,
+    );
+  }
+  if (!allTransformKeyframes?.scale && !allTransformKeyframes?.position && !allTransformKeyframes?.rotation
+    && !transformReported && !blendAnimated && tag.includes('<keyframeAnimation')) {
     unsupported.push(`Title "${label}" animates a parameter; title keyframes are not imported.`);
   }
+  const transformKeyframes = allTransformKeyframes?.scale
+    ? { scale: allTransformKeyframes.scale }
+    : undefined;
   return {
     kind: 'title',
     lane,
@@ -1309,6 +1349,7 @@ function parseTitleTag(
     text,
     ...(opacity !== undefined ? { opacity } : {}),
     ...(transform ? { transform } : {}),
+    ...(transformKeyframes ? { transformKeyframes } : {}),
     ...style,
   };
 }
@@ -1662,6 +1703,7 @@ export function parseFcpxml(xml: string): ParsedFcpxml {
           lane,
           offsetFrame,
           durationFrames,
+          fpsForFrames,
           stylesById,
           unsupported,
         ));
@@ -1869,6 +1911,7 @@ export function parseFcpxml(xml: string): ParsedFcpxml {
         lane,
         startFrame,
         durationFrames,
+        fpsForFrames,
         stylesById,
         unsupported,
       ));
