@@ -100,7 +100,8 @@
     },
     "files": [
       "dist/**/*",
-      "native/palmier-compositor.node"
+      "native/palmier-compositor.node",
+      "skills/**/*"
     ],
     "extraResources": [
       {
