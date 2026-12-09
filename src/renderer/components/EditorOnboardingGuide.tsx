@@ -105,8 +105,14 @@ export function EditorOnboardingGuide() {
   // shortcut layer, where Escape means deselectAll on the timeline behind
   // the guide. Tab stays inside the panel while it is open.
   const handleKeyDown = (event: React.KeyboardEvent) => {
+    // Keep every keydown from reaching the global shortcut layer while the
+    // guide is open; it guards only the shortcut sheet and palette as
+    // modals, so editor shortcuts (M for a marker, for example) would
+    // otherwise fire behind the guide. Stopping propagation does not
+    // cancel the default action, so Space and Enter still activate the
+    // focused button.
+    event.stopPropagation();
     if (event.key === 'Escape') {
-      event.stopPropagation();
       close();
       return;
     }
@@ -143,7 +149,17 @@ export function EditorOnboardingGuide() {
           <button onClick={close} className="text-[11px] text-text-muted hover:text-text-secondary">Skip tour</button>
           <div className="flex items-center gap-2">
             {index > 0 && (
-              <button onClick={() => setIndex((i) => i - 1)} className="rounded border border-surface-3 px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-2">Back</button>
+              <button
+                onClick={() => {
+                  setIndex((i) => i - 1);
+                  // Returning to the first step unmounts this button; move
+                  // focus to Next so it is not lost to the document body.
+                  if (index === 1) primaryRef.current?.focus();
+                }}
+                className="rounded border border-surface-3 px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-2"
+              >
+                Back
+              </button>
             )}
             <button
               ref={primaryRef}
