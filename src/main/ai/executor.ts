@@ -153,7 +153,7 @@ import {
 } from '../media/whisper-local';
 import { parseFcpxml } from '../../shared/fcpxml/importer';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
-import { applyImportedAdjustments, applyImportedTitleStyle, degenerateRateRefusal, frameRescaler } from '../../shared/fcpxml/apply';
+import { applyImportedAdjustments, applyImportedTitleStyle, degenerateRateRefusal, frameRescaler, withProjectKeyframeFrames } from '../../shared/fcpxml/apply';
 import { createHash } from 'crypto';
 import { validateLutFile } from '../media/lut-loader';
 import { inspectFramePath, rgbaToPng } from '../media/frame-png';
@@ -2345,6 +2345,7 @@ export class ToolExecutor {
         for (const clip of plan.clips) {
           const startFrame = toProjectFrames(clip.startFrame);
           const durationFrames = Math.max(1, toProjectFrames(clip.durationFrames));
+          const placedClip = withProjectKeyframeFrames(clip, toProjectFrames);
 
           if (clip.kind === 'title') {
             const trackId = videoLaneTrack.get(clip.lane);
@@ -2355,7 +2356,7 @@ export class ToolExecutor {
               startFrame,
               durationFrames,
             });
-            applyImportedTitleStyle(this.editor, titleId, clip);
+            applyImportedTitleStyle(this.editor, titleId, placedClip);
             titles += 1;
             continue;
           }
@@ -2382,7 +2383,7 @@ export class ToolExecutor {
           // path does (shared/fcpxml/apply.ts). A clip carrying none adds no
           // history.
           const dims = dimsByPath.get(clip.assetPath);
-          applyImportedAdjustments(this.editor, newClipId, clip, {
+          applyImportedAdjustments(this.editor, newClipId, placedClip, {
             canvasWidth: this.editor.getProject().settings.width,
             canvasHeight: this.editor.getProject().settings.height,
             sourceWidth: dims?.width,

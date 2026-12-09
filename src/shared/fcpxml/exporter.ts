@@ -7,7 +7,7 @@
  * (FCPXMLExporter.swift at b4b1333), keyframed position/scale/rotation ride
  * child <param>/<keyframeAnimation> elements under <adjust-transform>; what
  * upstream does NOT transport is not invented here either: keyframed audio
- * volume and audio fades, crop keyframes, title rotation/scale, color grades
+ * volume and audio fades, crop keyframes, title rotation, color grades
  * and effects, edge softness/rounding, and crop/volume keyframes remain
  * unrepresented. Shape clips have no FCPXML form either and
  * are skipped with an explicit unsupported note, as are generated clips
@@ -30,6 +30,8 @@
  *   - opacity < 1                 → <adjust-blend amount>
  *   - keyframed opacity           → <adjust-blend amount> with an amount
  *                                   <param>/<keyframeAnimation> child
+ *   - animated title size (#539)  → upstream's uniform title `scale` param
+ *                                  (see titleTransformNodes in transformElement)
  *   - non-identity geometry       → <adjust-transform scale/rotation/position>
  *   - keyframed transform         → <param name="scale|position|rotation">
  *                                   children with <keyframeAnimation>; `time`
@@ -54,6 +56,7 @@ import { colorGradeOf } from '../editor/color-grade';
 import { hasEffects } from '../editor/effects';
 import { hasEdgeEffects } from '../editor/edge-effects';
 import { evaluateMotion, normalizeEasing, type MotionPoint, type MotionTrack } from '../media/motion';
+import { hasAnimatedTitleSize, titleTextScaleAt } from '../editor/title';
 import { aspectFit } from './geometry';
 
 const SEC_PRECISION = 6;
@@ -339,6 +342,145 @@ function keyframeParam(
 }
 
 /**
+ * Keyframe points for a title's uniform scale param, with minimum-envelope
+ * crossings inserted. The uniform ratio is the MINIMUM of the animated
+ * axes' sampled/static ratios (titleTextScaleAt), so independently
+ * authored axes can cross between keyframes: linear X 1->3 against
+ * Y 3->1 reads 1 at both endpoints but 2 at the midpoint, and emitting
+ * only the endpoints would silently flatten the growth preview renders.
+ * Between consecutive union frames, when the axis-ratio ordering flips,
+ * bisect for the crossing (each axis is monotone within a segment, so a
+ * sign change brackets exactly the switch) and add the rounded frame.
+ * A non-linear segment is sampled instead (see below), because restarting
+ * its easing per subsegment would bend the envelope and a non-linear gap
+ * can switch the minimum axis twice between matching endpoint signs.
+ * Single-axis tracks have no envelope to cross and pass through untouched.
+ */
+function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
+  if (!clip.motionScaleX?.length || !clip.motionScaleY?.length) return frames;
+  const axisRatio = (
+    track: NonNullable<Clip['motionScaleX']>,
+    staticValue: number,
+    frame: number,
+  ): number | null => {
+    if (!Number.isFinite(staticValue) || staticValue <= 0) return null;
+    const ratio = (evaluateMotion(track, frame) ?? staticValue) / staticValue;
+    return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
+  };
+  const gapAt = (frame: number): number | null => {
+    const rx = axisRatio(clip.motionScaleX!, clip.scaleX, frame);
+    const ry = axisRatio(clip.motionScaleY!, clip.scaleY, frame);
+    return rx === null || ry === null ? null : rx - ry;
+  };
+  const segmentEasing = (
+    track: MotionTrack,
+    frame: number,
+  ): string => {
+    let easing: string | undefined;
+    for (const point of track) {
+      if (point.frame > frame) break;
+      easing = point.easing;
+    }
+    return normalizeEasing(easing);
+  };
+  const points: MotionPoint[] = [];
+  const seen = new Set<number>();
+  const push = (point: MotionPoint): void => {
+    if (seen.has(point.frame)) return;
+    seen.add(point.frame);
+    points.push(point);
+  };
+  for (let i = 0; i < frames.length; i += 1) {
+    const point = frames[i]!;
+    const next = frames[i + 1];
+    let crossing: number | null = null;
+    if (next) {
+      const g0 = gapAt(point.frame);
+      const g1 = gapAt(next.frame);
+      if (g0 !== null && g1 !== null && g0 !== 0 && g1 !== 0 && (g0 > 0) !== (g1 > 0)) {
+        let lo = point.frame;
+        let hi = next.frame;
+        for (let iter = 0; iter < 40; iter += 1) {
+          const mid = (lo + hi) / 2;
+          const gm = gapAt(mid);
+          if (gm === null || gm === 0) { lo = mid; hi = mid; break; }
+          if ((gm > 0) === (g0 > 0)) lo = mid;
+          else hi = mid;
+        }
+        const rounded = Math.round((lo + hi) / 2);
+        if (rounded > point.frame && rounded < next.frame) crossing = rounded;
+      }
+    }
+    // Restarting a non-linear easing on each subsegment would bend the
+    // envelope (easeInOut halves renormalize to different curves), and a
+    // non-linear segment can switch the minimum axis twice with matching
+    // endpoint signs (linear X against eased Y bulges across and back).
+    // So every non-linear two-axis segment whose axes actually diverge
+    // is sampled at <=15-frame steps with linear pieces, capturing
+    // interior switches and crossings alike; linear segments keep the
+    // single exact crossing point (a linear gap crosses at most once,
+    // and only on a sign flip).
+    // Identical ratio curves need no conversion ONLY when the emitted
+    // segment reproduces them: both axes must carry keys at both segment
+    // ends with the same start easing, and that easing must be one the
+    // wire represents (linear writes curve="linear"; every other easing
+    // is omitted and reads back as easeInOut, so paired easeIn/easeOut
+    // still sample). Coincidentally-equal values on differently-keyed
+    // tracks (X easeInOut over 0-60 against Y easeIn over 0-30) do NOT
+    // qualify: the emitted segment would restart X's easing on 0-30.
+    const trackX = clip.motionScaleX! as MotionTrack;
+    const trackY = clip.motionScaleY! as MotionTrack;
+    const easingX = segmentEasing(trackX, point.frame);
+    const easingY = segmentEasing(trackY, point.frame);
+    const hasKeyAt = (track: MotionTrack, frame: number): boolean =>
+      track.some((trackPoint) => trackPoint.frame === frame);
+    const preserveCurve = next !== undefined
+      && easingX === easingY
+      && (easingX === 'linear' || easingX === 'easeInOut')
+      && hasKeyAt(trackX, point.frame) && hasKeyAt(trackX, next.frame)
+      && hasKeyAt(trackY, point.frame) && hasKeyAt(trackY, next.frame)
+      && [0, 0.25, 0.5, 0.75, 1].every((fraction) => {
+        const frame = point.frame + (next.frame - point.frame) * fraction;
+        const rx = axisRatio(clip.motionScaleX!, clip.scaleX, frame);
+        const ry = axisRatio(clip.motionScaleY!, clip.scaleY, frame);
+        return rx !== null && ry !== null && Math.abs(rx - ry) <= 1e-9;
+      });
+    const sampled = next !== undefined && !preserveCurve
+      && (easingX !== 'linear' || easingY !== 'linear');
+    push(sampled ? { ...point, easing: 'linear' } : point);
+    if (!next) break;
+    if (sampled) {
+      // Bound the work by the clip's visible interval and a fixed step
+      // cap: a keyframe at frame 1e9 must not allocate millions of
+      // samples for a 60-frame title. Sampling stops at the clip end
+      // (with a boundary sample AT the end, evaluated exactly); union
+      // points past the end still emit as before, just unsampled.
+      const clipEnd = Number.isFinite(clip.durationFrames)
+        ? clip.startFrame + clip.durationFrames
+        : next.frame;
+      const sampleEnd = Math.min(next.frame, clipEnd);
+      if (sampleEnd > point.frame) {
+        const steps = Math.min(64, Math.max(2, Math.ceil((sampleEnd - point.frame) / 15)));
+        const interior: number[] = crossing !== null && crossing <= sampleEnd ? [crossing] : [];
+        for (let s = 1; s < steps; s += 1) {
+          interior.push(Math.round(point.frame + ((sampleEnd - point.frame) * s) / steps));
+        }
+        if (sampleEnd < next.frame) interior.push(sampleEnd);
+        interior.sort((a, b) => a - b);
+        for (const frame of interior) {
+          if (frame > point.frame && frame < next.frame) {
+            push({ frame, value: 0, easing: 'linear' });
+          }
+        }
+      }
+    } else if (crossing !== null) {
+      push({ frame: crossing, value: 0, ...(point.easing ? { easing: point.easing } : {}) });
+    }
+  }
+  return points.sort((a, b) => a.frame - b.frame);
+}
+
+/**
  * `<adjust-transform>`: FCPXML geometry is center-based — `position` is the
  * anchor point relative to the canvas center in percent of canvas height
  * (+x right, +y up), `scale` a multiplier with 1 = native, `rotation`
@@ -380,11 +522,30 @@ function transformElement(
 
   const params: string[] = [];
   if (scaleFrames.length > 0) {
-    params.push(keyframeParam('scale', scaleBase, scaleFrames, clip, fps, (frame) => {
-      const sx = evaluateMotion(clip.motionScaleX, frame) ?? clip.scaleX;
-      const sy = evaluateMotion(clip.motionScaleY, frame) ?? clip.scaleY;
-      return `${formatNumber((clip.width * sx) / fittedW)} ${formatNumber((clip.height * sy) / fittedH)}`;
-    }));
+    // Titles are upstream's special case (FCPXMLExporter.titleTransformNodes
+    // at 23ea305, pinned by its textScaleExportsAsIndependentTitleTransform
+    // test): the one scale param carries style width/height scales times a
+    // UNIFORM ratio, textScaleAt / staticFontScale, never per-axis values.
+    // Locally the style scales have no field of their own, so the static box
+    // scale components are that base and titleTextScaleAt is the ratio: a
+    // paired-axis animation round-trips the old per-axis values exactly, a
+    // single-axis (Agent) or divergent animation grows glyphs uniformly at
+    // the sampled minimum, which is what preview renders. Media clips keep
+    // the independent per-axis box values below. A title with no scale
+    // track emits no param at all, so a constant-size title stays
+    // byte-identical to the pre-transport output.
+    if (clip.type === 'title' && hasAnimatedTitleSize(clip)) {
+      params.push(keyframeParam('scale', scaleBase, titleScalePoints(clip, scaleFrames), clip, fps, (frame) => {
+        const ratio = titleTextScaleAt(clip, frame);
+        return `${formatNumber(scaleX * ratio)} ${formatNumber(scaleY * ratio)}`;
+      }));
+    } else {
+      params.push(keyframeParam('scale', scaleBase, scaleFrames, clip, fps, (frame) => {
+        const sx = evaluateMotion(clip.motionScaleX, frame) ?? clip.scaleX;
+        const sy = evaluateMotion(clip.motionScaleY, frame) ?? clip.scaleY;
+        return `${formatNumber((clip.width * sx) / fittedW)} ${formatNumber((clip.height * sy) / fittedH)}`;
+      }));
+    }
   }
   if (positionFrames.length > 0) {
     params.push(keyframeParam('position', positionBase, positionFrames, clip, fps, (frame) => {

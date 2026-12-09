@@ -183,6 +183,275 @@ describe('exportFcpxml (#154)', () => {
     expect(xml).toContain('</text-style-def></fcpxml>');
   });
 
+  it('exports animated title size as upstream uniform scale param (#539)', () => {
+    // Upstream titleTransformNodes (FCPXMLExporter.swift at 23ea305): one
+    // scale param whose values are the static style scales times the
+    // uniform ratio textScaleAt/staticFontScale at each keyframe — never
+    // the per-axis box values. Locally the static box scale components are
+    // the base and titleTextScaleAt is the ratio.
+    const animatedTitle = (motionScaleX: unknown, motionScaleY?: unknown) => {
+      const p = baseProject();
+      p.timeline.clips.push({
+        id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+        label: 'Title', text: 'Grow',
+        startFrame: 30, durationFrames: 60, inPoint: 0, outPoint: 60,
+        x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+        opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+        motionScaleX, motionScaleY,
+      } as Project['timeline']['clips'][number]);
+      return exportFcpxml(p);
+    };
+    const linear = (points: Array<[number, number]>) => points.map(([frame, value]) => ({ frame, value, easing: 'linear' as const }));
+
+    // Divergent axes: the font ratio is the minimum sampled/static ratio
+    // (2), applied to BOTH components — the old box transport wrote 2 3.
+    const divergent = animatedTitle(linear([[30, 1], [60, 2]]), linear([[30, 1], [60, 3]]));
+    expect(divergent).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="2 2"/>'
+      + '</keyframeAnimation></param>',
+    );
+    expect(divergent).not.toContain('value="2 3"');
+
+    // Single-axis authoring (the Agent sets one axis per call) still grows
+    // uniformly, matching titleTextScaleAt over the animated axes only.
+    const singleAxis = animatedTitle(linear([[30, 1], [60, 2]]));
+    expect(singleAxis).toContain('<keyframe time="1.000000s" curve="linear" value="2 2"/>');
+
+    // Paired matching ratios keep the old box values: ratio 2 on both axes
+    // over a half-size box is the same 1 1 base animated to 2 2*base.
+    const plain = animatedTitle(undefined);
+    expect(plain).not.toContain('<param name="scale"');
+    expect(plain).not.toContain('<adjust-transform');
+  });
+
+  it('preserves the minimum-envelope crossing between title axis keyframes (#539)', () => {
+    // X grows 1->3 while Y shrinks 3->1: the uniform (minimum) ratio is 1
+    // at both endpoints but 2 at the midpoint. Endpoints alone would
+    // flatten the growth preview renders, so the crossing frame is emitted.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Cross',
+      startFrame: 30, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 30, value: 1 }, { frame: 60, value: 3 }],
+      motionScaleY: [{ frame: 30, value: 3 }, { frame: 60, value: 1 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="2 2"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="1 1"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
+  it('samples a non-linear crossing segment instead of restarting its easing (#539)', () => {
+    // easeInOut X 1->3 / Y 3->1 over 0-60: the true envelope reads 1.25 at
+    // frame 15 and 45. Splitting at the crossing alone (frame 30) with the
+    // original easing restarted per half would read 1.5 there, so the
+    // segment is sampled with linear pieces at the evaluated values.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Eased',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeInOut' }, { frame: 60, value: 3 }],
+      motionScaleY: [{ frame: 0, value: 3, easing: 'easeInOut' }, { frame: 60, value: 1 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="1.25 1.25"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="2 2"/>'
+      + '<keyframe time="1.500000s" curve="linear" value="1.25 1.25"/>'
+      + '<keyframe time="2.000000s" curve="linear" value="1 1"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
+  it('samples interior minimum switches with matching endpoint signs (#539)', () => {
+    // X linear 1->9 against Y easeInOut 1.5->9.5: both endpoint gaps are
+    // -0.5, yet frame 15 reads min(3, 2.5) = 2.5 — the minimum axis
+    // switches twice inside the segment. Sampling captures the bulge.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Switch',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 60, value: 9 }],
+      motionScaleY: [{ frame: 0, value: 1.5, easing: 'easeInOut' }, { frame: 60, value: 9.5 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="2.5 2.5"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="5 5"/>'
+      + '<keyframe time="1.500000s" curve="linear" value="7 7"/>'
+      + '<keyframe time="2.000000s" curve="linear" value="9 9"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
+  it('preserves the original easing when both title axes share one curve (#539)', () => {
+    // Paired authoring (the Inspector Size control writes both axes
+    // together): identical easeInOut ratios, so the envelope IS that
+    // curve and must export with its easing intact, not sampled linear.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Paired',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeInOut' }, { frame: 10, value: 9 }],
+      motionScaleY: [{ frame: 0, value: 1, easing: 'easeInOut' }, { frame: 10, value: 9 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" value="1 1"/>'
+      + '<keyframe time="0.333333s" curve="linear" value="9 9"/>'
+      + '</keyframeAnimation></param>',
+    );
+    expect(xml).not.toContain('time="0.166667s"');
+  });
+
+  it('samples paired easeIn curves the wire cannot represent (#539)', () => {
+    // keyframeParam omits curve for every non-linear easing and the
+    // importer reads the omission as easeInOut, so paired easeIn must
+    // sample: frame 30 reads easeIn(0.5)=0.25 -> 3, not easeInOut's 5.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'EaseIn',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeIn' }, { frame: 60, value: 9 }],
+      motionScaleY: [{ frame: 0, value: 1, easing: 'easeIn' }, { frame: 60, value: 9 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="1.5 1.5"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="3 3"/>'
+      + '<keyframe time="1.500000s" curve="linear" value="5.5 5.5"/>'
+      + '<keyframe time="2.000000s" curve="linear" value="9 9"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
+  it('samples coincidentally-equal curves on differently-keyed tracks (#539)', () => {
+    // X easeInOut 1->9 over 0-60 and Y easeIn 1->5 over 0-30 trace the
+    // same values on 0-30, but the emitted union segment would restart
+    // X's easeInOut there and read 3 at frame 15 instead of 2.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Coincide',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeInOut' }, { frame: 60, value: 9 }],
+      motionScaleY: [
+        { frame: 0, value: 1, easing: 'easeIn' },
+        { frame: 30, value: 5, easing: 'easeOut' },
+        { frame: 60, value: 9 },
+      ],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="2 2"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="5 5"/>'
+      + '<keyframe time="1.500000s" curve="linear" value="8 8"/>'
+      + '<keyframe time="2.000000s" curve="linear" value="9 9"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
+  it('bounds envelope sampling to the visible clip interval (#539)', () => {
+    // A keyframe a billion frames out must not allocate ~66M samples for
+    // a 60-frame title: sampling stops at the clip end (frame 60, time
+    // 2s) with a fixed step cap, while the far union point still emits.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Far',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeIn' }, { frame: 1000000000, value: 9 }],
+      motionScaleY: [{ frame: 0, value: 9, easing: 'easeIn' }, { frame: 1000000000, value: 1 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    // Two union points + sampled steps inside the visible interval
+    // (4 steps over 60 frames) + the clip-end boundary point.
+    expect(xml.match(/<keyframe\b/g)).toHaveLength(6);
+    expect(xml).toContain('time="2.000000s" curve="linear" value="1 1"');
+    expect(xml).toContain('time="33333333.333333s"');
+    expect(xml).not.toContain('time="100.000000s"');
+  });
+
+  it('keeps a constant-size title byte-identical to the no-track export (#539)', () => {
+    const p = baseProject();
+    const clip = {
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Still',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+    } as Project['timeline']['clips'][number];
+    p.timeline.clips.push(clip);
+
+    // No animated title size: titleTextScaleAt is the constant 1, no scale
+    // param is emitted, and the title tag is byte-identical to the golden
+    // pre-transport shape. Adding then clearing the track round-trips to
+    // exactly those bytes (the opacity-transport precedent).
+    const before = exportFcpxml(p);
+    expect(before).toContain(
+      '<title name="Still" lane="0" offset="0.000000s" duration="2.000000s" ref="ts1" start="0.000000s">'
+      + '<text><text-style ref="ts1">Still</text-style></text>'
+      + '<adjust-conform type="fit"/></title>',
+    );
+    (clip as { motionScaleX?: Array<{ frame: number; value: number }> }).motionScaleX = [
+      { frame: 0, value: 1 },
+      { frame: 30, value: 2 },
+    ];
+    expect(exportFcpxml(p)).not.toBe(before);
+    delete (clip as { motionScaleX?: Array<{ frame: number; value: number }> }).motionScaleX;
+    const after = exportFcpxml(p);
+    expect(after).toBe(before);
+    expect(after).not.toContain('<param name="scale"');
+  });
+
   it('writes a source timecode child when the asset carries one (#154)', () => {
     const p = baseProject();
     addMedia(p, 'a', 'X:/clip.mp4', 'video', 'aac');
