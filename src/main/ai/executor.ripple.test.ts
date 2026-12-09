@@ -129,3 +129,89 @@ describe('ripple delete tool', () => {
     expect(controller.getClips()).toHaveLength(1);
   });
 });
+
+describe('ripple refusal receipts', () => {
+  function seeded(): { controller: EditorController; clipId: string } {
+    const controller = new EditorController();
+    controller.addMedia({
+      id: 'asset',
+      path: 'C:\\media\\clip.mp4',
+      filename: 'clip.mp4',
+      type: 'video',
+      duration: 200,
+      fileSize: 100,
+      addedAt: '2026-07-25T00:00:00.000Z',
+    });
+    const clipId = controller.addClip({
+      assetId: 'asset',
+      trackId: 'v1',
+      startFrame: 0,
+      durationFrames: 50,
+    });
+    return { controller, clipId };
+  }
+
+  it('ripple_delete_clips reports the locked-track reason, success flag unchanged', async () => {
+    const { controller, clipId } = seeded();
+    controller.setTrackLocked('v1', true);
+    const executor = new ToolExecutor(controller);
+
+    const result = await executor.execute('ripple_delete_clips', { clipIds: [clipId] });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Video 1');
+    expect(result.error).toBe(controller.getLastRippleRefusal()?.message);
+    expect(controller.getClips()).toHaveLength(1);
+
+    controller.setTrackLocked('v1', false);
+    const retry = await executor.execute('ripple_delete_clips', { clipIds: [clipId] });
+    expect(retry.success).toBe(true);
+    expect(controller.getClips()).toHaveLength(0);
+  });
+
+  it('ripple_delete_gap reports an occupied gap specifically', async () => {
+    const { controller } = seeded();
+    controller.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 100, durationFrames: 50 });
+    const executor = new ToolExecutor(controller);
+
+    const result = await executor.execute('ripple_delete_gap', {
+      trackId: 'v1',
+      startFrame: 25,
+      endFrame: 75,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('not empty');
+    expect(result.error).toBe(controller.getLastRippleRefusal()?.message);
+  });
+
+  it('ripple_delete_ranges reports the locked track in the ripple path', async () => {
+    const { controller } = seeded();
+    controller.setTrackLocked('a1', true);
+    const executor = new ToolExecutor(controller);
+
+    const result = await executor.execute('ripple_delete_ranges', {
+      trackId: 'v1',
+      ranges: [[10, 20]],
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Audio 1');
+    expect(result.error).toBe(controller.getLastRippleRefusal()?.message);
+  });
+
+  it('ripple_trim_clip reports the clamp reason', async () => {
+    const { controller, clipId } = seeded();
+    const executor = new ToolExecutor(controller);
+
+    const result = await executor.execute('ripple_trim_clip', {
+      clipId,
+      edge: 'left',
+      deltaFrames: -10,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('before the clip');
+    expect(result.error).toBe(controller.getLastRippleRefusal()?.message);
+  });
+});

@@ -271,8 +271,12 @@ export function TimelineClip({ clip }: TimelineClipProps) {
     (range: RippleRange) => {
       const report = controller.rippleDeleteRanges(clip.trackId, [range]);
       if (!report) {
+        // The controller's own reason, not a guess at one: a locked track is
+        // only one of the ways this refusal happens (nothing-to-shift and
+        // no-change spans refuse too), and the guess used to claim it always.
         useMediaPanelStore.getState().setNotice(
-          'That span cannot be removed — a locked track blocks the ripple.',
+          controller.getLastRippleRefusal()?.message
+            ?? 'That span cannot be removed — a locked track blocks the ripple.',
         );
         return;
       }

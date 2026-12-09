@@ -27,6 +27,7 @@
  */
 
 import { useProjectStore, type DroppedSyncConflict } from '../store/project';
+import { useTimelineStore } from '../store/timeline';
 
 /**
  * The one line the user reads about a refused inbound push, or null when there
@@ -60,21 +61,24 @@ export function droppedSyncNotice(conflict: DroppedSyncConflict): string | null 
  * The app-level amber notice slot.
  *
  * It renders the dropped-push conflict described above and, in the same fixed
- * column, a main-history undo/redo this window delegated that main refused.
- * Both are the same kind of message - something the user asked for did not
- * happen and they are the last to know otherwise - so they share one live
- * region rather than stacking two fixed elements on the same corner. The
- * refusal text is main's own sentence, shown verbatim: it is the reason the
- * handler returned, and a second wording here could tell the user something
- * different from what the agent surface says.
+ * column, a main-history undo/redo this window delegated that main refused
+ * and a ripple gesture this window's controller refused. All are the same
+ * kind of message - something the user asked for did not happen and they are
+ * the last to know otherwise - so they share one live region rather than
+ * stacking two fixed elements on the same corner. The refusal texts are the
+ * refusing side's own sentences, shown verbatim: they are the reason the
+ * operation returned nothing, and a second wording here could tell the user
+ * something different from what the agent surface says.
  */
 export function DroppedSyncNotice() {
   const conflict = useProjectStore((state) => state.droppedSync);
   const undoRefusal = useProjectStore((state) => state.undoRefusal);
   const clearDroppedSync = useProjectStore((state) => state.clearDroppedSync);
   const clearUndoRefusal = useProjectStore((state) => state.clearUndoRefusal);
+  const rippleRefusal = useTimelineStore((state) => state.rippleRefusal);
+  const clearRippleRefusal = useTimelineStore((state) => state.clearRippleRefusal);
   const notice = conflict ? droppedSyncNotice(conflict) : null;
-  if (!notice && !undoRefusal) return null;
+  if (!notice && !undoRefusal && !rippleRefusal) return null;
   return (
     // The live region is the container, not the button, so the button keeps its
     // own semantics: `role="status"` on the button itself would replace them and
@@ -103,6 +107,17 @@ export function DroppedSyncNotice() {
           className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
         >
           {undoRefusal}
+        </button>
+      ) : null}
+      {rippleRefusal ? (
+        <button
+          type="button"
+          data-ripple-refusal-notice
+          onClick={clearRippleRefusal}
+          title="Click to dismiss"
+          className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
+        >
+          {rippleRefusal}
         </button>
       ) : null}
     </div>

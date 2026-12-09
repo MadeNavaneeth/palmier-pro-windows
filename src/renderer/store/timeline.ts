@@ -311,6 +311,16 @@ export interface TimelineState {
   moveClip: (clipId: string, newStartFrame: Frame, newTrackId?: string) => void;
   splitAtPlayhead: () => void;
   rippleDelete: () => void;
+  /**
+   * Why the last ripple gesture was refused, or null. The controller's own
+   * sentence (see EditorController.getLastRippleRefusal), shown verbatim by
+   * the app-level amber notice in DroppedSyncNotice — the sibling of the
+   * undoRefusal channel there, for the same reason: a gesture the user asked
+   * for did not happen, and they are otherwise the last to know.
+   */
+  rippleRefusal: string | null;
+  /** Retire the ripple refusal notice: dismissed, or a later ripple applied. */
+  clearRippleRefusal: () => void;
   selectGap: (trackId: string, atFrame: Frame) => void;
   setInFrame: () => void;
   setOutFrame: () => void;
@@ -537,6 +547,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     selectedClipIds: new Set(),
     hoveredClipId: null,
     selectedGap: null,
+    rippleRefusal: null,
     selectedMarkerIds: new Set(),
     rippleMarkers: true,
     marqueeBaseIds: null,
@@ -1067,6 +1078,10 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       controller.splitClips(targets.map((clip) => clip.id), playhead);
     },
 
+    clearRippleRefusal: () => {
+      if (get().rippleRefusal) set({ rippleRefusal: null });
+    },
+
     rippleDelete: () => {
       const { selectedClipIds, selectedGap, controller } = get();
       if (selectedGap) {
@@ -1074,7 +1089,10 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
           start: selectedGap.startFrame,
           end: selectedGap.endFrame,
         })) {
-          set({ selectedGap: null });
+          set({ selectedGap: null, rippleRefusal: null });
+        } else {
+          const refusal = controller.getLastRippleRefusal();
+          if (refusal) set({ rippleRefusal: refusal.message });
         }
         return;
       }
@@ -1085,7 +1103,10 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       }
       if (selectedClipIds.size === 0) return;
       if (controller.rippleDeleteClips(selectedClipIds)) {
-        set({ selectedClipIds: new Set() });
+        set({ selectedClipIds: new Set(), rippleRefusal: null });
+      } else {
+        const refusal = controller.getLastRippleRefusal();
+        if (refusal) set({ rippleRefusal: refusal.message });
       }
     },
 
@@ -1129,7 +1150,10 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       if (!anchorTrack) return;
 
       if (controller.rippleDeleteRanges(anchorTrack.id, [{ start: inFrame, end: outFrame }])) {
-        set({ selectedClipIds: new Set(), selectedGap: null });
+        set({ selectedClipIds: new Set(), selectedGap: null, rippleRefusal: null });
+      } else {
+        const refusal = controller.getLastRippleRefusal();
+        if (refusal) set({ rippleRefusal: refusal.message });
       }
     },
 
@@ -1246,8 +1270,15 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
           result.ranges,
         );
         const committed = get().controller.removeSilence(clipId, result.ranges);
+        // Only a real mapped span the ripple refused is an error: when every
+        // span fell outside the trimmed window the omission counts above
+        // already explain the no-cut, and an error here would mask them.
+        const refusal = committed === 0 && mapping.ranges.length > 0
+          ? get().controller.getLastRippleRefusal()
+          : null;
         return {
           removed: committed > 0 ? mapping.ranges.length : 0,
+          ...(refusal ? { error: refusal.message } : {}),
           ...(mapping.omitted.length > 0
             ? { omitted: countOmissions(mapping.omitted) }
             : {}),
@@ -1491,6 +1522,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       set({
         selectedClipIds: new Set(),
         selectedGap: null,
+        rippleRefusal: null,
         selectedMarkerIds: new Set(),
         // A drag cannot survive the project it was measuring; leaving the
         // marquee fields behind would freeze the Inspector on a stale anchor.
@@ -1505,6 +1537,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       set({
         selectedClipIds: new Set(),
         selectedGap: null,
+        rippleRefusal: null,
         selectedMarkerIds: new Set(),
         marqueeBaseIds: null,
         marqueeAnchorIds: null,

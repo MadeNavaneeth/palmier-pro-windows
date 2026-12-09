@@ -90,6 +90,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
   createNew: () => {
     useTimelineStore.getState().controller.reset();
+    useTimelineStore.setState({ rippleRefusal: null });
     // A refusal recorded against the previous document says nothing about this
     // one, so it does not follow the user into it.
     set({
@@ -110,6 +111,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       const project: Project = JSON.parse(result.data);
       // Load the full project (media + timeline) into the authoritative controller.
       useTimelineStore.getState().controller.loadProject(project);
+      useTimelineStore.setState({ rippleRefusal: null });
       set({
         name: project.name || 'Untitled Project',
         filePath: result.path || null,
