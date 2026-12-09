@@ -335,6 +335,91 @@ describe('exportFcpxml (#154)', () => {
     expect(xml).not.toContain('time="0.166667s"');
   });
 
+  it('samples paired easeIn curves the wire cannot represent (#539)', () => {
+    // keyframeParam omits curve for every non-linear easing and the
+    // importer reads the omission as easeInOut, so paired easeIn must
+    // sample: frame 30 reads easeIn(0.5)=0.25 -> 3, not easeInOut's 5.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'EaseIn',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeIn' }, { frame: 60, value: 9 }],
+      motionScaleY: [{ frame: 0, value: 1, easing: 'easeIn' }, { frame: 60, value: 9 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="1.5 1.5"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="3 3"/>'
+      + '<keyframe time="1.500000s" curve="linear" value="5.5 5.5"/>'
+      + '<keyframe time="2.000000s" curve="linear" value="9 9"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
+  it('samples coincidentally-equal curves on differently-keyed tracks (#539)', () => {
+    // X easeInOut 1->9 over 0-60 and Y easeIn 1->5 over 0-30 trace the
+    // same values on 0-30, but the emitted union segment would restart
+    // X's easeInOut there and read 3 at frame 15 instead of 2.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Coincide',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeInOut' }, { frame: 60, value: 9 }],
+      motionScaleY: [
+        { frame: 0, value: 1, easing: 'easeIn' },
+        { frame: 30, value: 5, easing: 'easeOut' },
+        { frame: 60, value: 9 },
+      ],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    expect(xml).toContain(
+      '<param name="scale" value="1 1"><keyframeAnimation>'
+      + '<keyframe time="0.000000s" curve="linear" value="1 1"/>'
+      + '<keyframe time="0.500000s" curve="linear" value="2 2"/>'
+      + '<keyframe time="1.000000s" curve="linear" value="5 5"/>'
+      + '<keyframe time="1.500000s" curve="linear" value="8 8"/>'
+      + '<keyframe time="2.000000s" curve="linear" value="9 9"/>'
+      + '</keyframeAnimation></param>',
+    );
+  });
+
+  it('bounds envelope sampling to the visible clip interval (#539)', () => {
+    // A keyframe a billion frames out must not allocate ~66M samples for
+    // a 60-frame title: sampling stops at the clip end (frame 60, time
+    // 2s) with a fixed step cap, while the far union point still emits.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Far',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 1920, height: 1080, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+      motionScaleX: [{ frame: 0, value: 1, easing: 'easeIn' }, { frame: 1000000000, value: 9 }],
+      motionScaleY: [{ frame: 0, value: 9, easing: 'easeIn' }, { frame: 1000000000, value: 1 }],
+    } as Project['timeline']['clips'][number]);
+
+    const xml = exportFcpxml(p);
+
+    // Two union points + sampled steps inside the visible interval
+    // (4 steps over 60 frames) + the clip-end boundary point.
+    expect(xml.match(/<keyframe\b/g)).toHaveLength(6);
+    expect(xml).toContain('time="2.000000s" curve="linear" value="1 1"');
+    expect(xml).toContain('time="33333333.333333s"');
+    expect(xml).not.toContain('time="100.000000s"');
+  });
+
   it('keeps a constant-size title byte-identical to the no-track export (#539)', () => {
     const p = baseProject();
     const clip = {

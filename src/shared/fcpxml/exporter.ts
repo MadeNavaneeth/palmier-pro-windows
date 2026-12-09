@@ -420,30 +420,57 @@ function titleScalePoints(clip: Clip, frames: MotionPoint[]): MotionPoint[] {
     // interior switches and crossings alike; linear segments keep the
     // single exact crossing point (a linear gap crosses at most once,
     // and only on a sign flip).
-    // Identical ratio curves need no conversion: the minimum IS either
-    // curve, so preserve its original easing (the paired-authoring case).
-    // Sampling is only for segments where the axes actually diverge.
-    const sameCurve = next !== undefined && [0, 0.25, 0.5, 0.75, 1].every((fraction) => {
-      const frame = point.frame + (next.frame - point.frame) * fraction;
-      const rx = axisRatio(clip.motionScaleX!, clip.scaleX, frame);
-      const ry = axisRatio(clip.motionScaleY!, clip.scaleY, frame);
-      return rx !== null && ry !== null && Math.abs(rx - ry) <= 1e-9;
-    });
-    const sampled = next !== undefined && !sameCurve
-      && (segmentEasing(clip.motionScaleX! as MotionTrack, point.frame) !== 'linear'
-        || segmentEasing(clip.motionScaleY! as MotionTrack, point.frame) !== 'linear');
+    // Identical ratio curves need no conversion ONLY when the emitted
+    // segment reproduces them: both axes must carry keys at both segment
+    // ends with the same start easing, and that easing must be one the
+    // wire represents (linear writes curve="linear"; every other easing
+    // is omitted and reads back as easeInOut, so paired easeIn/easeOut
+    // still sample). Coincidentally-equal values on differently-keyed
+    // tracks (X easeInOut over 0-60 against Y easeIn over 0-30) do NOT
+    // qualify: the emitted segment would restart X's easing on 0-30.
+    const trackX = clip.motionScaleX! as MotionTrack;
+    const trackY = clip.motionScaleY! as MotionTrack;
+    const easingX = segmentEasing(trackX, point.frame);
+    const easingY = segmentEasing(trackY, point.frame);
+    const hasKeyAt = (track: MotionTrack, frame: number): boolean =>
+      track.some((trackPoint) => trackPoint.frame === frame);
+    const preserveCurve = next !== undefined
+      && easingX === easingY
+      && (easingX === 'linear' || easingX === 'easeInOut')
+      && hasKeyAt(trackX, point.frame) && hasKeyAt(trackX, next.frame)
+      && hasKeyAt(trackY, point.frame) && hasKeyAt(trackY, next.frame)
+      && [0, 0.25, 0.5, 0.75, 1].every((fraction) => {
+        const frame = point.frame + (next.frame - point.frame) * fraction;
+        const rx = axisRatio(clip.motionScaleX!, clip.scaleX, frame);
+        const ry = axisRatio(clip.motionScaleY!, clip.scaleY, frame);
+        return rx !== null && ry !== null && Math.abs(rx - ry) <= 1e-9;
+      });
+    const sampled = next !== undefined && !preserveCurve
+      && (easingX !== 'linear' || easingY !== 'linear');
     push(sampled ? { ...point, easing: 'linear' } : point);
     if (!next) break;
     if (sampled) {
-      const steps = Math.max(2, Math.ceil((next.frame - point.frame) / 15));
-      const interior: number[] = crossing !== null ? [crossing] : [];
-      for (let s = 1; s < steps; s += 1) {
-        interior.push(Math.round(point.frame + ((next.frame - point.frame) * s) / steps));
-      }
-      interior.sort((a, b) => a - b);
-      for (const frame of interior) {
-        if (frame > point.frame && frame < next.frame) {
-          push({ frame, value: 0, easing: 'linear' });
+      // Bound the work by the clip's visible interval and a fixed step
+      // cap: a keyframe at frame 1e9 must not allocate millions of
+      // samples for a 60-frame title. Sampling stops at the clip end
+      // (with a boundary sample AT the end, evaluated exactly); union
+      // points past the end still emit as before, just unsampled.
+      const clipEnd = Number.isFinite(clip.durationFrames)
+        ? clip.startFrame + clip.durationFrames
+        : next.frame;
+      const sampleEnd = Math.min(next.frame, clipEnd);
+      if (sampleEnd > point.frame) {
+        const steps = Math.min(64, Math.max(2, Math.ceil((sampleEnd - point.frame) / 15)));
+        const interior: number[] = crossing !== null && crossing <= sampleEnd ? [crossing] : [];
+        for (let s = 1; s < steps; s += 1) {
+          interior.push(Math.round(point.frame + ((sampleEnd - point.frame) * s) / steps));
+        }
+        if (sampleEnd < next.frame) interior.push(sampleEnd);
+        interior.sort((a, b) => a - b);
+        for (const frame of interior) {
+          if (frame > point.frame && frame < next.frame) {
+            push({ frame, value: 0, easing: 'linear' });
+          }
         }
       }
     } else if (crossing !== null) {
