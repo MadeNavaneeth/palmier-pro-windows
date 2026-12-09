@@ -124,6 +124,29 @@ describe('remove_silence scoped mode', () => {
     expect(video[1]).toMatchObject({ startFrame: 30, durationFrames: 240 });
   });
 
+  it('surfaces a linked locked track refusal instead of reporting no dead air', async () => {
+    const editor = new EditorController();
+    addMedia(editor, 'vid', 'C:\\v.mp4', 'video');
+    addMedia(editor, 'aud', 'D:\\part.mp3', 'audio');
+    const v = editor.addClip({ assetId: 'vid', trackId: 'v1', startFrame: 0, durationFrames: 300 }) as string;
+    const a = editor.addClip({ assetId: 'aud', trackId: 'a1', startFrame: 0, durationFrames: 300 }) as string;
+    editor.linkClips([v, a]);
+    // A locked linked partner that opted out of sync lock: the sync-lock
+    // inference in the scoped sweep cannot see it, but the ripple engine
+    // expands linked partners into the cut and refuses with track-locked.
+    editor.setTrackSyncLocked('v1', false);
+    editor.setTrackLocked('v1', true);
+
+    const result = await new ToolExecutor(editor).execute('remove_silence', { clipIds: [a] });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Video 1');
+    expect(result.error).not.toContain('No dead air');
+    // Nothing was cut anywhere.
+    expect(clipsOnTrack(editor, 'a1')).toHaveLength(1);
+    expect(clipsOnTrack(editor, 'v1')).toHaveLength(1);
+  });
+
   it('routes the legacy clipId form through the linked ripple transaction', async () => {
     const editor = new EditorController();
     addMedia(editor, 'linked', 'G:\\linked.mp4', 'video', 'aac');

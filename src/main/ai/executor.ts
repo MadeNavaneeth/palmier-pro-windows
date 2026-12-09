@@ -642,8 +642,11 @@ export class ToolExecutor {
         }
         const report = this.editor.trimClipEdge(planned.clipId, planned.edge, planned.delta, ripple);
         if (!report) {
+          // In ripple mode the controller recorded why; say that instead of
+          // guessing between headroom and a locked track.
+          const refusal = ripple ? this.editor.getLastRippleRefusal()?.message.replace(/\.$/, '') : undefined;
           notes.push(
-            `${planned.path}: ${planned.edgeName} edge could not move ${planned.delta > 0 ? '+' : ''}${planned.delta} frames (no headroom, or a linked clip sits on a locked track) — skipped.`,
+            `${planned.path}: ${planned.edgeName} edge could not move ${planned.delta > 0 ? '+' : ''}${planned.delta} frames (${refusal ?? 'no headroom, or a linked clip sits on a locked track'}) — skipped.`,
           );
           continue;
         }
@@ -1720,7 +1723,11 @@ export class ToolExecutor {
         const report = this.editor.rippleDeleteClips(args.clipIds);
         return report
           ? { success: true, data: report }
-          : { success: false, error: 'No matching clips found or a selected track is locked.' };
+          : {
+              success: false,
+              error: this.editor.getLastRippleRefusal()?.message
+                ?? 'No matching clips found or a selected track is locked.',
+            };
       }
 
       case 'ripple_delete_gap': {
@@ -1731,7 +1738,11 @@ export class ToolExecutor {
         });
         return report
           ? { success: true, data: report }
-          : { success: false, error: 'Gap is invalid, occupied, blocked, or has no following clips.' };
+          : {
+              success: false,
+              error: this.editor.getLastRippleRefusal()?.message
+                ?? 'Gap is invalid, occupied, blocked, or has no following clips.',
+            };
       }
 
       case 'ripple_delete_ranges': {
@@ -1747,7 +1758,8 @@ export class ToolExecutor {
           ? { success: true, data: report }
           : {
               success: false,
-              error: 'Range extract could not be applied. Check range order, track locks, and affected clips.',
+              error: this.editor.getLastRippleRefusal()?.message
+                ?? 'Range extract could not be applied. Check range order, track locks, and affected clips.',
             };
       }
 
@@ -1761,7 +1773,11 @@ export class ToolExecutor {
         );
         return report
           ? { success: true, data: report }
-          : { success: false, error: 'Ripple trim could not be applied.' };
+          : {
+              success: false,
+              error: this.editor.getLastRippleRefusal()?.message
+                ?? 'Ripple trim could not be applied.',
+            };
       }
 
       case 'trim_clips': {
@@ -3572,11 +3588,19 @@ export class ToolExecutor {
         // The anchor was pre-checked; null here means the engine refused or
         // nothing changed. A locked sync-locked track elsewhere blocks the
         // shift for every pass, which must surface rather than skip quietly.
-        const shiftsLockedTrack = [...tracksById.values()].some(
-          (candidate) => candidate.locked && candidate.syncLocked !== false && candidate.id !== scope.trackId,
-        );
+        // The recorded refusal is read first: a locked LINKED track that
+        // opted out of sync lock still blocks the ripple (the engine expands
+        // linked partners into the cut), but the sync-lock inference below
+        // cannot see it — without the recorded code this refusal used to be
+        // skipped and the sweep reported "No dead air" over found silence.
+        const refusal = this.editor.getLastRippleRefusal();
+        const shiftsLockedTrack = refusal?.code === 'track-locked'
+          || [...tracksById.values()].some(
+            (candidate) => candidate.locked && candidate.syncLocked !== false && candidate.id !== scope.trackId,
+          );
         if (!shiftsLockedTrack) continue;
-        const reason = 'the ripple shifts a locked track';
+        const reason = refusal?.message.replace(/\.$/, '')
+          ?? 'the ripple shifts a locked track';
         if (editedAnyTrack) {
           notes.push(`A later track refused: ${reason}. Earlier tracks were already edited.`);
           break;

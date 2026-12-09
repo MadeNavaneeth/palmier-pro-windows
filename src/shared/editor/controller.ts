@@ -219,6 +219,63 @@ export interface RippleRangesReport {
   removedMarkerIds: string[];
 }
 
+/** Which ripple operation a refusal belongs to. */
+export type RippleOperation =
+  | 'ripple-delete-clips'
+  | 'ripple-delete-gap'
+  | 'ripple-delete-ranges'
+  | 'ripple-trim';
+
+/**
+ * Why a ripple edit produced nothing, mirroring UndoRefusal for undo/redo:
+ * the operations keep returning null (their report shape is an established
+ * contract callers branch on), and the reason rides alongside instead of
+ * widening every return type.
+ *
+ * - 'no-matching-clips' / 'clip-not-found' / 'track-not-found' — the named
+ *   material does not exist in this timeline.
+ * - 'track-locked' — a track the ripple would have to change is locked.
+ * - 'invalid-range' — the span itself is malformed (empty, reversed, or
+ *   non-finite frames), so there is nothing to act on.
+ * - 'range-occupied' — a gap delete was aimed at frames a clip covers; the
+ *   span is not a gap.
+ * - 'neighbor-clamp' — closing the span would drive a following clip into
+ *   the clip before it on a track the ripple must move.
+ * - 'nothing-to-shift' — the span is valid but no clip follows it, so there
+ *   is nothing for the ripple to pull back.
+ * - 'no-change' — the request is well-formed but would move nothing (a zero
+ *   trim distance, or a range that neither cuts nor shifts any clip).
+ * - 'trim-clamped' — a ripple trim clamped to zero: the edge has no room to
+ *   travel (source exhausted, minimum length, or a sync-locked neighbor).
+ * - 'invalid-trim' — the requested trim distance is not a finite number.
+ */
+export type RippleRefusalCode =
+  | 'no-matching-clips'
+  | 'clip-not-found'
+  | 'track-not-found'
+  | 'track-locked'
+  | 'invalid-range'
+  | 'range-occupied'
+  | 'neighbor-clamp'
+  | 'nothing-to-shift'
+  | 'no-change'
+  | 'trim-clamped'
+  | 'invalid-trim';
+
+/**
+ * The most recent ripple refusal. The message is the one sentence every
+ * surface (timeline notice, Agent/MCP receipt) shows verbatim, so it names
+ * tracks — which the user can see in the track headers — and never clip or
+ * track ids; the ids ride in clipIds/trackIds for programmatic callers only.
+ */
+export interface RippleRefusal {
+  code: RippleRefusalCode;
+  message: string;
+  operation: RippleOperation;
+  clipIds: string[];
+  trackIds: string[];
+}
+
 /**
  * True when two clips carry the same own properties. Property mutators may
  * delete keys (a cleared fade, a 'normal' blend mode), so key sets are compared
@@ -851,6 +908,14 @@ export class EditorController {  private project: Project;
    */
   private rippleTimelineMarkers: boolean = DEFAULT_MARKER_SETTINGS.rippleTimelineMarkers;
   /**
+   * Why the most recent ripple operation produced nothing, or null if it
+   * applied. Cleared at the start of every ripple operation (the ripple-trim
+   * recording only in ripple mode, where trimClipEdge is acting as a ripple
+   * op at all), so the getter always describes the last attempt rather than
+   * an older one, and cleared with the history on a document boundary.
+   */
+  private lastRippleRefusal: RippleRefusal | null = null;
+  /**
    * Depth of open `previewFrame` bodies. While non-zero, `execute` applies
    * commands without publishing them, so a live gesture's frames are applied
    * and observed but never reach the shared undo/redo stacks. A counter rather
@@ -1385,6 +1450,7 @@ export class EditorController {  private project: Project;
    */
   forgetHistory(): void {
     this.history.clear();
+    this.lastRippleRefusal = null;
   }
 
   /**
@@ -1421,6 +1487,28 @@ export class EditorController {  private project: Project;
         + 'overwrite work done since. Undo it from the window instead.'
       : 'Cannot redo: the project changed since that step was applied, so redoing it would '
         + 'overwrite work done since. Redo it from the window instead.';
+  }
+
+  /**
+   * Why the most recent ripple operation produced no report, or null when it
+   * applied. The ripple operations keep their established null-on-refusal
+   * shape — callers branch on it everywhere — so the reason rides here,
+   * exactly as getUndoRefusal sits beside undo()'s boolean. Read it
+   * immediately after the call: the next ripple attempt replaces it.
+   */
+  getLastRippleRefusal(): RippleRefusal | null {
+    if (!this.lastRippleRefusal) return null;
+    return {
+      ...this.lastRippleRefusal,
+      clipIds: [...this.lastRippleRefusal.clipIds],
+      trackIds: [...this.lastRippleRefusal.trackIds],
+    };
+  }
+
+  /** Record why a ripple operation is refusing, and return the refusal. */
+  private noteRippleRefusal(refusal: RippleRefusal): null {
+    this.lastRippleRefusal = refusal;
+    return null;
   }
 
   /** Human-readable description of the next undo, or null. */
@@ -1755,9 +1843,37 @@ export class EditorController {  private project: Project;
   }
 
   rippleDeleteClips(clipIds: Iterable<string>): RippleDeleteReport | null {
+    this.lastRippleRefusal = null;
     const ids = new Set(this.expandLinkedClipIds(clipIds));
     const selected = this.scopedTimeline().clips.filter((clip) => ids.has(clip.id));
-    if (selected.length === 0 || !this.canEditClipIds(ids)) return null;
+    if (selected.length === 0) {
+      return this.noteRippleRefusal({
+        code: 'no-matching-clips',
+        message: 'Nothing to ripple-delete: no matching clips were found.',
+        operation: 'ripple-delete-clips',
+        clipIds: [],
+        trackIds: [],
+      });
+    }
+    if (!this.canEditClipIds(ids)) {
+      const tracksById = new Map(this.scopedTimeline().tracks.map((track) => [track.id, track]));
+      const lockedTracks = [...new Set(selected.map((clip) => clip.trackId))]
+        .map((trackId) => tracksById.get(trackId))
+        .filter((track) => track?.locked);
+      const lockedClipIds = selected
+        .filter((clip) => lockedTracks.some((track) => track!.id === clip.trackId))
+        .map((clip) => clip.id);
+      const names = lockedTracks.map((track) => track!.name).join(', ');
+      return this.noteRippleRefusal({
+        code: 'track-locked',
+        message: names
+          ? `Ripple delete refused: a selected clip is on the locked track ${names}. Unlock it and try again.`
+          : 'Ripple delete refused: a selected clip is on a locked track. Unlock it and try again.',
+        operation: 'ripple-delete-clips',
+        clipIds: lockedClipIds,
+        trackIds: lockedTracks.map((track) => track!.id),
+      });
+    }
 
     const globalRanges: RippleRange[] = selected.map((clip) => ({
       start: clip.startFrame,
@@ -1805,16 +1921,50 @@ export class EditorController {  private project: Project;
   }
 
   rippleDeleteGap(trackId: string, range: RippleRange): RippleDeleteReport | null {
+    this.lastRippleRefusal = null;
     const track = this.scopedTimeline().tracks.find((candidate) => candidate.id === trackId);
     const start = asValidFrame(range.start);
     const end = asValidFrame(range.end);
-    if (!track || track.locked || start === null || end === null || end <= start) return null;
+    if (!track) {
+      return this.noteRippleRefusal({
+        code: 'track-not-found',
+        message: 'Ripple delete refused: that track no longer exists.',
+        operation: 'ripple-delete-gap',
+        clipIds: [],
+        trackIds: [trackId],
+      });
+    }
+    if (track.locked) {
+      return this.noteRippleRefusal({
+        code: 'track-locked',
+        message: `Ripple delete refused: the track ${track.name} is locked. Unlock it and try again.`,
+        operation: 'ripple-delete-gap',
+        clipIds: [],
+        trackIds: [trackId],
+      });
+    }
+    if (start === null || end === null || end <= start) {
+      return this.noteRippleRefusal({
+        code: 'invalid-range',
+        message: 'Ripple delete refused: the gap range is invalid.',
+        operation: 'ripple-delete-gap',
+        clipIds: [],
+        trackIds: [trackId],
+      });
+    }
 
     const anchorClips = this.scopedTimeline().clips.filter((clip) => clip.trackId === trackId);
-    if (anchorClips.some((clip) =>
+    const coveringClips = anchorClips.filter((clip) =>
       clip.startFrame < end && clip.startFrame + clip.durationFrames > start
-    )) {
-      return null;
+    );
+    if (coveringClips.length > 0) {
+      return this.noteRippleRefusal({
+        code: 'range-occupied',
+        message: 'Ripple delete refused: that gap is not empty — a clip covers part of it.',
+        operation: 'ripple-delete-gap',
+        clipIds: coveringClips.map((clip) => clip.id),
+        trackIds: [trackId],
+      });
     }
 
     const shifts = new Map<string, Frame>();
@@ -1829,12 +1979,28 @@ export class EditorController {  private project: Project;
         .filter((clip) => clip.startFrame < end)
         .reduce((latest, clip) => Math.max(latest, clip.startFrame + clip.durationFrames), 0);
       const firstMovingStart = Math.min(...moving.map((clip) => clip.startFrame));
-      if (firstMovingStart - shift < stationaryEnd) return null;
+      if (firstMovingStart - shift < stationaryEnd) {
+        return this.noteRippleRefusal({
+          code: 'neighbor-clamp',
+          message: `Ripple delete refused: closing the gap would drive a clip on ${candidate.name} into the one before it.`,
+          operation: 'ripple-delete-gap',
+          clipIds: moving.filter((clip) => clip.startFrame === firstMovingStart).map((clip) => clip.id),
+          trackIds: [candidate.id],
+        });
+      }
 
       for (const clip of moving) shifts.set(clip.id, clip.startFrame - shift);
     }
 
-    if (shifts.size === 0) return null;
+    if (shifts.size === 0) {
+      return this.noteRippleRefusal({
+        code: 'nothing-to-shift',
+        message: 'Ripple delete refused: there are no clips after the gap to pull back.',
+        operation: 'ripple-delete-gap',
+        clipIds: [],
+        trackIds: [trackId],
+      });
+    }
     const clips = this.scopedTimeline().clips.map((clip) => {
       const startFrame = shifts.get(clip.id);
       return startFrame === undefined ? clip : { ...clip, startFrame };
@@ -1848,6 +2014,7 @@ export class EditorController {  private project: Project;
   }
 
   rippleDeleteRanges(trackId: string, ranges: RippleRange[]): RippleRangesReport | null {
+    this.lastRippleRefusal = null;
     const anchorTrack = this.scopedTimeline().tracks.find((track) => track.id === trackId);
     const validRanges = ranges.flatMap((range) => {
       const start = asValidFrame(range.start);
@@ -1855,7 +2022,33 @@ export class EditorController {  private project: Project;
       return start !== null && end !== null && end > start ? [{ start, end }] : [];
     });
     const merged = mergeRippleRanges(validRanges);
-    if (!anchorTrack || anchorTrack.locked || merged.length === 0) return null;
+    if (!anchorTrack) {
+      return this.noteRippleRefusal({
+        code: 'track-not-found',
+        message: 'Range extract refused: that track no longer exists.',
+        operation: 'ripple-delete-ranges',
+        clipIds: [],
+        trackIds: [trackId],
+      });
+    }
+    if (anchorTrack.locked) {
+      return this.noteRippleRefusal({
+        code: 'track-locked',
+        message: `Range extract refused: the track ${anchorTrack.name} is locked. Unlock it and try again.`,
+        operation: 'ripple-delete-ranges',
+        clipIds: [],
+        trackIds: [trackId],
+      });
+    }
+    if (merged.length === 0) {
+      return this.noteRippleRefusal({
+        code: 'invalid-range',
+        message: 'Range extract refused: no valid range was given.',
+        operation: 'ripple-delete-ranges',
+        clipIds: [],
+        trackIds: [trackId],
+      });
+    }
 
     const clearTrackIds = new Set(
       this.scopedTimeline().tracks
@@ -1890,10 +2083,25 @@ export class EditorController {  private project: Project;
       }
     }
 
-    if (this.scopedTimeline().tracks.some((track) =>
+    const lockedClearTracks = this.scopedTimeline().tracks.filter((track) =>
       clearTrackIds.has(track.id) && track.locked
-    )) {
-      return null;
+    );
+    if (lockedClearTracks.length > 0) {
+      const names = lockedClearTracks.map((track) => track.name).join(', ');
+      return this.noteRippleRefusal({
+        code: 'track-locked',
+        message: `Range extract refused: the ripple would change the locked track ${names}. Unlock it and try again.`,
+        operation: 'ripple-delete-ranges',
+        clipIds: this.scopedTimeline().clips
+          .filter((clip) =>
+            lockedClearTracks.some((track) => track.id === clip.trackId)
+            && merged.some((range) =>
+              range.start < clip.startFrame + clip.durationFrames && range.end > clip.startFrame
+            ),
+          )
+          .map((clip) => clip.id),
+        trackIds: lockedClearTracks.map((track) => track.id),
+      });
     }
 
     const removedClipIds: string[] = [];
@@ -1970,7 +2178,15 @@ export class EditorController {  private project: Project;
       });
     });
 
-    if (!changed) return null;
+    if (!changed) {
+      return this.noteRippleRefusal({
+        code: 'no-change',
+        message: 'Range extract refused: the range does not cut or shift any clips.',
+        operation: 'ripple-delete-ranges',
+        clipIds: [],
+        trackIds: [trackId],
+      });
+    }
     const markers = this.rippleMarkersClosing(
       [...clearTrackIds].map(() => merged),
     );
@@ -2065,15 +2281,54 @@ export class EditorController {  private project: Project;
     ripple = false,
     scope: 'linked' | 'single' = 'linked',
   ): RippleTrimReport | null {
+    // Only a ripple trim records a refusal: in plain mode this operation is
+    // an ordinary trim, and a clamped drag frame is not a refused ripple.
+    if (ripple) this.lastRippleRefusal = null;
     const lead = this.findClipById(clipId);
     const requestedDelta = Math.round(deltaFrames);
-    if (!lead || !Number.isFinite(requestedDelta) || requestedDelta === 0) return null;
+    if (!lead || !Number.isFinite(requestedDelta) || requestedDelta === 0) {
+      if (ripple) {
+        this.noteRippleRefusal({
+          code: !lead ? 'clip-not-found' : !Number.isFinite(requestedDelta) ? 'invalid-trim' : 'no-change',
+          message: !lead
+            ? 'Ripple trim refused: that clip no longer exists.'
+            : !Number.isFinite(requestedDelta)
+              ? 'Ripple trim refused: the trim distance is not a valid number.'
+              : 'Ripple trim refused: the trim distance is zero.',
+          operation: 'ripple-trim',
+          clipIds: [clipId],
+          trackIds: lead ? [lead.trackId] : [],
+        });
+      }
+      return null;
+    }
 
     // J/L affordance: Alt-trim scopes to the grabbed half only, so the audio
     // side of a linked pair can extend past the picture (or vice versa) while
     // the pair keeps moving together afterwards.
     const targetIds = new Set(scope === 'single' ? [clipId] : this.expandLinkedClipIds([clipId]));
-    if (!this.canEditClipIds(targetIds)) return null;
+    if (!this.canEditClipIds(targetIds)) {
+      if (ripple) {
+        const tracksById = new Map(this.scopedTimeline().tracks.map((track) => [track.id, track]));
+        const lockedClips = this.scopedTimeline().clips.filter(
+          (clip) => targetIds.has(clip.id) && tracksById.get(clip.trackId)?.locked,
+        );
+        const lockedTracks = [...new Set(lockedClips.map((clip) => clip.trackId))]
+          .map((trackId) => tracksById.get(trackId))
+          .filter((track) => track !== undefined);
+        const names = lockedTracks.map((track) => track.name).join(', ');
+        this.noteRippleRefusal({
+          code: 'track-locked',
+          message: names
+            ? `Ripple trim refused: a clip in the trim is on the locked track ${names}. Unlock it and try again.`
+            : 'Ripple trim refused: a clip in the trim is on a locked track. Unlock it and try again.',
+          operation: 'ripple-trim',
+          clipIds: lockedClips.map((clip) => clip.id),
+          trackIds: lockedTracks.map((track) => track.id),
+        });
+      }
+      return null;
+    }
     const targets = this.scopedTimeline().clips.filter((clip) => targetIds.has(clip.id));
     const durationDeltaRequested = edge === 'right' ? requestedDelta : -requestedDelta;
 
@@ -2133,7 +2388,22 @@ export class EditorController {  private project: Project;
       maxDurationDelta,
       Math.max(minDurationDelta, durationDeltaRequested),
     );
-    if (!Number.isFinite(durationDelta) || durationDelta === 0) return null;
+    if (!Number.isFinite(durationDelta) || durationDelta === 0) {
+      if (ripple) {
+        this.noteRippleRefusal({
+          code: 'trim-clamped',
+          message: durationDeltaRequested < 0
+            ? 'Ripple trim refused: the clip cannot get any shorter — it is already at its minimum length or a following clip is in the way.'
+            : edge === 'right'
+              ? 'Ripple trim refused: there is no more source material after the clip to extend into.'
+              : 'Ripple trim refused: there is no more source material before the clip to extend into.',
+          operation: 'ripple-trim',
+          clipIds: [...targetIds],
+          trackIds: [...targetTrackIds],
+        });
+      }
+      return null;
+    }
 
     const shifts = new Map<string, Frame>();
     if (ripple) {
@@ -4908,6 +5178,7 @@ export class EditorController {  private project: Project;
       )),
     ));
     this.history.clear();
+    this.lastRippleRefusal = null;
     this.unhistoryedWrites = 0;
     this.settingsSnapshot = null;
     this.activeTimelinePath = [];
@@ -5000,6 +5271,7 @@ export class EditorController {  private project: Project;
   reset(): void {
     this.project = createEmptyProject();
     this.history.clear();
+    this.lastRippleRefusal = null;
     this.unhistoryedWrites = 0;
     this.settingsSnapshot = null;
     this.activeTimelinePath = [];

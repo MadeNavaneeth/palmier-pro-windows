@@ -78,6 +78,22 @@ describe('removeSilenceForClip reporting', () => {
     expect(framesOnTrackA1()).toBe(120);
   });
 
+  it('reports a clip deleted during detection instead of an unrelated stale refusal', async () => {
+    const store = seed();
+    const controller = store.getState().controller;
+    // An unrelated earlier ripple refusal sits on the controller; it must
+    // never surface as this clip's silence error.
+    expect(controller.rippleDeleteClips(['missing'])).toBeNull();
+    detectSilence.mockImplementation(async () => {
+      controller.removeClip('clip-1');
+      return { success: true, ranges: [{ startSec: 6, endSec: 7 }] };
+    });
+
+    const outcome = await store.getState().removeSilenceForClip('clip-1');
+
+    expect(outcome).toEqual({ removed: 0, error: 'Clip not found' });
+  });
+
   it('reports detected silence that lies outside the trim window, not an absence', async () => {
     // Source 1..3s is before this clip's 5s in point.
     detectSilence.mockResolvedValue({ success: true, ranges: [{ startSec: 1, endSec: 3 }] });
