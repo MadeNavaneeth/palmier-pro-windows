@@ -6,6 +6,7 @@ import { Timeline } from './components/Timeline';
 import { Preview } from './components/Preview';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { OnboardingTour } from './components/OnboardingTour';
+import { EditorOnboardingGuide } from './components/EditorOnboardingGuide';
 import { ChatPanel, SettingsPanel } from './components/ai';
 import { Inspector } from './components/Inspector';
 import { ExportPanel } from './components/ExportDialog';
@@ -381,6 +382,8 @@ function MainWorkspace() {
       <SettingsPanel />
       <ShortcutHelpDialog isOpen={shortcutHelpOpen} onClose={closeShortcutHelp} />
       <CommandPalette />
+      {/* Shown once, after the welcome tour and the first project open. */}
+      <EditorOnboardingGuide />
     </div>
   );
 }
