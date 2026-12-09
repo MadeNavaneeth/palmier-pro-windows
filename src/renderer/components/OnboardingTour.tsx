@@ -10,16 +10,16 @@
 
 import React, { useState } from 'react';
 
-const STORAGE_KEY = 'palmier.onboarding.dismissed';
+export const WELCOME_TOUR_STORAGE_KEY = 'palmier.onboarding.dismissed';
 const STEPS = [
   { title: 'Welcome screen', body: 'Select Skip tour to return to the welcome screen, where you can choose New Project to start with an empty project or Open Project to open a saved project.' },
   { title: 'New Project', body: 'New Project starts a new, empty project.' },
   { title: 'Open Project', body: 'Open Project opens a saved project file.' },
 ] as const;
 
-function isDismissed(): boolean {
+export function isWelcomeTourDismissed(): boolean {
   try {
-    return window.localStorage?.getItem(STORAGE_KEY) === '1';
+    return window.localStorage?.getItem(WELCOME_TOUR_STORAGE_KEY) === '1';
   } catch {
     return false;
   }
@@ -27,13 +27,13 @@ function isDismissed(): boolean {
 
 function dismiss(): void {
   try {
-    window.localStorage?.setItem(STORAGE_KEY, '1');
+    window.localStorage?.setItem(WELCOME_TOUR_STORAGE_KEY, '1');
   } catch { /* quota */ }
 }
 
 export function OnboardingTour() {
   const [index, setIndex] = useState(0);
-  const [visible, setVisible] = useState(() => !isDismissed());
+  const [visible, setVisible] = useState(() => !isWelcomeTourDismissed());
   if (!visible) return null;
 
   const step = STEPS[index];
