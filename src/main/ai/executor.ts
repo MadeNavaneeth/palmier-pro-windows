@@ -725,7 +725,23 @@ export class ToolExecutor {
             return clip ? [[id, clip] as const] : [];
           }),
         );
-        const report = this.editor.trimClipEdge(planned.clipId, planned.edge, planned.delta, ripple);
+        // Absolute frames are re-read from the live clip in non-ripple mode:
+        // an earlier edit in this batch may have overwritten part of this
+        // clip, and reusing the precomputed delta would land the edge at the
+        // wrong frame. Ripple keeps the planned amount-based delta.
+        let effectiveDelta = planned.delta;
+        let effectiveRequestedDurationDelta = planned.requestedDurationDelta;
+        if (!ripple) {
+          const liveEdgeFrame =
+            planned.edge === 'right' ? live.startFrame + live.durationFrames : live.startFrame;
+          effectiveDelta = planned.requestedFrame - liveEdgeFrame;
+          effectiveRequestedDurationDelta = planned.edge === 'right' ? effectiveDelta : -effectiveDelta;
+          if (effectiveDelta === 0) {
+            notes.push(`${planned.path}: ${planned.edgeName} edge already at frame ${planned.requestedFrame} after an earlier overwrite — skipped.`);
+            continue;
+          }
+        }
+        const report = this.editor.trimClipEdge(planned.clipId, planned.edge, effectiveDelta, ripple);
         if (!report) {
           // In ripple mode the controller recorded why; say that instead of
           // guessing between headroom and a locked track.
@@ -735,9 +751,9 @@ export class ToolExecutor {
           );
           continue;
         }
-        if (report.durationDelta !== planned.requestedDurationDelta) {
+        if (report.durationDelta !== effectiveRequestedDurationDelta) {
           notes.push(
-            `${planned.path}: ${planned.edgeName} edge clamped to ${Math.abs(report.durationDelta)} of the requested ${Math.abs(planned.requestedDurationDelta)} frames.`,
+            `${planned.path}: ${planned.edgeName} edge clamped to ${Math.abs(report.durationDelta)} of the requested ${Math.abs(effectiveRequestedDurationDelta)} frames.`,
           );
         }
 
@@ -795,7 +811,7 @@ export class ToolExecutor {
         // new span overlaps on that track — through the same span-clearing the
         // overwrite-placement mode uses, so partially overlapped neighbors are
         // split and the covered middle dropped with source mapping intact.
-        if (!ripple) {
+        if (!ripple && report.durationDelta > 0) {
           const lead = this.editor.getClips().find((c) => c.id === planned.clipId);
           if (lead) {
             // The span is the extended clip's new span inset by one frame at
@@ -808,6 +824,7 @@ export class ToolExecutor {
             const overwrite = this.editor.overwriteClearSpan(
               span,
               this.editor.expandLinkedClipIds([planned.clipId]),
+              [...new Set([...clipsBefore.values()].map((clip) => clip.trackId))],
             );
             if (overwrite === null) {
               notes.push(

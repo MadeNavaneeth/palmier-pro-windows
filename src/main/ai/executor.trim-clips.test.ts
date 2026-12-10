@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { AddTrackCommand } from '../../shared/editor/commands';
 import { EditorController } from '../../shared/editor/controller';
 import { ToolExecutor } from './executor';
 
@@ -375,5 +376,58 @@ describe('trim_clips tool', () => {
     expect(bAfter.inPoint).toBe(0);
     const data = result.data as { notes: string[] };
     expect(data.notes.join('\n')).toMatch(/overwrote/);
+  });
+
+  it('leaves an overlapping neighbor alone when the start edge trims inward', async () => {
+    const { ctrl, executor, b } = await executorOnLeftExtensiblePair();
+    // An independent clip overlapping b on the same track (addClip permits
+    // the placement). An inward trim only shortens b; it must not clear c.
+    const c = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 45, durationFrames: 10 });
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 40 }],
+    });
+
+    expect(result.success).toBe(true);
+    const bAfter = ctrl.getClips().find((clip) => clip.id === b)!;
+    expect(bAfter.startFrame).toBe(40);
+    const cAfter = ctrl.getClips().find((clip) => clip.id === c)!;
+    expect(cAfter.startFrame).toBe(45);
+    expect(cAfter.durationFrames).toBe(10);
+  });
+
+  it('does not clear an independent clip on an unrelated track when extending', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+    ctrl.execute(new AddTrackCommand({
+      id: 'v2', name: 'Video 2', type: 'video', locked: false, visible: true, syncLocked: true, order: 2,
+    }));
+    const c = ctrl.addClip({ assetId: 'asset', trackId: 'v2', startFrame: 35, durationFrames: 10 });
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 20 }],
+    });
+
+    expect(result.success).toBe(true);
+    // a on b's track is trimmed by the overwrite; c on v2 is untouched.
+    expect(ctrl.getClips().find((clip) => clip.id === a)!.durationFrames).toBe(20);
+    const cAfter = ctrl.getClips().find((clip) => clip.id === c)!;
+    expect(cAfter.startFrame).toBe(35);
+    expect(cAfter.durationFrames).toBe(10);
+  });
+
+  it('recomputes a later absolute trim after an earlier overwrite moved its clip', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+
+    const result = await executor.execute('trim_clips', {
+      edits: [
+        { clipId: b, startFrame: 20 }, // overwrites a down to [0,20)
+        { clipId: a, endFrame: 15 },
+      ],
+    });
+
+    expect(result.success).toBe(true);
+    const aAfter = ctrl.getClips().find((clip) => clip.id === a)!;
+    expect(aAfter.startFrame + aAfter.durationFrames).toBe(15);
+    expect(ctrl.getClips().find((clip) => clip.id === b)!.startFrame).toBe(20);
   });
 });
