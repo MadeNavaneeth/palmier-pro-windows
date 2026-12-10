@@ -39,6 +39,7 @@ import { applyFcpxmlPlan, type ApplyFcpxmlResult } from '../../shared/fcpxml/app
 import { applyCaptionCues } from '../../shared/captions/apply';
 import { CaptionPrepQueue } from '../../shared/captions/prep';
 import {
+  CAPTION_CLOSE_GAP_DEFAULT_SEC,
   CAPTION_PLAN_LIMITS,
   normalizeCaptionPlanOptions,
   type CaptionPlanOptions,
@@ -1205,6 +1206,67 @@ export function CaptionAudioTrackField({
   );
 }
 
+/**
+ * Close-gaps budget slider for the Captions tab (#510). The planner
+ * default (0.5s) applies while the stored plan has no value, so an
+ * untouched field sends exactly what generation always sent; 0 is a real
+ * choice that keeps caption ranges exact. Values are narrowed the same
+ * way the plan is narrowed for transcription and placement, so a stored
+ * value outside 0-2s reads back as the default instead of feeding the
+ * placement math.
+ */
+export function resolveCaptionCloseGapSec(value: number | undefined): number {
+  return normalizeCaptionPlanOptions({ closeGapSec: value }).closeGapSec
+    ?? CAPTION_CLOSE_GAP_DEFAULT_SEC;
+}
+
+function captionCloseGapAriaText(sec: number): string {
+  return sec === 0 ? '0 seconds, off. Gaps stay exact' : `${sec} seconds`;
+}
+
+/**
+ * Slider for the close-gaps budget (0-2s). The readout carries the unit,
+ * and the hint says what the 0 end means so turning the budget off is not
+ * a mystery. Step 0.05s: fine enough to land on the historic fractional
+ * budgets (0.25s, 0.5s) the planner keeps, coarse enough to drag.
+ */
+export function CaptionCloseGapField({
+  value, onChange, disabled,
+}: {
+  value: number | undefined;
+  onChange: (value: number) => void;
+  disabled: boolean;
+}) {
+  const sec = resolveCaptionCloseGapSec(value);
+  return (
+    <Field label="Close gaps">
+      <div className="flex items-center gap-2">
+        <input
+          type="range"
+          min={CAPTION_PLAN_LIMITS.closeGapSec.min}
+          max={CAPTION_PLAN_LIMITS.closeGapSec.max}
+          step={0.05}
+          value={sec}
+          onChange={(event) => onChange(Number(event.target.value))}
+          disabled={disabled}
+          data-caption-close-gap
+          aria-label="Close gaps in seconds"
+          aria-valuetext={captionCloseGapAriaText(sec)}
+          className="min-w-0 flex-1 accent-accent"
+        />
+        <span className="w-10 shrink-0 text-right text-[11px] tabular-nums text-text-primary">
+          {`${sec} s`}
+        </span>
+      </div>
+      <p className="mt-1 text-[10px] text-text-muted">
+        {sec === 0
+          ? 'Off. Gaps stay exact.'
+          : 'Stretch captions across gaps up to this long. Set 0 to keep gaps exact.'}
+      </p>
+    </Field>
+  );
+}
+
 function CaptionsPanel() {
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
@@ -1715,6 +1777,11 @@ function CaptionsPanel() {
                 </Field>
               </div>
             </div>
+            <CaptionCloseGapField
+              value={plan.closeGapSec}
+              onChange={(closeGapSec) => setPlan((current) => ({ ...current, closeGapSec }))}
+              disabled={busy}
+            />
             {runProgress !== null && runProgress.ratio !== null && (
               <div className="flex items-center gap-2" data-transcribe-progress>
                 <div className="h-1 min-w-0 flex-1 overflow-hidden rounded bg-surface-3">
