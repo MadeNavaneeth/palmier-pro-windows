@@ -1200,6 +1200,15 @@ export function attachSessionEditorPush(session: Session): void {
         : collapsedKind === 'edit' && !forceUntagged && revisionDiff === 1
           ? session.controller.getUndoEntryId()
           : null;
+      // An undo that empties the stack has no destination entry to tag: the
+      // broadcast would arrive untagged and be adopted as a fresh local
+      // step over the very shadow it should settle to redo. Stamp the entry
+      // that moved instead, so the receiver can settle exactly that step.
+      const mainUndoneEntryId = collapsedKind === 'edit' && !forceUntagged
+        && mainEntryId === null && mainEntryIds === null && revisionDiff === 1
+        && currentUndoIds.length === 0 && lastSentUndoIds.length === 1
+        ? lastSentUndoIds[0]
+        : null;
       lastSentRevision = revision;
       lastSentUndoIds = currentUndoIds;
       lastSentNextEntryId = session.controller.getNextHistoryEntryId();
@@ -1224,6 +1233,7 @@ export function attachSessionEditorPush(session: Session): void {
         // already confirmed this exact payload as a sibling snapshot must
         // still register the synthetic identity (see useEditorSync).
         ...(syntheticBroadcast && mainEntryId !== null ? { transferredBranch: true } : {}),
+        ...(mainUndoneEntryId === null ? {} : { mainUndoneEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
         ...(documentEpoch > 0 ? { documentEpoch } : {}),
       };

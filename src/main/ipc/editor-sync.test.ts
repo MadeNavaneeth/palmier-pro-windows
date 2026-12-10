@@ -1066,4 +1066,32 @@ describe('closed branch transfer broadcast (#331)', () => {
     expect(JSON.parse(last.args[0] as string).name).toBe('Survivor edit');
     expect(last.args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 4 });
   });
+
+  it('7d. stamps the undone entry when an undo empties the main stack', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+    reportHistory(1, []);
+    const initialName = session.controller.getProject().name;
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Only' });
+    const onlyId = session.controller.getUndoEntryId()!;
+    await settle();
+    expect(main.calls[main.calls.length - 1]!.args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 1, mainEntryId: onlyId,
+    });
+    reportHistory(1, [{ kind: 'main', mainEntryId: onlyId }]);
+
+    // Agent undo of the sole entry: no destination id exists to tag, so the
+    // broadcast names the entry that moved to redo instead of arriving
+    // untagged for the survivor to adopt as a fresh local step.
+    expect(session.controller.undo()).toBe(true);
+    await settle();
+    const last = main.calls[main.calls.length - 1]!;
+    expect(JSON.parse(last.args[0] as string).name).toBe(initialName);
+    expect(last.args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 2, mainUndoneEntryId: onlyId,
+    });
+  });
 });

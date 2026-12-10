@@ -1061,6 +1061,43 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('settles the sole shadow when a main undo empties the stack', async () => {
+    const before = createEmptyProject('Before only');
+    const after = projectWithWork('Only entry');
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => (
+      direction === 'undo'
+        ? { success: true, data: before }
+        : { success: true, data: after, entryId: 10 }
+    ));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    window.apply(JSON.stringify(after), { source: 'main', kind: 'edit', mainEntryId: 10 });
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 10 });
+
+    // Agent undo in main emptied its stack: the broadcast names the entry
+    // that moved to redo. The shadow settles across instead of the restored
+    // snapshot stacking as a new local step over it.
+    window.apply(JSON.stringify(before), {
+      source: 'main', kind: 'edit', mainUndoneEntryId: 10,
+    });
+    expect(controller().getProject().name).toBe('Before only');
+    expect(controller().getHistorySnapshot()).toEqual([]);
+    expect(controller().getHistoryRedoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().canUndo()).toBe(false);
+    expect(controller().canRedo()).toBe(true);
+    expect(window.pushes).toEqual([]);
+
+    // The UI redo delegates the settled step back to main.
+    useTimelineStore.getState().redo();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledWith('redo', 10);
+    expect(controller().getProject().name).toBe('Only entry');
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 10 });
+    window.sync.dispose();
+  });
+
   it('keeps both stacks intact and shows main’s reason when it refuses', async () => {
     const after = projectWithWork('After agent');
     const reason = 'Cannot undo: the project changed since that step was applied, so undoing '

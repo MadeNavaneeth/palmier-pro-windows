@@ -94,6 +94,13 @@ interface MainSyncMetadata {
    */
   mainEntryIds?: number[];
   /**
+   * The main entry an undo moved to redo when that undo emptied main's undo
+   * stack, so there is no destination entry to name in mainEntryId. The
+   * receiver settles exactly that shadow step to its redo stack instead of
+   * adopting the restored snapshot as a new local step over it.
+   */
+  mainUndoneEntryId?: number;
+  /**
    * Present only on the one broadcast that materializes a closed window's
    * branch as a synthetic main step. An ordinary tagged echo keeps the
    * snapshot dedupe; this identity must register even when the payload was
@@ -142,6 +149,7 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
     kind?: unknown;
     mainEntryId?: unknown;
     mainEntryIds?: unknown;
+    mainUndoneEntryId?: unknown;
     filePath?: unknown;
     sequence?: unknown;
   };
@@ -159,6 +167,12 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
     && (typeof candidate.mainEntryId !== 'number'
       || !Number.isSafeInteger(candidate.mainEntryId)
       || candidate.mainEntryId < 1)) {
+    return false;
+  }
+  if (candidate.mainUndoneEntryId !== undefined
+    && (typeof candidate.mainUndoneEntryId !== 'number'
+      || !Number.isSafeInteger(candidate.mainUndoneEntryId)
+      || candidate.mainUndoneEntryId < 1)) {
     return false;
   }
   // Same whole-tag rule for a grouped turn: a group that cannot be enumerated
@@ -1413,6 +1427,26 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           && !hasUnsentLocalEdit()) {
           adoptDocumentSwitch(project, echoSwitchEpoch);
         }
+        // The sole-entry undo broadcast can likewise arrive as an echo
+        // (this window already confirmed the restored snapshot): settle
+        // the named shadow to redo in place instead of deduping it away.
+        if (isMainSyncMetadata(metadata) && metadata.kind === 'edit'
+          && metadata.mainUndoneEntryId !== undefined && echoSwitchEpoch === undefined
+          && !pendingLocal && outstandingTransmissions === 0
+          && !hasUnsentLocalEdit()) {
+          const echoTopOrigin = controller.undoOrigin();
+          if (echoTopOrigin !== null && !echoTopOrigin.mainEntryIds
+            && echoTopOrigin.mainEntryId === metadata.mainUndoneEntryId) {
+            adopting = true;
+            try {
+              controller.settleDelegatedUndo();
+              controller.setProjectAnnounced(project as never);
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+          }
+        }
         // An echo can also be the first carrier of a NEW main history
         // identity for a project this window already confirmed: a sibling
         // adopted the panel's branch snapshot silently, and main's
@@ -1565,6 +1599,29 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // the local transport's move would give it.
         adoptRendererState(project, false);
         return;
+      }
+
+      // An undo that emptied main's stack names the entry it moved to redo
+      // instead of a destination entry: settle exactly that shadow step
+      // across, rather than adopting the restored snapshot as a new local
+      // step over it (which would strand the shadow on undo and make
+      // main's redo prefix check refuse the replay forever).
+      if (isMainSyncMetadata(metadata) && metadata.kind === 'edit'
+        && metadata.mainUndoneEntryId !== undefined) {
+        const topOrigin = controller.undoOrigin();
+        if (topOrigin !== null && !topOrigin.mainEntryIds
+          && topOrigin.mainEntryId === metadata.mainUndoneEntryId) {
+          adopting = true;
+          try {
+            controller.settleDelegatedUndo();
+            controller.setProjectAnnounced(project as never);
+          } finally {
+            adopting = false;
+          }
+          useTimelineStore.getState().syncFromController();
+          mirror.markConfirmed(incoming);
+          return;
+        }
       }
 
       // A tagged edit is not always a NEW main step: after an agent undo or

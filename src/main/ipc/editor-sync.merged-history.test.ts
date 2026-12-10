@@ -757,6 +757,24 @@ describe('closed branch transfer into main', () => {
     expect(session.controller.canRedo()).toBe(false);
   });
 
+  it('1b. materializes a sole-entry transfer on an empty main stack', () => {
+    const session = setup([1, 2]);
+    const initialProject = session.controller.getProject();
+    sync(2, { ...initialProject, name: 'Branch' }, registration([
+      { kind: 'local', id: 10, name: 'moveClip' },
+    ], { instanceId: 'window-2' }));
+    expect(transferClosedBranch(session, 2)).toBe(true);
+    session.windows.delete(2);
+    const syntheticId = session.controller.getUndoEntryId()!;
+    report(1, registration([{ kind: 'main', mainEntryId: syntheticId }]));
+    expect(session.controller.undo()).toBe(true);
+    expect(session.controller.getProject()).toEqual(initialProject);
+    expect(session.controller.canUndo()).toBe(false);
+    report(1, registration([], { redo: [{ kind: 'main', mainEntryId: syntheticId }] }));
+    expect(session.controller.redo()).toBe(true);
+    expect(session.controller.getProject().name).toBe('Branch');
+  });
+
   it('2a. refuses when an agent edit moved the base after the branch', () => {
     const { session, branchProject, branchReg } = branchSetup();
     mainSideEdit(session, 'Agent after');
