@@ -81,6 +81,12 @@ import {
   sanitizeTitleVariationWght,
 } from '../../shared/editor/title';
 import {
+  applyTitleStyleBackgroundPatch,
+  applyTitleStyleOutlinePatch,
+  hasTitleStylePatchFields,
+  mergeTitleStylePatch,
+} from './title-style-patch';
+import {
   applyGradePresetTo,
   capturePresetFromClip,
   parseGradePresetPropagateMode,
@@ -1169,32 +1175,37 @@ export class ToolExecutor {
                 text: entry.text,
               });
               if (!newClipId) return '';
+              // Nested style patch (#330) converges onto the flat fields
+              // here, at the tool boundary only: nested wins per field,
+              // flat-only entries merge to themselves unchanged.
+              const style = mergeTitleStylePatch(entry, entry.style);
               const styleFields = [
-                entry.fontSize !== undefined, entry.color !== undefined,
-                entry.bold !== undefined, entry.fontFamily !== undefined,
-                entry.align !== undefined, entry.x !== undefined, entry.y !== undefined,
+                style.fontSize !== undefined, style.color !== undefined,
+                style.bold !== undefined, style.fontFamily !== undefined,
+                style.align !== undefined, entry.x !== undefined, entry.y !== undefined,
                 entry.backgroundColor !== undefined,
-                entry.backgroundPadding !== undefined, entry.lineSpacing !== undefined,
-                entry.fontCase !== undefined, entry.tracking !== undefined,
-                entry.shadowEnabled !== undefined, entry.shadowColor !== undefined,
-                entry.shadowOpacity !== undefined, entry.shadowOffsetX !== undefined,
-                entry.shadowOffsetY !== undefined, entry.shadowBlur !== undefined,
+                style.backgroundPadding !== undefined, style.lineSpacing !== undefined,
+                style.fontCase !== undefined, style.tracking !== undefined,
+                style.shadowEnabled !== undefined, style.shadowColor !== undefined,
+                style.shadowOpacity !== undefined, style.shadowOffsetX !== undefined,
+                style.shadowOffsetY !== undefined, style.shadowBlur !== undefined,
+                hasTitleStylePatchFields(entry.style),
                 entry.fillMode !== undefined,
-                entry.blurRadius !== undefined, entry.tiltX !== undefined,
+                style.blurRadius !== undefined, entry.tiltX !== undefined,
                 entry.tiltY !== undefined,
                 entry.variationWght !== undefined, entry.variationWdth !== undefined,
                 entry.variationSlnt !== undefined, entry.variationItal !== undefined,
               ];
               if (styleFields.some(Boolean)) {
                 this.editor.applyClipProperties([newClipId], 'Style title', (draft) => {
-                  if (entry.fontSize !== undefined) {
-                    draft.titleSizeRatio = entry.fontSize / this.editor.getProject().settings.height;
+                  if (style.fontSize !== undefined) {
+                    draft.titleSizeRatio = style.fontSize / this.editor.getProject().settings.height;
                   }
-                  if (entry.color !== undefined) draft.titleColor = entry.color;
-                  if (entry.bold !== undefined) draft.titleBold = entry.bold;
-                  if (entry.fontFamily !== undefined) draft.titleFontFamily = entry.fontFamily;
-                  if (entry.align !== undefined) {
-                    draft.titleAlign = entry.align as 'left' | 'center' | 'right';
+                  if (style.color !== undefined) draft.titleColor = style.color;
+                  if (style.bold !== undefined) draft.titleBold = style.bold;
+                  if (style.fontFamily !== undefined) draft.titleFontFamily = style.fontFamily;
+                  if (style.align !== undefined) {
+                    draft.titleAlign = style.align;
                   }
                   // Alignment-relative anchor (#509): when either coordinate
                   // is set, the omitted one defaults to the centred 0.5
@@ -1216,32 +1227,38 @@ export class ToolExecutor {
                   if (entry.backgroundColor !== undefined) {
                     draft.titleBackgroundColor = entry.backgroundColor;
                   }
-                  if (entry.backgroundPadding !== undefined) {
-                    draft.titleBackgroundPadding = entry.backgroundPadding;
+                  if (style.backgroundPadding !== undefined) {
+                    draft.titleBackgroundPadding = style.backgroundPadding;
                   }
-                  if (entry.lineSpacing !== undefined) draft.titleLineSpacing = entry.lineSpacing;
-                  if (entry.fontCase !== undefined) draft.titleFontCase = entry.fontCase;
-                  if (entry.tracking !== undefined) {
-                    const clean = sanitizeTitleTracking(entry.tracking);
+                  if (style.lineSpacing !== undefined) draft.titleLineSpacing = style.lineSpacing;
+                  if (style.fontCase !== undefined) draft.titleFontCase = style.fontCase;
+                  if (style.tracking !== undefined) {
+                    const clean = sanitizeTitleTracking(style.tracking);
                     if (clean === undefined) delete draft.titleTracking;
                     else draft.titleTracking = clean;
                   }
                   applyTitleShadowPatch(draft, {
-                    enabled: entry.shadowEnabled, color: entry.shadowColor,
-                    opacity: entry.shadowOpacity, offsetX: entry.shadowOffsetX,
-                    offsetY: entry.shadowOffsetY, blur: entry.shadowBlur,
+                    enabled: style.shadowEnabled, color: style.shadowColor,
+                    opacity: style.shadowOpacity, offsetX: style.shadowOffsetX,
+                    offsetY: style.shadowOffsetY, blur: style.shadowBlur,
                   });
+                  if (entry.style?.background) {
+                    applyTitleStyleBackgroundPatch(draft, entry.style.background);
+                  }
+                  if (entry.style?.outline) {
+                    applyTitleStyleOutlinePatch(draft, entry.style.outline);
+                  }
                   // Absent stays solid; there is no explicit color entry here.
                   // Absent stays solid; there is no explicit color entry here.
                   // Upstream #530: entering footage stamps the matte into
-                  // the text color (entry.color here, else black).
+                  // the text color (the merged color here, else black).
                   if (entry.fillMode !== undefined) {
-                    applyTitleFillMode(draft, entry.fillMode, entry.color);
+                    applyTitleFillMode(draft, entry.fillMode, style.color);
                   }
-                  if (entry.blurRadius !== undefined) {
+                  if (style.blurRadius !== undefined) {
                     // 0 clears rather than storing a no-op radius.
-                    if (entry.blurRadius === 0) delete draft.titleBlurRadius;
-                    else draft.titleBlurRadius = entry.blurRadius;
+                    if (style.blurRadius === 0) delete draft.titleBlurRadius;
+                    else draft.titleBlurRadius = style.blurRadius;
                   }
                   if (entry.tiltX !== undefined) {
                     if (entry.tiltX === 0) delete draft.titleTiltXDeg;
@@ -1360,7 +1377,11 @@ export class ToolExecutor {
           if (args.text !== undefined && !sanitizeTitleText(args.text)) {
             return { success: false, error: 'Title text is invalid.' };
           }
-          const styleFields = [args.fontSize, args.color, args.bold, args.fontFamily, args.align, args.x, args.y, args.backgroundColor, args.backgroundPadding, args.lineSpacing, args.fontCase, args.tracking, args.shadowEnabled, args.shadowColor, args.shadowOpacity, args.shadowOffsetX, args.shadowOffsetY, args.shadowBlur, args.fillMode, args.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal];
+          // Nested style patch (#330) converges onto the flat fields at
+          // the tool boundary only: nested wins per field, flat-only
+          // calls merge to themselves unchanged.
+          const style = mergeTitleStylePatch(args, args.style);
+          const styleFields = [style.fontSize, style.color, style.bold, style.fontFamily, style.align, args.x, args.y, args.backgroundColor, style.backgroundPadding, style.lineSpacing, style.fontCase, style.tracking, style.shadowEnabled, style.shadowColor, style.shadowOpacity, style.shadowOffsetX, style.shadowOffsetY, style.shadowBlur, hasTitleStylePatchFields(args.style), args.fillMode, style.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal];
           // Capture the pre-edit anchor (#509): content/style changes refit
           // the measured text (renderers fit every frame), and an align
           // change without x must keep this anchor point, exactly as
@@ -1379,14 +1400,14 @@ export class ToolExecutor {
             if (!styleFields.some((v) => v !== undefined)) return null;
             return this.editor.applyClipProperties([args.clipId], 'Style title', (draft) => {
               if (draft.type !== 'title') return false;
-              if (args.fontSize !== undefined) {
-                draft.titleSizeRatio = args.fontSize / this.editor.getProject().settings.height;
+              if (style.fontSize !== undefined) {
+                draft.titleSizeRatio = style.fontSize / this.editor.getProject().settings.height;
               }
-              if (args.color !== undefined) draft.titleColor = args.color;
-              if (args.bold !== undefined) draft.titleBold = args.bold;
-              if (args.fontFamily !== undefined) draft.titleFontFamily = args.fontFamily;
-              if (args.align !== undefined) draft.titleAlign = args.align;
-              if (args.align !== undefined || args.x !== undefined || args.y !== undefined) {
+              if (style.color !== undefined) draft.titleColor = style.color;
+              if (style.bold !== undefined) draft.titleBold = style.bold;
+              if (style.fontFamily !== undefined) draft.titleFontFamily = style.fontFamily;
+              if (style.align !== undefined) draft.titleAlign = style.align;
+              if (style.align !== undefined || args.x !== undefined || args.y !== undefined) {
                 const origin = titleBoxOriginForAnchor(
                   draft,
                   {
@@ -1406,29 +1427,35 @@ export class ToolExecutor {
                 if (args.backgroundColor === null) delete draft.titleBackgroundColor;
                 else draft.titleBackgroundColor = args.backgroundColor;
               }
-              if (args.backgroundPadding !== undefined) draft.titleBackgroundPadding = args.backgroundPadding;
-              if (args.lineSpacing !== undefined) draft.titleLineSpacing = args.lineSpacing;
-              if (args.fontCase !== undefined) draft.titleFontCase = args.fontCase;
-              if (args.tracking !== undefined) {
-                const clean = sanitizeTitleTracking(args.tracking);
+              if (style.backgroundPadding !== undefined) draft.titleBackgroundPadding = style.backgroundPadding;
+              if (style.lineSpacing !== undefined) draft.titleLineSpacing = style.lineSpacing;
+              if (style.fontCase !== undefined) draft.titleFontCase = style.fontCase;
+              if (style.tracking !== undefined) {
+                const clean = sanitizeTitleTracking(style.tracking);
                 if (clean === undefined) delete draft.titleTracking;
                 else draft.titleTracking = clean;
               }
               applyTitleShadowPatch(draft, {
-                enabled: args.shadowEnabled, color: args.shadowColor,
-                opacity: args.shadowOpacity, offsetX: args.shadowOffsetX,
-                offsetY: args.shadowOffsetY, blur: args.shadowBlur,
+                enabled: style.shadowEnabled, color: style.shadowColor,
+                opacity: style.shadowOpacity, offsetX: style.shadowOffsetX,
+                offsetY: style.shadowOffsetY, blur: style.shadowBlur,
               });
+              if (args.style?.background) {
+                applyTitleStyleBackgroundPatch(draft, args.style.background);
+              }
+              if (args.style?.outline) {
+                applyTitleStyleOutlinePatch(draft, args.style.outline);
+              }
               // "color" is the documented way back to solid styling.
               // Upstream #530: entering footage stamps the matte into
-              // the text color (args.color here, else black); a repeated
-              // footage update keeps the existing matte.
+              // the text color (the merged color here, else black); a
+              // repeated footage update keeps the existing matte.
               if (args.fillMode !== undefined) {
-                applyTitleFillMode(draft, args.fillMode, args.color);
+                applyTitleFillMode(draft, args.fillMode, style.color);
               }
-              if (args.blurRadius !== undefined) {
-                if (args.blurRadius === 0) delete draft.titleBlurRadius;
-                else draft.titleBlurRadius = args.blurRadius;
+              if (style.blurRadius !== undefined) {
+                if (style.blurRadius === 0) delete draft.titleBlurRadius;
+                else draft.titleBlurRadius = style.blurRadius;
               }
               if (args.tiltX !== undefined) {
                 if (args.tiltX === 0) delete draft.titleTiltXDeg;
