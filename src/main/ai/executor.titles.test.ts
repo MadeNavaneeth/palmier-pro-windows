@@ -172,6 +172,47 @@ describe('set_title_text tool (R3)', () => {
     expect(cleared.titleBlurRadius).toBeUndefined();
   });
 
+  it('sources the footage matte from the text color on entry (#530)', async () => {
+    const { editor, executor } = executorWithTracks();
+    // add_texts entering footage without color: black matte, even though
+    // a freshly placed title otherwise defaults to white text.
+    await executor.execute('add_texts', {
+      entries: [{ trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Plain', fillMode: 'footage' }],
+    });
+    const plain = editor.getClips().find((c) => c.text === 'Plain')!;
+    expect(plain.titleFillMode).toBe('footage');
+    expect(plain.titleColor).toBe('#000000');
+
+    // add_texts entering footage with color: that color is the matte.
+    await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 100, durationFrames: 30, text: 'Green',
+        fillMode: 'footage', color: '#00ff00',
+      }],
+    });
+    const green = editor.getClips().find((c) => c.text === 'Green')!;
+    expect(green.titleColor).toBe('#00ff00');
+
+    // set_title_text entering footage without color stamps black over
+    // the prior text color; a repeated footage update preserves a
+    // later matte color instead of re-stamping black.
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Later', startFrame: 200, durationFrames: 30 });
+    await executor.execute('set_title_text', { clipId: id, color: '#ffcc00' });
+    await executor.execute('set_title_text', { clipId: id, fillMode: 'footage' });
+    let later = editor.getClips().find((c) => c.id === id)!;
+    expect(later.titleColor).toBe('#000000');
+    await executor.execute('set_title_text', { clipId: id, color: '#123456' });
+    await executor.execute('set_title_text', { clipId: id, fillMode: 'footage' });
+    later = editor.getClips().find((c) => c.id === id)!;
+    expect(later.titleColor).toBe('#123456');
+    // The repeated footage update changed nothing, so it added no
+    // history entry: one undo reverts the color step straight back
+    // to the black matte (the stamp never becomes its own step).
+    await executor.execute('undo', {});
+    later = editor.getClips().find((c) => c.id === id)!;
+    expect(later.titleColor).toBe('#000000');
+  });
+
   it('carries perspective tilt with 0-clears semantics (#519)', async () => {
     const { editor, executor } = executorWithTracks();
     await executor.execute('add_texts', {

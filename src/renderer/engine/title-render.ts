@@ -19,6 +19,7 @@ import {
   TITLE_BACKGROUND_PADDING_DEFAULT,
   applyTitleFontCase,
   titleTextScaleAt,
+  titleFootageMatteColor,
   titleTiltCorners,
   titleVariationSettings,
 } from '../../shared/editor/title';
@@ -243,9 +244,13 @@ export function drawTitle(
   lctx.textBaseline = 'middle';
 
   if (clip.titleFillMode === 'footage') {
-    // Matte band (upstream forces black when switching to footage), then
-    // erase the glyphs so overlaying leaves footage in the letterforms.
-    const bg = clip.titleBackgroundColor ?? '#000000';
+    // Matte band in the TEXT color (upstream #530: the text color is the
+    // matte, black only as the entry default applyTitleFillMode stamps
+    // when entering footage with no explicit color), then erase the
+    // glyphs so overlaying leaves footage in the letterforms. Preview
+    // and the export baker share this drawTitle, so both agree; the
+    // drawtext fallback never sees footage (isAdvancedTitle bakes it).
+    const bg = titleFootageMatteColor(clip);
     let maxW = 0;
     for (const line of textLines) {
       const m = lctx.measureText(line);

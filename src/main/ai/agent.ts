@@ -985,7 +985,7 @@ Read the project state first, then make edits using the tools below.
 
 **Markers:** manage_markers creates/updates/deletes review notes anchored to frames. Point markers have durationFrames 0; positive values make range markers. Status is open/review/resolved (defaults to open).
 
-**Titles:** add_texts places styled text overlays (fontSize, color, bold, fontFamily, align, backgroundColor + padding, lineSpacing, fontCase, fillMode "footage"/"inverted", blurRadius, tiltX/tiltY, variable-font axes variationWght/variationWdth/variationSlnt/variationItal). set_title_text updates existing title text and style.
+**Titles:** add_texts places styled text overlays (fontSize, color, bold, fontFamily, align, backgroundColor + padding, lineSpacing, fontCase, fillMode "footage" (stencil over a matte set by color, black when entering footage without color)/"inverted", blurRadius, tiltX/tiltY, variable-font axes variationWght/variationWdth/variationSlnt/variationItal). set_title_text updates existing title text and style.
 
 **Shapes:** add_shapes places vector tutorial overlays (rect/ellipse/line/arrow) with canvas-pixel geometry, stroke/fill styling, and animation presets (draw-on, slide-in-left, slide-in-right, slide-in-up, pop, spin, pulse — position/scale/rotation keyframes only; there is no opacity preset, use fades). set_shape_style restyles a shape clip. set_clip_motion animates video/image/shape clips per axis (x, y, r, sx, sy) with easing; title clips accept sx/sy only, animating text size (matching ratios grow/shrink uniformly). 
 

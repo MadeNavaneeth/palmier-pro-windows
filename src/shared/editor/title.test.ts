@@ -24,7 +24,10 @@ import {
   hasAnimatedTitleSize,
   minTitleTextScale,
   peakTitleTextScale,
+  applyTitleFillMode,
+  TITLE_FOOTAGE_MATTE_DEFAULT,
   titleFontSizeExpression,
+  titleFootageMatteColor,
   titleTextScaleAt,
   titleTextScaleExpression,
 } from './title';
@@ -363,6 +366,60 @@ describe('isAdvancedTitle (the one bake gate)', () => {
     expect(isAdvancedTitle(plain)).toBe(false);
     expect(rendererBakeGate(plain)).toBe(false);
     expect(mainBakeGate(plain)).toBe(false);
+  });
+});
+
+describe('footage matte color (upstream #530)', () => {
+  const draft = (overrides: Partial<Clip> = {}): Clip => ({
+    id: 'c1', type: 'title', text: 'Stencil',
+    ...overrides,
+  } as Clip);
+
+  it('derives the matte from the text color, never the background color', () => {
+    expect(titleFootageMatteColor({ titleColor: '#00ff00' })).toBe('#00ff00');
+    // Stored-project rule: a pre-#530 project whose matte was its
+    // background color now adopts its stored text color (upstream
+    // intentionally, no per-clip compat state); explicit white stays
+    // representable.
+    expect(titleFootageMatteColor(draft({ titleColor: '#ffffff', titleBackgroundColor: '#12345678' }))).toBe('#ffffff');
+    expect(titleFootageMatteColor(draft({ titleColor: '#ff0000', titleBackgroundColor: '#0000ff80' }))).toBe('#ff0000');
+  });
+
+  it('falls back to black only when no text color is stored', () => {
+    expect(TITLE_FOOTAGE_MATTE_DEFAULT).toBe('#000000');
+    expect(titleFootageMatteColor({})).toBe('#000000');
+    expect(titleFootageMatteColor(draft({ titleBackgroundColor: '#12345678' }))).toBe('#000000');
+  });
+
+  it('stamps black on entering footage without an explicit matte color', () => {
+    const clip = draft({ titleColor: '#ffcc00' });
+    applyTitleFillMode(clip, 'footage');
+    expect(clip.titleFillMode).toBe('footage');
+    expect(clip.titleColor).toBe('#000000');
+    expect(titleFootageMatteColor(clip)).toBe('#000000');
+  });
+
+  it('keeps an explicit matte color supplied on entry', () => {
+    const clip = draft({ titleColor: '#ffcc00' });
+    applyTitleFillMode(clip, 'footage', '#00ff00');
+    expect(clip.titleColor).toBe('#00ff00');
+  });
+
+  it('preserves the matte on repeated footage updates and single-step undo shape', () => {
+    const clip = draft({ titleColor: '#00ff00', titleFillMode: 'footage' });
+    applyTitleFillMode(clip, 'footage');
+    expect(clip.titleColor).toBe('#00ff00');
+    // inverted -> footage is also an entry: black again.
+    const fromInverted = draft({ titleColor: '#00ff00', titleFillMode: 'inverted' });
+    applyTitleFillMode(fromInverted, 'footage');
+    expect(fromInverted.titleColor).toBe('#000000');
+  });
+
+  it('returns to solid without touching the text color', () => {
+    const clip = draft({ titleColor: '#000000', titleFillMode: 'footage' });
+    applyTitleFillMode(clip, 'color');
+    expect(clip.titleFillMode).toBeUndefined();
+    expect(clip.titleColor).toBe('#000000');
   });
 });
 

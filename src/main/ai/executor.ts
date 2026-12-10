@@ -68,6 +68,7 @@ import {
 } from '../../shared/editor/shape';
 import { mergeChromaKey } from '../../shared/editor/chroma-key';
 import {
+  applyTitleFillMode,
   sanitizeTitleText,
   sanitizeTitleVariationItal,
   sanitizeTitleVariationSlnt,
@@ -1148,7 +1149,11 @@ export class ToolExecutor {
                 if (entry.lineSpacing !== undefined) draft.titleLineSpacing = entry.lineSpacing;
                 if (entry.fontCase !== undefined) draft.titleFontCase = entry.fontCase;
                 // Absent stays solid; there is no explicit color entry here.
-                if (entry.fillMode !== undefined) draft.titleFillMode = entry.fillMode;
+                // Upstream #530: entering footage stamps the matte into
+                // the text color (entry.color here, else black).
+                if (entry.fillMode !== undefined) {
+                  applyTitleFillMode(draft, entry.fillMode, entry.color);
+                }
                 if (entry.blurRadius !== undefined) {
                   // 0 clears rather than storing a no-op radius.
                   if (entry.blurRadius === 0) delete draft.titleBlurRadius;
@@ -1294,9 +1299,11 @@ export class ToolExecutor {
               if (args.lineSpacing !== undefined) draft.titleLineSpacing = args.lineSpacing;
               if (args.fontCase !== undefined) draft.titleFontCase = args.fontCase;
               // "color" is the documented way back to solid styling.
+              // Upstream #530: entering footage stamps the matte into
+              // the text color (args.color here, else black); a repeated
+              // footage update keeps the existing matte.
               if (args.fillMode !== undefined) {
-                if (args.fillMode === 'color') delete draft.titleFillMode;
-                else draft.titleFillMode = args.fillMode;
+                applyTitleFillMode(draft, args.fillMode, args.color);
               }
               if (args.blurRadius !== undefined) {
                 if (args.blurRadius === 0) delete draft.titleBlurRadius;

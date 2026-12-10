@@ -38,6 +38,7 @@ import {
   sanitizeTitleVariationSlnt,
   sanitizeTitleVariationWdth,
   sanitizeTitleVariationWght,
+  titleFootageMatteColor,
 } from '../../shared/editor/title';
 import {
   COLOR_GRADE_LIMITS,
@@ -381,6 +382,13 @@ export function Inspector() {
                  presence always means non-default (the bake-routing rule). */}
             {clip.type === 'title' && (
               <TitleVariationControls clipId={clip.id} clip={clip} controller={controller} />
+            )}
+
+            {/* Title color (upstream #530): the color control stays
+                available in footage mode, where it sets the stencil matte;
+                inverted hides it (upstream showsColorControl). */}
+            {clip.type === 'title' && clip.titleFillMode !== 'inverted' && (
+              <TitleColorControls clipId={clip.id} clip={clip} controller={controller} />
             )}
 
              {/* Paired Size keyframes (upstream #535-541's Inspector Size row):
@@ -1642,6 +1650,54 @@ function ShapeControls({
           />
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * Title text color (upstream #530). Mechanical only: one native color
+ * input following the Shape stroke pattern, writing titleColor through
+ * applyClipProperties as one undo step. In footage mode that field IS
+ * the stencil matte (titleFootageMatteColor — black when none stored),
+ * so the row is labelled Matte color there; solid titles read Title
+ * color. The caller hides the row for inverted, whose glyphs are a
+ * white difference silhouette that ignores color (upstream
+ * showsColorControl = fillMode != inverted).
+ */
+function TitleColorControls({
+  clipId,
+  clip,
+  controller,
+}: {
+  clipId: string;
+  clip: Clip;
+  controller: EditorController;
+}) {
+  const footage = clip.titleFillMode === 'footage';
+  const value = footage
+    ? titleFootageMatteColor(clip)
+    : clip.titleColor ?? '#ffffff';
+  return (
+    <div className="flex flex-col gap-2 border-t border-white/10 pt-1">
+      <div className="flex items-center justify-between gap-2">
+        <label className="text-2xs text-text-muted uppercase tracking-wide">
+          {footage ? 'Matte color' : 'Title color'}
+        </label>
+        <input
+          type="color"
+          value={value}
+          onChange={(e) => {
+            const color = e.target.value;
+            controller.applyClipProperties([clipId], footage ? 'Matte color' : 'Title color', (draft) => {
+              if (draft.type !== 'title') return false;
+              draft.titleColor = color;
+              return true;
+            });
+          }}
+          aria-label={footage ? 'Title matte color' : 'Title color'}
+          className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
+        />
+      </div>
     </div>
   );
 }

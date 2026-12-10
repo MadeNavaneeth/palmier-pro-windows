@@ -1,4 +1,4 @@
-import { DEFAULT_TITLE_STYLE } from '../../../shared/editor/title';
+import { DEFAULT_TITLE_STYLE, titleFootageMatteColor } from '../../../shared/editor/title';
 
 /** Effective title style captured when an inline title edit starts. */
 export interface TitleEditStartStyle {
@@ -14,10 +14,16 @@ export interface TitleEditStartStyle {
 export function titleEditStartStyle(clip: {
   titleSizeRatio?: number;
   titleColor?: string;
+  titleFillMode?: string;
 }): TitleEditStartStyle {
   return {
     sizeRatio: clip.titleSizeRatio ?? DEFAULT_TITLE_STYLE.sizeRatio,
-    color: clip.titleColor ?? DEFAULT_TITLE_STYLE.colorHex,
+    // Footage titles seed from the matte (upstream #530: text color is
+    // the matte, black when none is stored), solid titles from the
+    // text color default.
+    color: clip.titleFillMode === 'footage'
+      ? titleFootageMatteColor(clip)
+      : clip.titleColor ?? DEFAULT_TITLE_STYLE.colorHex,
   };
 }
 

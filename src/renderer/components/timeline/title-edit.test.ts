@@ -11,6 +11,12 @@ describe('titleEditStartStyle', () => {
     expect(titleEditStartStyle({})).toEqual({ sizeRatio: 0.09, color: '#ffffff' });
   });
 
+  it('seeds a footage title from its matte color (upstream #530)', () => {
+    expect(titleEditStartStyle({ titleFillMode: 'footage', titleColor: '#00ff00' }).color).toBe('#00ff00');
+    expect(titleEditStartStyle({ titleFillMode: 'footage' }).color).toBe('#000000');
+    expect(titleEditStartStyle({ titleFillMode: 'inverted' }).color).toBe('#ffffff');
+  });
+
   it('uses the clip fields when they are present', () => {
     expect(titleEditStartStyle({ titleSizeRatio: 0.06, titleColor: '#ffcc00' }))
       .toEqual({ sizeRatio: 0.06, color: '#ffcc00' });

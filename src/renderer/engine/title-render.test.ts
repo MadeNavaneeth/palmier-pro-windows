@@ -119,6 +119,8 @@ class RecordingContext {
   font = '';
   fontVariationSettings = '';
   fillStyle = '';
+  globalCompositeOperation = '';
+  rects: Array<{ style: string; x: number; y: number; w: number; h: number }> = [];
   textAlign: CanvasTextAlign = 'center';
   textBaseline: CanvasTextBaseline = 'middle';
   globalAlpha = 1;
@@ -134,7 +136,9 @@ class RecordingContext {
     this.transforms.push([a, b, c, d, e, f]);
   }
   drawImage(...args: unknown[]): void { this.images.push(args.slice(-2)); this.imageCalls.push(args); }
-  fillRect(): void {}
+  fillRect(x = 0, y = 0, w = 0, h = 0): void {
+    this.rects.push({ style: this.fillStyle, x, y, w, h });
+  }
   fillText(text: string): void {
     this.filled.push(text);
   }
@@ -221,6 +225,41 @@ describe('drawTitle animated text size (#539)', () => {
     expect(noTrack.font).toContain('108px');
   });
 });
+describe('drawTitle footage matte (upstream #530)', () => {
+  const size = { width: 1920, height: 1080 };
+
+  function footageLayer(overrides: Partial<Clip> = {}): RecordingContext {
+    const layerCtx = new RecordingContext();
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return layerCtx; }
+    });
+    try {
+      drawTitle(
+        new RecordingContext() as unknown as CanvasRenderingContext2D,
+        clip({ titleFillMode: 'footage', ...overrides }),
+        size,
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    return layerCtx;
+  }
+
+  it('fills the matte band with the text color, not the background color', () => {
+    const layerCtx = footageLayer({ titleColor: '#00ff00', titleBackgroundColor: '#123456' });
+    expect(layerCtx.rects).toHaveLength(1);
+    expect(layerCtx.rects[0]!.style).toBe('#00ff00');
+    // Glyphs are erased after the matte so footage shows through them.
+    expect(layerCtx.globalCompositeOperation).toBe('destination-out');
+    expect(layerCtx.filled).toEqual(['Hello']);
+  });
+
+  it('uses black only when no text color is stored (entry default)', () => {
+    const layerCtx = footageLayer({ titleBackgroundColor: '#123456' });
+    expect(layerCtx.rects[0]!.style).toBe('#000000');
+  });
+});
+
 describe('drawTitle oversize raster (peak bake padding)', () => {
   it('keeps logical font sizing and offsets the layered raster', () => {
     const layerCtx = new RecordingContext();
