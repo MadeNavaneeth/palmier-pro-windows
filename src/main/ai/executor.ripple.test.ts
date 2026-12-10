@@ -200,6 +200,45 @@ describe('ripple refusal receipts', () => {
     expect(result.error).toBe(controller.getLastRippleRefusal()?.message);
   });
 
+  it('ripple_delete_ranges cuts past a locked sync-locked track named in ignoreSyncLockedTracks, for that call only', async () => {
+    const { controller } = seeded();
+    controller.setTrackLocked('a1', true);
+    const executor = new ToolExecutor(controller);
+
+    const refused = await executor.execute('ripple_delete_ranges', {
+      trackId: 'v1',
+      ranges: [[10, 20]],
+    });
+    expect(refused.success).toBe(false);
+    expect(refused.error).toContain('Audio 1');
+
+    const result = await executor.execute('ripple_delete_ranges', {
+      trackId: 'v1',
+      ranges: [[10, 20]],
+      ignoreSyncLockedTracks: ['a1'],
+    });
+    expect(result.success).toBe(true);
+    expect(controller.getLastRippleRefusal()).toBeNull();
+    expect(controller.getClips().map((item) => [item.startFrame, item.durationFrames]))
+      .toEqual([[0, 10], [10, 30]]);
+    expect(controller.getTracks().find((track) => track.id === 'a1'))
+      .toMatchObject({ locked: true, syncLocked: true });
+
+    // The exemption is per call: an unknown id exempts nothing, and the
+    // locked track refuses the next call again.
+    const again = await executor.execute('ripple_delete_ranges', {
+      trackId: 'v1',
+      ranges: [[0, 5]],
+      ignoreSyncLockedTracks: ['missing-track'],
+    });
+    expect(again.success).toBe(false);
+    expect(again.error).toContain('Audio 1');
+
+    expect((await executor.execute('undo', {})).success).toBe(true);
+    expect(controller.getClips().map((item) => [item.startFrame, item.durationFrames]))
+      .toEqual([[0, 50]]);
+  });
+
   it('ripple_trim_clip reports the clamp reason', async () => {
     const { controller, clipId } = seeded();
     const executor = new ToolExecutor(controller);

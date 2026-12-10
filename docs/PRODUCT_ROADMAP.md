@@ -428,8 +428,8 @@ gates pass.
 - Upstream reviewed: current `rippleDeleteRangesOnTrack`, `clearRegion`,
   `OverwriteEngine`, `RippleDeleteRangesTests`, and the
   `ripple_delete_ranges` Agent contract.
-- Remaining upstream gaps in this area: per-call sync-lock exemptions,
-  source-seconds range mapping, and user-facing refusal diagnostics.
+- Remaining upstream gaps in this area: source-seconds range mapping,
+  and user-facing refusal diagnostics.
 
 ## Definition Of Done For Every Feature
 
