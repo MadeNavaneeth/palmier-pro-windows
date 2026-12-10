@@ -3,6 +3,8 @@ import {
   ArrowDownUp,
   AudioLines,
   Check,
+  Eye,
+  EyeOff,
   FileInput,
   Film,
   List,
@@ -21,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useProjectStore } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
+import { useUiStore } from '../store/ui';
 import { canExtractAudio, useMediaPanelStore } from '../store/media-panel';
 import { TimelineIndexBrowser } from './timeline/TimelineIndexBrowser';
 import { deriveTags } from '../../shared/media/tags';
@@ -1267,6 +1270,42 @@ export function CaptionCloseGapField({
   );
 }
 
+/**
+ * Preview switch for the caption style overlay (upstream PR #511).
+ *
+ * Upstream's Captions tab carries the switch at its top: on, the sample
+ * caption is drawn over the timeline footage while the tab is shown; off,
+ * nothing is drawn. The choice is session state in the ui store, never
+ * persisted with the project, and a successful generate turns it off.
+ */
+export function CaptionPreviewToggle({
+  value, onChange, disabled,
+}: {
+  value: boolean;
+  onChange: (value: boolean) => void;
+  disabled: boolean;
+}) {
+  return (
+    <div className="flex items-center gap-2" data-caption-preview-toggle>
+      {value
+        ? <Eye size={13} aria-hidden="true" className="shrink-0 text-text-secondary" />
+        : <EyeOff size={13} aria-hidden="true" className="shrink-0 text-text-secondary" />}
+      <span className="text-[11px] font-medium text-text-primary">Preview</span>
+      <span className="min-w-0 flex-1" />
+      <input
+        type="checkbox"
+        checked={value}
+        onChange={(event) => onChange(event.target.checked)}
+        disabled={disabled}
+        data-caption-preview-switch
+        aria-label="Preview captions over the timeline footage"
+        title="Preview captions over the timeline footage"
+        className="accent-[var(--color-accent)]"
+      />
+    </div>
+  );
+}
+
 function CaptionsPanel() {
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
@@ -1280,6 +1319,27 @@ function CaptionsPanel() {
   const [serverKey, setServerKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
+  // Caption preview overlay (#511): session-only UI state. While this tab
+  // is shown and the media panel itself is shown (upstream publishes only
+  // while its media panel is visible), the panel engages the preview over
+  // the timeline viewer; hiding either withdraws it and restores the
+  // default center. Hiding the panel unmounts this component, so the
+  // cleanup below is the release on the ordinary path.
+  const captionPreviewEnabled = useUiStore((s) => s.captionPreviewEnabled);
+  const setCaptionPreviewEnabled = useUiStore((s) => s.setCaptionPreviewEnabled);
+  const mediaPanelVisible = useUiStore(
+    (s) => s.panels.media && !s.detached.includes('media'),
+  );
+  useEffect(() => {
+    if (!mediaPanelVisible) {
+      useUiStore.getState().releaseCaptionPreview();
+      return;
+    }
+    useUiStore.getState().engageCaptionPreview();
+    return () => {
+      useUiStore.getState().releaseCaptionPreview();
+    };
+  }, [mediaPanelVisible]);
 
   // Transcription engine (#39 local half): persisted like the server fields,
   // so the agent and the UI resolve the same engine through the same config.
@@ -1515,6 +1575,12 @@ function CaptionsPanel() {
         closeGapSec: normalizeCaptionPlanOptions(plan).closeGapSec,
       });
       useProjectStore.getState().markDirty();
+      // Upstream #511: a successful generate turns the preview off (the
+      // user can switch it back on). A placement that landed nothing does
+      // not count as success, so the preview stays for another try.
+      if (applied.count > 0) {
+        useUiStore.getState().dismissCaptionPreview();
+      }
       setNotice({
         kind: 'ok',
         message: `Placed ${applied.count} caption clips on a new track${res.engine === 'local' ? ' (offline)' : ''}.`,
@@ -1543,6 +1609,11 @@ function CaptionsPanel() {
         Captions
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-3" data-captions-panel>
+        <CaptionPreviewToggle
+          value={captionPreviewEnabled}
+          onChange={setCaptionPreviewEnabled}
+          disabled={busy}
+        />
         {candidates.length === 0 ? (
           <p className="text-[11px] text-text-muted">
             Add an audio or video asset to the library first.
