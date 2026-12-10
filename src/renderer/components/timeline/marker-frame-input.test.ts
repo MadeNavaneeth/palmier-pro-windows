@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseMarkerFrameInput } from './marker-frame-input';
+import { parseMarkerDurationInput, parseMarkerFrameInput } from './marker-frame-input';
 
 describe('parseMarkerFrameInput', () => {
   it('accepts plain frames', () => {
@@ -26,5 +26,29 @@ describe('parseMarkerFrameInput', () => {
     expect(parseMarkerFrameInput('00:01:00', 30)).toBeNull();
     expect(parseMarkerFrameInput('-5', 30)).toBeNull();
     expect(parseMarkerFrameInput('1.5', 30)).toBeNull();
+  });
+});
+
+describe('parseMarkerDurationInput', () => {
+  it('reads seconds at the project rate', () => {
+    expect(parseMarkerDurationInput('1.5', 30)).toBe(45);
+    expect(parseMarkerDurationInput('2', 30)).toBe(60);
+    expect(parseMarkerDurationInput('0.25', 30)).toBe(8);
+  });
+
+  it('reads an empty field or dash as a point marker', () => {
+    expect(parseMarkerDurationInput('', 30)).toBe(0);
+    expect(parseMarkerDurationInput('-', 30)).toBe(0);
+    expect(parseMarkerDurationInput('  ', 30)).toBe(0);
+  });
+
+  it('reads timecode durations', () => {
+    expect(parseMarkerDurationInput('00:00:01:15', 30)).toBe(45);
+  });
+
+  it('refuses negative and non-numeric text', () => {
+    expect(parseMarkerDurationInput('-1.5', 30)).toBeNull();
+    expect(parseMarkerDurationInput('abc', 30)).toBeNull();
+    expect(parseMarkerDurationInput('1.5', 0)).toBeNull();
   });
 });

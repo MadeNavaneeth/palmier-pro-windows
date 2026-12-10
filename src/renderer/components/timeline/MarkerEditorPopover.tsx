@@ -17,7 +17,7 @@ import { useTimelineStore } from '../../store/timeline';
 import { parseMarkerFrameInput } from './marker-frame-input';
 
 /** Same hues as the clip label picker, so marker and clip tags match. */
-const MARKER_COLOR_SWATCHES = [
+export const MARKER_COLOR_SWATCHES = [
   { color: MARKER_DEFAULT_COLOR, label: 'Default blue' },
   { color: '#ef4444', label: 'Red' },
   { color: '#f97316', label: 'Orange' },
