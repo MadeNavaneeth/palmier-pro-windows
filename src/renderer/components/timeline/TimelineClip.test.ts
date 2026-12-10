@@ -131,4 +131,44 @@ describe('TimelineClip narrow-width detail', () => {
     expect(both).toContain('asset-1');
     expect(both).toContain('00:00:02:21');
   });
+
+  it('renders a title as a wrapped, clamped paragraph with its full text as the accessible name', () => {
+    const text = 'A much longer title that wraps across the clip width instead of being cut off';
+    const html = render(200, { type: 'title', text });
+    expect(html).toContain('whitespace-pre-wrap');
+    expect(html).toContain('break-words');
+    expect(html).toContain('-webkit-line-clamp:2');
+    expect(html).toContain(text);
+    expect(html).toContain('aria-label="' + text + '"');
+    expect(html).toContain('title="' + text + '"');
+    // No one-line label bar and no duration line under the paragraph.
+    expect(html).not.toContain('truncate');
+    expect(html).not.toContain('00:00:06:20');
+  });
+
+  it('hides the title paragraph at and below the label gate but keeps the clip', () => {
+    for (const width of [2, 40]) {
+      const html = render(width, { type: 'title', text: 'ParagraphTitleText' });
+      expect(html, `width=${width}`).toContain('data-clip-id="clip-1"');
+      expect(html, `width=${width}`).not.toContain('ParagraphTitleText');
+      expect(html, `width=${width}`).not.toContain('whitespace-pre-wrap');
+    }
+    const shown = render(41, { type: 'title', text: 'ParagraphTitleText' });
+    expect(shown).toContain('ParagraphTitleText');
+    expect(shown).toContain('whitespace-pre-wrap');
+  });
+
+  it('falls back to the asset id for a title with no text, still wrapped', () => {
+    const html = render(100, { type: 'title' });
+    expect(html).toContain('asset-1');
+    expect(html).toContain('whitespace-pre-wrap');
+  });
+
+  it('keeps the one-line label plus duration for non-title clips', () => {
+    const html = render(200);
+    expect(html).toContain('asset-1');
+    expect(html).toContain('truncate');
+    expect(html).toContain('00:00:06:20');
+    expect(html).not.toContain('whitespace-pre-wrap');
+  });
 });

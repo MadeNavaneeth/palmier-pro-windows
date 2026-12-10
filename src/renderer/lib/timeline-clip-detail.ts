@@ -41,6 +41,40 @@ export const MIN_BADGE_CLIP_WIDTH = MIN_PRECISION_CLIP_WIDTH;
 /** Width from which a fade ramp reads as a ramp rather than a dark edge. */
 export const MIN_FADE_CLIP_WIDTH = MIN_PRECISION_CLIP_WIDTH;
 
+/**
+ * Title clips show their text as a wrapped paragraph (#482), not the
+ * one-line label plus duration stack other clip types use. The clip row is
+ * 48 px (TimelineTrack h-12), the clip body insets 4 px top and bottom,
+ * and the content box pads 2 px top and bottom, leaving 36 px; at the
+ * text-2xs line height (14 px) that fits two full lines, so the paragraph
+ * clamps there and the browser line-clamp ellipsis marks the bound. Two
+ * lines also keep a clamped paragraph from reading as a half-cut third
+ * line. Width gating reuses the label gate above: below it the paragraph
+ * could show only a few glyphs, so the clip keeps just its rectangle, like
+ * every other clip type at that width.
+ */
+export const TITLE_PARAGRAPH_MAX_LINES = 2;
+
+export interface TitleParagraphDetail {
+  /** Whether the wrapped title paragraph renders at this width. */
+  paragraph: boolean;
+  /** Line clamp for the paragraph; constant at every zoom (see above). */
+  maxLines: number;
+}
+
+/**
+ * Purely width-driven, like visibleClipDetail: the same title clip at the
+ * same zoom always wraps and clamps the same way. The browser wraps the
+ * text to the clip width itself (pre-wrap whitespace, breaking long words
+ * on the rendered span); this is only the gate and the clamp bound.
+ */
+export function titleParagraphDetail(widthPx: number): TitleParagraphDetail {
+  return {
+    paragraph: widthPx > MIN_LABEL_CLIP_WIDTH,
+    maxLines: TITLE_PARAGRAPH_MAX_LINES,
+  };
+}
+
 export interface ClipDetailVisibility {
   /** First-line label (clip name / title text). */
   label: boolean;
