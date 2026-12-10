@@ -302,8 +302,8 @@ export class CommandHistory {
    * the current foreign-write counter, revision advances, redo is cleared
    * and the cap is trimmed exactly as for any other publish.
    */
-  publishExisting(entry: Command): void {
-    this.publish(entry);
+  publishExisting(entry: Command, origin?: HistoryEntryOrigin): void {
+    this.publish(entry, origin);
   }
 
   /** Publish one committed history entry, clearing redo and trimming the cap. */

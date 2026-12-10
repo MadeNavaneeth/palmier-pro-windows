@@ -5313,6 +5313,23 @@ export class EditorController {  private project: Project;
     this.notify();
   }
 
+  /**
+   * Register a main step this window already holds the project of, without
+   * replacing the current project. The shadow command captures the current
+   * project as its previous state and is published in place, so the project
+   * (including any cursor move made since the confirmed snapshot) is
+   * preserved exactly; a delegated undo settles the entry without ever
+   * executing it here. Notified as a playhead because no project change
+   * happened: subscribers that report history on adoption still see it,
+   * and nothing is marked dirty or armed for a push.
+   */
+  registerAdoptedMainEntry(project: Project, origin: HistoryEntryOrigin): void {
+    const command = new ReplaceProjectCommand(project, 'AI edit');
+    command.execute(this.project);
+    this.history.publishExisting(command, origin);
+    this.notify('playhead');
+  }
+
   reset(): void {
     this.project = createEmptyProject();
     this.history.clear();

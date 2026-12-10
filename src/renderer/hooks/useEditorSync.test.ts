@@ -988,6 +988,48 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('retains a synthetic echo identity arriving behind a cursor move and registers it at settle', async () => {
+    const before = createEmptyProject('Before branch');
+    const branch = projectWithWork('Branch');
+    const requestMainHistory = vi.fn(async () => ({ success: true, data: before }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    window.apply(JSON.stringify(branch), { source: 'renderer', sequence: 5 });
+    expect(controller().getHistorySnapshot()).toEqual([]);
+
+    // A cursor move arms a pending local write without publishing an entry,
+    // and the synthetic echo arrives behind it. The identity must be
+    // retained, not adopted over the cursor and not dropped: main stamps
+    // the transfer marker exactly once.
+    controller().setPlayhead(50);
+    window.apply(JSON.stringify(branch), {
+      source: 'main', kind: 'edit', sequence: 6, mainEntryId: 10, transferredBranch: true,
+    });
+    expect(controller().getHistorySnapshot()).toEqual([]);
+    expect(controller().getProject().name).toBe('Branch');
+    expect(controller().getProject().timeline.playheadFrame).toBe(50);
+    expect(window.pushes).toEqual([]);
+
+    // The cursor push settles: the retained identity registers in place,
+    // preserving the latest local project (cursor included) exactly.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    await flushDelegation();
+    expect(window.pushes).toHaveLength(1);
+    expect(JSON.parse(window.pushes[0]!).timeline.playheadFrame).toBe(50);
+    expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().getProject().name).toBe('Branch');
+    expect(controller().getProject().timeline.playheadFrame).toBe(50);
+
+    // And the delegated undo names the synthetic step.
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', 10);
+    expect(controller().getProject().name).toBe('Before branch');
+    window.sync.dispose();
+  });
+
   it('keeps both stacks intact and shows main’s reason when it refuses', async () => {
     const after = projectWithWork('After agent');
     const reason = 'Cannot undo: the project changed since that step was applied, so undoing '

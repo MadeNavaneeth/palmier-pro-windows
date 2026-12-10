@@ -571,6 +571,19 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * a sibling push would be replaced by the reply's older snapshot.
    */
   const queuedInboundPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
+  /**
+   * A synthetic transfer identity that arrived as an echo while a local
+   * write was outstanding, retained until that write settles (see the echo
+   * branch in applyMainPush). The revision is the history revision at
+   * retention: any transition since means the identity can no longer be
+   * placed exactly where it belongs, and it is dropped rather than
+   * misregistered.
+   */
+  let retainedTransferredEcho: {
+    origin: HistoryEntryOrigin;
+    project: unknown;
+    revision: number;
+  } | null = null;
   const instanceId = historyInstanceId(controller);
   let lastReportedRevision = -1;
   let lastReportedEpoch = -1;
@@ -705,6 +718,51 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
     }
   }
 
+  /** Whether either stack already shadows this main entry (a group member counts). */
+  function mainEntryShadowed(origin: HistoryEntryOrigin): boolean {
+    return [
+      ...controller.getHistorySnapshot(),
+      ...controller.getHistoryRedoSnapshot(),
+    ].some((entry) => entry.kind === 'main'
+      && (entry.mainEntryId === origin.mainEntryId
+        || entry.mainEntryIds?.includes(origin.mainEntryId)));
+  }
+
+  /**
+   * Register a retained synthetic transfer identity once the local write it
+   * arrived behind has settled, preserving the latest local project. Called
+   * at the head of the main-push drain, before any held push applies, so
+   * the identity lands below every step that followed it. Registration is
+   * refused (and the retention either kept for a later drain or dropped)
+   * when the stacks have moved since retention - a newer adopted step, a
+   * settle, a clear - or when an authored local entry is on top, below
+   * which the synthetic belongs and no insert exists; leaving it
+   * unregistered keeps main's refusal safe where registering it on top
+   * would invert the undo order.
+   */
+  function reconcileRetainedTransferredEcho(): void {
+    if (!retainedTransferredEcho || delegating) return;
+    if (pendingLocal || outstandingTransmissions > 0 || hasUnsentLocalEdit()) return;
+    const retained = retainedTransferredEcho;
+    if (controller.getHistoryRevision() !== retained.revision) {
+      retainedTransferredEcho = null;
+      return;
+    }
+    if (mainEntryShadowed(retained.origin)) {
+      retainedTransferredEcho = null;
+      return;
+    }
+    if (controller.getHistorySnapshot().at(-1)?.kind === 'local') return;
+    retainedTransferredEcho = null;
+    adopting = true;
+    try {
+      controller.registerAdoptedMainEntry(retained.project as never, retained.origin);
+    } finally {
+      adopting = false;
+    }
+    useTimelineStore.getState().syncFromController();
+  }
+
   /**
    * Settle the main pushes held behind a local write now that it has settled.
    *
@@ -790,6 +848,9 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    */
   function drainQueuedMainPushes(refuseAll = false): void {
     if (pendingLocal || delegating || outstandingTransmissions > 0) return;
+    // A synthetic identity retained behind the settled write registers
+    // before any held push applies, so it lands below them in the stacks.
+    if (!refuseAll) reconcileRetainedTransferredEcho();
     const watermark = refuseAll ? Number.POSITIVE_INFINITY : rendererSequence;
     const epoch = controller.getHistoryEpoch();
     let highestRenderer: { sequence: number; project: unknown } | undefined;
@@ -1362,30 +1423,36 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // naming the wrong entry, and a later tagged adopt would skip the
         // synthetic in its report and fail main's prefix check. Register
         // the shadow step (the project itself does not move) unless this
-        // window already shadows that entry. Gated like the epoch above:
-        // while local work is outstanding the confirmed snapshot may
-        // already be superseded locally, and publishing a shadow over it
-        // would replace the unsent edit.
+        // window already shadows that entry. While local work is
+        // outstanding the confirmed snapshot may already be superseded
+        // locally, so the identity is retained for the settle drain
+        // instead of replacing the unsent edit with this snapshot.
         const echoOrigin = mainOriginOf(metadata);
         if (echoOrigin !== undefined && echoSwitchEpoch === undefined
           && isMainSyncMetadata(metadata) && metadata.transferredBranch === true
-          && !pendingLocal && outstandingTransmissions === 0
-          && !hasUnsentLocalEdit()) {
-          const alreadyShadowed = [
-            ...controller.getHistorySnapshot(),
-            ...controller.getHistoryRedoSnapshot(),
-          ].some((entry) => entry.kind === 'main'
-            && (entry.mainEntryId === echoOrigin.mainEntryId
-              || entry.mainEntryIds?.includes(echoOrigin.mainEntryId)));
-          if (!alreadyShadowed) {
+          && !mainEntryShadowed(echoOrigin)) {
+          if (!pendingLocal && outstandingTransmissions === 0
+            && !hasUnsentLocalEdit()) {
             adopting = true;
             try {
-              adoptIntoStore(project, echoOrigin);
+              controller.registerAdoptedMainEntry(project as never, echoOrigin);
             } finally {
               adopting = false;
             }
             useTimelineStore.getState().syncFromController();
             mirror.markConfirmed(incoming);
+          } else {
+            // Behind an outstanding local write (a cursor move is enough:
+            // it arms pendingLocal without publishing an entry). Adopting
+            // the echoed snapshot now would replace that write, and
+            // dropping the identity would lose it forever - main stamps it
+            // once. Retain it for the settle drain, which registers it
+            // without touching the latest local project.
+            retainedTransferredEcho = {
+              origin: echoOrigin,
+              project,
+              revision: controller.getHistoryRevision(),
+            };
           }
         }
         return;
