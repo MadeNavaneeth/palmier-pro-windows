@@ -41,6 +41,18 @@ export interface TitleStyle {
   strokeWidthPx?: number;
   /** Outline stroke color. */
   strokeColor?: string;
+  /** Letter tracking in canvas points at the 1080p reference height (upstream #330). Default 0. */
+  tracking?: number;
+  /** Drop shadow on/off (upstream #330 shadow.enabled). Default false. */
+  shadowEnabled?: boolean;
+  /** Drop shadow color as #rrggbbaa. Default #00000099. */
+  shadowColor?: string;
+  /** Drop shadow X offset in canvas points at 1080p (upstream #330). Default 0. */
+  shadowOffsetX?: number;
+  /** Drop shadow Y offset in canvas points at 1080p (upstream #330). Default -2. */
+  shadowOffsetY?: number;
+  /** Drop shadow blur radius in canvas points at 1080p (upstream #330). Default 6. */
+  shadowBlur?: number;
 }
 
 /** Padding around the text inside the background box, both render paths. */
@@ -454,6 +466,224 @@ export function narrowTitleVariationClip<T extends TitleVariationLike>(clip: T):
   return (next ?? clip) as T;
 }
 
+// ─── Letter tracking + drop shadow (upstream PR #330) ──────────────────────
+// Upstream TextStyle.tracking (canvas points, agent range -20..100) and
+// TextStyle.Shadow (enabled=false, color black at alpha 0.6, offsetX 0,
+// offsetY -2, blur 6, all canvas points scaled by height/1080 at render).
+// Windows stores them as flat clip fields like every other title field;
+// absent = the upstream default, and defaults are never stored, so a legacy
+// project renders byte-identically. Renderers resolve through the helpers
+// below, so hostile or hand-edited values degrade to the defaults instead
+// of throwing. drawtext has no letter-spacing and no shadow-blur parameter,
+// so tracking/shadow titles take the bake pipeline (isAdvancedTitle); the
+// shared drawTitle carries both into preview and bake pixels.
+
+/** Tracking range in canvas points at the 1080p reference height (#330). */
+export const TITLE_TRACKING_MIN = -20;
+export const TITLE_TRACKING_MAX = 100;
+export const TITLE_TRACKING_DEFAULT = 0;
+/** Shadow offset range in canvas points at 1080p (#330). */
+export const TITLE_SHADOW_OFFSET_MIN = -200;
+export const TITLE_SHADOW_OFFSET_MAX = 200;
+/** Shadow blur range in canvas points at 1080p (#330). */
+export const TITLE_SHADOW_BLUR_MIN = 0;
+export const TITLE_SHADOW_BLUR_MAX = 100;
+/** Upstream Shadow defaults (TextStyle.Shadow): black 60%, (0,-2), blur 6. */
+export const TITLE_SHADOW_DEFAULT_COLOR = '#00000099';
+export const TITLE_SHADOW_DEFAULT_OFFSET_X = 0;
+export const TITLE_SHADOW_DEFAULT_OFFSET_Y = -2;
+export const TITLE_SHADOW_DEFAULT_BLUR = 6;
+
+export interface TitleShadow {
+  enabled: boolean;
+  /** Shadow color as #rrggbbaa. */
+  color: string;
+  /** Canvas points at the 1080p reference height; renderers scale. */
+  offsetX: number;
+  offsetY: number;
+  blur: number;
+}
+
+export const TITLE_SHADOW_DEFAULT: TitleShadow = {
+  enabled: false,
+  color: TITLE_SHADOW_DEFAULT_COLOR,
+  offsetX: TITLE_SHADOW_DEFAULT_OFFSET_X,
+  offsetY: TITLE_SHADOW_DEFAULT_OFFSET_Y,
+  blur: TITLE_SHADOW_DEFAULT_BLUR,
+};
+
+/** Tracking: finite, in range; default/absent → undefined. */
+export function sanitizeTitleTracking(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  if (raw < TITLE_TRACKING_MIN || raw > TITLE_TRACKING_MAX) return undefined;
+  return raw === TITLE_TRACKING_DEFAULT ? undefined : raw;
+}
+
+/** Shadow X offset: finite, in range; default/absent → undefined. */
+export function sanitizeTitleShadowOffsetX(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  if (raw < TITLE_SHADOW_OFFSET_MIN || raw > TITLE_SHADOW_OFFSET_MAX) return undefined;
+  return raw === TITLE_SHADOW_DEFAULT_OFFSET_X ? undefined : raw;
+}
+
+/** Shadow Y offset: finite, in range; default/absent → undefined. */
+export function sanitizeTitleShadowOffsetY(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  if (raw < TITLE_SHADOW_OFFSET_MIN || raw > TITLE_SHADOW_OFFSET_MAX) return undefined;
+  return raw === TITLE_SHADOW_DEFAULT_OFFSET_Y ? undefined : raw;
+}
+
+/** Shadow blur: finite, in range; default/absent → undefined. */
+export function sanitizeTitleShadowBlur(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  if (raw < TITLE_SHADOW_BLUR_MIN || raw > TITLE_SHADOW_BLUR_MAX) return undefined;
+  return raw === TITLE_SHADOW_DEFAULT_BLUR ? undefined : raw;
+}
+
+/**
+ * Shadow color: accepts #rrggbb or #rrggbbaa, canonicalizes to lowercase
+ * #rrggbbaa (a six-digit value takes the default 60% alpha); the canonical
+ * default itself maps to undefined so defaults are never stored.
+ */
+export function sanitizeTitleShadowColor(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const match = /^#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$/.exec(raw.trim());
+  if (!match) return undefined;
+  const canonical = `#${match[1]!.toLowerCase()}${(match[2] ?? '99').toLowerCase()}`;
+  return canonical === TITLE_SHADOW_DEFAULT_COLOR ? undefined : canonical;
+}
+
+export interface TitleTrackingShadowLike {
+  titleTracking?: unknown;
+  titleShadowEnabled?: unknown;
+  titleShadowColor?: unknown;
+  titleShadowOffsetX?: unknown;
+  titleShadowOffsetY?: unknown;
+  titleShadowBlur?: unknown;
+}
+
+/** The clip's tracking in canvas points, defaulting to 0. */
+export function titleTrackingOf(clip: TitleTrackingShadowLike): number {
+  return sanitizeTitleTracking(clip.titleTracking) ?? TITLE_TRACKING_DEFAULT;
+}
+
+/** The clip's resolved shadow: stored subfields over the upstream defaults. */
+export function titleShadowOf(clip: TitleTrackingShadowLike): TitleShadow {
+  return {
+    enabled: clip.titleShadowEnabled === true,
+    color: sanitizeTitleShadowColor(clip.titleShadowColor) ?? TITLE_SHADOW_DEFAULT_COLOR,
+    offsetX: sanitizeTitleShadowOffsetX(clip.titleShadowOffsetX) ?? TITLE_SHADOW_DEFAULT_OFFSET_X,
+    offsetY: sanitizeTitleShadowOffsetY(clip.titleShadowOffsetY) ?? TITLE_SHADOW_DEFAULT_OFFSET_Y,
+    blur: sanitizeTitleShadowBlur(clip.titleShadowBlur) ?? TITLE_SHADOW_DEFAULT_BLUR,
+  };
+}
+
+/** True when the clip carries drop shadow (upstream #330). */
+export function hasTitleShadow(clip: TitleTrackingShadowLike): boolean {
+  return clip.titleShadowEnabled === true;
+}
+
+/** Mutable clip shadow fields, as written by applyTitleShadowPatch. */
+export interface TitleShadowFields {
+  titleShadowEnabled?: boolean;
+  titleShadowColor?: string;
+  titleShadowOffsetX?: number;
+  titleShadowOffsetY?: number;
+  titleShadowBlur?: number;
+}
+
+/** Partial shadow patch (upstream #330 agent shape, flattened). */
+export interface TitleShadowPatchFields {
+  enabled?: boolean;
+  /** #rrggbb (preserves current opacity) or #rrggbbaa. */
+  color?: string;
+  /** 0..1; applied after color, so it wins over a color alpha. */
+  opacity?: number;
+  offsetX?: number;
+  offsetY?: number;
+  blur?: number;
+}
+
+function storeTitleShadowColor(draft: TitleShadowFields, canonical: string | undefined): void {
+  if (canonical === undefined) delete draft.titleShadowColor;
+  else draft.titleShadowColor = canonical;
+}
+
+/**
+ * Apply a partial shadow patch to a clip draft (one undoable operation in
+ * the caller). Upstream #330 semantics: a six-digit color preserves the
+ * current opacity, an eight-digit color replaces it, and a separate
+ * opacity overrides either. Subfield sanitizers map defaults/invalid to
+ * absent, so storing a default clears the field.
+ */
+export function applyTitleShadowPatch(draft: TitleShadowFields, patch: TitleShadowPatchFields): void {
+  if (patch.enabled !== undefined) {
+    if (patch.enabled) draft.titleShadowEnabled = true;
+    else delete draft.titleShadowEnabled;
+  }
+  if (patch.color !== undefined) {
+    const current = sanitizeTitleShadowColor(draft.titleShadowColor) ?? TITLE_SHADOW_DEFAULT_COLOR;
+    const match = /^#?([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$/.exec(patch.color.trim());
+    if (match) {
+      const digits = `${match[1]!.toLowerCase()}${(match[2] ?? current.slice(7)).toLowerCase()}`;
+      storeTitleShadowColor(draft, sanitizeTitleShadowColor(`#${digits}`));
+    }
+  }
+  if (patch.opacity !== undefined && Number.isFinite(patch.opacity) && patch.opacity >= 0 && patch.opacity <= 1) {
+    const current = sanitizeTitleShadowColor(draft.titleShadowColor) ?? TITLE_SHADOW_DEFAULT_COLOR;
+    const alpha = Math.round(patch.opacity * 255).toString(16).padStart(2, '0');
+    storeTitleShadowColor(draft, sanitizeTitleShadowColor(`${current.slice(0, 7)}${alpha}`));
+  }
+  if (patch.offsetX !== undefined) {
+    const clean = sanitizeTitleShadowOffsetX(patch.offsetX);
+    if (clean === undefined) delete draft.titleShadowOffsetX;
+    else draft.titleShadowOffsetX = clean;
+  }
+  if (patch.offsetY !== undefined) {
+    const clean = sanitizeTitleShadowOffsetY(patch.offsetY);
+    if (clean === undefined) delete draft.titleShadowOffsetY;
+    else draft.titleShadowOffsetY = clean;
+  }
+  if (patch.blur !== undefined) {
+    const clean = sanitizeTitleShadowBlur(patch.blur);
+    if (clean === undefined) delete draft.titleShadowBlur;
+    else draft.titleShadowBlur = clean;
+  }
+}
+
+/**
+ * Narrow a stored clip's tracking + shadow fields on read: hostile,
+ * hand-edited, or default-valued entries degrade to absent (the renderers
+ * fall back to the upstream defaults), and a non-title clip passes through
+ * untouched. Returns the input when clean.
+ */
+export function narrowTitleTrackingShadowClip<T extends TitleTrackingShadowLike & { type?: unknown }>(clip: T): T {
+  if (clip.type !== 'title') return clip;
+  let next: TitleTrackingShadowLike & { type?: unknown } | null = null;
+  const drop = (key: keyof TitleTrackingShadowLike): void => {
+    if (!next) next = { ...clip };
+    delete next[key];
+  };
+  if (clip.titleTracking !== undefined && sanitizeTitleTracking(clip.titleTracking) === undefined) {
+    drop('titleTracking');
+  }
+  if (clip.titleShadowEnabled !== undefined && clip.titleShadowEnabled !== true) {
+    drop('titleShadowEnabled');
+  }
+  if (clip.titleShadowColor !== undefined && sanitizeTitleShadowColor(clip.titleShadowColor) === undefined) {
+    drop('titleShadowColor');
+  }
+  if (clip.titleShadowOffsetX !== undefined && sanitizeTitleShadowOffsetX(clip.titleShadowOffsetX) === undefined) {
+    drop('titleShadowOffsetX');
+  }
+  if (clip.titleShadowOffsetY !== undefined && sanitizeTitleShadowOffsetY(clip.titleShadowOffsetY) === undefined) {
+    drop('titleShadowOffsetY');
+  }
+  if (clip.titleShadowBlur !== undefined && sanitizeTitleShadowBlur(clip.titleShadowBlur) === undefined) {
+    drop('titleShadowBlur');
+  }
+  return (next ?? clip) as T;
+}
 /**
  * Animated text size (upstream PR #539): text clips reuse the ordinary
  * scale motion tracks, exactly as upstream reuses its visual scaleTrack —
@@ -756,5 +986,11 @@ export function isAdvancedTitle(clip: Clip): boolean {
       // renderer/engine/title-render.ts carries the axes into the baked PNG
       // for free.
       || hasTitleVariations(clip)
+      // Letter tracking + drop shadow (#330): drawtext has no
+      // letter-spacing parameter and no shadow blur, so both bake — the
+      // shared drawTitle applies ctx.letterSpacing and the canvas shadow
+      // identically in preview and in the baked PNG.
+      || sanitizeTitleTracking(clip.titleTracking) !== undefined
+      || hasTitleShadow(clip)
     );
 }

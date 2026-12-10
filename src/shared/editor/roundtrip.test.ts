@@ -152,6 +152,12 @@ describe('project round-trip: all fields survive save/load', () => {
       d.titleBackgroundPadding = 22;
       d.titleLineSpacing = 9;
       d.titleFontCase = 'upper';
+      d.titleTracking = 14;
+      d.titleShadowEnabled = true;
+      d.titleShadowColor = '#11223344';
+      d.titleShadowOffsetX = 6;
+      d.titleShadowOffsetY = 3;
+      d.titleShadowBlur = 15;
       return true;
     });
 
@@ -175,6 +181,12 @@ describe('project round-trip: all fields survive save/load', () => {
     expect(restoredTitle.titleBackgroundPadding).toBe(22);
     expect(restoredTitle.titleLineSpacing).toBe(9);
     expect(restoredTitle.titleFontCase).toBe('upper');
+    expect(restoredTitle.titleTracking).toBe(14);
+    expect(restoredTitle.titleShadowEnabled).toBe(true);
+    expect(restoredTitle.titleShadowColor).toBe('#11223344');
+    expect(restoredTitle.titleShadowOffsetX).toBe(6);
+    expect(restoredTitle.titleShadowOffsetY).toBe(3);
+    expect(restoredTitle.titleShadowBlur).toBe(15);
 
     const restoredVideo = restored.getClips().find((c) => c.id === videoId)!;
     expect(restoredVideo.crop).toEqual({ left: 0.1, right: 0.15, top: 0, bottom: 0.05 });

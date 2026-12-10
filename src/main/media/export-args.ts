@@ -670,11 +670,15 @@ export function buildFfmpegArgs(
         if (clip.opacity !== undefined && clip.opacity !== 1) {
           chain += `,colorchannelmixer=aa=${Math.min(1, Math.max(0, clip.opacity)).toFixed(4)}`;
         }
+        // Fades ride the TIMELINE clock, like the shape bake above: the
+        // looped still's frames keep their own pts for the overlay sync,
+        // so a clip-relative st=0 fade-out would already be fully
+        // transparent when a delayed title's overlay interval starts.
         if (clip.fadeInFrames && clip.fadeInFrames > 0) {
-          chain += `,fade=t=in:st=0:d=${(clip.fadeInFrames / fps).toFixed(4)}:alpha=1`;
+          chain += `,fade=t=in:st=${(clip.startFrame / fps).toFixed(4)}:d=${(clip.fadeInFrames / fps).toFixed(4)}:alpha=1`;
         }
         if (clip.fadeOutFrames && clip.fadeOutFrames > 0) {
-          const st = Math.max(0, (clip.durationFrames - clip.fadeOutFrames) / fps);
+          const st = Math.max(0, (clip.startFrame + clip.durationFrames - clip.fadeOutFrames) / fps);
           chain += `,fade=t=out:st=${st.toFixed(4)}:d=${(clip.fadeOutFrames / fps).toFixed(4)}:alpha=1`;
         }
         if (animatedBake && fontExpr !== undefined) {
@@ -739,7 +743,7 @@ export function buildFfmpegArgs(
       if (isAdvancedTitle(clip)) {
         warnings?.push(
           `Title clip "${clip.label ?? clip.id}" rendered as plain solid text: its fill mode, `
-          + 'blur, perspective tilt, and variable-font axes need a baked layer, which this export '
+          + 'blur, perspective tilt, variable-font axes, letter tracking, and drop shadow need a baked layer, which this export '
           + 'did not have. Export it from the delivery panel to keep the styling.',
         );
       }

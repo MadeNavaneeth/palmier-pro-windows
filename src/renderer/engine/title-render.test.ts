@@ -118,6 +118,13 @@ describe('titleTiltCorners (#519)', () => {
 class RecordingContext {
   font = '';
   fontVariationSettings = '';
+  letterSpacing = '';
+  shadowColor = '';
+  shadowOffsetX = 0;
+  shadowOffsetY = 0;
+  shadowBlur = 0;
+  shadowsAtFill: Array<{ color: string; offsetX: number; offsetY: number; blur: number }> = [];
+  shadowColorsAtRect: string[] = [];
   fillStyle = '';
   rects: Array<{ style: string; x: number; y: number; w: number; h: number }> = [];
   textAlign: CanvasTextAlign = 'center';
@@ -146,14 +153,20 @@ class RecordingContext {
   }
   fillRect(x = 0, y = 0, w = 0, h = 0): void {
     this.rects.push({ style: this.fillStyle, x, y, w, h });
+    this.shadowColorsAtRect.push(this.shadowColor);
   }
   fillText(text: string, x = 0, y = 0): void {
     this.filled.push(text);
     this.drawnText.push({ text, x, y });
+    this.shadowsAtFill.push({
+      color: this.shadowColor, offsetX: this.shadowOffsetX,
+      offsetY: this.shadowOffsetY, blur: this.shadowBlur,
+    });
   }
   strokeText(): void {}
-  measureText() {
-    return { width: 40 };
+  measureText(text = '') {
+    const spacing = Number.parseFloat(this.letterSpacing) || 0;
+    return { width: 40 + spacing * text.length };
   }
 }
 
@@ -191,6 +204,98 @@ describe('drawTitle variable-font axes (#50)', () => {
   });
 });
 
+describe('drawTitle tracking + drop shadow (#330)', () => {
+  const size = { width: 1920, height: 1080 };
+
+  it('leaves letterSpacing and shadow untouched for a legacy title (byte-identical)', () => {
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, clip(), size);
+    expect(ctx.letterSpacing).toBe('');
+    expect(ctx.shadowsAtFill).toEqual([{ color: '', offsetX: 0, offsetY: 0, blur: 0 }]);
+    const zero = new RecordingContext();
+    drawTitle(
+      zero as unknown as CanvasRenderingContext2D,
+      clip({ titleTracking: 0, titleShadowEnabled: false }),
+      size,
+    );
+    expect(zero.letterSpacing).toBe('');
+    expect(zero.shadowsAtFill[0]!.color).toBe('');
+  });
+
+  it('sets ctx.letterSpacing in canvas points scaled by height/1080', () => {
+    const ctx = new RecordingContext();
+    drawTitle(
+      ctx as unknown as CanvasRenderingContext2D,
+      clip({ titleTracking: 10 }),
+      size,
+    );
+    expect(ctx.letterSpacing).toBe('10px');
+
+    const half = new RecordingContext();
+    drawTitle(
+      half as unknown as CanvasRenderingContext2D,
+      clip({ titleTracking: 10 }),
+      { width: 960, height: 540 },
+    );
+    expect(half.letterSpacing).toBe('5px');
+
+    const negative = new RecordingContext();
+    drawTitle(
+      negative as unknown as CanvasRenderingContext2D,
+      clip({ titleTracking: -4 }),
+      size,
+    );
+    expect(negative.letterSpacing).toBe('-4px');
+  });
+
+  it('tracking widens the measured block the background box hugs', () => {
+    // Fake measureText: 40 base + letterSpacing per character (5 chars).
+    const plain = new RecordingContext();
+    drawTitle(
+      plain as unknown as CanvasRenderingContext2D,
+      clip({ titleBackgroundColor: '#00000080' }),
+      size,
+    );
+    expect(plain.rects[0]!.w).toBe(40 + 16);
+
+    const tracked = new RecordingContext();
+    drawTitle(
+      tracked as unknown as CanvasRenderingContext2D,
+      clip({ titleBackgroundColor: '#00000080', titleTracking: 10 }),
+      size,
+    );
+    expect(tracked.rects[0]!.w).toBe(40 + 10 * 'Hello'.length + 16);
+  });
+
+  it('applies the upstream default shadow to stroke/fill, after the background box', () => {
+    const ctx = new RecordingContext();
+    drawTitle(
+      ctx as unknown as CanvasRenderingContext2D,
+      clip({ titleShadowEnabled: true, titleBackgroundColor: '#00000080' }),
+      size,
+    );
+    // Background rect drew before the shadow was set (upstream order).
+    expect(ctx.shadowColorsAtRect).toEqual(['']);
+    expect(ctx.shadowsAtFill).toEqual([
+      { color: '#00000099', offsetX: 0, offsetY: -2, blur: 6 },
+    ]);
+  });
+
+  it('applies custom shadow params scaled by height/1080', () => {
+    const ctx = new RecordingContext();
+    drawTitle(
+      ctx as unknown as CanvasRenderingContext2D,
+      clip({
+        titleShadowEnabled: true, titleShadowColor: '#ff000080',
+        titleShadowOffsetX: 8, titleShadowOffsetY: 6, titleShadowBlur: 24,
+      }),
+      { width: 960, height: 540 },
+    );
+    expect(ctx.shadowsAtFill).toEqual([
+      { color: '#ff000080', offsetX: 4, offsetY: 3, blur: 12 },
+    ]);
+  });
+});
 describe('drawTitle alignment anchors (#509)', () => {
   const size = { width: 1920, height: 1080 };
 

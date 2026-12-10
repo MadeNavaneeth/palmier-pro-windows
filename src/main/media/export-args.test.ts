@@ -656,7 +656,7 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     ]);
     expect(degradedWarnings).toEqual([
       'Title clip "Angled card" rendered as plain solid text: its fill mode, blur, '
-        + 'perspective tilt, and variable-font axes need a baked layer, which this export '
+        + 'perspective tilt, variable-font axes, letter tracking, and drop shadow need a baked layer, which this export '
         + 'did not have. Export it from the delivery panel to keep the styling.',
     ]);
 
@@ -680,6 +680,85 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(bakedWarnings).toEqual([]);
   });
 
+  it('routes a tracking + drop shadow title through the baked overlay, never drawtext (#330)', () => {
+    // drawtext has no letter-spacing and no shadow blur, so tracking/shadow
+    // bake (isAdvancedTitle); the shared drawTitle carries both.
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Spaced',
+        titleTracking: 10,
+        titleShadowEnabled: true,
+        titleShadowColor: '#ff000080',
+        titleShadowOffsetX: 4,
+        titleShadowBlur: 12,
+      }],
+    );
+
+    const bakedWarnings: string[] = [];
+    const baked = build(project, { bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/track.png' }] }, bakedWarnings);
+    expect(baked.some((arg) => arg.includes('overlay=eof_action=pass'))).toBe(true);
+    expect(baked.some((arg) => arg.includes('drawtext'))).toBe(false);
+    expect(bakedWarnings).toEqual([]);
+
+    // Degraded (no bake): plain drawtext, and the loss is named.
+    const warnings: string[] = [];
+    const degraded = build(project, undefined, warnings);
+    expect(degraded.some((arg) => arg.includes('drawtext'))).toBe(true);
+    expect(degraded.some((arg) => arg.includes('overlay=eof_action=pass'))).toBe(false);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/letter tracking/);
+    expect(warnings[0]).toMatch(/drop shadow/);
+  });
+  it('schedules baked title fades on the timeline clock, not the still clock (#330 review)', () => {
+    // A delayed tracking title takes the bake path; its looped PNG keeps
+    // timeline pts for the overlay sync, so fade st must offset by the
+    // clip start (frame 300 @30fps = 10s; fade-out over the last second).
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 300,
+        durationFrames: 90,
+        text: 'Delayed',
+        titleTracking: 10,
+        fadeInFrames: 15,
+        fadeOutFrames: 30,
+      }],
+    );
+
+    const args = build(project, { bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/delayed.png' }] });
+    const graph = args.find((arg) => arg.includes('fade=t=out'))!;
+    expect(graph).toContain('fade=t=in:st=10.0000:d=0.5000:alpha=1');
+    expect(graph).toContain('fade=t=out:st=12.0000:d=1.0000:alpha=1');
+
+    // A title at frame 0 keeps the clip-relative schedule it always had.
+    const atZero = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 90,
+        text: 'Immediate',
+        titleTracking: 10,
+        fadeInFrames: 15,
+        fadeOutFrames: 30,
+      }],
+    );
+    const zeroGraph = build(atZero, { bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/zero.png' }] })
+      .find((arg) => arg.includes('fade=t=out'))!;
+    expect(zeroGraph).toContain('fade=t=in:st=0.0000:d=0.5000:alpha=1');
+    expect(zeroGraph).toContain('fade=t=out:st=2.0000:d=1.0000:alpha=1');
+  });
   it('routes a variable-font title through the baked overlay, never drawtext (#50)', () => {
     // Bake whenever variations are non-default: drawtext cannot express
     // axes, while the canvas bake carries them via font-variation-settings.

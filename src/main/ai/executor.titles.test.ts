@@ -272,6 +272,59 @@ describe('set_title_text tool (R3)', () => {
     expect(updated.titleLineSpacing).toBe(4);
   });
 
+  it('carries tracking and drop shadow, patching shadow color/opacity upstream-style (#330)', async () => {
+    const { editor, executor } = executorWithTracks();
+    await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Spaced',
+        tracking: 12, shadowEnabled: true, shadowColor: '#ff0000', shadowOpacity: 0.8,
+        shadowOffsetX: 4, shadowOffsetY: -6, shadowBlur: 18,
+      }],
+    });
+    const added = editor.getClips().find((c) => c.type === 'title')!;
+    expect(added.titleTracking).toBe(12);
+    expect(added.titleShadowEnabled).toBe(true);
+    // Six-digit color preserves the patched opacity (0.8 -> cc), applied last.
+    expect(added.titleShadowColor).toBe('#ff0000cc');
+    expect(added.titleShadowOffsetX).toBe(4);
+    expect(added.titleShadowOffsetY).toBe(-6);
+    expect(added.titleShadowBlur).toBe(18);
+
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Second', startFrame: 100, durationFrames: 30 });
+    await executor.execute('set_title_text', { clipId: id, shadowEnabled: true, shadowOpacity: 0.25 });
+    let updated = editor.getClips().find((c) => c.id === id)!;
+    expect(updated.titleShadowColor).toBe('#00000040'); // 0.25 -> alpha 64 = 0x40
+    // A later six-digit color keeps that opacity (upstream #330).
+    await executor.execute('set_title_text', { clipId: id, shadowColor: '#00ff00' });
+    updated = editor.getClips().find((c) => c.id === id)!;
+    expect(updated.titleShadowColor).toBe('#00ff0040');
+    // Zero tracking and shadowEnabled false clear back to the defaults.
+    await executor.execute('set_title_text', { clipId: id, tracking: 8 });
+    expect(editor.getClips().find((c) => c.id === id)!.titleTracking).toBe(8);
+    await executor.execute('set_title_text', { clipId: id, tracking: 0, shadowEnabled: false });
+    updated = editor.getClips().find((c) => c.id === id)!;
+    expect(updated.titleTracking).toBeUndefined();
+    expect(updated.titleShadowEnabled).toBeUndefined();
+    expect(updated.titleShadowColor).toBe('#00ff0040'); // subfields survive disabling
+  });
+
+  it('rejects out-of-range tracking and shadow values before any mutation (#330)', async () => {
+    const { editor, executor } = executorWithTracks();
+    const add = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Too wide',
+        tracking: 101,
+      }],
+    });
+    expect(add.success).toBe(false);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(0);
+
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Keep', startFrame: 0, durationFrames: 30 });
+    const before = { ...editor.getClips().find((c) => c.id === id)! };
+    const update = await executor.execute('set_title_text', { clipId: id, shadowOffsetX: 201 });
+    expect(update.success).toBe(false);
+    expect(editor.getClips().find((c) => c.id === id)).toMatchObject(before);
+  });
   it('carries fill mode and blur, clearing back to solid (#525/#529)', async () => {
     const { editor, executor } = executorWithTracks();
     await executor.execute('add_texts', {

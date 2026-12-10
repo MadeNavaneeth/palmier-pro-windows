@@ -56,7 +56,7 @@ import { colorGradeOf } from '../editor/color-grade';
 import { hasEffects } from '../editor/effects';
 import { hasEdgeEffects } from '../editor/edge-effects';
 import { evaluateMotion, normalizeEasing, type MotionPoint, type MotionTrack } from '../media/motion';
-import { hasAnimatedTitleSize, titleTextScaleAt } from '../editor/title';
+import { hasAnimatedTitleSize, hasTitleShadow, titleTextScaleAt, titleTrackingOf } from '../editor/title';
 import { aspectFit } from './geometry';
 
 const SEC_PRECISION = 6;
@@ -616,6 +616,18 @@ function reportUnsupportedProperties(clip: Clip, unsupported: string[]): void {
   if ((Number.isFinite(clip.fadeInFrames) && (clip.fadeInFrames ?? 0) > 0)
     || (Number.isFinite(clip.fadeOutFrames) && (clip.fadeOutFrames ?? 0) > 0)) {
     unsupported.push(`Clip "${clip.id}" carries fades; FCPXML does not represent them.`);
+  }
+  // Letter tracking + drop shadow (#330): upstream FCPXML transport carries
+  // font/face/size/color/alignment/stroke only — neither field has an
+  // FCPXML form upstream, so both are reported, never silently dropped.
+  // (drawtext export bakes these instead; see isAdvancedTitle.)
+  if (clip.type === 'title') {
+    const lost: string[] = [];
+    if (titleTrackingOf(clip) !== 0) lost.push('letter tracking');
+    if (hasTitleShadow(clip)) lost.push('drop shadow');
+    if (lost.length > 0) {
+      unsupported.push(`Clip "${clip.id}" carries ${lost.join(' and ')}; FCPXML does not represent ${lost.length > 1 ? 'them' : 'it'}.`);
+    }
   }
   if (hasEdgeEffects(clip)) {
     const edge = [

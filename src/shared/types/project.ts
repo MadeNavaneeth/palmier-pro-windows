@@ -218,6 +218,23 @@ export interface Clip {
   /** Case applied to the text before rendering (upstream #330). */
   titleFontCase?: 'original' | 'upper' | 'lower';
   /**
+   * Letter tracking in canvas points at the 1080p reference height
+   * (upstream #330 TextStyle.tracking, range -20..100; renderers scale
+   * by height/1080). Default 0 = off, never stored. Non-zero titles bake
+   * for export because drawtext has no letter-spacing parameter.
+   */
+  titleTracking?: number;
+  /** Drop shadow on/off (upstream #330 shadow.enabled). Default false. */
+  titleShadowEnabled?: boolean;
+  /** Drop shadow color as #rrggbbaa. Default #00000099 (black at 60%). */
+  titleShadowColor?: string;
+  /** Drop shadow X offset in canvas points at 1080p (#330, -200..200). Default 0. */
+  titleShadowOffsetX?: number;
+  /** Drop shadow Y offset in canvas points at 1080p (#330, -200..200). Default -2 (up). */
+  titleShadowOffsetY?: number;
+  /** Drop shadow blur radius in canvas points at 1080p (#330, 0..100). Default 6. */
+  titleShadowBlur?: number;
+  /**
    * Advanced fill mode (upstream TextFillMode): footage knocks the glyphs
    * out of a matte band so the video shows through; inverted difference-
    * blends a white silhouette against the frame. Absent = solid color.

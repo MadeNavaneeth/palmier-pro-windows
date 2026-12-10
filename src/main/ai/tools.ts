@@ -527,7 +527,20 @@ export const tools = {
           .describe('Extra space between wrapped lines, in pixels. Default 0.'),
         fontCase: z.enum(['original', 'upper', 'lower']).optional()
           .describe('Case applied to the text before rendering. Default original.'),
-        fillMode: z.enum(['footage', 'inverted']).optional()
+        tracking: z.number().finite().min(-20).max(100).optional()
+          .describe('Letter tracking: spacing between characters in canvas points at the 1080p reference height (upstream #330), scaled by output height. Default 0. Non-zero exports through the title bake path.'),
+        shadowEnabled: z.boolean().optional()
+          .describe('Drop shadow on/off (upstream #330). Default false. Enabled shadows export through the title bake path.'),
+        shadowColor: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/).optional()
+          .describe('Shadow color as #RRGGBB or #RRGGBBAA. Six-digit preserves the current opacity. Default black at 60% (#00000099).'),
+        shadowOpacity: z.number().finite().min(0).max(1).optional()
+          .describe('Shadow opacity 0-1 (upstream #330). Default 0.6; overrides any shadow color alpha.'),
+        shadowOffsetX: z.number().finite().min(-200).max(200).optional()
+          .describe('Shadow X offset in canvas points at the 1080p reference height (upstream #330). Default 0.'),
+        shadowOffsetY: z.number().finite().min(-200).max(200).optional()
+          .describe('Shadow Y offset in canvas points at the 1080p reference height (upstream #330). Default -2 (shadow above the text).'),
+        shadowBlur: z.number().finite().min(0).max(100).optional()
+          .describe('Shadow blur radius in canvas points at the 1080p reference height (upstream #330). Default 6.'),        fillMode: z.enum(['footage', 'inverted']).optional()
           .describe('Advanced fill (upstream TextFillMode). "footage" knocks the letters out of a matte band set by color (black when color is omitted) so the video shows through them; "inverted" difference-inverts the video inside the letterforms. Omit for solid color.'),
         blurRadius: z.number().int().min(0).max(64).optional()
           .describe('Gaussian blur on the text layer, in pixels. Default 0.'),
@@ -597,7 +610,20 @@ export const tools = {
         .describe('Extra space between wrapped lines, in pixels. Default 0.'),
       fontCase: z.enum(['original', 'upper', 'lower']).optional()
         .describe('Case applied to the text before rendering. Default original.'),
-      fillMode: z.enum(['color', 'footage', 'inverted']).optional()
+        tracking: z.number().finite().min(-20).max(100).optional()
+          .describe('Letter tracking in canvas points at the 1080p reference height (upstream #330). 0 clears. Non-zero exports through the title bake path.'),
+        shadowEnabled: z.boolean().optional()
+          .describe('Drop shadow on/off (upstream #330). false clears. Enabled shadows export through the title bake path.'),
+        shadowColor: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/).optional()
+          .describe('Shadow color #RRGGBB or #RRGGBBAA. Six-digit preserves the current shadow opacity.'),
+        shadowOpacity: z.number().finite().min(0).max(1).optional()
+          .describe('Shadow opacity 0-1 (upstream #330); overrides any shadow color alpha.'),
+        shadowOffsetX: z.number().finite().min(-200).max(200).optional()
+          .describe('Shadow X offset in canvas points at 1080p (upstream #330).'),
+        shadowOffsetY: z.number().finite().min(-200).max(200).optional()
+          .describe('Shadow Y offset in canvas points at 1080p (upstream #330).'),
+        shadowBlur: z.number().finite().min(0).max(100).optional()
+          .describe('Shadow blur radius in canvas points at 1080p (upstream #330).'),      fillMode: z.enum(['color', 'footage', 'inverted']).optional()
         .describe('Advanced fill. "footage"/"inverted" as in add_texts (footage matte = color, black when entering footage without color); "color" returns to solid styling.'),
       blurRadius: z.number().int().min(0).max(64).optional()
         .describe('Gaussian blur on the text layer, in pixels. 0 clears.'),
@@ -618,7 +644,10 @@ export const tools = {
         || op.bold !== undefined || op.fontFamily !== undefined || op.align !== undefined
         || op.x !== undefined || op.y !== undefined || op.backgroundColor !== undefined
         || op.backgroundPadding !== undefined || op.lineSpacing !== undefined
-        || op.fontCase !== undefined || op.fillMode !== undefined || op.blurRadius !== undefined
+        || op.fontCase !== undefined || op.tracking !== undefined || op.shadowEnabled !== undefined
+        || op.shadowColor !== undefined || op.shadowOpacity !== undefined || op.shadowOffsetX !== undefined
+        || op.shadowOffsetY !== undefined || op.shadowBlur !== undefined
+        || op.fillMode !== undefined || op.blurRadius !== undefined
         || op.tiltX !== undefined || op.tiltY !== undefined
         || op.variationWght !== undefined || op.variationWdth !== undefined
         || op.variationSlnt !== undefined || op.variationItal !== undefined,

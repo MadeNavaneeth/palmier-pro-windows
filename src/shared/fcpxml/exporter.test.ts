@@ -183,6 +183,26 @@ describe('exportFcpxml (#154)', () => {
     expect(xml).toContain('</text-style-def></fcpxml>');
   });
 
+  it('reports letter tracking and drop shadow as unrepresented in FCPXML (#330)', () => {
+    // Upstream FCPXML transport carries font/size/color/alignment/stroke
+    // only: tracking and shadow have no FCPXML form, so they are reported
+    // rather than silently dropped, and never invented as attributes.
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Spaced',
+      titleTracking: 10, titleShadowEnabled: true, titleShadowBlur: 12,
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 800, height: 200, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+    } as Project['timeline']['clips'][number]);
+
+    const report = exportFcpxmlWithReport(p);
+    expect(report.unsupported.some((note) => /letter tracking/.test(note))).toBe(true);
+    expect(report.unsupported.some((note) => /drop shadow/.test(note))).toBe(true);
+    expect(report.xml).not.toContain('tracking');
+    expect(report.xml).not.toContain('shadow');
+  });
   it('exports animated title size as upstream uniform scale param (#539)', () => {
     // Upstream titleTransformNodes (FCPXMLExporter.swift at 23ea305): one
     // scale param whose values are the static style scales times the

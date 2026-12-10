@@ -69,6 +69,8 @@ import {
 import { mergeChromaKey } from '../../shared/editor/chroma-key';
 import {
   applyTitleFillMode,
+  applyTitleShadowPatch,
+  sanitizeTitleTracking,
   sanitizeTitleText,
   titleAlignOf,
   titleAnchorNormalized,
@@ -1137,7 +1139,11 @@ export class ToolExecutor {
                 entry.align !== undefined, entry.x !== undefined, entry.y !== undefined,
                 entry.backgroundColor !== undefined,
                 entry.backgroundPadding !== undefined, entry.lineSpacing !== undefined,
-                entry.fontCase !== undefined, entry.fillMode !== undefined,
+                entry.fontCase !== undefined, entry.tracking !== undefined,
+                entry.shadowEnabled !== undefined, entry.shadowColor !== undefined,
+                entry.shadowOpacity !== undefined, entry.shadowOffsetX !== undefined,
+                entry.shadowOffsetY !== undefined, entry.shadowBlur !== undefined,
+                entry.fillMode !== undefined,
                 entry.blurRadius !== undefined, entry.tiltX !== undefined,
                 entry.tiltY !== undefined,
                 entry.variationWght !== undefined, entry.variationWdth !== undefined,
@@ -1179,6 +1185,16 @@ export class ToolExecutor {
                   }
                   if (entry.lineSpacing !== undefined) draft.titleLineSpacing = entry.lineSpacing;
                   if (entry.fontCase !== undefined) draft.titleFontCase = entry.fontCase;
+                  if (entry.tracking !== undefined) {
+                    const clean = sanitizeTitleTracking(entry.tracking);
+                    if (clean === undefined) delete draft.titleTracking;
+                    else draft.titleTracking = clean;
+                  }
+                  applyTitleShadowPatch(draft, {
+                    enabled: entry.shadowEnabled, color: entry.shadowColor,
+                    opacity: entry.shadowOpacity, offsetX: entry.shadowOffsetX,
+                    offsetY: entry.shadowOffsetY, blur: entry.shadowBlur,
+                  });
                   // Absent stays solid; there is no explicit color entry here.
                   // Absent stays solid; there is no explicit color entry here.
                   // Upstream #530: entering footage stamps the matte into
@@ -1308,7 +1324,7 @@ export class ToolExecutor {
           if (args.text !== undefined && !sanitizeTitleText(args.text)) {
             return { success: false, error: 'Title text is invalid.' };
           }
-          const styleFields = [args.fontSize, args.color, args.bold, args.fontFamily, args.align, args.x, args.y, args.backgroundColor, args.backgroundPadding, args.lineSpacing, args.fontCase, args.fillMode, args.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal];
+          const styleFields = [args.fontSize, args.color, args.bold, args.fontFamily, args.align, args.x, args.y, args.backgroundColor, args.backgroundPadding, args.lineSpacing, args.fontCase, args.tracking, args.shadowEnabled, args.shadowColor, args.shadowOpacity, args.shadowOffsetX, args.shadowOffsetY, args.shadowBlur, args.fillMode, args.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal];
           // Capture the pre-edit anchor (#509): content/style changes refit
           // the measured text (renderers fit every frame), and an align
           // change without x must keep this anchor point, exactly as
@@ -1357,6 +1373,16 @@ export class ToolExecutor {
               if (args.backgroundPadding !== undefined) draft.titleBackgroundPadding = args.backgroundPadding;
               if (args.lineSpacing !== undefined) draft.titleLineSpacing = args.lineSpacing;
               if (args.fontCase !== undefined) draft.titleFontCase = args.fontCase;
+              if (args.tracking !== undefined) {
+                const clean = sanitizeTitleTracking(args.tracking);
+                if (clean === undefined) delete draft.titleTracking;
+                else draft.titleTracking = clean;
+              }
+              applyTitleShadowPatch(draft, {
+                enabled: args.shadowEnabled, color: args.shadowColor,
+                opacity: args.shadowOpacity, offsetX: args.shadowOffsetX,
+                offsetY: args.shadowOffsetY, blur: args.shadowBlur,
+              });
               // "color" is the documented way back to solid styling.
               // Upstream #530: entering footage stamps the matte into
               // the text color (args.color here, else black); a repeated
