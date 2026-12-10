@@ -27,6 +27,7 @@ import {
   ReplaceClipsCommand,
   ReplaceTracksCommand,
   ReplaceProjectCommand,
+  TransferredBranchCommand,
   ReplaceMarkersCommand,
   ReplaceMediaCommand,
   scopeTimeline,
@@ -5293,6 +5294,23 @@ export class EditorController {  private project: Project;
    */
   adoptProject(project: Project, label = 'AI edit', origin?: HistoryEntryOrigin): void {
     this.execute(new ReplaceProjectCommand(project, label), origin);
+  }
+
+  /**
+   * Publish a closed window's branch as one synthetic step in this history,
+   * without executing it: the current project already is the branch result,
+   * and the caller proved (in the session ledger) that nothing since the
+   * branch diverged from it. Undo returns beforeProject, redo returns the
+   * captured branch project. Notifying as a default edit is load-bearing:
+   * the session push then tags this broadcast with the synthetic id at
+   * revisionDiff 1, re-baselines its send state, and live windows adopt a
+   * normal shadow step that phase-1 delegation can undo against main.
+   */
+  publishTransferredBranch(beforeProject: Project, label: string): void {
+    this.history.publishExisting(
+      new TransferredBranchCommand(beforeProject, this.project, label),
+    );
+    this.notify();
   }
 
   reset(): void {

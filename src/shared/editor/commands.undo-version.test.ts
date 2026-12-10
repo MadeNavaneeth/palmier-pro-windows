@@ -17,7 +17,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { EditorController } from './controller';
-import { CommandHistory, AddTrackCommand } from './commands';
+import { CommandHistory, AddTrackCommand, TransferredBranchCommand } from './commands';
 import type { Clip, Project } from '../types/project';
 
 /** A controller with one media asset and one clip, the shape these tests edit. */
@@ -416,5 +416,64 @@ describe('CommandHistory versioning in isolation', () => {
     expect(history.lastRefusalReason()).toBe('stale');
     // Refusing left the entry alone rather than dropping it.
     expect(history.canUndo()).toBe(true);
+  });
+});
+
+describe('publishExisting for a transferred closed branch', () => {
+  it('transferredBranch command undoes to before and redoes to branch', () => {
+    const base = new EditorController().getProject();
+    const beforeProject = { ...base, name: 'Before branch' };
+    const branchProject = { ...base, name: 'Branch result' };
+    const command = new TransferredBranchCommand(beforeProject, branchProject, 'moveClip, renameProject');
+    expect(command.name).toBe('transferredBranch');
+    expect(command.describe()).toBe('moveClip, renameProject');
+    expect(command.execute(beforeProject)).toBe(branchProject);
+    expect(command.undo(branchProject)).toBe(beforeProject);
+  });
+
+  it('publishExisting versions at foreignWrites, clears redo and round-trips', () => {
+    const editor = new EditorController();
+    editor.addTrack('video');
+    expect(editor.undo()).toBe(true);
+    expect(editor.canRedo()).toBe(true);
+
+    // Foreign writes move the version counter past every earlier entry.
+    editor.setProjectFromMirror({ ...editor.getProject(), name: 'Foreign one' });
+    const beforeProject = { ...editor.getProject(), name: 'Before branch' };
+    editor.setProjectFromMirror(beforeProject);
+    const heldBefore = editor.getProject();
+    editor.setProjectFromMirror({ ...heldBefore, name: 'Branch result' });
+    const branchProject = editor.getProject();
+    expect(editor.canRedo()).toBe(true);
+
+    const nextId = editor.getNextHistoryEntryId();
+    editor.publishTransferredBranch(heldBefore, 'moveClip, renameProject');
+
+    // One id allocated, redo cleared by the publish, project untouched.
+    expect(editor.getNextHistoryEntryId()).toBe(nextId + 1);
+    expect(editor.getUndoEntryId()).toBe(nextId);
+    expect(editor.canRedo()).toBe(false);
+    expect(editor.getProject()).toBe(branchProject);
+
+    // Version equals the current foreign-write counter, so the ordinary
+    // stale check passes with no ledger override involved.
+    expect(editor.undo()).toBe(true);
+    expect(editor.getUndoRefusal()).toBeNull();
+    expect(editor.getProject()).toBe(heldBefore);
+    expect(editor.redo()).toBe(true);
+    expect(editor.getUndoRefusal()).toBeNull();
+    expect(editor.getProject()).toBe(branchProject);
+  });
+
+  it('publishExisting on a bare history delegates to publish', () => {
+    const history = new CommandHistory();
+    const base = new EditorController().getProject();
+    const beforeProject = { ...base, name: 'Before' };
+    const branchProject = { ...base, name: 'Branch' };
+    history.noteForeignWrite();
+    history.publishExisting(new TransferredBranchCommand(beforeProject, branchProject, 'moveClip'));
+    expect(history.getRevision()).toBe(1);
+    expect(history.undo(branchProject)).toBe(beforeProject);
+    expect(history.redo(beforeProject)).toBe(branchProject);
   });
 });

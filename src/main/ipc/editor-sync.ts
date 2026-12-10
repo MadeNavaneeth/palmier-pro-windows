@@ -161,6 +161,30 @@ interface SessionHistoryLedger {
    * reloaded mid-session). Cleared by a document switch, never by a guess.
    */
   diverged: string | null;
+  /**
+   * A live window branch that could be materialized in main if it closes
+   * cleanly: the project before its first authored push, the main tip that
+   * push was based on, and the last project that owner pushed (as main
+   * holds it), for the authored-equal check at transfer.
+   */
+  branchStash: Map<number, { beforeProject: Project; baseMainTipId: number | null; lastPushJson: string }>;
+  /**
+   * Windows whose first branch push has already been considered for the
+   * stash, whether it qualified or not. Only that first push carries the
+   * true pre-branch project; considering a later push after a failed first
+   * attempt would stash a mid-branch project as the branch base.
+   */
+  branchStashAttempted: Set<number>;
+  /** Window ids whose branch was materialized; late traffic from them is tombstoned. */
+  transferred: Set<number>;
+  /**
+   * Burst-collapse guard set by a transfer: consumed by the next session
+   * push timer send. A clean synthetic push (revisionDiff 1) still tags
+   * normally; a burst that collapses the synthetic step together with
+   * following publishes in the same window is forced untagged, so the
+   * synthetic id never becomes the first member of an agent-turn group.
+   */
+  forceUntaggedNextPush: boolean;
 }
 
 const historyLedgers = new WeakMap<Session, SessionHistoryLedger>();
@@ -173,6 +197,10 @@ function ledgerFor(session: Session): SessionHistoryLedger {
       mainEpoch: session.controller.getHistoryEpoch(),
       unregisteredWrites: 0,
       diverged: null,
+      branchStash: new Map(),
+      branchStashAttempted: new Set(),
+      transferred: new Set(),
+      forceUntaggedNextPush: false,
     };
     historyLedgers.set(session, ledger);
   }
@@ -191,6 +219,10 @@ function currentLedger(session: Session): SessionHistoryLedger {
     ledger.windows.clear();
     ledger.unregisteredWrites = 0;
     ledger.diverged = null;
+    ledger.branchStash.clear();
+    ledger.branchStashAttempted.clear();
+    ledger.transferred.clear();
+    ledger.forceUntaggedNextPush = false;
     ledger.mainEpoch = epoch;
   }
   return ledger;
@@ -435,6 +467,65 @@ function hasUnhistoryedWrites(ledger: SessionHistoryLedger): boolean {
 }
 
 /**
+ * Materialize one closing window's branch in main as a single synthetic
+ * history step, so main and agent undo are not dead for the document until
+ * save and reopen (the frozen MERGED_HISTORY_CLOSED refusal).
+ *
+ * Called from the detached window closed handler BEFORE the window is
+ * removed from the session, so the session lookup and every other window
+ * report are still exactly as they were while the branch was live. Every
+ * condition is checked against data the ledger already holds; if any check
+ * cannot be made, or fails, nothing is published and the existing refusals
+ * stand verbatim. On success the synthetic step is published without
+ * executing it (the current project already is the branch result), the
+ * closed report is deleted, and the window id is tombstoned against late
+ * traffic. Returns whether the branch was materialized.
+ */
+export function transferClosedBranch(session: Session, windowId: number): boolean {
+  const ledger = currentLedger(session);
+  const stash = ledger.branchStash.get(windowId);
+  if (!stash) return false;
+  const report = ledger.windows.get(windowId);
+  if (!report) return false;
+  if (ledger.diverged !== null) return false;
+  if (ledger.unregisteredWrites > 0) return false;
+  if (hasUnhistoryedWrites(ledger)) return false;
+  let localToppedReports = 0;
+  for (const entry of ledger.windows.values()) {
+    if (entry.undo[entry.undo.length - 1]?.kind === 'local') {
+      localToppedReports += 1;
+    }
+  }
+  if (localToppedReports !== 1) return false;
+  const firstLocal = report.undo.findIndex((entry) => entry.kind === 'local');
+  if (firstLocal === -1) return false;
+  if (!report.undo.slice(firstLocal).every((entry) => entry.kind === 'local')) return false;
+  if (!reportLinesUpWithMain(session, report)) return false;
+  const adopted = adoptedMainIds(report);
+  const adoptedTip = adopted[adopted.length - 1] ?? null;
+  const mainIds = mainUndoIds(session);
+  const mainTip = mainIds[mainIds.length - 1] ?? null;
+  if (adoptedTip !== mainTip || mainTip !== stash.baseMainTipId) return false;
+  let lastPush: Project;
+  try {
+    lastPush = JSON.parse(stash.lastPushJson) as Project;
+  } catch {
+    return false;
+  }
+  if (carriesAuthoredChange(session.controller.getProject(), lastPush)) return false;
+  const label = report.undo.slice(firstLocal)
+    .map((entry) => (entry.kind === 'local' ? entry.name : ''))
+    .join(', ');
+  ledger.branchStash.delete(windowId);
+  ledger.branchStashAttempted.delete(windowId);
+  ledger.windows.delete(windowId);
+  ledger.transferred.add(windowId);
+  ledger.forceUntaggedNextPush = true;
+  session.controller.publishTransferredBranch(stash.beforeProject, label);
+  return true;
+}
+
+/**
  * Install the merged-order veto on the session's controller.
  *
  * Both directions are gated now: undo by `mergedUndoTip`, redo by
@@ -497,6 +588,9 @@ function registerWindowHistory(
   windowId: number,
   registration: HistoryRegistration,
 ): void {
+  // A transferred window is tombstoned: a late report must never re-register
+  // its frozen branch and re-veto every main undo (see the sync handler).
+  if (ledger.transferred.has(windowId)) return;
   const previous = ledger.windows.get(windowId);
   if (previous && previous.instanceId !== registration.instanceId) {
     // A reload rebuilt the renderer around a fresh controller. Its old local
@@ -511,6 +605,10 @@ function registerWindowHistory(
       ledger.diverged = MERGED_HISTORY_RELOADED;
     }
     ledger.windows.set(windowId, registration);
+    if (registration.undo[registration.undo.length - 1]?.kind !== 'local') {
+      ledger.branchStash.delete(windowId);
+      ledger.branchStashAttempted.delete(windowId);
+    }
     return;
   }
   if (previous && previous.epoch !== registration.epoch) {
@@ -522,9 +620,76 @@ function registerWindowHistory(
     ledger.windows.clear();
     ledger.unregisteredWrites = 0;
     ledger.diverged = null;
+    ledger.branchStash.clear();
+    ledger.branchStashAttempted.clear();
+    ledger.transferred.clear();
+    ledger.forceUntaggedNextPush = false;
     ledger.mainEpoch = session.controller.getHistoryEpoch();
   }
   ledger.windows.set(windowId, registration);
+  // The owner undid its branch alive (the top is no longer local), so there
+  // is no closed branch left to materialize for this window.
+  if (registration.undo[registration.undo.length - 1]?.kind !== 'local') {
+    ledger.branchStash.delete(windowId);
+    ledger.branchStashAttempted.delete(windowId);
+  }
+}
+
+/**
+ * Maintain a window's branch stash from one accepted renderer push.
+ *
+ * The first push whose registration top is local, whose adopted main steps
+ * line up as a prefix of main's stack with the tip still main's top, and
+ * which carries authored change stashes the project from before that push.
+ * Later pushes from the same owner while the branch continues update only
+ * the last-push snapshot. A push whose top is not local deletes the stash:
+ * the owner undid the branch alive, so nothing remains to materialize.
+ * Called from the sync handler before the registration is stored, with the
+ * project as main held it before this push and after it.
+ */
+function noteBranchStashOnPush(
+  session: Session,
+  ledger: SessionHistoryLedger,
+  windowId: number,
+  registration: HistoryRegistration,
+  beforeProject: Project,
+  authored: boolean,
+  lastPushJson: string,
+): void {
+  const top = registration.undo[registration.undo.length - 1];
+  if (!top || top.kind !== 'local') {
+    ledger.branchStash.delete(windowId);
+    ledger.branchStashAttempted.delete(windowId);
+    return;
+  }
+  const existing = ledger.branchStash.get(windowId);
+  if (existing) {
+    existing.lastPushJson = lastPushJson;
+    return;
+  }
+  // Only the first local-topped push can stash: it is the only one whose
+  // before-project predates the whole branch. A failed first attempt is
+  // remembered, never retried on a later push.
+  if (ledger.branchStashAttempted.has(windowId)) return;
+  ledger.branchStashAttempted.add(windowId);
+  const previous = ledger.windows.get(windowId);
+  if (previous
+    && (previous.epoch !== registration.epoch
+      || previous.instanceId !== registration.instanceId)) {
+    return;
+  }
+  if (!authored) return;
+  if (!reportLinesUpWithMain(session, registration)) return;
+  const adopted = adoptedMainIds(registration);
+  const mainIds = mainUndoIds(session);
+  const adoptedTip = adopted[adopted.length - 1] ?? null;
+  const mainTip = mainIds[mainIds.length - 1] ?? null;
+  if (adoptedTip !== mainTip) return;
+  ledger.branchStash.set(windowId, {
+    beforeProject,
+    baseMainTipId: adoptedTip,
+    lastPushJson,
+  });
 }
 
 /**
@@ -757,6 +922,21 @@ export function registerEditorSyncHandlers(
       const parsed = JSON.parse(projectJson);
       const registration = narrowHistoryRegistration(history);
       const before = session.controller.getProject();
+      // Tombstone: a window whose branch was materialized at close may still
+      // have a push in flight. An authored-equal one is accepted silently
+      // (mirrored, but no broadcast and no re-registration, so it cannot
+      // resurrect the frozen branch report); an authored-different one is
+      // refused and changes nothing.
+      if (currentLedger(session).transferred.has(event.sender.id)) {
+        if (carriesAuthoredChange(before, parsed)) {
+          return {
+            success: false,
+            error: 'Cannot sync: this window closed and its edits were transferred to the main history.',
+          };
+        }
+        session.controller.setProjectFromMirror(parsed);
+        return { success: true, sequence: rendererSyncSequences.get(session) ?? 0 };
+      }
       // The stale counter always moves on an authored mirror write, even when
       // the push is registered: the counter is what still protects REDO
       // (phase 2b coordinates it), and a registered push must not leave an
@@ -766,6 +946,15 @@ export function registerEditorSyncHandlers(
       session.controller.setProjectFromMirror(parsed);
       if (registration) {
         const ledger = currentLedger(session);
+        noteBranchStashOnPush(
+          session,
+          ledger,
+          event.sender.id,
+          registration,
+          before,
+          carriesAuthoredChange(before, parsed),
+          JSON.stringify(session.controller.getProject()),
+        );
         registerWindowHistory(session, ledger, event.sender.id, registration);
         // The project was accepted, so a registration that contradicts main
         // is a real divergence, not a lagging view: record it while the write
@@ -812,6 +1001,11 @@ export function registerEditorSyncHandlers(
   ipcMain.handle('editor:report-history', (event, registration: unknown) => {
     const session = getSessionForSender(event.sender);
     if (!session) return { success: false, error: NO_SESSION_ERROR };
+    // Tombstone: a late report from a transferred window is ignored, never
+    // re-registered, so it cannot re-veto main undo.
+    if (currentLedger(session).transferred.has(event.sender.id)) {
+      return { success: true };
+    }
     const narrowed = narrowHistoryRegistration(registration);
     if (!narrowed) return { success: false, error: 'Invalid history report.' };
     registerWindowHistory(session, currentLedger(session), event.sender.id, narrowed);
@@ -898,6 +1092,18 @@ export function attachSessionEditorPush(session: Session): void {
       const currentUndoIds = mainUndoIds(session);
       const extension = contiguousExtension(lastSentUndoIds, currentUndoIds);
       const revisionDiff = revision - lastSentRevision;
+      // Burst-collapse guard for a just-transferred synthetic step: consumed
+      // by this send. A clean synthetic push (revisionDiff 1) tags normally
+      // below; a burst collapsing the synthetic step with following publishes
+      // in the same window is forced untagged, so the synthetic id never
+      // becomes the first member of a grouped agent turn. The baselines
+      // below still advance, so the following burst re-baselines cleanly.
+      const guardLedger = currentLedger(session);
+      let forceUntagged = false;
+      if (guardLedger.forceUntaggedNextPush) {
+        guardLedger.forceUntaggedNextPush = false;
+        forceUntagged = revisionDiff !== 1;
+      }
       // A group is only offered when this window can actually extend the
       // ledger prefix it reports: it must be the session's sole live window
       // (a sibling holding the same group on top would veto a delegated undo
@@ -933,6 +1139,7 @@ export function attachSessionEditorPush(session: Session): void {
           && adopted.every((id, index) => id === lastSentUndoIds[index]);
       }
       const mainEntryIds = collapsedKind === 'edit'
+        && !forceUntagged
         && groupEligible
         && extension !== null
         && extension.length >= 2
@@ -942,7 +1149,7 @@ export function attachSessionEditorPush(session: Session): void {
         : null;
       const mainEntryId = mainEntryIds !== null
         ? mainEntryIds[mainEntryIds.length - 1]
-        : collapsedKind === 'edit' && revisionDiff === 1
+        : collapsedKind === 'edit' && !forceUntagged && revisionDiff === 1
           ? session.controller.getUndoEntryId()
           : null;
       lastSentRevision = revision;

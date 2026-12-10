@@ -294,6 +294,18 @@ export class CommandHistory {
     return scope.commands;
   }
 
+  /**
+   * Publish an entry whose project effect is already in place, without
+   * executing it. Used only for a transferred closed branch: the current
+   * project already is the branch result, so executing would be a second
+   * application. Delegates to publish(), so the entry is versioned against
+   * the current foreign-write counter, revision advances, redo is cleared
+   * and the cap is trimmed exactly as for any other publish.
+   */
+  publishExisting(entry: Command): void {
+    this.publish(entry);
+  }
+
   /** Publish one committed history entry, clearing redo and trimming the cap. */
   private publish(entry: Command, origin?: HistoryEntryOrigin): void {
     this.revision += 1;
@@ -1210,6 +1222,35 @@ export class ReplaceProjectCommand implements Command {
 
   undo(_project: Project): Project {
     return this.previousProject!;
+  }
+
+  describe(): string {
+    return this.label;
+  }
+}
+
+/**
+ * Materialize one closed window's already-applied branch as a single main
+ * history step. Both snapshots are fixed at construction: undo returns the
+ * project as it was before the branch's first step, and execute (redo)
+ * returns the branch result. Publishing never executes it first, because
+ * the current project already is the branch result.
+ */
+export class TransferredBranchCommand implements Command {
+  readonly name = 'transferredBranch';
+
+  constructor(
+    private beforeProject: Project,
+    private branchProject: Project,
+    private label: string,
+  ) {}
+
+  execute(_project: Project): Project {
+    return this.branchProject;
+  }
+
+  undo(_project: Project): Project {
+    return this.beforeProject;
   }
 
   describe(): string {
