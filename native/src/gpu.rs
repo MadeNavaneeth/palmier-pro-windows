@@ -32,6 +32,11 @@ pub struct GpuState {
     /// published as one or the first frame after recovery uses a pipeline with
     /// no device behind it.
     pub pipeline: CompositorPipeline,
+    /// The generation `watch_for_loss` bumped for this device. Carried so a
+    /// composite can classify a failure against the device it actually used,
+    /// even if a recovery has since installed a successor (see
+    /// `is_lost_for`).
+    pub generation: u64,
     pub adapter_name: String,
     pub backend: String,
 }
@@ -69,6 +74,27 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Whether the single automatic rebuild allowed after a loss has been spent.
 static RECOVERY_SPENT: AtomicBool = AtomicBool::new(false);
 
+/// Serializes device creation: the check → create → watch → install sequence
+/// in `initialize_state` runs under this one lock.
+///
+/// Without it, two pool workers could both enter recovery: A creates a
+/// device (its `watch_for_loss` resets `RECOVERY_SPENT` and bumps
+/// `GENERATION`), then B — seeing the flag reset — creates a second device
+/// and bumps `GENERATION` again, while `get_or_insert` keeps A's device
+/// installed. The installed device's callbacks would then carry a stale
+/// generation and their loss reports would be discarded, leaving a dead
+/// device marked healthy forever. Holding the lock across creation makes
+/// `GENERATION` always belong to the device that wins installation.
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// The generation most recently reported lost (0 = none ever).
+///
+/// Kept separately from `DEVICE_LOST` because a recovery clears that flag
+/// for the *new* device while an older in-flight composite still needs to
+/// learn that *its* device — an earlier generation — was lost. See
+/// `is_lost_for`.
+static LAST_LOST_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// Initialize the GPU, or re-initialize it if the current device was lost.
 ///
 /// Idempotent while the device is healthy: subsequent calls return cached info.
@@ -81,11 +107,16 @@ pub fn initialize() -> std::result::Result<String, String> {
 /// wants the adapter string; a test (or anything that composites directly) wants
 /// the device and the pipeline built on it.
 pub fn initialize_state() -> std::result::Result<Arc<GpuState>, String> {
+    // Held across check + create + install so exactly one thread builds a
+    // device per loss episode and `GENERATION` can never describe a device
+    // that lost installation (see INIT_LOCK). The healthy fast path is
+    // unaffected in spirit: a concurrent caller waits for the in-flight
+    // build, then returns the device it installed.
+    let _guard = lock(&INIT_LOCK);
     if let Some(state) = get_state() {
         return Ok(state);
     }
     let fresh = Arc::new(create_gpu_state()?);
-    // If another thread won the race, that's fine — keep the existing one.
     let mut slot = write_slot();
     Ok(slot.get_or_insert(fresh).clone())
 }
@@ -138,6 +169,29 @@ pub fn is_lost() -> bool {
     DEVICE_LOST.load(Ordering::Acquire)
 }
 
+/// Whether one specific device generation was lost — the classification a
+/// composite must use for its own result.
+///
+/// The global `is_lost()` answers for the *current* device, and recovery
+/// clears it the moment a successor is installed (`watch_for_loss`). An
+/// older task still settling a readback on the lost device would then read
+/// `false` and misreport its failure as an unmarked timeout — which the JS
+/// side treats as a permanent addon failure and latches for the session,
+/// even though recovery already succeeded. `LAST_LOST_GENERATION` survives
+/// that reset, so `is_lost_for(used_generation)` still answers true for the
+/// task that was actually on the lost device.
+pub fn is_lost_for(generation: u64) -> bool {
+    generation_was_lost(LAST_LOST_GENERATION.load(Ordering::Acquire), generation)
+}
+
+/// Pure core of `is_lost_for`, split so the classification is testable
+/// without a device or by mutating the process-wide loss statics. Generation
+/// 0 is never a real device (generations start at 1), so it is never
+/// "lost" even before any loss has been recorded.
+fn generation_was_lost(lost_generation: u64, generation: u64) -> bool {
+    generation != 0 && lost_generation == generation
+}
+
 /// What the driver said about the loss, if it said anything.
 pub fn lost_reason() -> Option<String> {
     lock(&DEVICE_LOST_REASON).clone()
@@ -179,13 +233,14 @@ fn create_gpu_state() -> std::result::Result<GpuState, String> {
 
     // Before the pipeline: a device can be lost between here and the first
     // frame, and watching costs nothing.
-    watch_for_loss(&device);
-    let pipeline = CompositorPipeline::new(&device);
+    let generation = watch_for_loss(&device);
+    let pipeline = CompositorPipeline::new(&device, generation);
 
     Ok(GpuState {
         device,
         queue,
         pipeline,
+        generation,
         adapter_name,
         backend,
     })
@@ -205,7 +260,7 @@ fn create_gpu_state() -> std::result::Result<GpuState, String> {
 ///   catchable error — the same trap `validate_canvas` in `lib.rs` documents.
 ///   Installing it is what makes "the driver returned an error" a value this
 ///   process can report instead of a `0xC0000409` crash dialog.
-fn watch_for_loss(device: &wgpu::Device) {
+fn watch_for_loss(device: &wgpu::Device) -> u64 {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     DEVICE_LOST.store(false, Ordering::Release);
     *lock(&DEVICE_LOST_REASON) = None;
@@ -223,6 +278,7 @@ fn watch_for_loss(device: &wgpu::Device) {
         }
         log::error!("[gpu] uncaptured wgpu error: {err}");
     }));
+    generation
 }
 
 /// Mark the current device lost, unless the callback came from one that has
@@ -236,6 +292,9 @@ fn record_loss(callback_generation: u64, message: String) {
     if reason.is_none() {
         *reason = Some(message);
     }
+    // Recorded before the flag, for the same reason the reason is: a reader
+    // that sees `DEVICE_LOST` also sees which generation was lost.
+    LAST_LOST_GENERATION.store(callback_generation, Ordering::Release);
     // Released last, so a reader that sees the flag also sees the reason.
     DEVICE_LOST.store(true, Ordering::Release);
 }
@@ -305,5 +364,67 @@ mod tests {
 
         assert_eq!(parsed["adapter"], "Test Adapter");
         assert_eq!(parsed["backend"], "Dx12");
+    }
+
+    /// The classification a composite uses for its own failure: only the
+    /// generation it ran on counts. A recovery clears the global flag and
+    /// moves `GENERATION` on; the older task must still see its device as
+    /// lost, while the successor generation must not inherit that verdict.
+    #[test]
+    fn generation_classification_ties_loss_to_the_device_that_was_used() {
+        assert!(generation_was_lost(7, 7), "the lost generation itself");
+        assert!(
+            !generation_was_lost(7, 8),
+            "the recovered successor is healthy"
+        );
+        assert!(
+            !generation_was_lost(7, 6),
+            "an older generation is not this loss"
+        );
+        assert!(
+            !generation_was_lost(0, 0),
+            "generation 0 is never a real device"
+        );
+        assert!(!generation_was_lost(0, 1), "no loss recorded yet");
+    }
+
+    /// `is_lost_for` reads the same record: a generation that was never
+    /// installed (far beyond anything this process created) is not lost.
+    /// Deliberately one-directional — recording a real loss here would race
+    /// the healthy-process assertions above, which is exactly the shared-
+    /// static hazard the pure helper exists to avoid.
+    #[test]
+    fn an_unknown_generation_is_not_reported_lost() {
+        assert!(!is_lost_for(4_242_424));
+        assert!(!is_lost_for(0));
+    }
+
+    /// Single-flight init: concurrent `initialize_state` calls (as now made
+    /// by overlapping pool tasks after a loss) must install exactly one
+    /// device, and every caller — winner or waiter — must observe that same
+    /// device and its generation. Before the init lock, a loser could keep
+    /// a device whose generation no longer matched `GENERATION`, so its
+    /// loss callbacks were discarded and it stayed marked healthy.
+    #[test]
+    #[ignore = "needs a real GPU adapter; run: cargo test -- --ignored"]
+    fn concurrent_initialize_installs_one_device_with_one_generation() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| initialize_state().expect("device init")))
+            .collect();
+        let states: Vec<Arc<GpuState>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        let first = &states[0];
+        for other in &states[1..] {
+            assert!(
+                Arc::ptr_eq(first, other),
+                "every caller gets the installed device"
+            );
+            assert_eq!(first.generation, other.generation);
+        }
+        assert_eq!(first.generation, GENERATION.load(Ordering::Acquire));
+        assert!(
+            !is_lost_for(first.generation),
+            "the installed device is the healthy one"
+        );
     }
 }

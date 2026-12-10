@@ -138,32 +138,39 @@ impl Task for CompositeTask {
         // pool thread is strictly better for the main thread than running it
         // there — its math is unchanged either way.
         match gpu::state_for_composite() {
-            gpu::Composite::Ready(state) => state
-                .pipeline
-                .composite(
-                    &state.device,
-                    &state.queue,
-                    &gpu_layers,
-                    self.output_width,
-                    self.output_height,
-                )
-                .map_err(|e| {
-                    // A frame that fails *and* a device that went away are the same
-                    // event seen from two sides: wgpu never completes a pending map
-                    // on a lost device, so the readback is what reports it. Saying
-                    // so is what keeps the caller from latching a permanent CPU
-                    // fallback over something the addon rebuilds on the next call.
-                    if gpu::is_lost() {
-                        Error::new(
-                            Status::GenericFailure,
-                            gpu::device_lost_message(
-                                &gpu::lost_reason().unwrap_or_else(|| e.clone()),
-                            ),
-                        )
-                    } else {
-                        Error::new(Status::GenericFailure, format!("GPU composite: {e}"))
-                    }
-                }),
+            gpu::Composite::Ready(state) => {
+                // The generation this task is actually compositing on. A
+                // concurrent task may recover and install a successor while
+                // this one is still settling; classification below must ask
+                // about *this* device, not the global current one.
+                let generation = state.generation;
+                state
+                    .pipeline
+                    .composite(
+                        &state.device,
+                        &state.queue,
+                        &gpu_layers,
+                        self.output_width,
+                        self.output_height,
+                    )
+                    .map_err(|e| {
+                        // A frame that fails *and* a device that went away are the same
+                        // event seen from two sides: wgpu never completes a pending map
+                        // on a lost device, so the readback is what reports it. Saying
+                        // so is what keeps the caller from latching a permanent CPU
+                        // fallback over something the addon rebuilds on the next call.
+                        if gpu::is_lost_for(generation) {
+                            Error::new(
+                                Status::GenericFailure,
+                                gpu::device_lost_message(
+                                    &gpu::lost_reason().unwrap_or_else(|| e.clone()),
+                                ),
+                            )
+                        } else {
+                            Error::new(Status::GenericFailure, format!("GPU composite: {e}"))
+                        }
+                    })
+            }
             // CPU fallback — construct pixel-based composite without file loading
             gpu::Composite::Absent => {
                 cpu_composite_from_buffers(&gpu_layers, self.output_width, self.output_height)

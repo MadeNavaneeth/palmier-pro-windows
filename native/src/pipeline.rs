@@ -203,16 +203,27 @@ impl ReadbackPool {
 /// error the caller can act on by dropping the device and rebuilding. The spin
 /// is what makes the wait interruptible; the escalation is what keeps the
 /// common case cheap.
-fn await_mapped(device: &wgpu::Device, slot: &MapSlot) -> std::result::Result<(), String> {
+fn await_mapped(
+    device: &wgpu::Device,
+    slot: &MapSlot,
+    generation: u64,
+) -> std::result::Result<(), String> {
     /// A landed callback is the answer. An absent one is either a device that
     /// went away -- in which case wgpu will *never* complete the map, so waiting
     /// longer is exactly wrong -- or a fence that has stopped advancing.
+    ///
+    /// Loss is judged against `generation` — the device this readback was
+    /// submitted to — not the global flag: a concurrent recovery may already
+    /// have cleared that flag for its successor device, and reporting this
+    /// task's loss as a plain timeout would make the JS side latch the addon
+    /// off for the session over a loss that was already recovered from.
     fn settle(
         taken: Option<std::result::Result<(), wgpu::BufferAsyncError>>,
+        generation: u64,
     ) -> std::result::Result<(), String> {
         match taken {
             Some(result) => result.map_err(|e| format!("Buffer map failed: {e}")),
-            None if gpu::is_lost() => Err(gpu::device_lost_message(
+            None if gpu::is_lost_for(generation) => Err(gpu::device_lost_message(
                 &gpu::lost_reason().unwrap_or_else(|| "lost during the readback".to_string()),
             )),
             None => Err(format!(
@@ -225,7 +236,7 @@ fn await_mapped(device: &wgpu::Device, slot: &MapSlot) -> std::result::Result<()
     let mut passes: u32 = 0;
     loop {
         if slot.landed() {
-            return settle(slot.take());
+            return settle(slot.take(), generation);
         }
         // Checked before the escalation, not after it. On a lost device the
         // map callback is never invoked, so the only outcomes are "spin until
@@ -233,11 +244,11 @@ fn await_mapped(device: &wgpu::Device, slot: &MapSlot) -> std::result::Result<()
         // waiting for a fence that will never advance". Both park the calling
         // (pool) thread indefinitely; the first check here turns the second
         // into an immediate, reportable failure.
-        if gpu::is_lost() || Instant::now() >= deadline {
-            if !gpu::is_lost() {
+        if gpu::is_lost_for(generation) || Instant::now() >= deadline {
+            if !gpu::is_lost_for(generation) {
                 device.poll(wgpu::Maintain::Wait);
             }
-            return settle(slot.take());
+            return settle(slot.take(), generation);
         }
         device.poll(wgpu::Maintain::Poll);
         passes = passes.wrapping_add(1);
@@ -399,6 +410,10 @@ fn layer_screen_bounds(
 }
 
 pub struct CompositorPipeline {
+    /// Generation of the device this pipeline was built for, so a readback
+    /// can classify a failure against its own device even after a recovery
+    /// has installed a successor (see `gpu::is_lost_for`).
+    device_generation: u64,
     render_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -408,7 +423,7 @@ pub struct CompositorPipeline {
 }
 
 impl CompositorPipeline {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, device_generation: u64) -> Self {
         let shader_source = include_str!("shaders/composite.wgsl");
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor-shader"),
@@ -508,6 +523,7 @@ impl CompositorPipeline {
         });
 
         Self {
+            device_generation,
             render_pipeline,
             bind_group_layout,
             sampler,
@@ -830,7 +846,7 @@ impl CompositorPipeline {
             let slot = slot.clone();
             move |result| slot.set(result)
         });
-        await_mapped(device, &slot)?;
+        await_mapped(device, &slot, self.device_generation)?;
 
         let frame = {
             let mapped = buffer_slice.get_mapped_range();
