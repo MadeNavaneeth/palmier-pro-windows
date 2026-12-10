@@ -1432,7 +1432,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           && isMainSyncMetadata(metadata) && metadata.transferredBranch === true
           && !mainEntryShadowed(echoOrigin)) {
           if (!pendingLocal && outstandingTransmissions === 0
-            && !hasUnsentLocalEdit()) {
+            && !hasUnsentLocalEdit()
+            && controller.getHistorySnapshot().at(-1)?.kind !== 'local') {
             adopting = true;
             try {
               controller.registerAdoptedMainEntry(project as never, echoOrigin);
@@ -1443,7 +1444,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
             mirror.markConfirmed(incoming);
           } else {
             // Behind an outstanding local write (a cursor move is enough:
-            // it arms pendingLocal without publishing an entry). Adopting
+            // it arms pendingLocal without publishing an entry), or above
+            // an authored local entry the synthetic belongs below. Adopting
             // the echoed snapshot now would replace that write, and
             // dropping the identity would lose it forever - main stamps it
             // once. Retain it for the settle drain, which registers it

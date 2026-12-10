@@ -1040,4 +1040,30 @@ describe('closed branch transfer broadcast (#331)', () => {
     expect(session.controller.undo()).toBe(true);
     expect(session.controller.getProject().name).toBe('Agent Two');
   });
+
+  it('7c. leaves the synthetic broadcast untagged when a survivor write landed after the transfer', async () => {
+    const { session, main, baseId } = await setupBranch();
+
+    expect(transferClosedBranch(session, 2)).toBe(true);
+    removeWindow(2);
+    // The survivor's authored write is accepted by main after the transfer
+    // published but before its broadcast fires. It changes main's project
+    // without advancing the history revision, so the tag must be bound to
+    // the snapshot the synthetic represents, not stamped on this payload.
+    await syncRegistered(1, { ...session.controller.getProject(), name: 'Survivor edit' }, {
+      instanceId: 'window-1',
+      epoch: 0,
+      undo: [
+        { kind: 'main', mainEntryId: baseId },
+        { kind: 'local', id: 77, name: 'survivorEdit' },
+      ],
+      redo: [],
+      unhistoryedWrites: 0,
+    });
+    await settle();
+
+    const last = main.calls[main.calls.length - 1]!;
+    expect(JSON.parse(last.args[0] as string).name).toBe('Survivor edit');
+    expect(last.args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 4 });
+  });
 });

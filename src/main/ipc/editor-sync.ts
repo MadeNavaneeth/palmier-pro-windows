@@ -185,6 +185,14 @@ interface SessionHistoryLedger {
    * synthetic id never becomes the first member of an agent-turn group.
    */
   forceUntaggedNextPush: boolean;
+  /**
+   * The project the pending synthetic step represents, as main held it at
+   * transfer. The next session push tags the synthetic id only if the
+   * project it sends is still authored-equal to this snapshot; a survivor
+   * write accepted in between makes the broadcast untagged instead, so the
+   * synthetic identity is never stamped onto newer renderer work.
+   */
+  transferredSnapshotJson: string | null;
 }
 
 const historyLedgers = new WeakMap<Session, SessionHistoryLedger>();
@@ -201,6 +209,7 @@ function ledgerFor(session: Session): SessionHistoryLedger {
       branchStashAttempted: new Set(),
       transferred: new Set(),
       forceUntaggedNextPush: false,
+      transferredSnapshotJson: null,
     };
     historyLedgers.set(session, ledger);
   }
@@ -223,6 +232,7 @@ function currentLedger(session: Session): SessionHistoryLedger {
     ledger.branchStashAttempted.clear();
     ledger.transferred.clear();
     ledger.forceUntaggedNextPush = false;
+    ledger.transferredSnapshotJson = null;
     ledger.mainEpoch = epoch;
   }
   return ledger;
@@ -521,6 +531,7 @@ export function transferClosedBranch(session: Session, windowId: number): boolea
   ledger.windows.delete(windowId);
   ledger.transferred.add(windowId);
   ledger.forceUntaggedNextPush = true;
+  ledger.transferredSnapshotJson = JSON.stringify(session.controller.getProject());
   session.controller.publishTransferredBranch(stash.beforeProject, label);
   return true;
 }
@@ -624,6 +635,7 @@ function registerWindowHistory(
     ledger.branchStashAttempted.clear();
     ledger.transferred.clear();
     ledger.forceUntaggedNextPush = false;
+    ledger.transferredSnapshotJson = null;
     ledger.mainEpoch = session.controller.getHistoryEpoch();
   }
   ledger.windows.set(windowId, registration);
@@ -1114,6 +1126,31 @@ export function attachSessionEditorPush(session: Session): void {
         guardLedger.forceUntaggedNextPush = false;
         forceUntagged = revisionDiff !== 1;
         syntheticBroadcast = revisionDiff === 1;
+        const snapshotJson = guardLedger.transferredSnapshotJson;
+        guardLedger.transferredSnapshotJson = null;
+        if (syntheticBroadcast) {
+          // Bind the synthetic tag to the snapshot it represents: a
+          // survivor's authored write accepted after the transfer but
+          // before this send changes the payload without advancing the
+          // history revision, so revisionDiff alone would stamp the
+          // synthetic id onto newer renderer work - and undoing it would
+          // discard that work. Untagged, the veto those writes deserve
+          // (a local tip based on an older main step) stays in place.
+          let snapshotMatches = false;
+          try {
+            snapshotMatches = snapshotJson !== null
+              && !carriesAuthoredChange(
+                session.controller.getProject(),
+                JSON.parse(snapshotJson) as Project,
+              );
+          } catch {
+            snapshotMatches = false;
+          }
+          if (!snapshotMatches) {
+            syntheticBroadcast = false;
+            forceUntagged = true;
+          }
+        }
       }
       // A group is only offered when this window can actually extend the
       // ledger prefix it reports: it must be the session's sole live window

@@ -1030,6 +1030,37 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('does not register a synthetic echo above an authored local edit', async () => {
+    const branch = projectWithWork('Branch');
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    // The survivor adopts the panel branch silently, then authors its own
+    // edit on top of it and settles that push.
+    window.apply(JSON.stringify(branch), { source: 'renderer', sequence: 5 });
+    controller().addTrack('video', 'Survivor edit');
+    const trackCount = controller().getProject().timeline.tracks.length;
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    await flushDelegation();
+    expect(controller().getHistorySnapshot().at(-1)?.kind).toBe('local');
+
+    // The synthetic echo now arrives carrying the survivor's own confirmed
+    // project. Registering it above the local edit would invert the undo
+    // order (undoing the synthetic in main would restore the pre-panel
+    // snapshot and discard the survivor edit), so it stays unregistered
+    // and the local project is preserved exactly.
+    window.apply(JSON.stringify(controller().getProject()), {
+      source: 'main', kind: 'edit', sequence: 9, mainEntryId: 10, transferredBranch: true,
+    });
+    expect(controller().getHistorySnapshot().some(
+      (entry) => entry.kind === 'main' && entry.mainEntryId === 10,
+    )).toBe(false);
+    expect(controller().getHistorySnapshot().at(-1)?.kind).toBe('local');
+    expect(controller().getProject().timeline.tracks).toHaveLength(trackCount);
+    window.sync.dispose();
+  });
+
   it('keeps both stacks intact and shows main’s reason when it refuses', async () => {
     const after = projectWithWork('After agent');
     const reason = 'Cannot undo: the project changed since that step was applied, so undoing '
