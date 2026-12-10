@@ -33,7 +33,7 @@ vi.mock('../../store/timeline', () => ({
   ),
 }));
 
-const { TimelineIndexBrowser } = await import('./TimelineIndexBrowser');
+const { TimelineIndexBrowser, timelineIndexModeForKey } = await import('./TimelineIndexBrowser');
 
 describe('TimelineIndexBrowser (#504/#552)', () => {
   it('opens on the Markers mode with the marker review list', () => {
@@ -52,6 +52,17 @@ describe('TimelineIndexBrowser (#504/#552)', () => {
     expect(html).toContain('aria-labelledby="timeline-index-tab-markers"');
     expect(html).toContain('Opening beat');
     expect(html).toContain('aria-label="Timeline markers"');
+  });
+
+  it('maps tablist navigation keys to modes and ignores other keys', () => {
+    // The handler stops propagation for exactly the keys this helper accepts,
+    // so Home/arrows cannot also reach the global playhead shortcuts.
+    expect(timelineIndexModeForKey('ArrowLeft')).toBe('transcript');
+    expect(timelineIndexModeForKey('Home')).toBe('transcript');
+    expect(timelineIndexModeForKey('ArrowRight')).toBe('markers');
+    expect(timelineIndexModeForKey('End')).toBe('markers');
+    expect(timelineIndexModeForKey('Enter')).toBeNull();
+    expect(timelineIndexModeForKey('a')).toBeNull();
   });
 
   it('does not offer a transcript browser when there is no transcript', () => {

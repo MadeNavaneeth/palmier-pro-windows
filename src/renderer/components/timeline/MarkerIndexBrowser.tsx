@@ -102,6 +102,17 @@ export function nextMarkerRowIndex(current: number, key: string, count: number):
   }
 }
 
+export type NameEditEnd = 'enter' | 'escape' | 'blur';
+
+/**
+ * Whether ending a name edit should move focus back to the marker's jump
+ * button. Enter and Escape restore it; an ordinary blur (Tab, click) must
+ * leave focus on whatever the user navigated to.
+ */
+export function nameEditRestoresFocus(end: NameEditEnd): boolean {
+  return end !== 'blur';
+}
+
 export function MarkerIndexBrowser() {
   const markers = useTimelineStore((s) => s.controller.getMarkers());
   const fps = useTimelineStore((s) => s.getProjectFps());
@@ -331,7 +342,7 @@ function MarkerIndexRow({
     }
   }, [marker.comment, commentFocused]);
 
-  const commitName = () => {
+  const commitName = (end: 'enter' | 'blur') => {
     if (nameCancelledRef.current) {
       nameCancelledRef.current = false;
       setEditingName(false);
@@ -344,7 +355,7 @@ function MarkerIndexRow({
     } else {
       onUpdate(marker.id, { name: trimmed });
     }
-    requestAnimationFrame(onRestoreFocus);
+    if (nameEditRestoresFocus(end)) requestAnimationFrame(onRestoreFocus);
   };
 
   const commitTime = () => {
@@ -471,9 +482,9 @@ function MarkerIndexRow({
               value={nameDraft}
               autoFocus
               onChange={(event) => setNameDraft(event.target.value)}
-              onBlur={commitName}
+              onBlur={() => commitName('blur')}
               onKeyDown={(event) => {
-                if (event.key === 'Enter') commitName();
+                if (event.key === 'Enter') commitName('enter');
                 if (event.key === 'Escape') {
                   event.stopPropagation();
                   nameCancelledRef.current = true;

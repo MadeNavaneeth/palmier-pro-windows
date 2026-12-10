@@ -22,6 +22,20 @@ const MODES: { id: TimelineIndexMode; label: string }[] = [
   { id: 'markers', label: 'Markers' },
 ];
 
+/** The mode a tablist navigation key selects, or null for other keys. */
+export function timelineIndexModeForKey(key: string): TimelineIndexMode | null {
+  switch (key) {
+    case 'ArrowLeft':
+    case 'Home':
+      return 'transcript';
+    case 'ArrowRight':
+    case 'End':
+      return 'markers';
+    default:
+      return null;
+  }
+}
+
 export function TimelineIndexBrowser({
   onOpenCaptions,
 }: {
@@ -40,15 +54,12 @@ export function TimelineIndexBrowser({
   // activation, following the standard tablist pattern; the selected tab is
   // the only one in the tab sequence.
   const handleTabListKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    const keys: Record<string, TimelineIndexMode> = {
-      ArrowLeft: 'transcript',
-      ArrowRight: 'markers',
-      Home: 'transcript',
-      End: 'markers',
-    };
-    const next = keys[event.key];
+    const next = timelineIndexModeForKey(event.key);
     if (!next) return;
     event.preventDefault();
+    // The global shortcut listener does not check defaultPrevented, so a
+    // handled tab key must not also move the playhead (Home jumps to 0).
+    event.stopPropagation();
     selectMode(next, true);
   };
 

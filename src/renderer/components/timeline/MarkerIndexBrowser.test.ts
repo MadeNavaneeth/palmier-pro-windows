@@ -36,7 +36,7 @@ vi.mock('../../store/timeline', () => ({
   ),
 }));
 
-const { MarkerIndexBrowser, filterMarkerIndex, jumpToMarker, nextMarkerRowIndex } =
+const { MarkerIndexBrowser, filterMarkerIndex, jumpToMarker, nameEditRestoresFocus, nextMarkerRowIndex } =
   await import('./MarkerIndexBrowser');
 
 function marker(overrides: Partial<TimelineMarker>): TimelineMarker {
@@ -138,6 +138,16 @@ describe('MarkerIndexBrowser static markup', () => {
     const html = renderToStaticMarkup(React.createElement(MarkerIndexBrowser));
     expect(html).toContain('No markers');
     expect(html).toContain('Press M in the timeline to add a marker.');
+  });
+});
+
+describe('nameEditRestoresFocus', () => {
+  it('restores focus after Enter and Escape, but not after an ordinary blur', () => {
+    // A Tab keydown ends the edit through blur; restoring focus to the jump
+    // button there would override the user's Tab target.
+    expect(nameEditRestoresFocus('enter')).toBe(true);
+    expect(nameEditRestoresFocus('escape')).toBe(true);
+    expect(nameEditRestoresFocus('blur')).toBe(false);
   });
 });
 
