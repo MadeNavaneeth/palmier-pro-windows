@@ -358,6 +358,24 @@ export const tools = {
     }),
   },
 
+  removeWords: {
+    name: 'remove_words',
+    description:
+      'Cut speech by the word, Descript-style — the primary tool for text-based editing (filler words, flubbed sentences, dropped retakes, tightening a ramble). Pass words for precise indices/ranges from a timeline-scoped transcribe_audio receipt (its transcriptWords rows), or matches for exact filler tokens like "um" and "uh". This resolves them to frames, removes the surrounding pause so survivors don\'t end up double-spaced, merges adjacent removals, cuts linked A/V partners, and closes the gaps in one undoable edit. You never deal in frame numbers — that\'s the whole point versus ripple_delete_ranges.\n\nWorkflow: run transcribe_audio with timelineTrackIndex, read its transcriptWords as prose, then pass the indices of the words to drop. Index-based removal is gated by the transcript session that call remembered (provider, track, and per-clip start/duration/trim/speed): if the timeline sources changed since, the call refuses and asks for a fresh timeline transcribe; text-match (matches) removal instead recomputes against the current sources. Words across multiple clips on ONE track are handled in a single undoable action, and any linked A/V partner (e.g. the video paired with this audio) is cut automatically. Edit one track at a time: if your selection spans multiple unlinked tracks (e.g. two separate mics), the call is refused — cut each track in its own call, or link the tracks into one unit first. After it runs, indices have shifted — re-run the timeline transcribe (transcriptOnly: true, so no new caption track is placed) before another index-based remove_words.\n\nWhen to use which: words for selective edits after reading the transcript; matches for removing every exact filler token; ripple_delete_ranges only for spans that aren\'t word-aligned.',
+    parameters: z.object({
+      words: z.array(z.union([
+        z.number().int().describe('A single word index from the transcriptWords rows.'),
+        z.tuple([
+          z.number().int().describe('Inclusive start word index.'),
+          z.number().int().describe('Inclusive end word index.'),
+        ]).describe('An inclusive [start, end] word-index range.'),
+      ])).optional().describe('Word indices/ranges to remove, from the timeline transcribe_audio receipt. Pass either words or matches, not both.'),
+      matches: z.array(z.string()).optional().describe('Exact words to remove everywhere (case/punctuation-insensitive, e.g. ["um", "uh"]). Pass either words or matches, not both.'),
+      cutAggressiveness: z.enum(['tight', 'balanced', 'loose']).optional().describe('How much of the pause around a cut to keep: tight keeps 60 ms total, balanced (default) 150 ms, loose 320 ms.'),
+      language: z.string().max(12).optional().describe('ISO-639-1 language hint, used when remove_words must transcribe fresh (no remembered transcript). Omit to reuse the remembered transcript\'s provider/language.'),
+    }),
+  },
+
   setClipFade: {
     name: 'set_clip_fade',
     description:
@@ -856,7 +874,7 @@ export const tools = {
   transcribeAudio: {
     name: 'transcribe_audio',
     description:
-      'Transcribe a library audio/video asset to text with word-level timestamps, then lay the result onto a video track as caption clips snapped to word boundaries (#39/#91). Engines ("engine", default "auto"): local whisper.cpp runs fully offline when its binary + model are downloaded and never sends audio anywhere; custom uses the saved OpenAI-compatible server; cloud uses a BYOK provider serving /audio/transcriptions (OpenAI, Groq); auto prefers local, then custom, then cloud. An explicit engine never falls back — it refuses with a setup message instead (local in particular never spends cloud credit). Pass language as an ISO-639-1 hint like "en" or leave it for auto-detection; it reaches the engine as a model language selection, not the system locale, and unsupported codes are refused. Optional planning controls: maxWordsPerCue, maxCharsPerLine, maxLines, pauseBreakSec (omitted fields use broadcast defaults). Optional trackIndex (upstream PR #429) selects one embedded audio stream of the asset (0 = first audio stream) instead of the backend\'s existing default stream selection: it is validated once against the asset\'s actual audio streams and resolved internally to that stream\'s stable ffprobe id, and an out-of-range index refuses the call listing the available tracks. Alternatively pass timelineTrackIndex (upstream PR #429 timeline half) instead of assetId: a 0-based index into the timeline tracks selecting one audio track; every transcribable clip on that track is transcribed (a repeated asset only once) and its cues are anchored per clip with the same placement math, on one new caption track. The two scopes are mutually exclusive, and timelineTrackIndex cannot combine with the embedded-stream trackIndex (a timeline clip plays the default stream of its asset; use assetId+trackIndex to pick a non-default embedded stream).',
+      'Transcribe a library audio/video asset to text with word-level timestamps, then lay the result onto a video track as caption clips snapped to word boundaries (#39/#91). Engines ("engine", default "auto"): local whisper.cpp runs fully offline when its binary + model are downloaded and never sends audio anywhere; custom uses the saved OpenAI-compatible server; cloud uses a BYOK provider serving /audio/transcriptions (OpenAI, Groq); auto prefers local, then custom, then cloud. An explicit engine never falls back — it refuses with a setup message instead (local in particular never spends cloud credit). Pass language as an ISO-639-1 hint like "en" or leave it for auto-detection; it reaches the engine as a model language selection, not the system locale, and unsupported codes are refused. Optional planning controls: maxWordsPerCue, maxCharsPerLine, maxLines, pauseBreakSec (omitted fields use broadcast defaults). Optional trackIndex (upstream PR #429) selects one embedded audio stream of the asset (0 = first audio stream) instead of the backend\'s existing default stream selection: it is validated once against the asset\'s actual audio streams and resolved internally to that stream\'s stable ffprobe id, and an out-of-range index refuses the call listing the available tracks. Alternatively pass timelineTrackIndex (upstream PR #429 timeline half) instead of assetId: a 0-based index into the timeline tracks selecting one audio track; every transcribable clip on that track is transcribed (a repeated asset only once) and its cues are anchored per clip with the same placement math, on one new caption track. The two scopes are mutually exclusive, and timelineTrackIndex cannot combine with the embedded-stream trackIndex (a timeline clip plays the default stream of its asset; use assetId+trackIndex to pick a non-default embedded stream). With timelineTrackIndex, pass transcriptOnly=true to get the transcript (and remember it for remove_words) without placing a caption track; a timeline-scoped call also returns transcriptWords rows whose indices remove_words cuts by.',
     parameters: z.object({
       assetId: z.string().optional().describe('Library asset containing speech. Required unless timelineTrackIndex is passed; the two are mutually exclusive.'),
       language: z.string().max(12).optional().describe('ISO-639-1 language hint, e.g. "en".'),
@@ -864,6 +882,7 @@ export const tools = {
       engine: z.enum(['auto', 'local', 'custom', 'cloud']).optional().describe('Transcription engine. Default "auto" (local when ready, else custom server, else cloud).'),
       trackIndex: z.number().int().min(0).max(255).optional().describe('0-based index of the embedded audio stream to transcribe (0 = first audio stream), for assets carrying several audio streams. Omit to preserve the backend\'s existing default stream selection. Out-of-range values refuse the call and list the available tracks.'),
       timelineTrackIndex: z.number().int().min(0).max(255).optional().describe('0-based index into the timeline tracks (in timeline track order) selecting one audio track to transcribe instead of an asset: every transcribable clip on that track is transcribed and anchored per clip. Mutually exclusive with assetId and with the embedded-stream trackIndex. Out-of-range, non-audio-track, and empty-track values refuse the call specifically.'),
+      transcriptOnly: z.boolean().optional().describe('Timeline scope only: remember the transcript session and return its transcriptWords WITHOUT placing a caption track. Use this to refresh word indices after a remove_words cut (or whenever only the transcript is needed); omit it (default) to place captions as before.'),
       maxWordsPerCue: z.number().int().min(1).max(20).optional()
         .describe('Maximum words per caption. Omit for no word ceiling.'),
       maxCharsPerLine: z.number().int().min(10).max(80).optional()
@@ -1453,6 +1472,27 @@ function zodFieldToSchema(
     }
     if (field instanceof z.ZodDefault) {
       return zodWithDescription(zodFieldToSchema(field.unwrap(), depth, active), field);
+    }
+    if (field instanceof z.ZodUnion) {
+      return zodWithDescription(
+        { anyOf: field.options.map((option) => zodFieldToSchema(option, depth + 1, active)) },
+        field,
+      );
+    }
+    if (field instanceof z.ZodTuple) {
+      const tupleItems = (field._zod.def as { items?: readonly z.core.$ZodType[] }).items ?? [];
+      const items = tupleItems.map((item: z.core.$ZodType) =>
+        zodFieldToSchema(item as unknown as ZodSchemaLike, depth + 1, active));
+      return zodWithDescription(
+        {
+          type: 'array',
+          prefixItems: items,
+          items: false,
+          minItems: items.length,
+          maxItems: items.length,
+        },
+        field,
+      );
     }
     if (field instanceof z.ZodObject) {
       const properties: Record<string, unknown> = {};

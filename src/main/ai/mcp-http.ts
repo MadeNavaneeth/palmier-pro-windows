@@ -39,7 +39,7 @@ import { timingSafeEqual } from 'crypto';
 import { createMcpHandler, type McpHttpHandler, type McpRequestContext } from '@modelcontextprotocol/server';
 import { toNodeHandler, type NodeMcpRequestHandler } from '@modelcontextprotocol/node';
 import { createMcpServer } from './mcp-server';
-import type { ToolExecutorDeps } from './executor';
+import { ToolExecutor, type ToolExecutorDeps } from './executor';
 import type { EditorController } from '../../shared/editor/controller';
 
 /** Optional per-request session target (#137). Absent means the active session. */
@@ -119,10 +119,20 @@ export function createMcpHttpServer(options: McpHttpOptions): Promise<McpHttpHan
   // no per-request state between exchanges. The factory receives the original
   // Request, so each request's session target is read from its own headers —
   // concurrent requests cannot race a shared binding (#137 Slice 2).
+  // One executor per controller for the listener's lifetime (the editor-sync
+  // executorFor pattern): the MCP server is fresh per request, but the
+  // executor must not be — session state it holds (the remove_words
+  // transcript session) has to survive from one request to the next.
+  const executorsByController = new WeakMap<EditorController, ToolExecutor>();
   const mcpHandler: McpHttpHandler = createMcpHandler((ctx: McpRequestContext) => {
     const sessionId = requestedSessionId(ctx.requestInfo?.headers.get(SESSION_HEADER));
     const controller = options.resolveController?.(sessionId) ?? options.controller;
-    return createMcpServer(controller, options.deps ?? {});
+    let executor = executorsByController.get(controller);
+    if (!executor) {
+      executor = new ToolExecutor(controller, options.deps ?? {});
+      executorsByController.set(controller, executor);
+    }
+    return createMcpServer(controller, options.deps ?? {}, executor);
   });
   const nodeHandler: NodeMcpRequestHandler = toNodeHandler(mcpHandler);
 

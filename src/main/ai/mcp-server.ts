@@ -50,8 +50,12 @@ export function mcpToolInputSchema(
 export function createMcpServer(
   editor: EditorController,
   deps: ToolExecutorDeps = {},
+  sharedExecutor?: ToolExecutor,
 ): McpServer {
-  const executor = new ToolExecutor(editor, deps);
+  // A caller that builds a fresh server per request (the HTTP transport)
+  // passes its per-controller executor in, so executor-held session state
+  // (the remove_words transcript session) survives across requests.
+  const executor = sharedExecutor ?? new ToolExecutor(editor, deps);
   const server = new McpServer(
     { name: 'palmier-pro-windows', version: '0.1.0' },
     { capabilities: { tools: {} } },

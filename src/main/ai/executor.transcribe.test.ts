@@ -87,7 +87,7 @@ describe('transcribe_audio', () => {
     expect(mocks.transcribeAudio).toHaveBeenCalledWith(
       { baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test' },
       wavPath,
-      { language: 'en', model: undefined },
+      { language: 'en', model: undefined, signal: expect.any(AbortSignal) },
     );
     void transcribeAudio;
   });

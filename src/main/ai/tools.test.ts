@@ -243,3 +243,32 @@ describe('export_project description claims', () => {
     expect(description).toMatch(/hdr "hlg" or "pq"/);
   });
 });
+
+describe('remove_words tool contract', () => {
+  it('advertises the integer-or-pair word selector through discovery', () => {
+    const properties = objectProperties(toolSchema('remove_words'));
+    const words = properties.words as JsonSchema;
+    // Optional wrapper unwraps to the array schema; its items are the union.
+    const arraySchema = (words.anyOf as JsonSchema[] | undefined)?.[0] ?? words;
+    expect(arraySchema).toMatchObject({
+      type: 'array',
+      items: {
+        anyOf: [
+          { type: 'number' },
+          {
+            type: 'array',
+            prefixItems: [{ type: 'number' }, { type: 'number' }],
+            minItems: 2,
+            maxItems: 2,
+          },
+        ],
+      },
+    });
+  });
+
+  it('accepts both selector forms at runtime validation', () => {
+    expect(tools.removeWords.parameters.safeParse({ words: [0, 3] }).success).toBe(true);
+    expect(tools.removeWords.parameters.safeParse({ words: [[2, 5]] }).success).toBe(true);
+    expect(tools.removeWords.parameters.safeParse({ words: ['um'] }).success).toBe(false);
+  });
+});

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Tool Executor — runs tool calls against the EditorController.
  * Shared by both the in-app agent and the MCP server.
  */
@@ -43,6 +43,8 @@ import type { GenerationProvider, GenerationType } from '../generation/types';
 
 /** Bounded wait for a provider render; video gens can be minutes. */
 const GENERATION_TIMEOUT_MS = 600_000;
+/** Deadline for one remote transcription request/response (executor paths). */
+const TRANSCRIPTION_TIMEOUT_MS = 600_000;
 import { resolveSilenceConfig, type SilenceConfig, type SilentRange } from '../../shared/audio/silence-detector';
 import {
   mapSilenceRangesToTimeline,
@@ -142,6 +144,23 @@ import { normalizeCaptionPlanOptions, planCaptions } from '../../shared/captions
 import { CaptionPrepQueue } from '../../shared/captions/prep';
 import { applyCaptionCues, applyCaptionPlacements, resolveCaptionPlacements } from '../../shared/captions/apply';
 import { resolveTimelineTrackTranscriptionScope, type TimelineTranscriptionScope } from '../../shared/captions/track-scope';
+import {
+  buildSessionWords,
+  CUT_AGGRESSIVENESS_KEPT_GAP_MS,
+  hasSameWordMapping,
+  msToFrames,
+  normalizedWordMatch,
+  parseWordMatches,
+  parseWordSpans,
+  resolveAutomaticTranscriptionTargets,
+  resolveTrackTranscriptionTargets,
+  snapshotTarget,
+  wordCutRanges,
+  type CutAggressiveness,
+  type SessionWord,
+  type SourceWord,
+  type TranscriptSession,
+} from '../../shared/captions/transcript-session';
 import type { TranscriptionResult } from './transcribe';
 import {
   DEFAULT_LOCAL_MODEL,
@@ -167,10 +186,10 @@ import {
   resolutionForQuality,
 } from '../../shared/project/aspect-ratio';
 import { createEmptyProject } from '../../shared/types/project';
-import type { MediaAsset, ProjectSettings } from '../../shared/types/project';
+import type { Clip, MediaAsset, ProjectSettings } from '../../shared/types/project';
 import type { ExportEventSink, ExportOptions } from '../media/exporter';
 import { EditorController } from '../../shared/editor/controller';
-import { markSessionDocumentSwitch } from '../session-project-path';
+import { markSessionDocumentSwitch, sessionDocumentEpochOf } from '../session-project-path';
 import { sessionForController } from '../sessions';
 
 export interface ToolResult {
@@ -507,6 +526,14 @@ async function defaultLocalSttDir(): Promise<string | null> {
 export class ToolExecutor {
   private deps: ToolExecutorDeps;
   private gradePresets: GradePresetRepository;
+  /**
+   * The remembered transcript session (upstream PR #429 `TranscriptSession`):
+   * created by a timeline-scoped `transcribe_audio`, consumed by
+   * `remove_words`. In-memory only, one per executor (one per editor
+   * controller on every surface), and cleared on a document switch — the
+   * local analog of upstream's bindProject clearing it.
+   */
+  private lastTranscriptSession: TranscriptSession | null = null;
   constructor(private editor: EditorController, deps: ToolExecutorDeps = {}) {
     this.deps = deps;
     this.gradePresets = deps.gradePresets ?? getGradePresetRepository();
@@ -524,6 +551,7 @@ export class ToolExecutor {
    * says nothing.
    */
   private rememberSessionPath(filePath: string | null): void {
+    this.lastTranscriptSession = null;
     // A document switch, not a path write: this is the main-initiated
     // replacement of the session's document (new_project / open_project
     // below, the only callers), so it also draws the next document epoch.
@@ -3146,6 +3174,11 @@ export class ToolExecutor {
         };
       }
 
+      case 'remove_words': {
+        const args = toolArgs('remove_words', rawArgs);
+        return this.removeWords(args);
+      }
+
       case 'transcribe_audio': {
         const args = toolArgs('transcribe_audio', rawArgs);
         // Source scope (#429): asset-scoped (assetId, optional embedded
@@ -3165,6 +3198,9 @@ export class ToolExecutor {
         }
         if (!hasTimelineScope && args.assetId === undefined) {
           return { success: false, error: 'assetId is required unless timelineTrackIndex is passed.' };
+        }
+        if (args.transcriptOnly && !hasTimelineScope) {
+          return { success: false, error: 'transcriptOnly requires timelineTrackIndex: it refreshes the remembered timeline transcript (and places no captions); the asset-scoped form has no timeline words to return.' };
         }
         // The prep revision is captured with the scope, before any await:
         // the timeline scope retains clip objects, so an edit during engine
@@ -3224,146 +3260,57 @@ export class ToolExecutor {
           sourceAssetIds: [...new Set(timelineScope.targets.map((target) => target.asset.id))],
         } : {};
 
-        // Engine resolution (#39 local half / #287): per-job `engine`, else
-        // the persisted choice; `auto` prefers local when its binary + model
-        // are present, then the custom endpoint, then cloud BYOK. Explicit
-        // engines never fall back — the resolver refuses instead.
-        let transcribeConfig: {
-          baseUrl?: string; apiKey?: string; model?: string;
-          engine?: unknown; localModel?: unknown; localBinaryPath?: string;
-        } = {};
-        try {
-          const { getTranscribeConfig } = await import('../media/transcribe-config');
-          transcribeConfig = getTranscribeConfig();
-        } catch { /* electron absent in tests */ }
-        const customRuntime = transcribeConfig.baseUrl && transcribeConfig.apiKey
-          ? { baseUrl: transcribeConfig.baseUrl, apiKey: transcribeConfig.apiKey }
-          : null;
-        // An explicit local job never consults cloud credentials at all —
-        // not just "no fallback request", no key lookup either.
-        const localOnly = normalizeSttEngine(args.engine ?? transcribeConfig.engine) === 'local';
-        const cloudRuntime = localOnly
-          ? customRuntime
-          : (customRuntime
-            ?? await (this.deps.getTranscriptionRuntime?.() ?? Promise.resolve(null)));
-
-        const localModelId = isKnownLocalModel(args.model)
-          ? args.model
-          : (typeof transcribeConfig.localModel === 'string' ? transcribeConfig.localModel : DEFAULT_LOCAL_MODEL);
-        let localDir: string | null = null;
-        try {
-          localDir = await (this.deps.getLocalSttDir?.() ?? defaultLocalSttDir());
-        } catch { /* unavailable host */ }
-        let localAvailability = {
-          binaryPresent: false,
-          binaryMissingOverride: false,
-          modelId: localModelId,
-          modelPresent: false,
-        };
-        if (localDir) {
-          const probe = await probeLocalBinary({
-            userDataDir: localDir,
-            override: transcribeConfig.localBinaryPath,
-          });
-          const modelPath = resolveLocalSttPaths(localDir).modelPath(localModelId);
-          localAvailability = {
-            binaryPresent: probe.found,
-            binaryMissingOverride: probe.missingOverride,
-            modelId: localModelId,
-            modelPresent: !!modelPath && fsSync.existsSync(modelPath),
-          };
-        }
-
-        const resolution = resolveSttEngine(
-          { requested: args.engine, language: args.language, cloudAvailable: !!cloudRuntime },
-          transcribeConfig,
-          localAvailability,
-        );
-        if (resolution.kind === 'refusal') {
-          return { success: false, error: resolution.error };
-        }
-
-        // The prep snapshot was taken with the scope above: the revision
-        // must not move between the words being produced and the cues being
-        // placed, or the result is stale (upstream #372).
-        // One transcription per DISTINCT source asset: the asset scope has
-        // exactly one; the timeline scope transcribes each clip's asset
-        // once even when the same asset sits on the track twice (upstream
-        // caches per source URL the same way). Failures throw with the
-        // exact messages the inline branches returned before.
-        const transcribeTarget = async (targetAsset: MediaAsset): Promise<TranscriptionResult> => {
-        if (resolution.kind === 'local') {
-          const runLocal = this.deps.runLocalTranscription ?? ((input) => runWhisperLocal({
-            userDataDir: localDir,
-            binaryOverride: transcribeConfig.localBinaryPath,
-            audioPath: input.audioPath,
-            language: input.language,
-            modelId: input.modelId,
-            audioStreamIndex: input.audioStreamIndex,
-          }));
-          try {
-            return await runLocal({
-              audioPath: targetAsset.path,
-              language: typeof args.language === 'string' ? args.language : undefined,
-              modelId: resolution.modelId,
-              ...(selectedTrack ? {
-                audioStreamIndex: selectedTrack.streamIndex,
-                audioTrackId: audioTrackStableId(selectedTrack),
-              } : {}),
-            });
-          } catch (err: unknown) {
-            throw err instanceof Error ? err : new Error(String(err));
-          }
-        } else {
-          const runtime = resolution.kind === 'custom' ? customRuntime : cloudRuntime;
-          if (!runtime) {
-            throw new Error('The transcription runtime became unavailable — try again.');
-          }
-          const cloudModel = resolution.kind === 'custom' ? (args.model ?? transcribeConfig.model) : args.model;
-          // Cloud/custom endpoints receive one file and pick its default
-          // stream, so a selected track (#429) is extracted to a temp WAV
-          // first; the extracted file is removed on every outcome.
-          let extractedPath: string | null = null;
-          if (selectedTrack) {
-            try {
-              extractedPath = await (this.deps.extractAudioTrack ?? extractAudioTrack)(targetAsset.path, selectedTrack);
-            } catch (err: unknown) {
-              throw new Error('Could not extract audio track ' + selectedTrack.trackIndex + ' (' + audioTrackStableId(selectedTrack) + ') from "' + targetAsset.filename + '": ' + (err instanceof Error ? err.message : String(err)));
-            }
-          }
-          try {
-            const { transcribeAudio } = await import('./transcribe');
-            return await transcribeAudio(runtime, extractedPath ?? targetAsset.path, {
-              model: cloudModel,
-              language: args.language,
-            });
-          } catch (err: unknown) {
-            throw err instanceof Error ? err : new Error(String(err));
-          } finally {
-            if (extractedPath) await fs.rm(extractedPath, { force: true }).catch(() => undefined);
-          }
-        }
-        };
+        // Engine resolution + per-asset transcription now live in
+        // transcribeAssets (shared with remove_words' fresh/recompute paths);
+        // the prep revision above was captured with the scope, before any
+        // await, exactly as before.
         let transcription: TranscriptionResult;
         const timelineTranscriptions = new Map<string, TranscriptionResult>();
+        let transcriptionProvider = '';
+        let transcriptionModel: string | undefined;
         try {
-          if (timelineScope) {
-            for (const target of timelineScope.targets) {
-              if (timelineTranscriptions.has(target.asset.id)) continue;
-              timelineTranscriptions.set(target.asset.id, await transcribeTarget(target.asset));
-            }
-            transcription = timelineTranscriptions.get(timelineScope.targets[0]!.asset.id)!;
-          } else {
-            transcription = await transcribeTarget(asset!);
-          }
+          const assetsToTranscribe = timelineScope
+            ? [...new Map(timelineScope.targets.map((target) => [target.asset.id, target.asset])).values()]
+            : [asset!];
+          const run = await this.transcribeAssets(assetsToTranscribe, {
+            language: args.language,
+            engine: args.engine,
+            model: args.model,
+            selectedTrack,
+          });
+          transcriptionProvider = run.provider;
+          transcriptionModel = run.model;
+          for (const [assetId, result] of run.byAssetId) timelineTranscriptions.set(assetId, result);
+          transcription = timelineScope
+            ? timelineTranscriptions.get(timelineScope.targets[0]!.asset.id)!
+            : timelineTranscriptions.get(asset!.id)!;
         } catch (err: unknown) {
           return { success: false, error: err instanceof Error ? err.message : String(err) };
         }
         const allTranscriptions = timelineScope ? [...timelineTranscriptions.values()] : [transcription];
         if (allTranscriptions.every((entry) => entry.words.length === 0 && entry.segments.length === 0)) {
+          // Upstream stores the session even for an empty transcript; the
+          // timeline scope does the same here (with no words to index).
+          if (timelineScope) {
+            // A slow empty result must not overwrite a newer session: the
+            // revision captured with the scope gates publishing, exactly
+            // as the placement commit gates cues.
+            if (this.editor.getProject().updatedAt !== revisionAtStart) {
+              return { success: false, error: 'The timeline changed while the asset was being transcribed; captions were not placed. Run transcribe_audio again.' };
+            }
+            this.rememberTranscriptSession({
+              scopeTrackId: timelineScope.track.id,
+              targets: timelineScope.targets,
+              transcriptionsByAssetId: timelineTranscriptions,
+              provider: transcriptionProvider,
+              model: transcriptionModel,
+              language: typeof args.language === 'string' ? args.language : undefined,
+              fps: this.editor.getProject().settings.fps,
+            });
+          }
           return {
             success: true,
-            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt, ...timelineReceipt },
+            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt, ...timelineReceipt, ...(timelineScope ? this.transcriptWordsReceipt([]) : {}) },
           };
         }
 
@@ -3380,6 +3327,38 @@ export class ToolExecutor {
         const staleError = (status: string) => (status === 'stale'
           ? 'The timeline changed while the asset was being transcribed; captions were not placed. Run transcribe_audio again.'
           : 'Caption preparation was cancelled; nothing was placed.');
+        if (args.transcriptOnly) {
+          // Transcript-only refresh (upstream get_transcript is read-only):
+          // remember the session and return its words without placing a
+          // caption track, so refreshing indices after a cut does not stack
+          // duplicate captions. The revision captured with the scope gates
+          // publishing, exactly as the placement commit below gates cues.
+          if (this.editor.getProject().updatedAt !== revisionAtStart) {
+            return { success: false, error: staleError('stale') };
+          }
+          const sessionWords = this.rememberTranscriptSession({
+            scopeTrackId: timelineScope!.track.id,
+            targets: timelineScope!.targets,
+            transcriptionsByAssetId: timelineTranscriptions,
+            provider: transcriptionProvider,
+            model: transcriptionModel,
+            language: typeof args.language === 'string' ? args.language : undefined,
+            fps: this.editor.getProject().settings.fps,
+          });
+          return {
+            success: true,
+            data: {
+              cues: 0,
+              trackId: '',
+              words: [...timelineTranscriptions.values()].reduce((total, entry) => total + entry.words.length, 0),
+              model: [...new Set([...timelineTranscriptions.values()].map((entry) => entry.model))].join(', '),
+              previewText: sessionWords[0]?.text ?? '',
+              ...trackReceipt,
+              ...timelineReceipt,
+              ...this.transcriptWordsReceipt(sessionWords),
+            },
+          };
+        }
         let applied: ReturnType<typeof applyCaptionCues>;
         let previewText = '';
         let wordCount = transcription.words.length;
@@ -3452,6 +3431,20 @@ export class ToolExecutor {
           previewText = prepared.cues[0]?.text ?? '';
         }
 
+        // The timeline scope remembers its transcript as the session
+        // remove_words gates on, and returns its word rows so the indices
+        // it assigned are the ones a later index-based removal cuts.
+        const sessionWords = timelineScope
+          ? this.rememberTranscriptSession({
+              scopeTrackId: timelineScope.track.id,
+              targets: timelineScope.targets,
+              transcriptionsByAssetId: timelineTranscriptions,
+              provider: transcriptionProvider,
+              model: transcriptionModel,
+              language: typeof args.language === 'string' ? args.language : undefined,
+              fps: this.editor.getProject().settings.fps,
+            })
+          : null;
         return {
           success: true,
           data: {
@@ -3462,6 +3455,7 @@ export class ToolExecutor {
             previewText,
             ...trackReceipt,
             ...timelineReceipt,
+            ...(sessionWords ? this.transcriptWordsReceipt(sessionWords) : {}),
           },
         };
       }
@@ -3715,6 +3709,548 @@ export class ToolExecutor {
    * edit, so a missing source refuses the whole request instead of
    * half-editing it; one detector call per distinct source path.
    */
+  /**
+   * Transcription engine run shared by `transcribe_audio` and `remove_words`
+   * (upstream PR #429): resolve the engine once — per-job `engine`, else the
+   * persisted choice; `auto` prefers local when binary + model are present,
+   * then the custom endpoint, then cloud BYOK; explicit engines never fall
+   * back — then transcribe each DISTINCT asset once. The asset scope passes
+   * its one asset with the resolved embedded-stream selection; timeline
+   * scopes pass each clip's asset with the backend default stream, the
+   * stream the clip plays. A resolution refusal throws with the resolver's
+   * message, which `transcribe_audio` returned verbatim before this shared.
+   */
+  private async transcribeAssets(
+    assets: readonly MediaAsset[],
+    opts: {
+      language?: unknown;
+      engine?: unknown;
+      model?: string;
+      selectedTrack?: AudioTrackInfo | null;
+    },
+  ): Promise<{ byAssetId: Map<string, TranscriptionResult>; provider: string; model?: string }> {
+    const selectedTrack = opts.selectedTrack ?? null;
+    // Engine resolution (#39 local half / #287).
+    let transcribeConfig: {
+      baseUrl?: string; apiKey?: string; model?: string;
+      engine?: unknown; localModel?: unknown; localBinaryPath?: string;
+    } = {};
+    try {
+      const { getTranscribeConfig } = await import('../media/transcribe-config');
+      transcribeConfig = getTranscribeConfig();
+    } catch { /* electron absent in tests */ }
+    const customRuntime = transcribeConfig.baseUrl && transcribeConfig.apiKey
+      ? { baseUrl: transcribeConfig.baseUrl, apiKey: transcribeConfig.apiKey }
+      : null;
+    // An explicit local job never consults cloud credentials at all —
+    // not just "no fallback request", no key lookup either.
+    const localOnly = normalizeSttEngine(opts.engine ?? transcribeConfig.engine) === 'local';
+    const cloudRuntime = localOnly
+      ? customRuntime
+      : (customRuntime
+        ?? await (this.deps.getTranscriptionRuntime?.() ?? Promise.resolve(null)));
+
+    const localModelId = isKnownLocalModel(opts.model)
+      ? opts.model
+      : (typeof transcribeConfig.localModel === 'string' ? transcribeConfig.localModel : DEFAULT_LOCAL_MODEL);
+    let localDir: string | null = null;
+    try {
+      localDir = await (this.deps.getLocalSttDir?.() ?? defaultLocalSttDir());
+    } catch { /* unavailable host */ }
+    let localAvailability = {
+      binaryPresent: false,
+      binaryMissingOverride: false,
+      modelId: localModelId,
+      modelPresent: false,
+    };
+    if (localDir) {
+      const probe = await probeLocalBinary({
+        userDataDir: localDir,
+        override: transcribeConfig.localBinaryPath,
+      });
+      const modelPath = resolveLocalSttPaths(localDir).modelPath(localModelId);
+      localAvailability = {
+        binaryPresent: probe.found,
+        binaryMissingOverride: probe.missingOverride,
+        modelId: localModelId,
+        modelPresent: !!modelPath && fsSync.existsSync(modelPath),
+      };
+    }
+
+    const resolution = resolveSttEngine(
+      { requested: opts.engine, language: opts.language, cloudAvailable: !!cloudRuntime },
+      transcribeConfig,
+      localAvailability,
+    );
+    if (resolution.kind === 'refusal') {
+      throw new Error(resolution.error);
+    }
+    // The model this run resolves to, remembered with a transcript session
+    // so a later cache-miss transcription reuses it (the configured default
+    // may be a different, possibly undownloaded, local model).
+    const resolvedModel = resolution.kind === 'local'
+      ? resolution.modelId
+      : resolution.kind === 'custom'
+        ? (opts.model ?? transcribeConfig.model)
+        : opts.model;
+
+    // One transcription per DISTINCT source asset (upstream caches per
+    // source URL the same way). Failures throw with the messages the
+    // transcribe_audio inline branches returned before.
+    const transcribeTarget = async (targetAsset: MediaAsset): Promise<TranscriptionResult> => {
+      if (resolution.kind === 'local') {
+        const runLocal = this.deps.runLocalTranscription ?? ((input) => runWhisperLocal({
+          userDataDir: localDir,
+          binaryOverride: transcribeConfig.localBinaryPath,
+          audioPath: input.audioPath,
+          language: input.language,
+          modelId: input.modelId,
+          audioStreamIndex: input.audioStreamIndex,
+        }));
+        try {
+          return await runLocal({
+            audioPath: targetAsset.path,
+            language: typeof opts.language === 'string' ? opts.language : undefined,
+            modelId: resolution.modelId,
+            ...(selectedTrack ? {
+              audioStreamIndex: selectedTrack.streamIndex,
+              audioTrackId: audioTrackStableId(selectedTrack),
+            } : {}),
+          });
+        } catch (err: unknown) {
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+      } else {
+        const runtime = resolution.kind === 'custom' ? customRuntime : cloudRuntime;
+        if (!runtime) {
+          throw new Error('The transcription runtime became unavailable — try again.');
+        }
+        const cloudModel = resolution.kind === 'custom' ? (opts.model ?? transcribeConfig.model) : opts.model;
+        // Cloud/custom endpoints receive one file and pick its default
+        // stream, so a selected track (#429) is extracted to a temp WAV
+        // first; the extracted file is removed on every outcome.
+        let extractedPath: string | null = null;
+        if (selectedTrack) {
+          try {
+            extractedPath = await (this.deps.extractAudioTrack ?? extractAudioTrack)(targetAsset.path, selectedTrack);
+          } catch (err: unknown) {
+            throw new Error('Could not extract audio track ' + selectedTrack.trackIndex + ' (' + audioTrackStableId(selectedTrack) + ') from "' + targetAsset.filename + '": ' + (err instanceof Error ? err.message : String(err)));
+          }
+        }
+        try {
+          const { transcribeAudio } = await import('./transcribe');
+          return await transcribeAudio(runtime, extractedPath ?? targetAsset.path, {
+            model: cloudModel,
+            language: typeof opts.language === 'string' ? opts.language : undefined,
+            signal: AbortSignal.timeout(TRANSCRIPTION_TIMEOUT_MS),
+          });
+        } catch (err: unknown) {
+          throw err instanceof Error ? err : new Error(String(err));
+        } finally {
+          if (extractedPath) await fs.rm(extractedPath, { force: true }).catch(() => undefined);
+        }
+      }
+    };
+
+    const byAssetId = new Map<string, TranscriptionResult>();
+    for (const targetAsset of assets) {
+      if (byAssetId.has(targetAsset.id)) continue;
+      byAssetId.set(targetAsset.id, await transcribeTarget(targetAsset));
+    }
+    return { byAssetId, provider: resolution.kind, model: resolvedModel };
+  }
+
+  /** The owning session's document epoch (0 when no session owns this controller). */
+  private currentDocumentEpoch(): number {
+    const session = sessionForController(this.editor);
+    return session ? sessionDocumentEpochOf(session) : 0;
+  }
+
+  /**
+   * Remember the transcript session for a timeline-scoped transcribe
+   * (upstream `lastTranscriptSession = session` in `get_transcript`):
+   * snapshot the scope's targets and store the word timings the receipt's
+   * indices refer to. Returns the session words for that receipt.
+   */
+  private rememberTranscriptSession(args: {
+    scopeTrackId: string;
+    targets: readonly { clip: Clip; asset: MediaAsset }[];
+    transcriptionsByAssetId: ReadonlyMap<string, TranscriptionResult>;
+    provider: string;
+    model?: string;
+    language?: string;
+    fps: number;
+  }): SessionWord[] {
+    const sourceWordsByAssetId = new Map<string, SourceWord[]>();
+    for (const [assetId, result] of args.transcriptionsByAssetId) {
+      sourceWordsByAssetId.set(assetId, result.words.map((w) => ({
+        word: w.word, startSec: w.startSec, endSec: w.endSec,
+      })));
+    }
+    const words = buildSessionWords(args.targets, sourceWordsByAssetId, args.fps);
+    const sourcePathsByAssetId = new Map<string, string>();
+    for (const target of args.targets) sourcePathsByAssetId.set(target.asset.id, target.asset.path);
+    this.lastTranscriptSession = {
+      documentEpoch: this.currentDocumentEpoch(),
+      timelineId: this.editor.getActiveTimelineId(),
+      fps: args.fps,
+      provider: args.provider,
+      model: args.model,
+      language: args.language,
+      scope: { kind: 'track', trackId: args.scopeTrackId },
+      targets: args.targets.map((target) => snapshotTarget(target.clip, target.asset)),
+      words,
+      sourceWordsByAssetId,
+      sourcePathsByAssetId,
+    };
+    return words;
+  }
+
+  /**
+   * The transcriptWords receipt rows for a remembered session. Upstream
+   * caps a transcript response at 10000 words; the session keeps every
+   * word, the receipt carries the first 10000 rows (matches removal still
+   * reaches the rest).
+   */
+  private transcriptWordsReceipt(words: readonly SessionWord[]): Record<string, unknown> {
+    return {
+      transcriptWords: words.slice(0, 10000).map((w) => ({
+        index: w.index, clipId: w.clipId, text: w.text, startFrame: w.startFrame, endFrame: w.endFrame,
+      })),
+      ...(words.length > 10000 ? {
+        transcriptWordsNote: `First 10000 of ${words.length} words. Use matches removal for words beyond the cap.`,
+      } : {}),
+    };
+  }
+
+  /**
+   * The fresh-transcript path upstream `remove_words` takes with no
+   * remembered session (or, for matches, after a timeline switch): an
+   * automatic-scope session is built against the CURRENT sources and
+   * transcribed, used for this call only and not remembered.
+   */
+  private async freshAutomaticTranscriptWords(opts: { language?: string }): Promise<{ words: SessionWord[]; provider: string }> {
+    const targets = resolveAutomaticTranscriptionTargets(this.editor.getClips(), this.editor.getMedia());
+    if (targets.length === 0) {
+      throw new Error('No transcribable speech on the timeline.');
+    }
+    const revisionAtStart = this.editor.getProject().updatedAt;
+    const assets = [...new Map(targets.map((target) => [target.asset.id, target.asset])).values()];
+    const run = await this.transcribeAssets(assets, { language: opts.language });
+    if (this.editor.getProject().updatedAt !== revisionAtStart) {
+      throw new Error('The timeline changed while transcribing for remove_words; nothing was removed. Try again.');
+    }
+    const sourceWordsByAssetId = new Map<string, SourceWord[]>();
+    for (const [assetId, result] of run.byAssetId) {
+      sourceWordsByAssetId.set(assetId, result.words.map((w) => ({
+        word: w.word, startSec: w.startSec, endSec: w.endSec,
+      })));
+    }
+    return {
+      words: buildSessionWords(targets, sourceWordsByAssetId, this.editor.getProject().settings.fps),
+      provider: run.provider,
+    };
+  }
+
+  /**
+   * Text-match recompute against current sources (upstream re-derives the
+   * timeline transcript from the remembered scope every call): stored
+   * per-asset words re-map through the current clips; an asset the session
+   * never transcribed — a clip added or swapped onto the remembered track
+   * since — is transcribed fresh with the remembered provider (upstream's
+   * cache-miss case) and remembered.
+   */
+  private async recomputeSessionWords(
+    session: TranscriptSession,
+    opts: { language?: string },
+  ): Promise<SessionWord[]> {
+    const targets = session.scope.kind === 'track'
+      ? resolveTrackTranscriptionTargets(this.editor.getClips(), this.editor.getMedia(), session.scope.trackId)
+      : resolveAutomaticTranscriptionTargets(this.editor.getClips(), this.editor.getMedia());
+    const sourceWordsByAssetId = new Map(session.sourceWordsByAssetId);
+    // A cache hit requires the same source file: a relink can swap the file
+    // behind an asset id without touching any clip, and the remembered
+    // words belong to the old file.
+    const missing = [...new Map(
+      targets.filter((target) => {
+        const storedPath = session.sourcePathsByAssetId.get(target.asset.id);
+        return !sourceWordsByAssetId.has(target.asset.id)
+          || (storedPath !== undefined && storedPath !== target.asset.path);
+      }).map((target) => [target.asset.id, target.asset]),
+    ).values()];
+    if (missing.length > 0) {
+      const revisionAtStart = this.editor.getProject().updatedAt;
+      const effectiveLanguage = opts.language ?? session.language;
+      const run = await this.transcribeAssets(missing, {
+        language: effectiveLanguage,
+        engine: session.provider,
+        model: session.model,
+      });
+      if (this.editor.getProject().updatedAt !== revisionAtStart) {
+        throw new Error('The timeline changed while transcribing for remove_words; nothing was removed. Try again.');
+      }
+      for (const [assetId, result] of run.byAssetId) {
+        const sourceWords = result.words.map((w) => ({
+          word: w.word, startSec: w.startSec, endSec: w.endSec,
+        }));
+        sourceWordsByAssetId.set(assetId, sourceWords);
+        // Only session-language results become the session default; an
+        // override-language transcription stays local to this call.
+        if (effectiveLanguage === session.language) {
+          session.sourceWordsByAssetId.set(assetId, sourceWords);
+          const asset = missing.find((candidate) => candidate.id === assetId);
+          if (asset) session.sourcePathsByAssetId.set(assetId, asset.path);
+        }
+      }
+    }
+    return buildSessionWords(targets, sourceWordsByAssetId, this.editor.getProject().settings.fps);
+  }
+
+  /**
+   * `remove_words` (upstream PR #429 session semantics):
+   *
+   * - Index-based (`words`): with a remembered session on this timeline,
+   *   the current sources must still match its snapshot (timeline, fps,
+   *   per-clip start/duration/trim/speed) or the call refuses; a session
+   *   from another timeline refuses likewise. With no session, a fresh
+   *   automatic transcript is built for this call (upstream's path).
+   * - Text-match (`matches`): never gated by the snapshot — words are
+   *   recomputed against the current sources in the remembered scope (or
+   *   automatic after a timeline switch / with no session).
+   *
+   * Selected words become `WordCutPlanner` ranges per clip; ranges on more
+   * than one track refuse unless the involved clips are one linked unit.
+   * Only the primary (lowest-index) track's ranges are rippled; the ripple
+   * engine cuts linked partners across the same span. One undoable edit.
+   */
+  private async removeWords(args: {
+    words?: Array<number | [number, number]>;
+    matches?: string[];
+    cutAggressiveness?: CutAggressiveness;
+    language?: string;
+  }): Promise<ToolResult> {
+    const refuse = (error: string): ToolResult => ({ success: false, error });
+    const hasWords = args.words !== undefined;
+    const hasMatches = args.matches !== undefined;
+    if (hasWords && hasMatches) {
+      return refuse('remove_words: pass either words or matches, not both.');
+    }
+    if (!hasWords && !hasMatches) {
+      return refuse('Missing \'words\' or \'matches\'. Pass word indices from a timeline transcribe_audio receipt (transcriptWords), e.g. [5, [12, 18]], or exact words like ["um", "uh"].');
+    }
+    if ((hasWords && args.words!.length === 0) || (hasMatches && args.matches!.length === 0)) {
+      return refuse('remove_words: words or matches must not be empty.');
+    }
+    let matchesSet: Set<string> | null = null;
+    if (hasMatches) {
+      try {
+        matchesSet = parseWordMatches(args.matches!);
+      } catch (err: unknown) {
+        return refuse(err instanceof Error ? err.message : String(err));
+      }
+    }
+    const aggressiveness: CutAggressiveness = args.cutAggressiveness ?? 'balanced';
+    const fps = this.editor.getProject().settings.fps;
+    const timelineId = this.editor.getActiveTimelineId();
+    const remembered = this.lastTranscriptSession;
+
+    let words: SessionWord[];
+    let provider: string;
+    // A session remembered before a main-initiated document switch belongs
+    // to the previous document — whichever executor performed the switch
+    // (the editor-sync executor clears only its own copy; the cached HTTP
+    // executor's copy is caught here by the epoch it recorded).
+    const rememberedFromPreviousDocument = remembered !== null
+      && remembered.documentEpoch !== this.currentDocumentEpoch();
+    const epochAtStart = this.currentDocumentEpoch();
+    try {
+      if (hasWords) {
+        if (remembered && !rememberedFromPreviousDocument && remembered.timelineId === timelineId) {
+          const currentTargets = remembered.scope.kind === 'track'
+            ? resolveTrackTranscriptionTargets(this.editor.getClips(), this.editor.getMedia(), remembered.scope.trackId)
+            : resolveAutomaticTranscriptionTargets(this.editor.getClips(), this.editor.getMedia());
+          const current = {
+            timelineId,
+            fps,
+            targets: currentTargets.map((target) => snapshotTarget(target.clip, target.asset)),
+          };
+          if (!hasSameWordMapping(remembered, current)) {
+            return refuse('The timeline sources from the previous transcribe have changed. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.');
+          }
+          words = remembered.words;
+          provider = remembered.provider;
+        } else if (remembered) {
+          return refuse(rememberedFromPreviousDocument
+            ? 'The previous transcribe belongs to a different document. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.'
+            : 'The previous transcribe belongs to a different timeline. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.');
+        } else {
+          const fresh = await this.freshAutomaticTranscriptWords({ language: args.language });
+          words = fresh.words;
+          provider = fresh.provider;
+        }
+      } else if (remembered && !rememberedFromPreviousDocument && remembered.timelineId === timelineId) {
+        words = await this.recomputeSessionWords(remembered, { language: args.language });
+        provider = remembered.provider;
+      } else {
+        const fresh = await this.freshAutomaticTranscriptWords({ language: args.language });
+        words = fresh.words;
+        provider = fresh.provider;
+      }
+    } catch (err: unknown) {
+      return refuse(err instanceof Error ? err.message : String(err));
+    }
+    // A document switch DURING an awaited transcription (another executor
+    // opening a project while this call waits) also stales the words:
+    // updatedAt equality cannot be trusted across two files, the epoch can.
+    if (this.currentDocumentEpoch() !== epochAtStart) {
+      return refuse('The document changed while remove_words was transcribing; nothing was removed. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.');
+    }
+    if (words.length === 0) {
+      return refuse('No transcribable speech on the timeline.');
+    }
+
+    let selected: Set<number>;
+    const ignored: number[] = [];
+    const maxIndex = words.length - 1;
+    if (hasWords) {
+      selected = new Set<number>();
+      let spans: Array<[number, number]>;
+      try {
+        spans = parseWordSpans(args.words!);
+      } catch (err: unknown) {
+        return refuse(err instanceof Error ? err.message : String(err));
+      }
+      // Clamp to the valid transcript range so an out-of-range span can't
+      // iterate billions of times (upstream), then merge the clamped
+      // intervals before expanding: 10000 copies of [0, 9999] must not do
+      // 100M Set adds. Ignored reporting stays based on the original spans.
+      const clamped: Array<[number, number]> = [];
+      for (const [a, b] of spans) {
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        if (hi < 0 || lo > maxIndex) { ignored.push(lo); continue; }
+        if (lo < 0) ignored.push(lo);
+        if (hi > maxIndex) ignored.push(hi);
+        clamped.push([Math.max(0, lo), Math.min(maxIndex, hi)]);
+      }
+      clamped.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+      const mergedSpans: Array<[number, number]> = [];
+      for (const [lo, hi] of clamped) {
+        const last = mergedSpans.at(-1);
+        if (last && lo <= last[1] + 1) last[1] = Math.max(last[1], hi);
+        else mergedSpans.push([lo, hi]);
+      }
+      for (const [lo, hi] of mergedSpans) {
+        for (let idx = lo; idx <= hi; idx += 1) selected.add(idx);
+      }
+      if (selected.size === 0) {
+        return refuse(`None of the requested word indices are in range 0...${maxIndex}. Re-run transcribe_audio with timelineTrackIndex.`);
+      }
+    } else {
+      selected = new Set<number>();
+      for (const word of words) {
+        if (matchesSet!.has(normalizedWordMatch(word.text))) selected.add(word.index);
+      }
+      if (selected.size === 0) {
+        return refuse(`No transcript words matched: ${[...matchesSet!].sort().join(', ')}. Re-run transcribe_audio with timelineTrackIndex or pass exact word indices.`);
+      }
+    }
+
+    // Per-clip groups (consecutive runs, upstream's grouping), planned with
+    // the WordCutPlanner gap rule on CURRENT clip windows.
+    const clipsById = new Map(this.editor.getClips().map((clip) => [clip.id, clip]));
+    const tracks = this.editor.getTracks();
+    const keepGapFrames = msToFrames(CUT_AGGRESSIVENESS_KEPT_GAP_MS[aggressiveness], fps);
+    const rangesByTrackIndex = new Map<number, RippleRange[]>();
+    const involvedClipIds: string[] = [];
+    const removedTexts: string[] = [];
+    // Group explicitly by clip (first-appearance order), so the planner
+    // never depends on one clip's words being contiguous in the list.
+    const groupsByClip = new Map<string, SessionWord[]>();
+    for (const word of words) {
+      const list = groupsByClip.get(word.clipId);
+      if (list) list.push(word);
+      else groupsByClip.set(word.clipId, [word]);
+    }
+    for (const groupWords of groupsByClip.values()) {
+      const clip = clipsById.get(groupWords[0]!.clipId);
+      if (!clip) continue;
+      const sorted = [...groupWords].sort((a, b) => (a.startFrame - b.startFrame) || (a.endFrame - b.endFrame));
+      const ranges = wordCutRanges(
+        sorted.map((w) => ({ startFrame: w.startFrame, endFrame: w.endFrame, selected: selected.has(w.index) })),
+        clip.startFrame,
+        clip.startFrame + clip.durationFrames,
+        keepGapFrames,
+      );
+      if (ranges.length === 0) continue;
+      involvedClipIds.push(clip.id);
+      for (const w of sorted) {
+        if (selected.has(w.index) && w.endFrame > w.startFrame) removedTexts.push(w.text);
+      }
+      const trackIndex = tracks.findIndex((track) => track.id === clip.trackId);
+      if (trackIndex < 0) {
+        return refuse('The selected words belong to a clip whose track no longer exists. Re-run transcribe_audio with timelineTrackIndex (transcriptOnly: true).');
+      }
+      rangesByTrackIndex.set(trackIndex, [...(rangesByTrackIndex.get(trackIndex) ?? []), ...ranges]);
+    }
+    if (rangesByTrackIndex.size === 0) {
+      return refuse('The selected words resolved to no removable frames. Re-run transcribe_audio with timelineTrackIndex.');
+    }
+
+    if (rangesByTrackIndex.size > 1) {
+      const groupIds = involvedClipIds.map((clipId) => clipsById.get(clipId)?.linkGroupId);
+      const oneLinkedUnit = groupIds.every((g) => g !== undefined) && new Set(groupIds).size === 1;
+      if (!oneLinkedUnit) {
+        const trackList = [...rangesByTrackIndex.keys()].sort((a, b) => a - b).join(', ');
+        return refuse(`Selected words span multiple unlinked tracks (${trackList}). Remove words one track at a time — linked video/audio is cut automatically. If these tracks are the same source (e.g. camera + mic), link them into one unit first.`);
+      }
+    }
+
+    // Cut on the primary track only; the ripple engine cuts linked
+    // partners (and shifts sync-locked tracks) across the same span. That
+    // is only sound when every other involved track's ranges lie inside
+    // the submitted primary ranges — a linked unit whose parts sit at
+    // different timeline positions would keep its non-primary words while
+    // the receipt counted them removed, so refuse that plan up front.
+    const primaryTrackIndex = Math.min(...rangesByTrackIndex.keys());
+    const primaryTrack = tracks[primaryTrackIndex]!;
+    const primaryRanges = mergeRippleRanges(rangesByTrackIndex.get(primaryTrackIndex)!);
+    if (rangesByTrackIndex.size > 1) {
+      let uncovered = false;
+      for (const [trackIndex, ranges] of rangesByTrackIndex) {
+        if (trackIndex === primaryTrackIndex) continue;
+        for (const range of ranges) {
+          if (!primaryRanges.some((p) => range.start >= p.start && range.end <= p.end)) uncovered = true;
+        }
+      }
+      if (uncovered) {
+        return refuse('Selected words span a linked unit whose clips do not share the same timeline span. Remove words on each track in its own call instead.');
+      }
+    }
+    const report = this.editor.rippleDeleteRanges(primaryTrack.id, primaryRanges);
+    if (!report) {
+      const reason = this.editor.getLastRippleRefusal()?.message;
+      return refuse(reason ? `Ripple delete refused: ${reason}` : 'Ripple delete refused.');
+    }
+    const preview = removedTexts.slice(0, 24).join(' ');
+    return {
+      success: true,
+      data: {
+        removedWords: removedTexts.length,
+        removedFrames: report.removedFrames,
+        cutAggressiveness: aggressiveness,
+        transcriptionSource: provider,
+        trackId: primaryTrack.id,
+        involvedClipIds,
+        ...(removedTexts.length > 0 ? { removedText: removedTexts.length > 24 ? preview + '…' : preview } : {}),
+        ...(ignored.length > 0 ? { indicesIgnored: [...new Set(ignored)].sort((a, b) => a - b) } : {}),
+        shiftedMarkers: report.shiftedMarkers,
+        removedMarkerIds: report.removedMarkerIds,
+        notes: ['Word indices shifted — re-run transcribe_audio with timelineTrackIndex (transcriptOnly: true) for a fresh transcript before another remove_words.'],
+      },
+    };
+  }
+
   private async removeSilenceScoped(clipIds: string[], config: SilenceConfig): Promise<ToolResult> {
     let resolution: SilenceScopeResolution;
     try {
