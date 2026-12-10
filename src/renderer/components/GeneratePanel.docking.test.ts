@@ -53,6 +53,8 @@ function generation(overrides: Partial<GeneratePanelController> = {}): GenerateP
     error: '',
     canSubmit: false,
     remoteCancellationUnavailable: false,
+    requestedHeight: GENERATE_PANEL_DEFAULT_HEIGHT,
+    onRequestedHeightChange: () => {},
     onSubmit: async () => {},
     onCancel: async () => {},
     ...overrides,
@@ -89,6 +91,27 @@ describe('GeneratePanel docking (upstream PR #559)', () => {
     expect(html).toContain('aria-orientation="horizontal"');
     expect(html).toContain('aria-label="Resize generation panel"');
     expect(html).toContain('cursor-row-resize');
+    // Keyboard-operable separator: tab stop plus ARIA value triplet
+    // (container height unknown in static markup, so the fallback bound
+    // and the default height are what render).
+    expect(html).toContain('tabindex="0"');
+    expect(html).toContain('aria-valuemin="160"');
+    expect(html).toContain('aria-valuemax="480"');
+    expect(html).toContain('aria-valuenow="320"');
+  });
+
+  it('renders the requested height from the surviving controller (remount)', () => {
+    // The requested height lives in MediaBin's controller, not the view,
+    // so a tab-switch remount keeps the user's resized height instead of
+    // resetting to the default; the view still applies its clamp.
+    const resized = generation({ requestedHeight: 200 });
+
+    const first = renderPanel(resized);
+    const remounted = renderPanel(resized);
+
+    expect(first).toContain('height:200px');
+    expect(remounted).toContain('height:200px');
+    expect(remounted).toContain('aria-valuenow="200"');
   });
 
   it('keeps the generation form intact inside the docked panel', () => {

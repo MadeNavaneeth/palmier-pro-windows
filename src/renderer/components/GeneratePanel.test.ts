@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MediaProbeResult } from '../../main/ipc/media';
 import type { MediaAsset } from '../../shared/types/project';
 import { EditorController } from '../../shared/editor/controller';
@@ -6,6 +6,9 @@ import {
   GENERATE_PANEL_DEFAULT_HEIGHT,
   GENERATE_PANEL_MIN_HEIGHT,
   clampGeneratePanelHeight,
+  fetchUsableProviders,
+  generatePanelHeightForKey,
+  generatePanelMaxHeight,
   generatedMediaAssetFromProbe,
   generationStartRequest,
   groupModelsByCapability,
@@ -211,5 +214,86 @@ describe('clampGeneratePanelHeight (upstream PR #559 docking)', () => {
   it('returns the default height for non-finite values', () => {
     expect(clampGeneratePanelHeight(Number.NaN, 1000)).toBe(GENERATE_PANEL_DEFAULT_HEIGHT);
     expect(clampGeneratePanelHeight(Number.POSITIVE_INFINITY, 1000)).toBe(GENERATE_PANEL_DEFAULT_HEIGHT);
+  });
+});
+describe('generatePanelMaxHeight / separator keyboard resize', () => {
+  it('exposes the same bound the clamp uses', () => {
+    expect(generatePanelMaxHeight(0)).toBe(480);
+    expect(generatePanelMaxHeight(1000)).toBe(700);
+    expect(generatePanelMaxHeight(100)).toBe(GENERATE_PANEL_MIN_HEIGHT);
+    expect(clampGeneratePanelHeight(10_000, 1000)).toBe(generatePanelMaxHeight(1000));
+  });
+
+  it('steps by the key step (large with Shift) through the clamp', () => {
+    expect(generatePanelHeightForKey('ArrowUp', false, 320, 1000)).toBe(336);
+    expect(generatePanelHeightForKey('ArrowDown', false, 320, 1000)).toBe(304);
+    expect(generatePanelHeightForKey('ArrowUp', true, 320, 1000)).toBe(384);
+    expect(generatePanelHeightForKey('ArrowDown', false, GENERATE_PANEL_MIN_HEIGHT, 1000))
+      .toBe(GENERATE_PANEL_MIN_HEIGHT);
+    expect(generatePanelHeightForKey('ArrowUp', false, 700, 1000)).toBe(700);
+  });
+
+  it('jumps to the bounds on Home/End, clamped by the container', () => {
+    expect(generatePanelHeightForKey('Home', false, 320, 330)).toBe(GENERATE_PANEL_MIN_HEIGHT);
+    expect(generatePanelHeightForKey('End', false, 320, 330)).toBe(230);
+    expect(generatePanelHeightForKey('End', false, 320, 0)).toBe(480);
+  });
+
+  it('ignores keys the separator does not handle', () => {
+    expect(generatePanelHeightForKey('a', false, 320, 1000)).toBeNull();
+    expect(generatePanelHeightForKey('Tab', false, 320, 1000)).toBeNull();
+    expect(generatePanelHeightForKey('ArrowLeft', false, 320, 1000)).toBeNull();
+  });
+});
+
+describe('fetchUsableProviders (provider refresh on open)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function stubProviders(providers: () => Promise<unknown>) {
+    vi.stubGlobal('window', {
+      palmier: { generation: { providers } },
+    });
+  }
+
+  const row = (id: string, configured: boolean, supportedTypes: string[]) =>
+    ({ id, configured, supportedTypes });
+
+  it('returns only configured providers supporting the type', async () => {
+    stubProviders(async () => ({
+      success: true,
+      providers: [
+        row('fal', true, ['image', 'video']),
+        row('replicate', false, ['image']),
+        row('local', true, ['audio']),
+      ],
+    }));
+
+    const usable = await fetchUsableProviders('image');
+    expect(usable?.map((p) => p.id)).toEqual(['fal']);
+  });
+
+  it('reflects a newly configured provider when refetched on reopen', async () => {
+    // Key saved in Settings after MediaBin mounted: the first fetch sees
+    // no configured provider, the reopen fetch returns the saved row.
+    stubProviders(async () => ({
+      success: true,
+      providers: [row('fal', false, ['image'])],
+    }));
+    expect(await fetchUsableProviders('image')).toEqual([]);
+
+    stubProviders(async () => ({
+      success: true,
+      providers: [row('fal', true, ['image'])],
+    }));
+    expect((await fetchUsableProviders('image'))?.map((p) => p.id)).toEqual(['fal']);
+  });
+
+  it('returns null when the IPC call fails so the old list is kept', async () => {
+    stubProviders(async () => {
+      throw new Error('ipc down');
+    });
+    expect(await fetchUsableProviders('image')).toBeNull();
   });
 });

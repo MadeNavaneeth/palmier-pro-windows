@@ -168,6 +168,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
   // progress, cancel control) must survive that remount. The hook's
   // submit owns close-on-success for the one logical panel.
   const generation = useGeneratePanel({
+    open: generateOpen,
     projectFps: fps,
     onClose: () => setGenerateOpen(false),
     onImported: (asset) => {

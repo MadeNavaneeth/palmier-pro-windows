@@ -147,12 +147,72 @@ const GENERATE_PANEL_MAX_FRACTION = 0.7;
  * upstream PR #559's docking invariant. Non-finite values fall back to
  * the default height.
  */
-export function clampGeneratePanelHeight(value: number, containerHeight = 0): number {
-  if (!Number.isFinite(value)) return GENERATE_PANEL_DEFAULT_HEIGHT;
-  const max = containerHeight > 0
+/** Upper height bound for a container height (see clampGeneratePanelHeight). */
+export function generatePanelMaxHeight(containerHeight = 0): number {
+  return containerHeight > 0
     ? Math.max(GENERATE_PANEL_MIN_HEIGHT, Math.floor(containerHeight * GENERATE_PANEL_MAX_FRACTION))
     : GENERATE_PANEL_FALLBACK_MAX_HEIGHT;
-  return Math.min(max, Math.max(GENERATE_PANEL_MIN_HEIGHT, Math.round(value)));
+}
+
+export function clampGeneratePanelHeight(value: number, containerHeight = 0): number {
+  if (!Number.isFinite(value)) return GENERATE_PANEL_DEFAULT_HEIGHT;
+  return Math.min(
+    generatePanelMaxHeight(containerHeight),
+    Math.max(GENERATE_PANEL_MIN_HEIGHT, Math.round(value)),
+  );
+}
+
+/** Arrow-key step for the resize separator (Shift = large step). */
+export const GENERATE_PANEL_KEY_STEP = 16;
+export const GENERATE_PANEL_KEY_STEP_LARGE = 64;
+
+/**
+ * Next requested height for a separator key press, through the same
+ * clamp as dragging. ArrowUp grows the bottom-docked panel, ArrowDown
+ * shrinks it; Home/End jump to the bounds. Returns null for keys the
+ * separator does not handle (the view then leaves the event alone).
+ * `currentHeight` is the effective (already clamped) height, so a key
+ * press never starts from an out-of-bounds requested value.
+ */
+export function generatePanelHeightForKey(
+  key: string,
+  shiftKey: boolean,
+  currentHeight: number,
+  containerHeight = 0,
+): number | null {
+  const step = shiftKey ? GENERATE_PANEL_KEY_STEP_LARGE : GENERATE_PANEL_KEY_STEP;
+  switch (key) {
+    case 'ArrowUp':
+      return clampGeneratePanelHeight(currentHeight + step, containerHeight);
+    case 'ArrowDown':
+      return clampGeneratePanelHeight(currentHeight - step, containerHeight);
+    case 'Home':
+      return GENERATE_PANEL_MIN_HEIGHT;
+    case 'End':
+      return generatePanelMaxHeight(containerHeight);
+    default:
+      return null;
+  }
+}
+
+/**
+ * Fetch the providers usable for `type` (configured rows only — an
+ * unconfigured row cannot produce output). Returns null when the IPC
+ * call fails so a refresh keeps the previously loaded list instead of
+ * blanking a working panel on a transient error.
+ */
+export async function fetchUsableProviders(type: GenType): Promise<ProviderInfo[] | null> {
+  try {
+    const res = await window.palmier.generation.providers() as {
+      success: boolean;
+      providers?: ProviderInfo[];
+    };
+    return (res.providers ?? []).filter(
+      (p) => p.configured && p.supportedTypes.includes(type),
+    );
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -186,15 +246,21 @@ export interface GeneratePanelController {
   error: string;
   canSubmit: boolean;
   remoteCancellationUnavailable: boolean;
+  /** Requested (unclamped) panel height; the view clamps it to its container. */
+  requestedHeight: number;
+  onRequestedHeightChange: (value: number) => void;
   onSubmit: () => Promise<void>;
   onCancel: () => Promise<void>;
 }
 
 export function useGeneratePanel({
+  open,
   projectFps,
   onClose,
   onImported,
 }: {
+  /** Panel visibility: reopening the panel refetches the provider list. */
+  open: boolean;
   projectFps: number;
   onClose: () => void;
   /** Called with the completed, provenance-bearing library asset. */
@@ -214,6 +280,7 @@ export function useGeneratePanel({
   const [progressPercent, setProgressPercent] = useState(0);
   const [progressMessage, setProgressMessage] = useState('');
   const [error, setError] = useState('');
+  const [requestedHeight, setRequestedHeight] = useState(GENERATE_PANEL_DEFAULT_HEIGHT);
 
   // Reference candidates come from the library: an image already in the bin is
   // the one picture the user can point a generation at without a file dialog.
@@ -222,16 +289,18 @@ export function useGeneratePanel({
   const referencePath = referenceChoices.find((asset) => asset.id === referenceId)?.path ?? '';
 
   // Configured providers only — an unconfigured row cannot produce output.
+  // Refetched on every panel open: MediaBin (and this hook) mount at app
+  // start, so a key first saved in Settings afterwards would otherwise
+  // leave the panel showing "No configured providers" until a type change
+  // (Settings refreshes only its own list after a save). Opening the
+  // panel is the refresh trigger; the retained draft/run state is untouched.
   useEffect(() => {
-    void window.palmier.generation.providers().then((res) => {
-      const typed = res as { success: boolean; providers?: ProviderInfo[] };
-      const usable = (typed.providers ?? []).filter(
-        (p) => p.configured && p.supportedTypes.includes(type),
-      );
-      setProviders(usable);
+    if (!open) return;
+    void fetchUsableProviders(type).then((usable) => {
+      if (usable !== null) setProviders(usable);
       setLoaded(true);
-    }).catch(() => setLoaded(true));
-  }, [type]);
+    });
+  }, [open, type]);
 
   // Default the provider whenever the usable list changes shape.
   useEffect(() => {
@@ -428,6 +497,8 @@ export function useGeneratePanel({
     error,
     canSubmit,
     remoteCancellationUnavailable,
+    requestedHeight,
+    onRequestedHeightChange: setRequestedHeight,
     onSubmit: submit,
     onCancel: cancel,
   };
@@ -463,10 +534,11 @@ export function GeneratePanel({
     error,
     canSubmit,
     remoteCancellationUnavailable,
+    requestedHeight,
+    onRequestedHeightChange,
     onSubmit,
     onCancel,
   } = generation;
-  const [panelHeight, setPanelHeight] = useState(GENERATE_PANEL_DEFAULT_HEIGHT);
   const panelRef = useRef<HTMLElement>(null);
   const panelDragRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const [containerHeight, setContainerHeight] = useState(0);
@@ -486,7 +558,7 @@ export function GeneratePanel({
     return () => observer.disconnect();
   }, []);
 
-  const effectivePanelHeight = clampGeneratePanelHeight(panelHeight, containerHeight);
+  const effectivePanelHeight = clampGeneratePanelHeight(requestedHeight, containerHeight);
 
   return (
     <section
@@ -500,9 +572,22 @@ export function GeneratePanel({
         role="separator"
         aria-orientation="horizontal"
         aria-label="Resize generation panel"
+        aria-valuemin={GENERATE_PANEL_MIN_HEIGHT}
+        aria-valuemax={generatePanelMaxHeight(containerHeight)}
+        aria-valuenow={effectivePanelHeight}
+        aria-valuetext={`${effectivePanelHeight} pixels`}
+        tabIndex={0}
         data-generate-resize-handle
-        className="h-[5px] shrink-0 cursor-row-resize rounded bg-transparent transition-colors hover:bg-white/15"
-        onDoubleClick={() => setPanelHeight(GENERATE_PANEL_DEFAULT_HEIGHT)}
+        className="h-[5px] shrink-0 cursor-row-resize rounded bg-transparent transition-colors hover:bg-white/15 focus-visible:bg-white/15 focus-visible:outline-none"
+        onDoubleClick={() => onRequestedHeightChange(GENERATE_PANEL_DEFAULT_HEIGHT)}
+        onKeyDown={(event) => {
+          const next = generatePanelHeightForKey(
+            event.key, event.shiftKey, effectivePanelHeight, containerHeight,
+          );
+          if (next === null) return;
+          event.preventDefault();
+          onRequestedHeightChange(next);
+        }}
         onPointerDown={(event) => {
           event.preventDefault();
           event.currentTarget.setPointerCapture(event.pointerId);
@@ -511,7 +596,7 @@ export function GeneratePanel({
         onPointerMove={(event) => {
           const drag = panelDragRef.current;
           if (!drag || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-          setPanelHeight(clampGeneratePanelHeight(drag.startHeight + (drag.startY - event.clientY), containerHeight));
+          onRequestedHeightChange(clampGeneratePanelHeight(drag.startHeight + (drag.startY - event.clientY), containerHeight));
         }}
         onPointerUp={() => {
           panelDragRef.current = null;
