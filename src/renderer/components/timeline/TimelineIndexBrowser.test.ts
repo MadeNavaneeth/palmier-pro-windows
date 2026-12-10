@@ -2,9 +2,9 @@
  * Static coverage for the timeline Index surface (upstream #504 / #552).
  *
  * The Index owns compact Transcript / Markers mode tabs. Markers is the
- * implemented review browser; Transcript is an honest empty state (there is
- * no timeline transcript document on Windows yet) that points at the
- * Captions tab instead of rendering a fake browser.
+ * implemented review browser; Transcript lists the timeline's placed
+ * caption clips (see TranscriptIndexBrowser.test.ts) and keeps the honest
+ * empty state pointing at the Captions tab when none exist.
  */
 
 import { describe, expect, it, vi } from 'vitest';
@@ -20,7 +20,10 @@ vi.mock('../../store/timeline', () => ({
   useTimelineStore: Object.assign(
     (selector: (state: Record<string, unknown>) => unknown) => selector({
       controller: { getMarkers: () => mockState.markers },
+      getScopeTimeline: () => ({ tracks: [], clips: [], playheadFrame: 0 }),
       getProjectFps: () => 30,
+      selectClip: () => {},
+      deselectAll: () => {},
       project: { settings: { width: 1920, height: 1080 }, updatedAt: 1 },
       selectMarker: () => {},
       setPlayhead: () => {},

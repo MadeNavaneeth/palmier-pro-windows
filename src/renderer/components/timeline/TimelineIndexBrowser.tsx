@@ -6,14 +6,15 @@
  * compact Transcript / Markers mode tabs, separate from the Captions
  * generation tab. Windows follows the same grouping: this surface owns the
  * mode tabs, the Markers mode is the marker review browser
- * (`MarkerIndexBrowser`), and the Transcript mode is an honest empty state
- * until a timeline transcript document exists here - it says browsing is not
- * implemented yet and routes to the Captions tab, where generation lives.
+ * (`MarkerIndexBrowser`), and the Transcript mode is the caption browser
+ * (`TranscriptIndexBrowser`), which lists the timeline's placed caption
+ * clips and keeps the honest empty state (routing to the Captions tab)
+ * when none exist yet.
  */
 
 import React, { useRef, useState } from 'react';
-import { Subtitles } from 'lucide-react';
 import { MarkerIndexBrowser } from './MarkerIndexBrowser';
+import { TranscriptIndexBrowser } from './TranscriptIndexBrowser';
 
 type TimelineIndexMode = 'transcript' | 'markers';
 
@@ -104,22 +105,7 @@ export function TimelineIndexBrowser({
         {mode === 'markers' ? (
           <MarkerIndexBrowser />
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
-            <Subtitles size={18} className="text-text-muted" />
-            <p className="text-xs font-medium text-text-secondary">Transcript browsing is not available yet</p>
-            <p className="max-w-56 text-xs text-text-muted">
-              Browsing a transcript in the Index is not implemented. Captions can be generated in the Captions tab.
-            </p>
-            {onOpenCaptions && (
-              <button
-                type="button"
-                onClick={onOpenCaptions}
-                className="mt-1 rounded bg-accent px-2.5 py-1 text-xs font-medium text-surface-0 hover:bg-accent-hover"
-              >
-                Open Captions
-              </button>
-            )}
-          </div>
+          <TranscriptIndexBrowser onOpenCaptions={onOpenCaptions} />
         )}
       </div>
     </div>
