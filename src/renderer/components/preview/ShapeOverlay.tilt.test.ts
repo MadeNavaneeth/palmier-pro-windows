@@ -86,6 +86,19 @@ describe('ShapeOverlay tilted title outline (#519)', () => {
     expect(html).not.toContain('<rect');
   });
 
+  it('shifts the outline by the slide offset mid-transition', () => {
+    const clip = titleClip({
+      titleTiltYDeg: 60,
+      transitionIn: { type: 'slide', direction: 'left', frames: 10 },
+    });
+    seed(clip);
+    mockState.project.timeline.playheadFrame = 5;
+    const corners = titleClipTiltCorners(clip, { width: 320, height: 180 });
+    const shifted = [corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft]
+      .map((p) => (p.x - 96) + ',' + p.y).join(' ');
+    expect(render()).toContain('points="' + shifted + '"');
+  });
+
   it('draws nothing for a selected untilted title (unchanged behaviour)', () => {
     seed(titleClip());
     expect(render()).not.toContain('<polygon');

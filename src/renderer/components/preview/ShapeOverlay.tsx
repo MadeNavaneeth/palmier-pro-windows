@@ -33,6 +33,8 @@ import React, { useEffect, useRef } from 'react';
 import { scopeTimelineOf, useTimelineStore } from '../../store/timeline';
 import { hasShapeContent } from '../../../shared/editor/shape';
 import { isTitleTilted, titleClipTiltCorners } from '../../../shared/editor/title';
+import { effectiveAnimatedOpacity } from '../../../shared/editor/fade';
+import { slideOffsetFor } from '../../../shared/editor/transition';
 import type { Clip, Timeline } from '../../../shared/types/project';
 import {
   HANDLE_HIT_RADIUS_PX,
@@ -299,7 +301,10 @@ export function ShapeOverlay({
       ) {
         return false;
       }
-      return clip.opacity > 0.01;
+      // Rendered opacity at the playhead (tracks + fades), mirroring the
+      // compositor eligibility in PreviewHitTester upstream; inverted
+      // fill difference-blends at full strength regardless of opacity.
+      return clip.titleFillMode === 'inverted' || effectiveAnimatedOpacity(clip, playhead) > 0.01;
     })
     .sort((a, b) => {
       const orderA = tracks.find((track) => track.id === a.trackId)?.order ?? 0;
@@ -307,10 +312,25 @@ export function ShapeOverlay({
       return orderA - orderB;
     })
     .reverse();
+  // Slide-in offset at the playhead (shared/editor/transition): the
+  // compositor translates the whole title layer by it, so the hit quad
+  // and the selection outline translate by the same vector.
+  const slideShiftedCorners = (clip: Clip) => {
+    const quad = titleClipTiltCorners(clip, { width, height });
+    const { dx, dy } = slideOffsetFor(clip, playhead);
+    if (dx === 0 && dy === 0) return quad;
+    const shift = (p: { x: number; y: number }) => ({ x: p.x + dx, y: p.y + dy });
+    return {
+      topLeft: shift(quad.topLeft),
+      topRight: shift(quad.topRight),
+      bottomRight: shift(quad.bottomRight),
+      bottomLeft: shift(quad.bottomLeft),
+    };
+  };
   const titleBodies = titledTitleClips.map((clip) => ({
     clipId: clip.id,
     box: effectiveBox(clip, playhead),
-    quad: titleClipTiltCorners(clip, { width, height }),
+    quad: slideShiftedCorners(clip),
   }));
   const allBodies = [...bodies, ...titleBodies];
 
@@ -329,7 +349,7 @@ export function ShapeOverlay({
     (!anySoloed || chromeTrack.soloed) &&
     playhead >= chromeClip.startFrame &&
     playhead < chromeClip.startFrame + chromeClip.durationFrames
-      ? titleClipTiltCorners(chromeClip, { width, height })
+      ? slideShiftedCorners(chromeClip)
       : null;
 
   const screenScale = projectPerScreen(displayWidth, width);
