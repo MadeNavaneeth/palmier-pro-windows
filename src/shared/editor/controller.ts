@@ -1622,16 +1622,18 @@ export class EditorController {  private project: Project;
   overwriteClearSpan(
     span: { start: Frame; end: Frame },
     protectedIds: Iterable<string>,
-    scopedSpansByTrack?: ReadonlyMap<string, { start: Frame; end: Frame }>,
+    scopedSpansByTrack?: ReadonlyMap<string, Iterable<{ start: Frame; end: Frame }>>,
   ): { removedClipIds: string[]; trimmedClipIds: string[] } | null {
     const before = this.scopedTimeline().clips;
     const keep = new Set(protectedIds);
     const others = before.filter((clip) => !keep.has(clip.id));
-    const seedSpans = scopedSpansByTrack ? new Map(scopedSpansByTrack) : null;
-    const spanFor = (trackId: string): { start: Frame; end: Frame } => seedSpans?.get(trackId) ?? span;
+    const seedSpans = scopedSpansByTrack
+      ? new Map([...scopedSpansByTrack].map(([trackId, ranges]) => [trackId, [...ranges]]))
+      : null;
+    const spansFor = (trackId: string): Array<{ start: Frame; end: Frame }> => seedSpans?.get(trackId) ?? [span];
     const intersectsSpan = (clip: Clip, s: { start: Frame; end: Frame }): boolean =>
       clip.startFrame < s.end && clip.startFrame + clip.durationFrames > s.start;
-    const intersects = (clip: Clip): boolean => intersectsSpan(clip, spanFor(clip.trackId));
+    const intersects = (clip: Clip): boolean => spansFor(clip.trackId).some((s) => intersectsSpan(clip, s));
     const affectedTracks = new Set(
       others
         .filter((clip) => intersects(clip) && (!seedSpans || seedSpans.has(clip.trackId)))
@@ -1642,15 +1644,27 @@ export class EditorController {  private project: Project;
       while (expanded) {
         expanded = false;
         for (const covered of others.filter((clip) => affectedTracks.has(clip.trackId) && intersects(clip))) {
-          const coveringSpan = spanFor(covered.trackId);
-          for (const partnerId of this.expandLinkedClipIds([covered.id])) {
-            const partner = others.find((clip) => clip.id === partnerId);
-            if (!partner || affectedTracks.has(partner.trackId)) continue;
-            const partnerSpan = seedSpans.get(partner.trackId) ?? coveringSpan;
-            if (!intersectsSpan(partner, partnerSpan)) continue;
-            seedSpans.set(partner.trackId, partnerSpan);
-            affectedTracks.add(partner.trackId);
-            expanded = true;
+          for (const coveringSpan of spansFor(covered.trackId).filter((s) => intersectsSpan(covered, s))) {
+            for (const partnerId of this.expandLinkedClipIds([covered.id])) {
+              const partner = others.find((clip) => clip.id === partnerId);
+              if (!partner || !intersectsSpan(partner, coveringSpan)) continue;
+              const ranges = seedSpans.get(partner.trackId) ?? [];
+              // A track that already carries ranges (seeded, or entered via an
+              // earlier partner) inherits only the part of the covering span
+              // that overlaps this partner, so gaps on that track stay intact;
+              // a track entering the clear set now inherits the full span.
+              const inherited = seedSpans.has(partner.trackId)
+                ? {
+                    start: Math.max(partner.startFrame, coveringSpan.start),
+                    end: Math.min(partner.startFrame + partner.durationFrames, coveringSpan.end),
+                  }
+                : coveringSpan;
+              if (ranges.some((s) => s.start === inherited.start && s.end === inherited.end)) continue;
+              ranges.push(inherited);
+              seedSpans.set(partner.trackId, ranges);
+              affectedTracks.add(partner.trackId);
+              expanded = true;
+            }
           }
         }
       }
@@ -1659,7 +1673,7 @@ export class EditorController {  private project: Project;
     const affected = others.filter((clip) => affectedTracks.has(clip.trackId));
     if (!this.canEditClipIds(affected.map((clip) => clip.id))) return null;
 
-    const spansByTrack = new Map([...affectedTracks].map((trackId) => [trackId, [spanFor(trackId)]]));
+    const spansByTrack = new Map([...affectedTracks].map((trackId) => [trackId, spansFor(trackId)]));
     const cleared = this.clearTrackSpans(others, spansByTrack);
     const fragmentsById = new Map<string, Clip[]>();
     for (const fragment of cleared) {

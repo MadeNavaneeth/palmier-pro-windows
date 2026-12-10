@@ -451,4 +451,21 @@ describe('trim_clips tool', () => {
     expect(indAfter.startFrame).toBe(45);
     expect(indAfter.durationFrames).toBe(10);
   });
+  it('keeps every resized span when linked clips share a track', async () => {
+    const ctrl = controllerWithAsset();
+    const b = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 0, durationFrames: 30 });
+    const q = ctrl.addClip({ assetId: 'asset', trackId: 'a1', startFrame: 60, durationFrames: 30, type: 'audio' });
+    ctrl.linkClips([b, q]);
+    const c = ctrl.addClip({ assetId: 'asset', trackId: 'a1', startFrame: 30, durationFrames: 10, type: 'audio' });
+    const executor = new ToolExecutor(ctrl);
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, endFrame: 40 }],
+    });
+
+    expect(result.success).toBe(true);
+    expect(ctrl.getClips().find((clip) => clip.id === c)).toBeUndefined();
+    const qAfter = ctrl.getClips().find((clip) => clip.id === q)!;
+    expect(qAfter.startFrame + qAfter.durationFrames).toBe(100);
+  });
 });

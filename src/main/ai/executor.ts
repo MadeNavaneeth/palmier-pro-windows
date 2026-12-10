@@ -821,16 +821,17 @@ export class ToolExecutor {
               planned.edge === 'right'
                 ? { start: lead.startFrame + 1, end: lead.startFrame + lead.durationFrames }
                 : { start: lead.startFrame, end: lead.startFrame + lead.durationFrames - 1 };
-            const resizedSpans = new Map<string, { start: number; end: number }>();
+            const resizedSpans = new Map<string, Array<{ start: number; end: number }>>();
             for (const groupId of this.editor.expandLinkedClipIds([planned.clipId])) {
               const resized = this.editor.getClips().find((c) => c.id === groupId);
               if (!resized) continue;
-              resizedSpans.set(
-                resized.trackId,
+              const resizedSpan =
                 planned.edge === 'right'
                   ? { start: resized.startFrame + 1, end: resized.startFrame + resized.durationFrames }
-                  : { start: resized.startFrame, end: resized.startFrame + resized.durationFrames - 1 },
-              );
+                  : { start: resized.startFrame, end: resized.startFrame + resized.durationFrames - 1 };
+              const ranges = resizedSpans.get(resized.trackId) ?? [];
+              ranges.push(resizedSpan);
+              resizedSpans.set(resized.trackId, ranges);
             }
             const overwrite = this.editor.overwriteClearSpan(
               span,
