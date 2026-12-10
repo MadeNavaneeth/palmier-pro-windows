@@ -43,6 +43,8 @@ const PROJECT_HEIGHT = 240;
 
 /** One `fillText` call: the baked title's drawn position on the canvas. */
 let drawnText: Array<{ text: string; x: number; y: number }> = [];
+/** Font strings in force at each fillText (the baked size). */
+let drawnFonts: string[] = [];
 
 class FakeContext {
   font = '';
@@ -62,10 +64,12 @@ class FakeContext {
   fillRect(): void {}
   fillText(text: string, x: number, y: number): void {
     drawnText.push({ text, x, y });
+    drawnFonts.push(this.font);
   }
   strokeText(): void {}
   drawImage(): void {}
   transform(): void {}
+  translate(): void {}
   beginPath(): void {}
   rect(): void {}
   ellipse(): void {}
@@ -105,6 +109,7 @@ let shapeBoxById: Map<string, [number, number]> = new Map();
 beforeEach(() => {
   bakeCalls = [];
   drawnText = [];
+  drawnFonts = [];
   shapeBoxById = new Map();
   vi.stubGlobal('OffscreenCanvas', FakeOffscreenCanvas);
   // Mirrors `main/media/exporter.ts:475`: one `<clipId>.png` per entry, in the
@@ -446,6 +451,60 @@ describe('export bake sweep across compound nesting', () => {
     expect(bakedPaths(result).get('shared-shape')).toBe(`${BAKE_DIR}/shared-shape.png`);
   });
 
+  it('bakes an animated advanced title at its peak factor and reports the scale', async () => {
+    const project = baseProject();
+    project.timeline.clips.push(advancedTitle('animated-title', 'Grow', {
+      startFrame: 0,
+      durationFrames: 30,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    }));
+
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    const entry = result!.bakedTitles.find((e) => e.clipId === 'animated-title')!;
+    expect(entry.path).toBe(`${BAKE_DIR}/animated-title.png`);
+    expect(entry.bakeTextScale).toBe(2);
+    // Peak/min = 2 pads the bake 2x about the clip centre (160,120 on a
+    // 320x240 canvas) so peak glyphs overflowing the frame survive.
+    expect(entry).toMatchObject({ bakeWidth: 640, bakeHeight: 480, bakePadLeft: 160, bakePadTop: 120 });
+    // drawTitle was sampled at the peak frame (30): 0.09 * 240 * 2 = 43px,
+    // so the one PNG is the supersampled raster export warps down from.
+    expect(drawnFonts.some((font) => font.includes('43px'))).toBe(true);
+  });
+
+  it('bakes one shared raster for same-id instances with divergent spans', async () => {
+    const project = baseProject();
+    const keys = [{ frame: 0, value: 1 }, { frame: 30, value: 2 }];
+    project.timeline.clips.push(
+      advancedTitle('shared-title', 'Grow', { startFrame: 0, durationFrames: 30, motionScaleX: keys }),
+      advancedTitle('shared-title', 'Grow', { startFrame: 30, durationFrames: 15, motionScaleX: keys }),
+    );
+
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    // One entry per clip id: the merged peak/min (2/1) drives one
+    // oversize raster instead of two files racing to overwrite each
+    // other in main with different metadata.
+    expect(result!.bakedTitles).toHaveLength(1);
+    expect(result!.bakedTitles[0]).toMatchObject({
+      clipId: 'shared-title',
+      bakeTextScale: 2,
+      bakeWidth: 640,
+      bakeHeight: 480,
+      bakePadLeft: 160,
+      bakePadTop: 120,
+    });
+    expect(bakeCalls[0]!.clipIds).toEqual(['shared-title']);
+  });
+
+  it('records no bake scale for a static advanced title (entries unchanged)', async () => {
+    const project = baseProject();
+    project.timeline.clips.push(advancedTitle('static-title', 'Still'));
+
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    expect(result!.bakedTitles).toEqual([
+      { clipId: 'static-title', path: `${BAKE_DIR}/static-title.png` },
+    ]);
+    expect(drawnFonts.some((font) => font.includes('22px'))).toBe(true);
+  });
   it('bakes nothing and touches no temp dir for a project with no candidates', async () => {
     const project = baseProject();
     project.timeline.clips.push(compound('outer', 'n1', { startFrame: 100 }));

@@ -31,8 +31,8 @@ import {
   escapeDrawtext,
   drawtextStyleParams,
   applyTitleFontCase,
-  hasAnimatedTitleSize,
   isAdvancedTitle,
+  peakTitleTextScale,
   titleFontSizeExpression,
 } from '../../shared/editor/title';
 import { colorGradeOf, toFfmpegColorChain, toFfmpegPostLutChain, toFfmpegPreLutChain } from '../../shared/editor/color-grade';
@@ -72,7 +72,30 @@ export interface ExportArgOptions {
    * shapes have no filter-graph fallback). Both losses are reported through
    * `warnings` — a silent drop is a defect, not a fallback.
    */
-  bakedTitles?: ReadonlyArray<{ clipId: string; path: string }>;
+  bakedTitles?: ReadonlyArray<{
+    clipId: string;
+    path: string;
+    /**
+     * Animated text size (#539): the titleTextScaleAt factor the PNG was
+     * baked at (delivery panel: the clip's peak factor, so export only
+     * ever warps DOWN from a supersampled raster). Absent = baked at the
+     * static size (factor 1); a growing title then scales its static
+     * raster up and the shortfall is reported through warnings.
+     */
+    bakeTextScale?: number;
+    /**
+     * Peak-bake raster geometry when the bake canvas is larger than the
+     * export canvas (glyphs at peak may overflow the frame yet be visible
+     * warped down; the panel pads about the clip centre by peak/min,
+     * capped). bakeWidth/bakeHeight are the PNG dimensions and
+     * bakePadLeft/bakePadTop the export canvas origin inside it. Absent =
+     * a full-canvas export-size bake at the origin.
+     */
+    bakeWidth?: number;
+    bakeHeight?: number;
+    bakePadLeft?: number;
+    bakePadTop?: number;
+  }>;
   /**
    * HDR delivery profile (upstream #59): absent/'sdr' keeps the Rec.709
    * 8-bit path byte-identical; 'hlg'/'pq' enable the HEVC Main10 +
@@ -336,7 +359,7 @@ export function buildFfmpegArgs(
   const assetOf = (clip: Clip) => project.media.find((m) => m.id === clip.assetId);
 
   const bakedByClipId = new Map(
-    (options.bakedTitles ?? []).map((entry) => [entry.clipId, entry.path] as const),
+    (options.bakedTitles ?? []).map((entry) => [entry.clipId, entry] as const),
   );
 
   const args: string[] = ['-y']; // overwrite output
@@ -370,9 +393,9 @@ export function buildFfmpegArgs(
 
   // Register inputs in clip order so indices are deterministic.
   for (const clip of videoClips) {
-    const bakedPath = bakedByClipId.get(clip.id);
-    if (bakedPath) {
-      inputIndexForStill(bakedPath);
+    const bakedEntry = bakedByClipId.get(clip.id);
+    if (bakedEntry) {
+      inputIndexForStill(bakedEntry.path);
       continue;
     }
     const asset = assetOf(clip);
@@ -521,7 +544,7 @@ export function buildFfmpegArgs(
       // fallback styling — it is skipped rather than failing the export, and
       // the skip is reported so it can never be a silent drop.
       if (clip.type === 'shape') {
-        const bakedPath = bakedByClipId.get(clip.id);
+        const bakedPath = bakedByClipId.get(clip.id)?.path;
         if (!bakedPath) {
           warnings?.push(
             `Shape clip "${clip.label ?? clip.id}" (${clip.shapeKind ?? 'shape'}) was left out of the render: `
@@ -584,20 +607,56 @@ export function buildFfmpegArgs(
       // Advanced titles composite from their baked full-canvas RGBA (#525/
       // #529): footage overlays a band with knocked-out glyphs; inverted
       // difference-blends a white silhouette. Fades ride alpha on the bake.
-      const bakedPath = bakedByClipId.get(clip.id);
-      if (bakedPath) {
-        // The bake is one static PNG per clip, so an animated text size
-        // (#539) cannot be carried by it the way the drawtext expression
-        // below carries it for plain titles. Name the loss instead of
-        // shipping a plausible-looking static-size render; preview (the
-        // shared drawTitle sampled per frame) still animates.
-        if (hasAnimatedTitleSize(clip)) {
+      const bakedEntry = bakedByClipId.get(clip.id);
+      if (bakedEntry) {
+        const bakedPath = bakedEntry.path;
+        const inputIdx = inputIndexByPath.get(bakedPath)!;
+        // Animated text size on a baked title (#539 remainder): the bake
+        // is ONE raster, drawn by the delivery panel at the clip's peak
+        // factor (bakeTextScale), so every frame warps DOWN from that
+        // supersampled raster by factor(t)/peak about the clip centre.
+        // The warp is a constant-size perspective (sense=destination on a
+        // 16px transparent pad, cropped back to the canvas) rather than a
+        // per-frame-resized scale: hardened FFmpeg builds reject a
+        // changing frame size at the next filter (CVE-2026-66036, the #65
+        // gated path's constraint), and a constant WxH frame keeps the
+        // overlay/blend nodes below unchanged for footage AND inverted.
+        // Perspective has no t variable, so the factor expression runs on
+        // its (on-1)/fps clock (fps resamples the looped still first, so
+        // `on` counts output frames from canvas t=0), plus the range
+        // shift, exactly the gated video path's time basis. Tradeoff,
+        // stated: glyphs animate at preview size/centre, but the bake's
+        // padding/stroke/blur/line-spacing ride the warp and scale with
+        // the glyphs (preview keeps them constant), the warp point-
+        // samples (cubic, no area filter) so deep shrinks alias a little,
+        // and a tilted bake is scaled after its tilt instead of before.
+        const centerX = clip.x + clip.width / 2;
+        const centerY = clip.y + clip.height / 2;
+        const perspectiveTimeVar = rangeStart !== 0
+          ? `((on-1)/${fps})+(${((rangeStart / fps).toFixed(6))})`
+          : `(on-1)/${fps}`;
+        const baseFontPx = (clip.titleSizeRatio ?? 0.09) * height;
+        const fontExpr = titleFontSizeExpression(clip, baseFontPx, 1 / fps, perspectiveTimeVar);
+        const bakeScaleRaw = bakedEntry.bakeTextScale;
+        const bakeScale = typeof bakeScaleRaw === 'number' && Number.isFinite(bakeScaleRaw) && bakeScaleRaw > 0
+          ? bakeScaleRaw
+          : 1;
+        const geometryOk = Number.isFinite(centerX) && Number.isFinite(centerY)
+          && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
+        const animatedBake = fontExpr !== undefined && geometryOk;
+        // A bake supplied without its peak scale was rasterized at the
+        // static size; growing then upscales that raster. Name it only
+        // when growth actually happens (a shrink-only bake at factor 1
+        // is already the peak raster, warped down like any other). The
+        // peak scan runs on absolute frames, so the range shift goes
+        // back onto the rebased clip start.
+        if (animatedBake && bakeScaleRaw === undefined
+          && peakTitleTextScale({ ...clip, startFrame: clip.startFrame + rangeStart }).scale > 1) {
           warnings?.push(
-            `Title clip "${clip.label ?? clip.id}" has animated text size, but its baked layer is a single static-size image, so this export renders it at the static size throughout. Preview animates the size; the baked export path does not yet bake per-frame sizes.`,
+            `Title clip "${clip.label ?? clip.id}" has animated text size, but its baked layer was rendered at the static size, so this export scales that raster up as the title grows and it will look softer than preview. Export it from the delivery panel, which bakes at the peak size.`,
           );
         }
-        const inputIdx = inputIndexByPath.get(bakedPath)!;
-        let chain = `[${inputIdx}:v]format=rgba`;
+        let chain = `[${inputIdx}:v]${animatedBake ? `fps=${fps},` : ''}format=rgba`;
         if (clip.opacity !== undefined && clip.opacity !== 1) {
           chain += `,colorchannelmixer=aa=${Math.min(1, Math.max(0, clip.opacity)).toFixed(4)}`;
         }
@@ -607,6 +666,45 @@ export function buildFfmpegArgs(
         if (clip.fadeOutFrames && clip.fadeOutFrames > 0) {
           const st = Math.max(0, (clip.durationFrames - clip.fadeOutFrames) / fps);
           chain += `,fade=t=out:st=${st.toFixed(4)}:d=${(clip.fadeOutFrames / fps).toFixed(4)}:alpha=1`;
+        }
+        if (animatedBake && fontExpr !== undefined) {
+          const margin = 16;
+          const bakeWidth = typeof bakedEntry.bakeWidth === 'number' && Number.isFinite(bakedEntry.bakeWidth) && bakedEntry.bakeWidth > 0
+            ? Math.round(bakedEntry.bakeWidth)
+            : width;
+          const bakeHeight = typeof bakedEntry.bakeHeight === 'number' && Number.isFinite(bakedEntry.bakeHeight) && bakedEntry.bakeHeight > 0
+            ? Math.round(bakedEntry.bakeHeight)
+            : height;
+          const bakePadLeft = typeof bakedEntry.bakePadLeft === 'number' && Number.isFinite(bakedEntry.bakePadLeft) && bakedEntry.bakePadLeft >= 0
+            ? Math.round(bakedEntry.bakePadLeft)
+            : 0;
+          const bakePadTop = typeof bakedEntry.bakePadTop === 'number' && Number.isFinite(bakedEntry.bakePadTop) && bakedEntry.bakePadTop >= 0
+            ? Math.round(bakedEntry.bakePadTop)
+            : 0;
+          const paddedWidth = bakeWidth + margin * 2;
+          const paddedHeight = bakeHeight + margin * 2;
+          const paddedCenterX = centerX + bakePadLeft + margin;
+          const paddedCenterY = centerY + bakePadTop + margin;
+          // Ratio of RENDERED sizes, 8px floor on both sides (drawTitle
+          // and drawtext clamp tiny sizes to 8px): a title shrinking
+          // below 8px stays 8px instead of warping to ~2px, and the bake
+          // denominator is the size actually rasterized at bakeScale.
+          // drawTitle rounds before clamping, so the denominator is the
+          // size actually rasterized; the numerator rounds the same way
+          // (round(max(8,x)) == max(8,round(x)) for this floor).
+          const bakeRenderedPx = Math.max(8, Math.round(baseFontPx * bakeScale));
+          const warp = `(round(${fontExpr})/(${bakeRenderedPx.toFixed(4)}))`;
+          const pcx = paddedCenterX.toFixed(6);
+          const pcy = paddedCenterY.toFixed(6);
+          const cornerX0 = `(${pcx})-(${warp})*(${pcx})`;
+          const cornerY0 = `(${pcy})-(${warp})*(${pcy})`;
+          const cornerX1 = `(${pcx})+(${warp})*(${((paddedWidth - paddedCenterX).toFixed(6))})`;
+          const cornerY2 = `(${pcy})+(${warp})*(${((paddedHeight - paddedCenterY).toFixed(6))})`;
+          chain += `,pad=${paddedWidth}:${paddedHeight}:${margin}:${margin}:color=black@0`
+            + `,perspective=x0='${cornerX0}':y0='${cornerY0}':x1='${cornerX1}':y1='${cornerY0}'`
+            + `:x2='${cornerX0}':y2='${cornerY2}':x3='${cornerX1}':y3='${cornerY2}'`
+            + ':sense=destination:interpolation=cubic:eval=frame'
+            + `,crop=${width}:${height}:${bakePadLeft + margin}:${bakePadTop + margin}`;
         }
         const baked = `[bk${titleIndex}]`;
         filters.push(`${chain}${baked}`);

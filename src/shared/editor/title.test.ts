@@ -22,8 +22,11 @@ import {
   sanitizeTitleVariationWght,
   titleVariationSettings,
   hasAnimatedTitleSize,
+  minTitleTextScale,
+  peakTitleTextScale,
   titleFontSizeExpression,
   titleTextScaleAt,
+  titleTextScaleExpression,
 } from './title';
 
 describe('sanitizeTitleText', () => {
@@ -452,5 +455,79 @@ describe('animated text size (#539: scale tracks reuse)', () => {
     expect(expr).toBeDefined();
     expect(expr).toContain('if(lt(t,2.000000),1.0000,if(lte(t,3.000000),1.0000+1.000000*');
     expect(expr).toContain('max(8,');
+  });
+  it('exposes the guarded factor expression without the drawtext 8px floor', () => {
+    const clip = scaleClip({
+      motionScaleX: [{ frame: 60, value: 1 }, { frame: 90, value: 2 }],
+    });
+    const expr = titleTextScaleExpression(clip, 1 / 30);
+    expect(expr).toBeDefined();
+    // Same per-axis before-first-keyframe clamp as the drawtext path.
+    expect(expr).toContain('if(lt(t,2.000000),1.0000,if(lte(t,3.000000),1.0000+1.000000*');
+    expect(expr).toContain('if(gt(');
+    expect(expr).not.toContain('max(8,');
+    expect(titleTextScaleExpression(scaleClip(), 1 / 30)).toBeUndefined();
+    expect(titleTextScaleExpression(scaleClip({
+      scaleX: 0,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    }), 1 / 30)).toBeUndefined();
+  });
+
+  it('finds the peak factor at breakpoints, endpoints, and axis crossings', () => {
+    // Growing single axis: peak at the last keyframe even when the clip
+    // runs past it (clamped tail), earliest frame attaining it.
+    const grown = scaleClip({
+      startFrame: 0,
+      durationFrames: 90,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    } as Partial<Clip>);
+    expect(peakTitleTextScale(grown)).toEqual({ frame: 30, scale: 2 });
+    // Shrinking only: the static size at the clip start is the peak.
+    const shrunk = scaleClip({
+      startFrame: 10,
+      durationFrames: 30,
+      motionScaleX: [{ frame: 10, value: 1 }, { frame: 40, value: 0.5 }],
+    } as Partial<Clip>);
+    expect(peakTitleTextScale(shrunk)).toEqual({ frame: 10, scale: 1 });
+    // Opposite axes cross mid-segment: min(rx, ry) peaks at the crossing
+    // (frame 15, factor 1.5), above every breakpoint value (1 at both ends).
+    const crossed = scaleClip({
+      startFrame: 0,
+      durationFrames: 30,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      motionScaleY: [{ frame: 0, value: 2 }, { frame: 30, value: 1 }],
+    } as Partial<Clip>);
+    const peak = peakTitleTextScale(crossed);
+    expect(peak.scale).toBeCloseTo(1.5, 6);
+    expect(peak.frame).toBeCloseTo(15, 3);
+    expect(titleTextScaleAt(crossed, peak.frame)).toBeCloseTo(peak.scale, 9);
+    // Static and invalid-static clips peak at 1 on their start frame.
+    expect(peakTitleTextScale(scaleClip({ startFrame: 5, durationFrames: 30 } as Partial<Clip>)))
+      .toEqual({ frame: 5, scale: 1 });
+    expect(peakTitleTextScale(scaleClip({
+      startFrame: 5,
+      durationFrames: 30,
+      scaleX: 0,
+      motionScaleX: [{ frame: 5, value: 1 }, { frame: 35, value: 2 }],
+    } as Partial<Clip>))).toEqual({ frame: 5, scale: 1 });
+  });
+
+  it('finds the minimum factor the baker pads against', () => {
+    const shrunk = scaleClip({
+      startFrame: 10,
+      durationFrames: 30,
+      motionScaleX: [{ frame: 10, value: 1 }, { frame: 40, value: 0.5 }],
+    } as Partial<Clip>);
+    expect(minTitleTextScale(shrunk)).toEqual({ frame: 40, scale: 0.5 });
+    const grown = scaleClip({
+      startFrame: 0,
+      durationFrames: 30,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      motionScaleY: [{ frame: 0, value: 2 }, { frame: 30, value: 1 }],
+    } as Partial<Clip>);
+    // Crossing axes: min-of-ratios dips to 1 at both ends, peaks mid-way.
+    expect(minTitleTextScale(grown)).toEqual({ frame: 0, scale: 1 });
+    expect(minTitleTextScale(scaleClip({ startFrame: 5, durationFrames: 30 } as Partial<Clip>)))
+      .toEqual({ frame: 5, scale: 1 });
   });
 });

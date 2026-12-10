@@ -10,7 +10,7 @@ import { useTimelineStore } from '../store/timeline';
 import { drawTitle } from '../engine/title-render';
 import { drawShapeBox } from '../engine/shape-render';
 import { hasShapeContent } from '../../shared/editor/shape';
-import { isAdvancedTitle } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale } from '../../shared/editor/title';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
@@ -174,6 +174,13 @@ export function collectBakeCandidates(project: Project): BakeCandidates {
 export interface BakedLayer {
   clipId: string;
   path: string;
+  /** Peak text-scale factor an animated title was baked at; see export-args. */
+  bakeTextScale?: number;
+  /** Oversize peak-bake raster geometry (see export-args); absent = export-size. */
+  bakeWidth?: number;
+  bakeHeight?: number;
+  bakePadLeft?: number;
+  bakePadTop?: number;
 }
 
 /**
@@ -197,11 +204,106 @@ export async function bakeExportLayers(
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext('2d')!;
     const files: Array<{ clipId: string; bytes: ArrayBuffer }> = [];
+    // Peak text-scale factor per file index (titles only; shapes stay
+    // undefined). An animated (#539) advanced title bakes at its PEAK
+    // factor -- drawTitle sampled at the peak frame -- and export warps
+    // that one raster down per frame by factor(t)/peak (export-args), so
+    // no per-frame bake service is needed. Static titles record nothing,
+    // keeping their bakedTitles entries byte-identical to before.
+    const fileBakeMeta: Array<{
+      bakeTextScale: number;
+      bakeWidth?: number;
+      bakeHeight?: number;
+      bakePadLeft?: number;
+      bakePadTop?: number;
+    } | undefined> = [];
+    // One resolved timeline can emit the same clip id more than once
+    // (a shared nested timeline under several compounds). Baking per
+    // occurrence would overwrite the same PNG in main and leave the
+    // graph reading the last occurrence's metadata for every instance --
+    // with animated size the instances can need different peak/pad
+    // rasters (a trimmed instance peaks lower). Bake ONE shared raster
+    // per clip id covering every instance: merged peak (max) and merged
+    // min (min) drive the pad, drawn from the max-peak instance. (Shared
+    // identity itself is the pre-existing contract -- see the bake-sweep
+    // shape test -- so geometry-divergent instances were already
+    // conflated before animated size; this keeps scale/pad consistent
+    // for the span-divergent case instead of racing overwrites.)
+    const titlesById = new Map<string, Clip[]>();
     for (const clip of titles) {
-      ctx.clearRect(0, 0, width, height);
-      drawTitle(ctx, clip, { width, height });
-      const blob = await canvas.convertToBlob({ type: 'image/png' });
-      files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
+      const group = titlesById.get(clip.id);
+      if (group) group.push(clip);
+      else titlesById.set(clip.id, [clip]);
+    }
+    for (const [clipId, instances] of titlesById) {
+      const peaks = instances.map((c) => (hasAnimatedTitleSize(c) ? peakTitleTextScale(c) : undefined));
+      const floors = instances.map((c) => (hasAnimatedTitleSize(c) ? minTitleTextScale(c).scale : 1));
+      let representative = instances[0]!;
+      let peak = peaks[0];
+      for (let i = 1; i < instances.length; i++) {
+        if (peaks[i] && (!peak || peaks[i]!.scale > peak.scale)) {
+          peak = peaks[i];
+          representative = instances[i]!;
+        }
+      }
+      const clip = representative;
+      const floorScale = Math.min(...floors);
+      let bakeW = width;
+      let bakeH = height;
+      let padLeft = 0;
+      let padTop = 0;
+      let meta = peak ? { bakeTextScale: peak.scale } as {
+        bakeTextScale: number;
+        bakeWidth?: number;
+        bakeHeight?: number;
+        bakePadLeft?: number;
+        bakePadTop?: number;
+      } : undefined;
+      let targetCanvas: OffscreenCanvas = canvas;
+      let targetCtx = ctx;
+      if (peak) {
+        // Glyphs at the peak factor can overflow the export frame while
+        // still being visible warped down to smaller factors -- an
+        // export-size bake would clip those pixels permanently. Pad the
+        // bake canvas about the clip centre by peak/min (the largest
+        // magnification any visible glyph undergoes), capped at 64MP
+        // (the gated-pad precedent in export-args), and carry the raster
+        // size/origin to the graph with the layer.
+        const wanted = floorScale > 0 ? peak.scale / floorScale : 1;
+        const capRatio = Math.sqrt((64 * 1024 * 1024) / Math.max(1, width * height));
+        const ratio = Math.min(wanted, capRatio);
+        if (ratio > 1) {
+          bakeW = Math.ceil(width * ratio);
+          bakeH = Math.ceil(height * ratio);
+          const centerX = clip.x + clip.width / 2;
+          const centerY = clip.y + clip.height / 2;
+          padLeft = Math.min(bakeW - width, Math.max(0, Math.round((ratio - 1) * centerX)));
+          padTop = Math.min(bakeH - height, Math.max(0, Math.round((ratio - 1) * centerY)));
+          meta = {
+            bakeTextScale: peak.scale,
+            bakeWidth: bakeW,
+            bakeHeight: bakeH,
+            bakePadLeft: padLeft,
+            bakePadTop: padTop,
+          };
+          targetCanvas = new OffscreenCanvas(bakeW, bakeH);
+          targetCtx = targetCanvas.getContext('2d')!;
+        }
+      }
+      targetCtx.clearRect(0, 0, bakeW, bakeH);
+      // Raster/logical separation lives in drawTitle: glyphs at logical
+      // coords (including out-of-frame ones, on BOTH the solid and the
+      // layered paths) land at +pad in the oversize raster, while font
+      // sizing and tilt projection keep using the logical export size.
+      drawTitle(targetCtx, clip, { width: bakeW, height: bakeH }, peak?.frame, {
+        offsetX: padLeft,
+        offsetY: padTop,
+        logicalWidth: width,
+        logicalHeight: height,
+      });
+      const blob = await targetCanvas.convertToBlob({ type: 'image/png' });
+      files.push({ clipId, bytes: await blob.arrayBuffer() });
+      fileBakeMeta.push(meta);
     }
     for (const clip of shapes) {
       const boxW = Math.max(1, Math.round(clip.width));
@@ -212,13 +314,18 @@ export async function bakeExportLayers(
       drawShapeBox(boxCtx, clip, { width: boxW, height: boxH });
       const blob = await box.convertToBlob({ type: 'image/png' });
       files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
+      fileBakeMeta.push(undefined);
     }
     const res = await window.palmier.export.bakeTitles(files) as {
       success: boolean; dir?: string; paths?: string[]; error?: string;
     };
     if (res.success && res.dir && res.paths) {
       return {
-        bakedTitles: res.paths.map((path, index) => ({ clipId: files[index]!.clipId, path })),
+        bakedTitles: res.paths.map((path, index) => ({
+          clipId: files[index]!.clipId,
+          path,
+          ...(fileBakeMeta[index] ? fileBakeMeta[index] : {}),
+        })),
         bakedTempDir: res.dir,
       };
     }

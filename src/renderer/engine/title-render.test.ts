@@ -6,7 +6,7 @@
  * pin identity when untilted and perspective foreshortening (area shrink,
  * edge convergence) when tilted.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { Clip } from '../../shared/types/project';
 import { isAdvancedTitle, titleTiltCorners } from '../../shared/editor/title';
 import { drawTitle } from './title-render';
@@ -123,8 +123,17 @@ class RecordingContext {
   textBaseline: CanvasTextBaseline = 'middle';
   globalAlpha = 1;
   filled: string[] = [];
+  translated: Array<[number, number]> = [];
+  transforms: number[][] = [];
+  images: unknown[][] = [];
+  imageCalls: unknown[][] = [];
   save(): void {}
   restore(): void {}
+  translate(x: number, y: number): void { this.translated.push([x, y]); }
+  transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
+    this.transforms.push([a, b, c, d, e, f]);
+  }
+  drawImage(...args: unknown[]): void { this.images.push(args.slice(-2)); this.imageCalls.push(args); }
   fillRect(): void {}
   fillText(text: string): void {
     this.filled.push(text);
@@ -210,5 +219,108 @@ describe('drawTitle animated text size (#539)', () => {
       15,
     );
     expect(noTrack.font).toContain('108px');
+  });
+});
+describe('drawTitle oversize raster (peak bake padding)', () => {
+  it('keeps logical font sizing and offsets the layered raster', () => {
+    const layerCtx = new RecordingContext();
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return layerCtx; }
+    });
+    try {
+      const ctx = new RecordingContext();
+      drawTitle(
+        ctx as unknown as CanvasRenderingContext2D,
+        clip({
+          titleFillMode: 'footage',
+          titleSizeRatio: 0.1,
+          motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+          motionScaleY: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+        }),
+        { width: 3840, height: 2160 },
+        30,
+        { offsetX: 960, offsetY: 540, logicalWidth: 1920, logicalHeight: 1080 },
+      );
+      // Font from the LOGICAL height (0.1*1080*2), not the padded raster.
+      expect(layerCtx.font).toContain('216px');
+      // Layer content drawn under the pad offset, so glyphs outside the
+      // logical frame land inside the padded raster instead of clipping.
+      expect(layerCtx.translated).toEqual([[960, 540]]);
+      // Composite back at -offset under the entry translate.
+      expect(ctx.images).toContainEqual([-960, -540]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('projects tilt on the logical canvas, not the padded raster', () => {
+    const layerCtx = new RecordingContext();
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return layerCtx; }
+    });
+    try {
+      const tilted = clip({ titleTiltYDeg: 45 });
+      const logical = titleTiltCorners(
+        { minX: 0, minY: 0, maxX: 1920, maxY: 1080 },
+        { x: 400, y: 100 },
+        0,
+        45,
+        { width: 1920, height: 1080 },
+      );
+      // Bilinear over the logical corners, extrapolated to (u,v): the
+      // same patch the unpadded preview interpolates.
+      const bilinear = (u: number, v: number) => ({
+        x: logical.topLeft.x + (logical.topRight.x - logical.topLeft.x) * u
+          + (logical.bottomLeft.x - logical.topLeft.x) * v
+          + (logical.topLeft.x - logical.topRight.x - logical.bottomLeft.x + logical.bottomRight.x) * u * v,
+        y: logical.topLeft.y + (logical.topRight.y - logical.topLeft.y) * u
+          + (logical.bottomLeft.y - logical.topLeft.y) * v
+          + (logical.topLeft.y - logical.topRight.y - logical.bottomLeft.y + logical.bottomRight.y) * u * v,
+      });
+      const destOf = (rec: RecordingContext, px: number, py: number) => {
+        for (let i = 0; i < rec.transforms.length; i++) {
+          const src = rec.imageCalls[i]!;
+          const sx = src[1] as number; const sy = src[2] as number;
+          const sw = src[3] as number; const sh = src[4] as number;
+          if (px >= sx && px < sx + sw && py >= sy && py < sy + sh) {
+            const [a, b, c, d, e, f] = rec.transforms[i]!;
+            const lx = px - sx; const ly = py - sy;
+            return { x: a * lx + c * ly + e, y: b * lx + d * ly + f };
+          }
+        }
+        throw new Error(`no strip contains ${px},${py}`);
+      };
+
+      const padded = new RecordingContext();
+      drawTitle(
+        padded as unknown as CanvasRenderingContext2D,
+        tilted,
+        { width: 3840, height: 2160 },
+        undefined,
+        { offsetX: 960, offsetY: 540, logicalWidth: 1920, logicalHeight: 1080 },
+      );
+      // First strip starts at the extrapolated patch corner (-0.5,-0.5),
+      // and strips sample the FULL padded raster (3840 wide).
+      const extrapolated = bilinear(-0.5, -0.5);
+      expect(padded.transforms[0]![4]).toBeCloseTo(extrapolated.x, 6);
+      expect(padded.transforms[0]![5]).toBeCloseTo(extrapolated.y, 6);
+      expect(padded.imageCalls[0]!.slice(1, 5)).toEqual([0, 0, 3840, 12]);
+
+      const unpadded = new RecordingContext();
+      drawTitle(
+        unpadded as unknown as CanvasRenderingContext2D,
+        tilted,
+        { width: 1920, height: 1080 },
+      );
+      // Interior regression: the same logical point (960,540) must land
+      // at (nearly) the same destination with and without padding --
+      // extended-rect corners would shift it by tens of pixels.
+      const fromPadded = destOf(padded, 960 + 960, 540 + 540);
+      const fromUnpadded = destOf(unpadded, 960, 540);
+      expect(Math.abs(fromPadded.x - fromUnpadded.x)).toBeLessThan(4);
+      expect(Math.abs(fromPadded.y - fromUnpadded.y)).toBeLessThan(4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
