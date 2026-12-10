@@ -725,7 +725,23 @@ export class ToolExecutor {
             return clip ? [[id, clip] as const] : [];
           }),
         );
-        const report = this.editor.trimClipEdge(planned.clipId, planned.edge, planned.delta, ripple);
+        // Absolute frames are re-read from the live clip in non-ripple mode:
+        // an earlier edit in this batch may have overwritten part of this
+        // clip, and reusing the precomputed delta would land the edge at the
+        // wrong frame. Ripple keeps the planned amount-based delta.
+        let effectiveDelta = planned.delta;
+        let effectiveRequestedDurationDelta = planned.requestedDurationDelta;
+        if (!ripple) {
+          const liveEdgeFrame =
+            planned.edge === 'right' ? live.startFrame + live.durationFrames : live.startFrame;
+          effectiveDelta = planned.requestedFrame - liveEdgeFrame;
+          effectiveRequestedDurationDelta = planned.edge === 'right' ? effectiveDelta : -effectiveDelta;
+          if (effectiveDelta === 0) {
+            notes.push(`${planned.path}: ${planned.edgeName} edge already at frame ${planned.requestedFrame} after an earlier overwrite — skipped.`);
+            continue;
+          }
+        }
+        const report = this.editor.trimClipEdge(planned.clipId, planned.edge, effectiveDelta, ripple);
         if (!report) {
           // In ripple mode the controller recorded why; say that instead of
           // guessing between headroom and a locked track.
@@ -735,9 +751,9 @@ export class ToolExecutor {
           );
           continue;
         }
-        if (report.durationDelta !== planned.requestedDurationDelta) {
+        if (report.durationDelta !== effectiveRequestedDurationDelta) {
           notes.push(
-            `${planned.path}: ${planned.edgeName} edge clamped to ${Math.abs(report.durationDelta)} of the requested ${Math.abs(planned.requestedDurationDelta)} frames.`,
+            `${planned.path}: ${planned.edgeName} edge clamped to ${Math.abs(report.durationDelta)} of the requested ${Math.abs(effectiveRequestedDurationDelta)} frames.`,
           );
         }
 
@@ -795,12 +811,32 @@ export class ToolExecutor {
         // new span overlaps on that track — through the same span-clearing the
         // overwrite-placement mode uses, so partially overlapped neighbors are
         // split and the covered middle dropped with source mapping intact.
-        if (!ripple && planned.edge === 'right') {
+        if (!ripple && report.durationDelta > 0) {
           const lead = this.editor.getClips().find((c) => c.id === planned.clipId);
           if (lead) {
+            // The span is the extended clip's new span inset by one frame at
+            // the far end — mirroring the end-edge inset for the start edge —
+            // so a neighbor merely adjacent on that side is never cleared.
+            const span =
+              planned.edge === 'right'
+                ? { start: lead.startFrame + 1, end: lead.startFrame + lead.durationFrames }
+                : { start: lead.startFrame, end: lead.startFrame + lead.durationFrames - 1 };
+            const resizedSpans = new Map<string, Array<{ start: number; end: number }>>();
+            for (const groupId of this.editor.expandLinkedClipIds([planned.clipId])) {
+              const resized = this.editor.getClips().find((c) => c.id === groupId);
+              if (!resized) continue;
+              const resizedSpan =
+                planned.edge === 'right'
+                  ? { start: resized.startFrame + 1, end: resized.startFrame + resized.durationFrames }
+                  : { start: resized.startFrame, end: resized.startFrame + resized.durationFrames - 1 };
+              const ranges = resizedSpans.get(resized.trackId) ?? [];
+              ranges.push(resizedSpan);
+              resizedSpans.set(resized.trackId, ranges);
+            }
             const overwrite = this.editor.overwriteClearSpan(
-              { start: lead.startFrame + 1, end: lead.startFrame + lead.durationFrames },
+              span,
               this.editor.expandLinkedClipIds([planned.clipId]),
+              resizedSpans,
             );
             if (overwrite === null) {
               notes.push(
@@ -809,12 +845,12 @@ export class ToolExecutor {
             } else {
               if (overwrite.removedClipIds.length > 0) {
                 notes.push(
-                  `${planned.path}: extending the end edge overwrote ${overwrite.removedClipIds.join(', ')} (fully covered).`,
+                  `${planned.path}: extending the ${planned.edgeName} edge overwrote ${overwrite.removedClipIds.join(', ')} (fully covered).`,
                 );
               }
               if (overwrite.trimmedClipIds.length > 0) {
                 notes.push(
-                  `${planned.path}: extending the end edge trimmed covered parts of ${overwrite.trimmedClipIds.join(', ')}.`,
+                  `${planned.path}: extending the ${planned.edgeName} edge trimmed covered parts of ${overwrite.trimmedClipIds.join(', ')}.`,
                 );
               }
             }

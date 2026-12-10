@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { AddTrackCommand } from '../../shared/editor/commands';
 import { EditorController } from '../../shared/editor/controller';
 import { ToolExecutor } from './executor';
 
@@ -36,6 +37,19 @@ async function executorOnTwoClips(assetDuration = 5000) {
   const ctrl = controllerWithAsset(assetDuration);
   const a = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 0, durationFrames: 30 });
   const b = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 30, durationFrames: 30 });
+  return { ctrl, executor: new ToolExecutor(ctrl), a, b };
+}
+
+/**
+ * A[0,30) beside B[30,60) where B carries 30 frames of left source headroom
+ * (its in-point is 30), so B can extend left over A. B is built by trimming a
+ * [0,60) clip's start edge back to 30 before A is placed beside it.
+ */
+async function executorOnLeftExtensiblePair() {
+  const ctrl = controllerWithAsset();
+  const b = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 0, durationFrames: 60 });
+  ctrl.trimClipEdge(b, 'left', 30);
+  const a = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 0, durationFrames: 30 });
   return { ctrl, executor: new ToolExecutor(ctrl), a, b };
 }
 
@@ -321,5 +335,137 @@ describe('trim_clips tool', () => {
     expect(result.success).toBe(true);
     const data = result.data as { notes: string[] };
     expect(data.notes.join('\n')).toMatch(/removed when an earlier edit extended over it/);
+  });
+
+  it('overwrites a partially covered neighbor when the start edge extends over it', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 20 }], // reaches 10 frames into a ([0,30))
+    });
+
+    expect(result.success).toBe(true);
+    const bAfter = ctrl.getClips().find((c) => c.id === b)!;
+    expect(bAfter.startFrame).toBe(20);
+    expect(bAfter.durationFrames).toBe(40);
+    expect(bAfter.inPoint).toBe(20);
+    expect(bAfter.outPoint).toBe(60);
+    // No overlap may remain on v1: a is trimmed to the head fragment [0,20)
+    // with its source mapping intact, mirroring the end-edge contract.
+    const aAfter = ctrl.getClips().find((c) => c.id === a)!;
+    expect(aAfter.startFrame).toBe(0);
+    expect(aAfter.durationFrames).toBe(20);
+    expect(aAfter.inPoint).toBe(0);
+    expect(aAfter.outPoint).toBe(20);
+    const data = result.data as { notes: string[] };
+    expect(data.notes.join('\n')).toMatch(/trimmed covered parts/);
+  });
+
+  it('overwrites a fully covered neighbor when the start edge extends over it', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 0 }], // swallows a entirely ([0,30))
+    });
+
+    expect(result.success).toBe(true);
+    expect(ctrl.getClips().find((c) => c.id === a)).toBeUndefined();
+    const bAfter = ctrl.getClips().find((c) => c.id === b)!;
+    expect(bAfter.startFrame).toBe(0);
+    expect(bAfter.durationFrames).toBe(60);
+    expect(bAfter.inPoint).toBe(0);
+    const data = result.data as { notes: string[] };
+    expect(data.notes.join('\n')).toMatch(/overwrote/);
+  });
+
+  it('leaves an overlapping neighbor alone when the start edge trims inward', async () => {
+    const { ctrl, executor, b } = await executorOnLeftExtensiblePair();
+    // An independent clip overlapping b on the same track (addClip permits
+    // the placement). An inward trim only shortens b; it must not clear c.
+    const c = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 45, durationFrames: 10 });
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 40 }],
+    });
+
+    expect(result.success).toBe(true);
+    const bAfter = ctrl.getClips().find((clip) => clip.id === b)!;
+    expect(bAfter.startFrame).toBe(40);
+    const cAfter = ctrl.getClips().find((clip) => clip.id === c)!;
+    expect(cAfter.startFrame).toBe(45);
+    expect(cAfter.durationFrames).toBe(10);
+  });
+
+  it('does not clear an independent clip on an unrelated track when extending', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+    ctrl.execute(new AddTrackCommand({
+      id: 'v2', name: 'Video 2', type: 'video', locked: false, visible: true, syncLocked: true, order: 2,
+    }));
+    const c = ctrl.addClip({ assetId: 'asset', trackId: 'v2', startFrame: 35, durationFrames: 10 });
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 20 }],
+    });
+
+    expect(result.success).toBe(true);
+    // a on b's track is trimmed by the overwrite; c on v2 is untouched.
+    expect(ctrl.getClips().find((clip) => clip.id === a)!.durationFrames).toBe(20);
+    const cAfter = ctrl.getClips().find((clip) => clip.id === c)!;
+    expect(cAfter.startFrame).toBe(35);
+    expect(cAfter.durationFrames).toBe(10);
+  });
+
+  it('recomputes a later absolute trim after an earlier overwrite moved its clip', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+
+    const result = await executor.execute('trim_clips', {
+      edits: [
+        { clipId: b, startFrame: 20 }, // overwrites a down to [0,20)
+        { clipId: a, endFrame: 15 },
+      ],
+    });
+
+    expect(result.success).toBe(true);
+    const aAfter = ctrl.getClips().find((clip) => clip.id === a)!;
+    expect(aAfter.startFrame + aAfter.durationFrames).toBe(15);
+    expect(ctrl.getClips().find((clip) => clip.id === b)!.startFrame).toBe(20);
+  });
+  it('clears each linked clip over its own span, preserving audio outside it', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+    const bClip = ctrl.getClips().find((clip) => clip.id === b)!;
+    const partner = ctrl.getClips().find((clip) => clip.trackId === 'a1' && clip.linkGroupId === bClip.linkGroupId)!;
+    ctrl.trimClipEdge(partner.id, 'left', -20, false, 'single');
+    ctrl.trimClipEdge(partner.id, 'right', -20, false, 'single');
+    const ind = ctrl.addClip({ assetId: 'asset', trackId: 'a1', startFrame: 45, durationFrames: 10, type: 'audio' });
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 20 }],
+    });
+
+    expect(result.success).toBe(true);
+    expect(ctrl.getClips().find((clip) => clip.id === a)!.durationFrames).toBe(20);
+    const pAfter = ctrl.getClips().find((clip) => clip.id === partner.id)!;
+    expect(pAfter.startFrame).toBe(0);
+    expect(pAfter.startFrame + pAfter.durationFrames).toBe(40);
+    const indAfter = ctrl.getClips().find((clip) => clip.id === ind)!;
+    expect(indAfter.startFrame).toBe(45);
+    expect(indAfter.durationFrames).toBe(10);
+  });
+  it('keeps every resized span when linked clips share a track', async () => {
+    const ctrl = controllerWithAsset();
+    const b = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 0, durationFrames: 30 });
+    const q = ctrl.addClip({ assetId: 'asset', trackId: 'a1', startFrame: 60, durationFrames: 30, type: 'audio' });
+    ctrl.linkClips([b, q]);
+    const c = ctrl.addClip({ assetId: 'asset', trackId: 'a1', startFrame: 30, durationFrames: 10, type: 'audio' });
+    const executor = new ToolExecutor(ctrl);
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, endFrame: 40 }],
+    });
+
+    expect(result.success).toBe(true);
+    expect(ctrl.getClips().find((clip) => clip.id === c)).toBeUndefined();
+    const qAfter = ctrl.getClips().find((clip) => clip.id === q)!;
+    expect(qAfter.startFrame + qAfter.durationFrames).toBe(100);
   });
 });
