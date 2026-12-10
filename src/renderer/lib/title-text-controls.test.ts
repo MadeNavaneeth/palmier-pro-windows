@@ -1,10 +1,11 @@
 /**
  * Inspector writes for title text style (fill mode, blur, tilt, line
- * spacing, font case, alignment).
+ * spacing, tracking, font case, alignment, drop shadow).
  *
  * The rule under test: every control gesture is exactly ONE
  * `applyClipProperties` call carrying one field patch, with the Agent
- * ranges (blur 0-64, tilt ±89, line spacing 0-200) and clear-at-default
+ * ranges (blur 0-64, tilt ±89, line spacing 0-200, tracking -20..100,
+ * shadow offsets ±200, shadow blur 0..100) and clear-at-default
  * semantics - the same contract the Agent/executor writes already pin,
  * so the Inspector surface cannot drift from the headless surfaces.
  * Fill-mode transitions ride the shared `applyTitleFillMode` (#530):
@@ -21,7 +22,13 @@ import {
   writeTitleFillMode,
   writeTitleFontCase,
   writeTitleLineSpacing,
+  writeTitleShadowBlur,
+  writeTitleShadowColor,
+  writeTitleShadowEnabled,
+  writeTitleShadowOffset,
+  writeTitleShadowOpacity,
   writeTitleTilt,
+  writeTitleTracking,
 } from './title-text-controls';
 
 interface RecordedCall {
@@ -217,6 +224,181 @@ describe('title alignment writes', () => {
   });
 });
 
+describe('title tracking writes', () => {
+  it('stores the tracking in one call', () => {
+    const { calls, controller } = harness({});
+    writeTitleTracking(controller, 'clip-1', 12);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.label).toBe('Title tracking');
+    expect(calls[0]!.draft.titleTracking).toBe(12);
+  });
+
+  it('zero clears instead of storing the default', () => {
+    const { calls, controller } = harness({ titleTracking: 12 });
+    writeTitleTracking(controller, 'clip-1', 0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.draft.titleTracking).toBeUndefined();
+  });
+
+  it('clamps to the Agent range -20..100', () => {
+    const high = harness({});
+    writeTitleTracking(high.controller, 'clip-1', 500);
+    expect(high.calls[0]!.draft.titleTracking).toBe(100);
+    const low = harness({});
+    writeTitleTracking(low.controller, 'clip-1', -500);
+    expect(low.calls[0]!.draft.titleTracking).toBe(-20);
+  });
+
+  it('an absent field at the default makes no call', () => {
+    const { calls, controller } = harness({});
+    writeTitleTracking(controller, 'clip-1', 0);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+
+describe('title drop shadow writes', () => {
+  it('enabling stores only the flag in one call, defaults stay absent', () => {
+    const { calls, controller } = harness({});
+    writeTitleShadowEnabled(controller, 'clip-1', true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.label).toBe('Title drop shadow');
+    expect(calls[0]!.draft.titleShadowEnabled).toBe(true);
+    expect(calls[0]!.draft.titleShadowColor).toBeUndefined();
+    expect(calls[0]!.draft.titleShadowOffsetX).toBeUndefined();
+    expect(calls[0]!.draft.titleShadowOffsetY).toBeUndefined();
+    expect(calls[0]!.draft.titleShadowBlur).toBeUndefined();
+  });
+
+  it('disabling clears only the flag and preserves the stored subfields', () => {
+    const { calls, controller } = harness({
+      titleShadowEnabled: true,
+      titleShadowColor: '#11223380',
+      titleShadowOffsetX: 10,
+      titleShadowOffsetY: 4,
+      titleShadowBlur: 12,
+    });
+    writeTitleShadowEnabled(controller, 'clip-1', false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.draft.titleShadowEnabled).toBeUndefined();
+    expect(calls[0]!.draft.titleShadowColor).toBe('#11223380');
+    expect(calls[0]!.draft.titleShadowOffsetX).toBe(10);
+    expect(calls[0]!.draft.titleShadowOffsetY).toBe(4);
+    expect(calls[0]!.draft.titleShadowBlur).toBe(12);
+  });
+
+  it('a six-digit color preserves the current opacity alpha', () => {
+    const { calls, controller } = harness({ titleShadowColor: '#11223380' });
+    writeTitleShadowColor(controller, 'clip-1', '#445566');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.label).toBe('Title shadow color');
+    expect(calls[0]!.draft.titleShadowColor).toBe('#44556680');
+  });
+
+  it('a six-digit color on an unstored shadow takes the default 60% alpha', () => {
+    const { calls, controller } = harness({});
+    writeTitleShadowColor(controller, 'clip-1', '#ff0000');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.draft.titleShadowColor).toBe('#ff000099');
+  });
+
+  it('picking the resolved default color, or re-picking the same color, makes no call', () => {
+    const absent = harness({});
+    writeTitleShadowColor(absent.controller, 'clip-1', '#000000');
+    expect(absent.calls).toHaveLength(0);
+    const stored = harness({ titleShadowColor: '#11223380' });
+    writeTitleShadowColor(stored.controller, 'clip-1', '#112233');
+    expect(stored.calls).toHaveLength(0);
+  });
+
+  it('opacity maps to the alpha byte and wins over the color alpha', () => {
+    const { calls, controller } = harness({ titleShadowColor: '#11223380' });
+    writeTitleShadowOpacity(controller, 'clip-1', 0.25);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.label).toBe('Title shadow opacity');
+    // round(0.25 * 255) = 64 = 0x40, replacing the stored 0x80 alpha.
+    expect(calls[0]!.draft.titleShadowColor).toBe('#11223340');
+  });
+
+  it('restoring the default opacity on the default color stores nothing', () => {
+    const { calls, controller } = harness({ titleShadowColor: '#00000080' });
+    writeTitleShadowOpacity(controller, 'clip-1', 0.6);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.draft.titleShadowColor).toBeUndefined();
+  });
+
+  it('opacity clamps to 0..1, and 0 is a stored transparent shadow', () => {
+    const high = harness({ titleShadowColor: '#11223380' });
+    writeTitleShadowOpacity(high.controller, 'clip-1', 2);
+    expect(high.calls[0]!.draft.titleShadowColor).toBe('#112233ff');
+    const zero = harness({ titleShadowColor: '#11223380' });
+    writeTitleShadowOpacity(zero.controller, 'clip-1', -1);
+    expect(zero.calls[0]!.draft.titleShadowColor).toBe('#11223300');
+  });
+
+  it('an unchanged opacity, or a non-finite one, makes no call', () => {
+    const { calls, controller } = harness({});
+    writeTitleShadowOpacity(controller, 'clip-1', 0.6);
+    writeTitleShadowOpacity(controller, 'clip-1', Number.NaN);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('stores each offset axis independently in one call', () => {
+    const { calls, controller } = harness({});
+    writeTitleShadowOffset(controller, 'clip-1', 'x', 10);
+    writeTitleShadowOffset(controller, 'clip-1', 'y', 4);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.label).toBe('Title shadow offset X');
+    expect(calls[0]!.draft.titleShadowOffsetX).toBe(10);
+    expect(calls[1]!.label).toBe('Title shadow offset Y');
+    expect(calls[1]!.draft.titleShadowOffsetY).toBe(4);
+  });
+
+  it('each axis default clears only that axis (0 for X, -2 for Y)', () => {
+    const x = harness({ titleShadowOffsetX: 10, titleShadowOffsetY: 4 });
+    writeTitleShadowOffset(x.controller, 'clip-1', 'x', 0);
+    expect(x.calls).toHaveLength(1);
+    expect(x.calls[0]!.draft.titleShadowOffsetX).toBeUndefined();
+    expect(x.calls[0]!.draft.titleShadowOffsetY).toBe(4);
+    const y = harness({ titleShadowOffsetX: 10, titleShadowOffsetY: 4 });
+    writeTitleShadowOffset(y.controller, 'clip-1', 'y', -2);
+    expect(y.calls).toHaveLength(1);
+    expect(y.calls[0]!.draft.titleShadowOffsetY).toBeUndefined();
+    expect(y.calls[0]!.draft.titleShadowOffsetX).toBe(10);
+  });
+
+  it('offsets clamp to -200..200 and defaults on an absent field make no call', () => {
+    const { calls, controller } = harness({});
+    writeTitleShadowOffset(controller, 'clip-1', 'x', 500);
+    expect(calls[0]!.draft.titleShadowOffsetX).toBe(200);
+    const absent = harness({});
+    writeTitleShadowOffset(absent.controller, 'clip-1', 'y', -2);
+    expect(absent.calls).toHaveLength(0);
+  });
+
+  it('stores the blur in one call and the default 6 clears it', () => {
+    const { calls, controller } = harness({});
+    writeTitleShadowBlur(controller, 'clip-1', 12);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.label).toBe('Title shadow blur');
+    expect(calls[0]!.draft.titleShadowBlur).toBe(12);
+    const stored = harness({ titleShadowBlur: 12 });
+    writeTitleShadowBlur(stored.controller, 'clip-1', 6);
+    expect(stored.calls).toHaveLength(1);
+    expect(stored.calls[0]!.draft.titleShadowBlur).toBeUndefined();
+  });
+
+  it('blur clamps to 0..100 and an unchanged blur makes no call', () => {
+    const { calls, controller } = harness({});
+    writeTitleShadowBlur(controller, 'clip-1', 500);
+    expect(calls[0]!.draft.titleShadowBlur).toBe(100);
+    const absent = harness({});
+    writeTitleShadowBlur(absent.controller, 'clip-1', 6);
+    expect(absent.calls).toHaveLength(0);
+  });
+});
+
+
 describe('title text writes on a non-title clip', () => {
   it('refuses every write without touching the controller', () => {
     const { calls, controller } = harness({ type: 'video' });
@@ -226,6 +408,12 @@ describe('title text writes on a non-title clip', () => {
     writeTitleLineSpacing(controller, 'clip-1', 12);
     writeTitleFontCase(controller, 'clip-1', 'upper');
     writeTitleAlign(controller, 'clip-1', 'left');
+    writeTitleTracking(controller, 'clip-1', 12);
+    writeTitleShadowEnabled(controller, 'clip-1', true);
+    writeTitleShadowColor(controller, 'clip-1', '#445566');
+    writeTitleShadowOpacity(controller, 'clip-1', 0.5);
+    writeTitleShadowOffset(controller, 'clip-1', 'x', 10);
+    writeTitleShadowBlur(controller, 'clip-1', 12);
     expect(calls).toHaveLength(0);
   });
 });

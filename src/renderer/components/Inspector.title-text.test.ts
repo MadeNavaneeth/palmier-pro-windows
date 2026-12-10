@@ -1,6 +1,7 @@
 /**
  * The Inspector's title text style rows (upstream #525/#529/#519/#330/#509):
- * fill mode, blur, tilt, line spacing, font case, and alignment.
+ * fill mode, blur, tilt, line spacing, tracking, font case, alignment,
+ * and the drop shadow group (hidden sub-controls while disabled).
  *
  * Rendered to static markup because the contract is which controls exist
  * and which segment each clip state presses; the one-undo-step write
@@ -116,6 +117,81 @@ describe('Inspector title text style rows', () => {
     expect(html).toContain('aria-valuetext="89°"');
   });
 });
+
+describe('Inspector title tracking and drop shadow rows (#330)', () => {
+  it('renders the tracking slider and an unchecked drop shadow toggle for a default title, sub-controls hidden', () => {
+    const html = renderStyle(clipWith({}));
+    expect(html).toContain('aria-label="Title tracking"');
+    expect(html).toContain('aria-valuetext="0px"');
+    expect(html).toContain('aria-label="Title drop shadow"');
+    expect(html).toContain('Drop shadow');
+    // React omits the attribute for an unchecked controlled input, so
+    // the absence of checked is the default-off proof. While disabled
+    // the whole sub-group hides, like the chroma key sliders.
+    expect(html).not.toContain('checked');
+    expect(html).not.toContain('aria-label="Title shadow color"');
+    expect(html).not.toContain('aria-label="Title shadow opacity"');
+    expect(html).not.toContain('aria-label="Title shadow offset X"');
+    expect(html).not.toContain('aria-label="Title shadow offset Y"');
+    expect(html).not.toContain('aria-label="Title shadow blur"');
+  });
+
+  it('hides the shadow sub-controls even when subfields are stored but disabled', () => {
+    const html = renderStyle(clipWith({
+      titleShadowColor: '#11223380',
+      titleShadowOffsetX: 10,
+      titleShadowBlur: 12,
+    }));
+    expect(html).toContain('aria-label="Title drop shadow"');
+    expect(html).not.toContain('checked');
+    expect(html).not.toContain('aria-label="Title shadow color"');
+  });
+
+  it('shows the stored shadow when enabled: six-digit color, opacity percent, offsets, and blur', () => {
+    const html = renderStyle(clipWith({
+      titleTracking: 14,
+      titleShadowEnabled: true,
+      titleShadowColor: '#11223380',
+      titleShadowOffsetX: 10,
+      titleShadowOffsetY: 4,
+      titleShadowBlur: 12,
+    }));
+    expect(html).toContain('checked');
+    // The native color input takes the six-digit RGB; the alpha byte
+    // (0x80) lives on the opacity slider as a rounded percent.
+    expect(html).toContain('aria-label="Title shadow color"');
+    expect(html).toContain('value="#112233"');
+    expect(html).toContain('aria-label="Title shadow opacity"');
+    expect(html).toContain('aria-valuetext="50%"');
+    expect(html).toContain('aria-label="Title shadow offset X"');
+    expect(html).toContain('aria-valuetext="10px"');
+    expect(html).toContain('aria-label="Title shadow offset Y"');
+    expect(html).toContain('aria-valuetext="4px"');
+    expect(html).toContain('aria-label="Title shadow blur"');
+    // Each spoken value is asserted on its own input, so a slider
+    // showing another field's value (or its default) still fails:
+    // tracking is 14px here, the stored shadow blur is 12px.
+    const inputTag = (label: string) =>
+      html.match(new RegExp('<input[^>]*aria-label="' + label + '"[^>]*>'))?.[0] ?? '';
+    expect(inputTag('Title tracking')).toContain('aria-valuetext="14px"');
+    expect(inputTag('Title shadow blur')).toContain('aria-valuetext="12px"');
+  });
+
+  it('shows the upstream shadow defaults when enabled with nothing stored', () => {
+    const html = renderStyle(clipWith({ titleShadowEnabled: true }));
+    expect(html).toContain('value="#000000"');
+    expect(html).toContain('aria-valuetext="60%"');
+    expect(html).toContain('aria-valuetext="0px"');
+    expect(html).toContain('aria-valuetext="-2px"');
+    expect(html).toContain('aria-valuetext="6px"');
+  });
+
+  it('clamps a hand-edited out-of-range tracking value onto its slider', () => {
+    const html = renderStyle(clipWith({ titleTracking: 500 }));
+    expect(html).toContain('aria-valuetext="100px"');
+  });
+});
+
 
 describe('Inspector title color row visibility (#530)', () => {
   it('labels the row Title color for a solid title', () => {
