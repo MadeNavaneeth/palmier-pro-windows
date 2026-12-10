@@ -795,11 +795,18 @@ export class ToolExecutor {
         // new span overlaps on that track — through the same span-clearing the
         // overwrite-placement mode uses, so partially overlapped neighbors are
         // split and the covered middle dropped with source mapping intact.
-        if (!ripple && planned.edge === 'right') {
+        if (!ripple) {
           const lead = this.editor.getClips().find((c) => c.id === planned.clipId);
           if (lead) {
+            // The span is the extended clip's new span inset by one frame at
+            // the far end — mirroring the end-edge inset for the start edge —
+            // so a neighbor merely adjacent on that side is never cleared.
+            const span =
+              planned.edge === 'right'
+                ? { start: lead.startFrame + 1, end: lead.startFrame + lead.durationFrames }
+                : { start: lead.startFrame, end: lead.startFrame + lead.durationFrames - 1 };
             const overwrite = this.editor.overwriteClearSpan(
-              { start: lead.startFrame + 1, end: lead.startFrame + lead.durationFrames },
+              span,
               this.editor.expandLinkedClipIds([planned.clipId]),
             );
             if (overwrite === null) {
@@ -809,12 +816,12 @@ export class ToolExecutor {
             } else {
               if (overwrite.removedClipIds.length > 0) {
                 notes.push(
-                  `${planned.path}: extending the end edge overwrote ${overwrite.removedClipIds.join(', ')} (fully covered).`,
+                  `${planned.path}: extending the ${planned.edgeName} edge overwrote ${overwrite.removedClipIds.join(', ')} (fully covered).`,
                 );
               }
               if (overwrite.trimmedClipIds.length > 0) {
                 notes.push(
-                  `${planned.path}: extending the end edge trimmed covered parts of ${overwrite.trimmedClipIds.join(', ')}.`,
+                  `${planned.path}: extending the ${planned.edgeName} edge trimmed covered parts of ${overwrite.trimmedClipIds.join(', ')}.`,
                 );
               }
             }

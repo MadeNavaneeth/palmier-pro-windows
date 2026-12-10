@@ -39,6 +39,19 @@ async function executorOnTwoClips(assetDuration = 5000) {
   return { ctrl, executor: new ToolExecutor(ctrl), a, b };
 }
 
+/**
+ * A[0,30) beside B[30,60) where B carries 30 frames of left source headroom
+ * (its in-point is 30), so B can extend left over A. B is built by trimming a
+ * [0,60) clip's start edge back to 30 before A is placed beside it.
+ */
+async function executorOnLeftExtensiblePair() {
+  const ctrl = controllerWithAsset();
+  const b = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 0, durationFrames: 60 });
+  ctrl.trimClipEdge(b, 'left', 30);
+  const a = ctrl.addClip({ assetId: 'asset', trackId: 'v1', startFrame: 0, durationFrames: 30 });
+  return { ctrl, executor: new ToolExecutor(ctrl), a, b };
+}
+
 describe('trim_clips tool', () => {
   it('trims both edges of one clip to absolute frames and reports success', async () => {
     const { ctrl, executor, a } = await executorOnTwoClips();
@@ -321,5 +334,46 @@ describe('trim_clips tool', () => {
     expect(result.success).toBe(true);
     const data = result.data as { notes: string[] };
     expect(data.notes.join('\n')).toMatch(/removed when an earlier edit extended over it/);
+  });
+
+  it('overwrites a partially covered neighbor when the start edge extends over it', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 20 }], // reaches 10 frames into a ([0,30))
+    });
+
+    expect(result.success).toBe(true);
+    const bAfter = ctrl.getClips().find((c) => c.id === b)!;
+    expect(bAfter.startFrame).toBe(20);
+    expect(bAfter.durationFrames).toBe(40);
+    expect(bAfter.inPoint).toBe(20);
+    expect(bAfter.outPoint).toBe(60);
+    // No overlap may remain on v1: a is trimmed to the head fragment [0,20)
+    // with its source mapping intact, mirroring the end-edge contract.
+    const aAfter = ctrl.getClips().find((c) => c.id === a)!;
+    expect(aAfter.startFrame).toBe(0);
+    expect(aAfter.durationFrames).toBe(20);
+    expect(aAfter.inPoint).toBe(0);
+    expect(aAfter.outPoint).toBe(20);
+    const data = result.data as { notes: string[] };
+    expect(data.notes.join('\n')).toMatch(/trimmed covered parts/);
+  });
+
+  it('overwrites a fully covered neighbor when the start edge extends over it', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 0 }], // swallows a entirely ([0,30))
+    });
+
+    expect(result.success).toBe(true);
+    expect(ctrl.getClips().find((c) => c.id === a)).toBeUndefined();
+    const bAfter = ctrl.getClips().find((c) => c.id === b)!;
+    expect(bAfter.startFrame).toBe(0);
+    expect(bAfter.durationFrames).toBe(60);
+    expect(bAfter.inPoint).toBe(0);
+    const data = result.data as { notes: string[] };
+    expect(data.notes.join('\n')).toMatch(/overwrote/);
   });
 });
