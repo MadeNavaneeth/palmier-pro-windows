@@ -71,6 +71,7 @@ import { assetDurationSeconds, effectiveSpeed } from '../media/source-time';
 import {
   DEFAULT_TITLE_STYLE,
   narrowTitleVariationClip,
+  narrowTitleTrackingShadowClip,
   sanitizeTitleText,
 } from './title';
 import {
@@ -613,6 +614,20 @@ function withNarrowedTitleVariations(project: Project): Project {
 }
 
 /**
+ * Narrow every title clip's tracking + shadow fields on load (#330).
+ * Hostile or hand-edited values degrade to absent; the load never throws.
+ */
+function withNarrowedTitleTrackingShadow(project: Project): Project {
+  let changed = false;
+  const clips = project.timeline.clips.map((clip) => {
+    const narrowed = narrowTitleTrackingShadowClip(clip);
+    if (narrowed !== clip) changed = true;
+    return narrowed;
+  });
+  return changed ? { ...project, timeline: { ...project.timeline, clips } } : project;
+}
+
+/**
  * Narrow every shape clip's stored style on load (shape.ts). A hostile or
  * hand-edited value degrades to absent; the load never throws.
  */
@@ -929,7 +944,7 @@ export class EditorController {  private project: Project;
       ? withNarrowedOpacityTracks(narrowProjectGradePresetLinks(narrowMediaFolders(withNarrowedDescriptions(project))))
       : createEmptyProject();
     this.project = clearSoloState(
-      withNarrowedCompounds(withNarrowedTitleVariations(withNarrowedShapes(narrowed))),
+      withNarrowedCompounds(withNarrowedTitleTrackingShadow(withNarrowedTitleVariations(withNarrowedShapes(narrowed)))),
     );
     this.history = new CommandHistory();
   }
@@ -5201,9 +5216,9 @@ export class EditorController {  private project: Project;
 
   loadProject(project: Project): void {
     this.project = clearSoloState(withNarrowedCompounds(
-      withNarrowedTitleVariations(withNarrowedShapes(
+      withNarrowedTitleTrackingShadow(withNarrowedTitleVariations(withNarrowedShapes(
         withNarrowedOpacityTracks(narrowProjectGradePresetLinks(narrowMediaFolders(withNarrowedDescriptions(project)))),
-      )),
+      ))),
     ));
     this.history.clear();
     this.lastRippleRefusal = null;

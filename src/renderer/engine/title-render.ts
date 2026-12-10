@@ -25,6 +25,8 @@ import {
   titleFootageMatteColor,
   titleTiltCorners,
   titleVariationSettings,
+  titleTrackingOf,
+  titleShadowOf,
 } from '../../shared/editor/title';
 
 type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -188,6 +190,19 @@ export function drawTitle(
 
   const blur = (clip.titleBlurRadius ?? 0) > 0 ? (clip.titleBlurRadius as number) : null;
 
+  // Letter tracking + drop shadow (#330, upstream canvas points scaled by
+  // height/1080, and by the animated size factor like upstream's
+  // scaledVisualStyle). Zero tracking leaves letterSpacing untouched so
+  // legacy titles render byte-identically.
+  const trackingPx = titleTrackingOf(clip) * (logicalHeight / 1080) * sizeFactor;
+  const shadow = titleShadowOf(clip);
+  const shadowScale = (logicalHeight / 1080) * sizeFactor;
+  const applyTracking = (g: Ctx2D): void => {
+    if (trackingPx !== 0) {
+      (g as Ctx2D & { letterSpacing: string }).letterSpacing = `${trackingPx}px`;
+    }
+  };
+
   const tiltX = clip.titleTiltXDeg ?? 0;
   const tiltY = clip.titleTiltYDeg ?? 0;
   const tilted = tiltX !== 0 || tiltY !== 0;
@@ -199,6 +214,7 @@ export function drawTitle(
     g.save();
     g.globalAlpha = clip.opacity;
     g.font = font;
+    applyTracking(g);
     // Variable-font axes (#50): any loaded variable font responds; a
     // non-variable font ignores unknown axes harmlessly. The cast is only
     // because this TS lib predates the property — every Electron Chromium
@@ -225,6 +241,17 @@ export function drawTitle(
       );
     }
 
+    // Drop shadow (#330): set AFTER the background box and before stroke/fill,
+    // mirroring upstream TextFrameRenderer (drawBox first, then the context
+    // shadow), so the shadow falls from the glyphs/outline only. Canvas
+    // shadow offsets are y-down, so upstream's offsetY maps directly.
+    // g.save()/restore() around drawSolid clears it afterwards.
+    if (shadow.enabled) {
+      g.shadowColor = shadow.color;
+      g.shadowOffsetX = shadow.offsetX * shadowScale;
+      g.shadowOffsetY = shadow.offsetY * shadowScale;
+      g.shadowBlur = shadow.blur * shadowScale;
+    }
     g.fillStyle = clip.titleColor ?? '#ffffff';
     g.textAlign = align;
     g.textBaseline = 'middle';
@@ -266,6 +293,12 @@ export function drawTitle(
   if (offset) lctx.translate(offsetX, offsetY);
   lctx.font = font;
   lctx.textBaseline = 'middle';
+  // Tracking carries into the footage erase / inverted silhouette too, so
+  // the baked layer measures and erases the same glyphs preview shows.
+  // Shadow deliberately does not apply here: footage glyphs are holes (a
+  // shadow would erase shadow, not cast one) and upstream inverted fill
+  // ignores shadow entirely.
+  applyTracking(lctx);
 
   if (clip.titleFillMode === 'footage') {
     // Matte band in the TEXT color (upstream #530: the text color is the

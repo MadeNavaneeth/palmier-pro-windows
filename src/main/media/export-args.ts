@@ -739,7 +739,7 @@ export function buildFfmpegArgs(
       if (isAdvancedTitle(clip)) {
         warnings?.push(
           `Title clip "${clip.label ?? clip.id}" rendered as plain solid text: its fill mode, `
-          + 'blur, perspective tilt, and variable-font axes need a baked layer, which this export '
+          + 'blur, perspective tilt, variable-font axes, letter tracking, and drop shadow need a baked layer, which this export '
           + 'did not have. Export it from the delivery panel to keep the styling.',
         );
       }

@@ -656,7 +656,7 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     ]);
     expect(degradedWarnings).toEqual([
       'Title clip "Angled card" rendered as plain solid text: its fill mode, blur, '
-        + 'perspective tilt, and variable-font axes need a baked layer, which this export '
+        + 'perspective tilt, variable-font axes, letter tracking, and drop shadow need a baked layer, which this export '
         + 'did not have. Export it from the delivery panel to keep the styling.',
     ]);
 
@@ -680,6 +680,41 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(bakedWarnings).toEqual([]);
   });
 
+  it('routes a tracking + drop shadow title through the baked overlay, never drawtext (#330)', () => {
+    // drawtext has no letter-spacing and no shadow blur, so tracking/shadow
+    // bake (isAdvancedTitle); the shared drawTitle carries both.
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Spaced',
+        titleTracking: 10,
+        titleShadowEnabled: true,
+        titleShadowColor: '#ff000080',
+        titleShadowOffsetX: 4,
+        titleShadowBlur: 12,
+      }],
+    );
+
+    const bakedWarnings: string[] = [];
+    const baked = build(project, { bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/track.png' }] }, bakedWarnings);
+    expect(baked.some((arg) => arg.includes('overlay=eof_action=pass'))).toBe(true);
+    expect(baked.some((arg) => arg.includes('drawtext'))).toBe(false);
+    expect(bakedWarnings).toEqual([]);
+
+    // Degraded (no bake): plain drawtext, and the loss is named.
+    const warnings: string[] = [];
+    const degraded = build(project, undefined, warnings);
+    expect(degraded.some((arg) => arg.includes('drawtext'))).toBe(true);
+    expect(degraded.some((arg) => arg.includes('overlay=eof_action=pass'))).toBe(false);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/letter tracking/);
+    expect(warnings[0]).toMatch(/drop shadow/);
+  });
   it('routes a variable-font title through the baked overlay, never drawtext (#50)', () => {
     // Bake whenever variations are non-default: drawtext cannot express
     // axes, while the canvas bake carries them via font-variation-settings.

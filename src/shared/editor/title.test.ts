@@ -31,6 +31,16 @@ import {
   titleTextScaleAt,
   titleTextScaleExpression,
   titleAnchorNormalized,
+  applyTitleShadowPatch,
+  hasTitleShadow,
+  narrowTitleTrackingShadowClip,
+  sanitizeTitleShadowBlur,
+  sanitizeTitleShadowColor,
+  sanitizeTitleShadowOffsetX,
+  sanitizeTitleShadowOffsetY,
+  sanitizeTitleTracking,
+  titleShadowOf,
+  titleTrackingOf,
   titleAnchorXPx,
   titleBoxOriginForAnchor,
   titleTextLeftPx,
@@ -267,6 +277,90 @@ describe('title variable-font axes (upstream #50)', () => {
   });
 });
 
+describe('title tracking + drop shadow (#330)', () => {
+  it('sanitizes tracking to the upstream canvas-point range, default 0 dropped', () => {
+    expect(sanitizeTitleTracking(10)).toBe(10);
+    expect(sanitizeTitleTracking(-20)).toBe(-20);
+    expect(sanitizeTitleTracking(100)).toBe(100);
+    expect(sanitizeTitleTracking(2.5)).toBe(2.5);
+    expect(sanitizeTitleTracking(0)).toBeUndefined();
+    expect(sanitizeTitleTracking(-21)).toBeUndefined();
+    expect(sanitizeTitleTracking(101)).toBeUndefined();
+    expect(sanitizeTitleTracking(Number.NaN)).toBeUndefined();
+    expect(sanitizeTitleTracking('10')).toBeUndefined();
+    expect(titleTrackingOf({})).toBe(0);
+    expect(titleTrackingOf({ titleTracking: 999 })).toBe(0);
+    expect(titleTrackingOf({ titleTracking: -5 })).toBe(-5);
+  });
+
+  it('sanitizes shadow subfields to the upstream defaults being absent', () => {
+    expect(sanitizeTitleShadowOffsetX(12)).toBe(12);
+    expect(sanitizeTitleShadowOffsetX(0)).toBeUndefined();
+    expect(sanitizeTitleShadowOffsetX(201)).toBeUndefined();
+    expect(sanitizeTitleShadowOffsetY(-2)).toBeUndefined(); // upstream default
+    expect(sanitizeTitleShadowOffsetY(8)).toBe(8);
+    expect(sanitizeTitleShadowBlur(6)).toBeUndefined(); // upstream default
+    expect(sanitizeTitleShadowBlur(0)).toBe(0);
+    expect(sanitizeTitleShadowBlur(101)).toBeUndefined();
+    expect(sanitizeTitleShadowColor('#FF0000CC')).toBe('#ff0000cc');
+    expect(sanitizeTitleShadowColor('#ff0000')).toBe('#ff000099'); // 6-digit takes default alpha
+    expect(sanitizeTitleShadowColor('#00000099')).toBeUndefined(); // canonical default
+    expect(sanitizeTitleShadowColor('red')).toBeUndefined();
+    expect(sanitizeTitleShadowColor(42)).toBeUndefined();
+  });
+
+  it('resolves the shadow over the upstream defaults (enabled false, 60% black, (0,-2), blur 6)', () => {
+    expect(titleShadowOf({})).toEqual({
+      enabled: false, color: '#00000099', offsetX: 0, offsetY: -2, blur: 6,
+    });
+    expect(titleShadowOf({ titleShadowEnabled: true })).toEqual({
+      enabled: true, color: '#00000099', offsetX: 0, offsetY: -2, blur: 6,
+    });
+    expect(titleShadowOf({
+      titleShadowEnabled: true, titleShadowColor: '#11223344',
+      titleShadowOffsetX: 5, titleShadowOffsetY: 7, titleShadowBlur: 20,
+    })).toEqual({ enabled: true, color: '#11223344', offsetX: 5, offsetY: 7, blur: 20 });
+    expect(hasTitleShadow({ titleShadowEnabled: true })).toBe(true);
+    expect(hasTitleShadow({ titleShadowEnabled: 'yes' })).toBe(false);
+  });
+
+  it('applies shadow patches with six-digit color preserving opacity, opacity winning last', () => {
+    const draft: { titleShadowEnabled?: boolean; titleShadowColor?: string; titleShadowOffsetX?: number; titleShadowOffsetY?: number; titleShadowBlur?: number } = {};
+    applyTitleShadowPatch(draft, { enabled: true, opacity: 0.8 });
+    expect(draft.titleShadowColor).toBe('#000000cc'); // 0.8 * 255 = 204 = cc
+    applyTitleShadowPatch(draft, { color: '#ff0000' });
+    expect(draft.titleShadowColor).toBe('#ff0000cc'); // six-digit keeps opacity
+    applyTitleShadowPatch(draft, { color: '#00ff0080', opacity: 0.5 });
+    expect(draft.titleShadowColor).toBe('#00ff0080'); // 0.5 * 255 rounds to 128 = 80
+    applyTitleShadowPatch(draft, { offsetX: 30, offsetY: -2, blur: 6 });
+    expect(draft.titleShadowOffsetX).toBe(30);
+    expect(draft.titleShadowOffsetY).toBeUndefined(); // default clears
+    expect(draft.titleShadowBlur).toBeUndefined(); // default clears
+    applyTitleShadowPatch(draft, { enabled: false });
+    expect(draft.titleShadowEnabled).toBeUndefined();
+  });
+
+  it('narrows hostile or default-valued tracking/shadow fields on read', () => {
+    const clean = { type: 'title', titleTracking: 10, titleShadowEnabled: true, titleShadowBlur: 12 };
+    expect(narrowTitleTrackingShadowClip(clean)).toBe(clean);
+    const tainted = {
+      type: 'title', titleTracking: 999, titleShadowEnabled: 'yes',
+      titleShadowColor: '#00000099', titleShadowOffsetX: 0,
+      titleShadowOffsetY: 400, titleShadowBlur: 6,
+    };
+    expect(narrowTitleTrackingShadowClip(tainted)).toEqual({ type: 'title' });
+    const video = { type: 'video', titleTracking: 999 };
+    expect(narrowTitleTrackingShadowClip(video)).toBe(video);
+  });
+
+  it('drawtext carries neither tracking nor shadow (both bake instead)', () => {
+    const params = drawtextStyleParams(
+      { titleTracking: 10 } as never,
+      1080,
+    );
+    expect(params).toBe('');
+  });
+});
 describe('isAdvancedTitle (the one bake gate)', () => {
   /*
    * The two definitions this predicate replaced, verbatim. They were
@@ -283,6 +377,8 @@ describe('isAdvancedTitle (the one bake gate)', () => {
       || (clip.titleTiltXDeg ?? 0) !== 0
       || (clip.titleTiltYDeg ?? 0) !== 0
       || hasTitleVariations(clip)
+      || sanitizeTitleTracking(clip.titleTracking) !== undefined
+      || hasTitleShadow(clip)
     );
   const mainBakeGate = (clip: Clip): boolean =>
     clip.type === 'title'
@@ -293,6 +389,8 @@ describe('isAdvancedTitle (the one bake gate)', () => {
       || (clip.titleTiltXDeg ?? 0) !== 0
       || (clip.titleTiltYDeg ?? 0) !== 0
       || hasTitleVariations(clip)
+      || sanitizeTitleTracking(clip.titleTracking) !== undefined
+      || hasTitleShadow(clip)
     );
 
   function titleClip(overrides: Partial<Clip> = {}): Clip {
@@ -395,6 +493,20 @@ describe('isAdvancedTitle (the one bake gate)', () => {
     expect(cases.map((clip) => isAdvancedTitle(clip))).toEqual([false, false, false, false, true]);
   });
 
+  it('routes non-zero tracking and enabled shadow to a bake (#330)', () => {
+    expect(isAdvancedTitle(titleClip({ titleTracking: 10 }))).toBe(true);
+    expect(isAdvancedTitle(titleClip({ titleTracking: -20 }))).toBe(true);
+    expect(isAdvancedTitle(titleClip({ titleShadowEnabled: true }))).toBe(true);
+    expect(isAdvancedTitle(titleClip({
+      titleTracking: 10, titleShadowEnabled: true,
+      titleShadowColor: '#ff000080', titleShadowOffsetX: 4, titleShadowBlur: 12,
+    }))).toBe(true);
+    // Defaults and hostile values stay on the byte-identical plain path.
+    expect(isAdvancedTitle(titleClip({ titleTracking: 0 }))).toBe(false);
+    expect(isAdvancedTitle(titleClip({ titleTracking: 999 }))).toBe(false);
+    expect(isAdvancedTitle(titleClip({ titleShadowEnabled: false }))).toBe(false);
+    expect(isAdvancedTitle(titleClip({ titleShadowOffsetX: 40 }))).toBe(false); // subfields alone cast nothing
+  });
   it('routes each advanced feature to a bake in all three copies', () => {
     const advanced: Clip[] = [
       titleClip({ titleFillMode: 'footage' }),
