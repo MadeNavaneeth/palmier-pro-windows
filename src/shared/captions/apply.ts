@@ -170,10 +170,17 @@ export function adjustCaptionPlacements<T extends { startFrame: Frame; durationF
     }
   }
   const last = adjusted[adjusted.length - 1]!;
-  const lastEnd = last.startFrame + last.durationFrames;
-  const hold = Math.min(maximumGapFrames, timelineEndFrame - lastEnd, MAX_FRAME - lastEnd);
-  if (hold > 0) {
-    last.durationFrames = clampFrame(last.durationFrames + hold, 1);
+  // The hold never applies to a final caption that overlaps an earlier
+  // one: overlapping placements keep exact ranges, gaps included. (The
+  // gap-close loop above already only touches positive gaps.)
+  const previousEnd = adjusted.slice(0, -1)
+    .reduce((end, p) => Math.max(end, p.startFrame + p.durationFrames), 0);
+  if (previousEnd <= last.startFrame) {
+    const lastEnd = last.startFrame + last.durationFrames;
+    const hold = Math.min(maximumGapFrames, timelineEndFrame - lastEnd, MAX_FRAME - lastEnd);
+    if (hold > 0) {
+      last.durationFrames = clampFrame(last.durationFrames + hold, 1);
+    }
   }
   return adjusted;
 }

@@ -326,12 +326,20 @@ describe('generation timing (#510)', () => {
     expect(durations(rows)).toEqual([16]);
   });
 
-  it('leaves overlapping placements exact (negative gaps never close)', () => {
+  it('leaves overlapping placements exact (negative gaps never close, no final hold)', () => {
+    // Timeline room exists (end 100), so only the overlap guard can keep
+    // the final caption at 10 frames instead of holding it to 25.
     const rows = adjustCaptionPlacements(
       [at(0, 30), at(20, 10)],
-      { closeGapSec: 0.5, fps: 30, timelineEndFrame: 30 },
+      { closeGapSec: 0.5, fps: 30, timelineEndFrame: 100 },
     );
     expect(rows).toEqual([at(0, 30), at(20, 10)]);
+    // An earlier caption wholly containing the final one counts too.
+    const containing = adjustCaptionPlacements(
+      [at(0, 100), at(20, 10)],
+      { closeGapSec: 0.5, fps: 30, timelineEndFrame: 100 },
+    );
+    expect(containing).toEqual([at(0, 100), at(20, 10)]);
   });
 
   it('applies gap closing on the generation path, capped by the timeline end', () => {
