@@ -93,9 +93,13 @@ static INIT_LOCK: Mutex<()> = Mutex::new(());
 /// been lost and replaced. A single "latest lost" slot is not enough: the
 /// second loss would overwrite the first, and the older readback would
 /// then misreport as a plain timeout (which the JS side latches as a
-/// permanent failure). Entries older than the last 128 generations are
-/// pruned when a device installs; a live readback settles within its
-/// bounded wait, so none can still be pending 128 loss/recovery cycles on.
+/// permanent failure).
+///
+/// Deliberately never pruned: a task can be stalled arbitrarily long
+/// before it queries (thread suspension, a canvas lock held by a wedged
+/// frame), so no count of intervening installs proves a record dead. The
+/// set grows by one entry per actual device loss — a rare, driver-level
+/// event — which is a fine trade for never expiring a live task's record.
 static LOST_GENERATIONS: std::sync::LazyLock<Mutex<std::collections::HashSet<u64>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
@@ -269,9 +273,6 @@ fn watch_for_loss(device: &wgpu::Device) -> u64 {
     DEVICE_LOST.store(false, Ordering::Release);
     *lock(&DEVICE_LOST_REASON) = None;
     RECOVERY_SPENT.store(false, Ordering::Release);
-    // Bound the lost-generation record (see its declaration): generations
-    // more than 128 installs behind this one can have no readback pending.
-    lock(&LOST_GENERATIONS).retain(|g| *g >= generation.saturating_sub(128));
 
     device.set_device_lost_callback(move |reason, message| {
         record_loss(generation, format!("device lost ({reason:?}): {message}"));
