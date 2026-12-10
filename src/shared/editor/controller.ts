@@ -1612,32 +1612,46 @@ export class EditorController {  private project: Project;
    * covered clip's linked partners on other tracks are overwritten with it
    * and A/V stays paired. trim_clips uses this to realize the upstream
    * ripple=false contract that extending an edge overwrites whatever the
-   * new span overlaps. When scopedTrackIds is given, only those tracks
-   * (plus tracks holding linked partners of covered clips) are affected.
+   * new span overlaps. When scopedSpansByTrack is given, only those
+   * tracks are seeded (each with its own span); clearing then expands
+   * through linked partners until no new track is affected, so covered
+   * clips never strand their partners.
    * Refuses (returns null) when a covered clip sits on a locked track;
    * a no-op clears nothing and adds no history entry.
    */
   overwriteClearSpan(
     span: { start: Frame; end: Frame },
     protectedIds: Iterable<string>,
-    scopedTrackIds?: Iterable<string>,
+    scopedSpansByTrack?: ReadonlyMap<string, { start: Frame; end: Frame }>,
   ): { removedClipIds: string[]; trimmedClipIds: string[] } | null {
     const before = this.scopedTimeline().clips;
     const keep = new Set(protectedIds);
     const others = before.filter((clip) => !keep.has(clip.id));
-    const intersects = (clip: Clip): boolean =>
-      clip.startFrame < span.end && clip.startFrame + clip.durationFrames > span.start;
-    const seedTracks = scopedTrackIds ? new Set(scopedTrackIds) : null;
+    const seedSpans = scopedSpansByTrack ? new Map(scopedSpansByTrack) : null;
+    const spanFor = (trackId: string): { start: Frame; end: Frame } => seedSpans?.get(trackId) ?? span;
+    const intersectsSpan = (clip: Clip, s: { start: Frame; end: Frame }): boolean =>
+      clip.startFrame < s.end && clip.startFrame + clip.durationFrames > s.start;
+    const intersects = (clip: Clip): boolean => intersectsSpan(clip, spanFor(clip.trackId));
     const affectedTracks = new Set(
       others
-        .filter((clip) => intersects(clip) && (!seedTracks || seedTracks.has(clip.trackId)))
+        .filter((clip) => intersects(clip) && (!seedSpans || seedSpans.has(clip.trackId)))
         .map((clip) => clip.trackId),
     );
-    if (seedTracks) {
-      for (const covered of others.filter((clip) => affectedTracks.has(clip.trackId) && intersects(clip))) {
-        for (const partnerId of this.expandLinkedClipIds([covered.id])) {
-          const partner = others.find((clip) => clip.id === partnerId);
-          if (partner && intersects(partner)) affectedTracks.add(partner.trackId);
+    if (seedSpans) {
+      let expanded = true;
+      while (expanded) {
+        expanded = false;
+        for (const covered of others.filter((clip) => affectedTracks.has(clip.trackId) && intersects(clip))) {
+          const coveringSpan = spanFor(covered.trackId);
+          for (const partnerId of this.expandLinkedClipIds([covered.id])) {
+            const partner = others.find((clip) => clip.id === partnerId);
+            if (!partner || affectedTracks.has(partner.trackId)) continue;
+            const partnerSpan = seedSpans.get(partner.trackId) ?? coveringSpan;
+            if (!intersectsSpan(partner, partnerSpan)) continue;
+            seedSpans.set(partner.trackId, partnerSpan);
+            affectedTracks.add(partner.trackId);
+            expanded = true;
+          }
         }
       }
     }
@@ -1645,7 +1659,7 @@ export class EditorController {  private project: Project;
     const affected = others.filter((clip) => affectedTracks.has(clip.trackId));
     if (!this.canEditClipIds(affected.map((clip) => clip.id))) return null;
 
-    const spansByTrack = new Map([...affectedTracks].map((trackId) => [trackId, [span]]));
+    const spansByTrack = new Map([...affectedTracks].map((trackId) => [trackId, [spanFor(trackId)]]));
     const cleared = this.clearTrackSpans(others, spansByTrack);
     const fragmentsById = new Map<string, Clip[]>();
     for (const fragment of cleared) {

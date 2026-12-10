@@ -9,6 +9,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { AddTrackCommand } from './commands';
 import { EditorController } from './controller';
 
 function controllerWithMaterial() {
@@ -172,5 +173,57 @@ describe('EditorController.unlinkClips (#462)', () => {
     ctrl.undo();
     expect(ctrl.getClips().find((c) => c.id === videoId)?.linkGroupId).toBe(groupId);
     expect(ctrl.getClips().find((c) => c.id === audioId)?.linkGroupId).toBe(groupId);
+  });
+});
+
+describe('overwriteClearSpan scoped spans', () => {
+  it('uses each scoped track its own span', () => {
+    const ctrl = controllerWithMaterial();
+    const b = ctrl.addClip({ assetId: 'asset-video', trackId: 'v1', startFrame: 30, durationFrames: 30 });
+    const p = ctrl.addClip({ assetId: 'asset-music', trackId: 'a1', startFrame: 10, durationFrames: 30 });
+    ctrl.linkClips([b, p]);
+    const a = ctrl.addClip({ assetId: 'asset-video', trackId: 'v1', startFrame: 20, durationFrames: 10 });
+    const ind = ctrl.addClip({ assetId: 'asset-music', trackId: 'a1', startFrame: 45, durationFrames: 10 });
+
+    const result = ctrl.overwriteClearSpan(
+      { start: 20, end: 59 },
+      [b, p],
+      new Map([
+        ['v1', { start: 20, end: 59 }],
+        ['a1', { start: 0, end: 40 }],
+      ]),
+    );
+
+    expect(result).not.toBeNull();
+    expect(ctrl.getClips().find((c) => c.id === a)).toBeUndefined();
+    const indAfter = ctrl.getClips().find((c) => c.id === ind)!;
+    expect(indAfter.startFrame).toBe(45);
+    expect(indAfter.durationFrames).toBe(10);
+  });
+
+  it('expands scoped clearing through linked partners until complete', () => {
+    const ctrl = controllerWithMaterial();
+    ctrl.execute(new AddTrackCommand({
+      id: 'v2', name: 'Video 2', type: 'video', locked: false, visible: true, syncLocked: true, order: 2,
+    }));
+    const b = ctrl.addClip({ assetId: 'asset-video', trackId: 'v1', startFrame: 30, durationFrames: 30 });
+    const a = ctrl.addClip({ assetId: 'asset-video', trackId: 'v1', startFrame: 20, durationFrames: 2 });
+    const a1 = ctrl.addClip({ assetId: 'asset-music', trackId: 'a1', startFrame: 20, durationFrames: 2 });
+    ctrl.linkClips([a, a1]);
+    const c = ctrl.addClip({ assetId: 'asset-music', trackId: 'a1', startFrame: 23, durationFrames: 2 });
+    const c1 = ctrl.addClip({ assetId: 'asset-video', trackId: 'v2', startFrame: 23, durationFrames: 2 });
+    ctrl.linkClips([c, c1]);
+
+    const result = ctrl.overwriteClearSpan(
+      { start: 20, end: 59 },
+      [b],
+      new Map([['v1', { start: 20, end: 59 }]]),
+    );
+
+    expect(result).not.toBeNull();
+    for (const id of [a, a1, c, c1]) {
+      expect(ctrl.getClips().find((clip) => clip.id === id)).toBeUndefined();
+    }
+    expect(ctrl.getClips().find((clip) => clip.id === b)).toBeDefined();
   });
 });

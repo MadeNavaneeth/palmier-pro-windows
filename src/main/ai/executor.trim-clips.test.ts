@@ -430,4 +430,25 @@ describe('trim_clips tool', () => {
     expect(aAfter.startFrame + aAfter.durationFrames).toBe(15);
     expect(ctrl.getClips().find((clip) => clip.id === b)!.startFrame).toBe(20);
   });
+  it('clears each linked clip over its own span, preserving audio outside it', async () => {
+    const { ctrl, executor, a, b } = await executorOnLeftExtensiblePair();
+    const bClip = ctrl.getClips().find((clip) => clip.id === b)!;
+    const partner = ctrl.getClips().find((clip) => clip.trackId === 'a1' && clip.linkGroupId === bClip.linkGroupId)!;
+    ctrl.trimClipEdge(partner.id, 'left', -20, false, 'single');
+    ctrl.trimClipEdge(partner.id, 'right', -20, false, 'single');
+    const ind = ctrl.addClip({ assetId: 'asset', trackId: 'a1', startFrame: 45, durationFrames: 10, type: 'audio' });
+
+    const result = await executor.execute('trim_clips', {
+      edits: [{ clipId: b, startFrame: 20 }],
+    });
+
+    expect(result.success).toBe(true);
+    expect(ctrl.getClips().find((clip) => clip.id === a)!.durationFrames).toBe(20);
+    const pAfter = ctrl.getClips().find((clip) => clip.id === partner.id)!;
+    expect(pAfter.startFrame).toBe(0);
+    expect(pAfter.startFrame + pAfter.durationFrames).toBe(40);
+    const indAfter = ctrl.getClips().find((clip) => clip.id === ind)!;
+    expect(indAfter.startFrame).toBe(45);
+    expect(indAfter.durationFrames).toBe(10);
+  });
 });
