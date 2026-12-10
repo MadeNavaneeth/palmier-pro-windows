@@ -1073,7 +1073,7 @@ to any IPC payload, so the wire shape is unchanged.
 
 Upstream: no analogue. Upstream retired before the cross-process undo question
 existed, and the whole two-controller mirror is a Windows-architecture artifact,
-so PR #331 stays `Partial` — the divergence it describes is narrowed, not closed.
+so PR #331's parity row stayed `Partial` at that point; the later merged-order coordination, turn grouping and closed-branch materialization documented in the parity ledger close the user-visible divergence, and live-window ownership transfer, rebasing and a versioned-push gate remain documented Different-by-design sub-decisions (the renderer window is the authoritative project owner, and whole-project snapshot pushes carry no serializable operation log to replay or rebase against), so the parity row is now `Implemented` with no open remainder.
 
 ### Earlier adopted work
 
