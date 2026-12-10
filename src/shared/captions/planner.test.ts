@@ -126,6 +126,15 @@ describe('planCaptions (#91)', () => {
     expect(normalizeCaptionPlanOptions({ maxLines: Number.NaN })).toEqual({});
   });
 
+  it('keeps closeGapSec fractional and in range, drops absurd values (#510)', () => {
+    // 0 is a real request (disables gap closing and the final hold), and
+    // fractional budgets like upstream's old 0.25s default must survive.
+    expect(normalizeCaptionPlanOptions({ closeGapSec: 0 })).toEqual({ closeGapSec: 0 });
+    expect(normalizeCaptionPlanOptions({ closeGapSec: 0.25 })).toEqual({ closeGapSec: 0.25 });
+    expect(normalizeCaptionPlanOptions({ closeGapSec: 2.1 })).toEqual({});
+    expect(normalizeCaptionPlanOptions({ closeGapSec: -0.1 })).toEqual({});
+  });
+
   it('normalized options stay inside the documented limits', () => {
     for (const field of Object.keys(CAPTION_PLAN_LIMITS) as Array<keyof typeof CAPTION_PLAN_LIMITS>) {
       const { min, max } = CAPTION_PLAN_LIMITS[field];

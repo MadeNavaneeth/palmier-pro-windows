@@ -99,6 +99,7 @@ const api = {
         maxCharsPerLine?: number;
         maxLines?: number;
         pauseBreakSec?: number;
+        closeGapSec?: number;
       };
       /**
        * Embedded audio-stream selection (#429): 0-based position among the

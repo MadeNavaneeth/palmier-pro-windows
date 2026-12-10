@@ -156,7 +156,8 @@ describe('transcribe_audio timeline-track scope (#429)', () => {
     expect(h.editor.getTracks()).toHaveLength(tracksBefore + 1);
     expect(captionFrames(h.editor, data.trackId)).toEqual([
       { text: 'Welcome back.', startFrame: 900, durationFrames: 30 },
-      { text: 'Second clip.', startFrame: 3600, durationFrames: 27 },
+      // Final caption takes the upstream #510 trailing hold (+15 frames).
+      { text: 'Second clip.', startFrame: 3600, durationFrames: 42 },
     ]);
     expect(result.data).toMatchObject({
       sourceClipIds: [first, second],
@@ -279,7 +280,8 @@ describe('transcribe_audio timeline-track scope (#429)', () => {
     const data = result.data as { cues: number; trackId: string };
     expect(data.cues).toBe(1);
     expect(captionFrames(h.editor, data.trackId)).toEqual([
-      { text: 'back.', startFrame: 903, durationFrames: 12 },
+      // Single (final) caption: upstream #510 trailing hold adds 15 frames.
+      { text: 'back.', startFrame: 903, durationFrames: 27 },
     ]);
   });
 
