@@ -187,15 +187,20 @@ function formatPxExpr(value: number): string {
  */
 export function drawtextTitlePosition(
   clip: { x: number; y: number; width: number; height: number; titleAlign?: string },
+  scaleX = 1,
+  scaleY = 1,
 ): { xExpr: string; yExpr: string } {
   const align = titleAlignOf(clip);
-  const anchorX = titleAnchorXPx(clip);
+  // Clip geometry lives in project pixels; an export at a different
+  // output size must scale the anchor into output pixels (the old
+  // canvas-relative expressions did this implicitly via w/h).
+  const anchorX = titleAnchorXPx(clip) * scaleX;
   const xExpr = align === 'left'
     ? formatPxExpr(anchorX)
     : align === 'right'
       ? `${formatPxExpr(anchorX)}-text_w`
       : `${formatPxExpr(anchorX)}-text_w/2`;
-  const centerY = clip.y + clip.height / 2;
+  const centerY = (clip.y + clip.height / 2) * scaleY;
   return { xExpr, yExpr: `${formatPxExpr(centerY)}-text_h/2` };
 }
 

@@ -158,6 +158,23 @@ describe('title alignment anchors (#509/#507)', () => {
     expect((await timelineTitle(executor, id)).anchorX).toBeCloseTo(0.25);
   });
 
+  it('groups creation and anchor styling into one undo step per entry', async () => {
+    const { editor, executor } = executorWithTracks();
+    const result = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'One undo',
+        align: 'left', x: 0.25,
+      }],
+    });
+    expect(result.success).toBe(true);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(1);
+    // A single undo removes the whole entry (creation + position), not
+    // just the position with the title left behind.
+    expect(editor.undo()).toBe(true);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(0);
+    expect(editor.undo()).toBe(false);
+  });
+
   it('rejects legacy width/height fields before any mutation (#507)', async () => {
     const { editor, executor } = executorWithTracks();
     const add = await executor.execute('add_texts', {

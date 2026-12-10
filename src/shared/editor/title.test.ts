@@ -81,6 +81,11 @@ describe('title alignment anchors (#509/#507)', () => {
       .toEqual({ xExpr: '480-text_w/2', yExpr: '540-text_h/2' });
     expect(drawtextTitlePosition({ ...box, titleAlign: 'right' }))
       .toEqual({ xExpr: '720-text_w', yExpr: '540-text_h/2' });
+    // Scaled output (e.g. 720p delivery of a 1080p project) scales the
+    // anchor into output pixels instead of emitting project pixels.
+    expect(drawtextTitlePosition({ ...box, titleAlign: 'center' }, 0.5, 0.5))
+      .toEqual({ xExpr: '240-text_w/2', yExpr: '270-text_h/2' });
+    expect(drawtextTitlePosition({ ...box, titleAlign: 'left' }, 2, 2).xExpr).toBe('480');
     // Full-canvas default box: centre anchor is the canvas centre.
     const full = { x: 0, y: 0, width: W, height: H };
     expect(drawtextTitlePosition({ ...full, titleAlign: 'center' }).xExpr).toBe('960-text_w/2');

@@ -48,7 +48,7 @@
  */
 
 import type { Clip, Project } from '../../shared/types/project';
-import { hasAnimatedTitleSize, isAdvancedTitle, titleTextScaleAt } from '../../shared/editor/title';
+import { TITLE_BACKGROUND_PADDING_DEFAULT, hasAnimatedTitleSize, isAdvancedTitle, titleAlignOf, titleTextScaleAt } from '../../shared/editor/title';
 import { drawTitle } from './title-render';
 
 export interface RasterizedTitle {
@@ -200,9 +200,22 @@ export function rasterizeTitle(
     // transparent black for any part of the requested rect outside the
     // canvas, which is exactly the right result for a box that extends past
     // an edge -- no separate bounds handling needed here.
-    const boxWidth = Math.max(1, Math.round(clip.width));
+    // Anchor extents (#509): left-aligned glyphs start at the box left
+    // edge and right-aligned ones end at its right edge, so background
+    // padding and stroke extend past the box on the anchored side.
+    // Expand the crop by those extents there, or the GPU preview clips
+    // what drawtext export (boxborderw/borderw) keeps.
+    const bgPad = clip.titleBackgroundColor
+      ? Math.round(clip.titleBackgroundPadding ?? TITLE_BACKGROUND_PADDING_DEFAULT)
+      : 0;
+    const strokeExt = clip.titleStrokeWidth && clip.titleStrokeColor
+      ? Math.round(clip.titleStrokeWidth)
+      : 0;
+    const anchoredExtra = bgPad + strokeExt;
+    const align = titleAlignOf(clip);
+    const boxWidth = Math.max(1, Math.round(clip.width) + (align === 'center' ? 0 : anchoredExtra));
     const boxHeight = Math.max(1, Math.round(clip.height));
-    const boxX = Math.round(clip.x);
+    const boxX = Math.round(clip.x) - (align === 'left' ? anchoredExtra : 0);
     const boxY = Math.round(clip.y);
     const imageData = ctx.getImageData(boxX, boxY, boxWidth, boxHeight);
     result = { width: boxWidth, height: boxHeight, x: boxX, y: boxY, data: imageData.data };

@@ -126,6 +126,30 @@ describe('rasterizeTitle geometry contract', () => {
     expect(firstCanvas!.ctx.getImageDataCalls).toEqual([{ x: 100, y: 50, w: 400, h: 120 }]);
   });
 
+  it('expands the crop past the box on the anchored side for background/stroke (#509 review)', () => {
+    // Left-aligned: glyphs start at the box left edge, so the 8px
+    // background padding renders 8px left of the box and must not crop.
+    const left = titleClip({
+      x: 100, y: 50, width: 400, height: 120,
+      titleAlign: 'left', titleBackgroundColor: '#00000080', titleBackgroundPadding: 8,
+    });
+    const leftResult = rasterizeTitle(left, 1920, 1080);
+    expect(leftResult).toMatchObject({ width: 400 + 8, height: 120, x: 100 - 8, y: 50 });
+    expect(firstCanvas!.ctx.getImageDataCalls).toEqual([{ x: 92, y: 50, w: 408, h: 120 }]);
+
+    firstCanvas = undefined;
+    clearTitleRasterCache();
+    // Right-aligned mirrors it: padding extends past the right edge.
+    const right = titleClip({
+      x: 100, y: 50, width: 400, height: 120,
+      titleAlign: 'right', titleBackgroundColor: '#00000080', titleBackgroundPadding: 8,
+      titleStrokeWidth: 2, titleStrokeColor: '#000000',
+    });
+    const rightResult = rasterizeTitle(right, 1920, 1080);
+    expect(rightResult).toMatchObject({ width: 400 + 10, height: 120, x: 100, y: 50 });
+    expect(firstCanvas!.ctx.getImageDataCalls).toEqual([{ x: 100, y: 50, w: 410, h: 120 }]);
+  });
+
   it('keeps a full-canvas raster at the origin for an advanced title', () => {
     // titleFillMode makes isAdvancedTitle() true -- export's bake path
     // overlays this kind of title at the frame origin with no offset, and

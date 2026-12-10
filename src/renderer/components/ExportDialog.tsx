@@ -10,7 +10,7 @@ import { useTimelineStore } from '../store/timeline';
 import { drawTitle } from '../engine/title-render';
 import { drawShapeBox } from '../engine/shape-render';
 import { hasShapeContent } from '../../shared/editor/shape';
-import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale, titleAnchorXPx } from '../../shared/editor/title';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
@@ -265,7 +265,7 @@ export async function bakeExportLayers(
         // Glyphs at the peak factor can overflow the export frame while
         // still being visible warped down to smaller factors -- an
         // export-size bake would clip those pixels permanently. Pad the
-        // bake canvas about the clip centre by peak/min (the largest
+        // bake canvas about the title anchor by peak/min (the largest
         // magnification any visible glyph undergoes), capped at 64MP
         // (the gated-pad precedent in export-args), and carry the raster
         // size/origin to the graph with the layer.
@@ -275,7 +275,10 @@ export async function bakeExportLayers(
         if (ratio > 1) {
           bakeW = Math.ceil(width * ratio);
           bakeH = Math.ceil(height * ratio);
-          const centerX = clip.x + clip.width / 2;
+          // Pad about the shared alignment anchor (#509), matching the
+          // warp pivot in export-args: glyphs grow from the anchor, so
+          // the oversize bake must cover the range from the anchor.
+          const centerX = titleAnchorXPx(clip);
           const centerY = clip.y + clip.height / 2;
           padLeft = Math.min(bakeW - width, Math.max(0, Math.round((ratio - 1) * centerX)));
           padTop = Math.min(bakeH - height, Math.max(0, Math.round((ratio - 1) * centerY)));

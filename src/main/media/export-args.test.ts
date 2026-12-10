@@ -221,6 +221,28 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(graphOf('right')).toContain(':x=720-text_w:y=540-text_h/2');
   });
 
+  it('scales drawtext anchors to the output size, not project pixels (#509 review)', () => {
+    const project = projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        startFrame: 30,
+        durationFrames: 60,
+        text: 'Scaled',
+      }],
+    );
+    // 720p delivery of the 1080p default centred title: (640, 360), and
+    // fontsize follows the output height as before (0.09 default ratio).
+    const args = buildFfmpegArgs(
+      project,
+      { outputPath: 'out.mp4', format: 'mp4', quality: 'normal' },
+      1280, 720, 30, 300,
+    );
+    const graph = args.find((arg) => arg.includes('drawtext'))!;
+    expect(graph).toContain(':x=640-text_w/2:y=360-text_h/2');
+  });
+
   it('emits a per-frame fontsize expression for animated text size (#539)', () => {
     const project = projectWithMedia(
       [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],

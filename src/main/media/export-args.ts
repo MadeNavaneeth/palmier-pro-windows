@@ -757,7 +757,11 @@ export function buildFfmpegArgs(
       // Shared anchor semantics (#509): drawtext x/y are the same anchor
       // point the canvas renderer draws at, with text_w/text_h applying
       // the measured size exactly as canvas textAlign does.
-      const { xExpr, yExpr } = drawtextTitlePosition(clip);
+      const { xExpr, yExpr } = drawtextTitlePosition(
+        clip,
+        project.settings.width > 0 ? width / project.settings.width : 1,
+        project.settings.height > 0 ? height / project.settings.height : 1,
+      );
       filters.push(
         `${currentVideo}drawtext=text='${escapeDrawtext(applyTitleFontCase(clip.text, clip.titleFontCase))}'`
         + fontsizePart
