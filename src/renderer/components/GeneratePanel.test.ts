@@ -193,6 +193,21 @@ describe('clampGeneratePanelHeight (upstream PR #559 docking)', () => {
     expect(clampGeneratePanelHeight(10_000, 100)).toBe(GENERATE_PANEL_MIN_HEIGHT);
   });
 
+  it('clamps the default height on open/reset in a short column', () => {
+    // 1024x680-scale media column (~330px): the 320px default (the same
+    // value the double-click reset restores) must clamp to the 70% bound
+    // so the headers and grid above keep their share.
+    expect(clampGeneratePanelHeight(GENERATE_PANEL_DEFAULT_HEIGHT, 330)).toBe(230);
+  });
+
+  it('re-clamps the same height when the container shrinks (resize)', () => {
+    // Height state is untouched by a container resize; the effective
+    // height follows the container through the clamp on every render.
+    expect(clampGeneratePanelHeight(GENERATE_PANEL_DEFAULT_HEIGHT, 1000)).toBe(320);
+    expect(clampGeneratePanelHeight(GENERATE_PANEL_DEFAULT_HEIGHT, 400)).toBe(280);
+    expect(clampGeneratePanelHeight(GENERATE_PANEL_DEFAULT_HEIGHT, 300)).toBe(210);
+  });
+
   it('returns the default height for non-finite values', () => {
     expect(clampGeneratePanelHeight(Number.NaN, 1000)).toBe(GENERATE_PANEL_DEFAULT_HEIGHT);
     expect(clampGeneratePanelHeight(Number.POSITIVE_INFINITY, 1000)).toBe(GENERATE_PANEL_DEFAULT_HEIGHT);

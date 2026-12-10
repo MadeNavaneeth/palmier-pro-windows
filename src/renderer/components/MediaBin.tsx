@@ -37,7 +37,7 @@ import type { MediaAsset, MediaFolder } from '../../shared/types/project';
 import { formatImportErrors } from '../../shared/media/import-summary';
 import { formatDuration } from '../../shared/utils/time';
 import { ASSET_DND_MIME, getDroppedFilePath, setDraggingAsset } from '../lib/dnd';
-import { GeneratePanel } from './GeneratePanel';
+import { GeneratePanel, useGeneratePanel } from './GeneratePanel';
 import { applyFcpxmlPlan, type ApplyFcpxmlResult } from '../../shared/fcpxml/apply';
 import { applyCaptionCues } from '../../shared/captions/apply';
 import { CaptionPrepQueue } from '../../shared/captions/prep';
@@ -162,6 +162,19 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
   const [isFileDragActive, setIsFileDragActive] = useState(false);
   const [importResult, setImportResult] = useState<ImportResultState>(NO_IMPORT_RESULT);
   const [generateOpen, setGenerateOpen] = useState(false);
+
+  // Generation state lives here, above the tab switch: switching media
+  // tabs unmounts the panel view, and an in-flight generation (draft,
+  // progress, cancel control) must survive that remount. The hook's
+  // submit owns close-on-success for the one logical panel.
+  const generation = useGeneratePanel({
+    projectFps: fps,
+    onClose: () => setGenerateOpen(false),
+    onImported: (asset) => {
+      controller.importMediaAssets([asset]);
+      useProjectStore.getState().markDirty();
+    },
+  });
 
   // Folder layer (#156): which folder scopes the grid; null = library root
   // (unfiled). A folder id that no longer exists (deleted, or undone while a
@@ -426,16 +439,11 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
 
           {/* Generation docks under the media grid (upstream PR #559): the
               grid above stays visible and scrollable while Generate is open,
-              and the empty state renders in the grid area above the panel. */}
+              and the empty state renders in the grid area above the panel.
+              Its state is lifted above the tab switch (`useGeneratePanel`),
+              so this view can unmount/remount without losing a run. */}
           {generateOpen && (
-            <GeneratePanel
-              projectFps={fps}
-              onClose={() => setGenerateOpen(false)}
-              onImported={(asset) => {
-                controller.importMediaAssets([asset]);
-                useProjectStore.getState().markDirty();
-              }}
-            />
+            <GeneratePanel generation={generation} onClose={() => setGenerateOpen(false)} />
           )}
 
           {isFileDragActive && (

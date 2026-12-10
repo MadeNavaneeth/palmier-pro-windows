@@ -155,7 +155,42 @@ export function clampGeneratePanelHeight(value: number, containerHeight = 0): nu
   return Math.min(max, Math.max(GENERATE_PANEL_MIN_HEIGHT, Math.round(value)));
 }
 
-export function GeneratePanel({
+/**
+ * Generation form + in-flight state, owned by MediaBin above its tab
+ * switch. Switching media tabs unmounts the panel view; keeping this
+ * state (and the submit/cancel closures) in the always-mounted parent
+ * means a remounted panel restores the draft, progress and cancel
+ * control, and a completing submit closes the one logical panel instead
+ * of a replacement instance.
+ */
+export interface GeneratePanelController {
+  providers: ProviderInfo[];
+  type: GenType;
+  onTypeChange: (next: GenType) => void;
+  prompt: string;
+  onPromptChange: (value: string) => void;
+  referenceId: string;
+  onReferenceChange: (value: string) => void;
+  referenceChoices: MediaAsset[];
+  providerId: string;
+  onProviderChange: (value: string) => void;
+  modelId: string;
+  onModelChange: (value: string) => void;
+  modelGroups: ModelGroup[];
+  selectedCapabilities: GenerationModelCapabilities | undefined;
+  durationSeconds: number;
+  onDurationChange: (value: number) => void;
+  running: boolean;
+  progressPercent: number;
+  progressMessage: string;
+  error: string;
+  canSubmit: boolean;
+  remoteCancellationUnavailable: boolean;
+  onSubmit: () => Promise<void>;
+  onCancel: () => Promise<void>;
+}
+
+export function useGeneratePanel({
   projectFps,
   onClose,
   onImported,
@@ -164,7 +199,7 @@ export function GeneratePanel({
   onClose: () => void;
   /** Called with the completed, provenance-bearing library asset. */
   onImported: (asset: MediaAsset) => void;
-}) {
+}): GeneratePanelController {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [type, setType] = useState<GenType>('image');
@@ -176,9 +211,6 @@ export function GeneratePanel({
   const [running, setRunning] = useState(false);
   const [requestId, setRequestId] = useState('');
   const cancelWaiters = useRef(new Map<string, () => void>());
-  const [panelHeight, setPanelHeight] = useState(GENERATE_PANEL_DEFAULT_HEIGHT);
-  const panelRef = useRef<HTMLElement>(null);
-  const panelDragRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const [progressPercent, setProgressPercent] = useState(0);
   const [progressMessage, setProgressMessage] = useState('');
   const [error, setError] = useState('');
@@ -366,8 +398,95 @@ export function GeneratePanel({
   );
   const selectedCapabilities = selectedProvider?.modelCapabilities?.[modelId];
 
-  const clampPanelHeight = (value: number) =>
-    clampGeneratePanelHeight(value, panelRef.current?.parentElement?.clientHeight ?? 0);
+  const onTypeChange = (next: GenType) => {
+    setType(next);
+    // Only image models read a reference, so leaving the type drops the
+    // selection rather than carrying it invisibly.
+    if (next !== 'image') setReferenceId('');
+  };
+
+  return {
+    providers,
+    type,
+    onTypeChange,
+    prompt,
+    onPromptChange: setPrompt,
+    referenceId,
+    onReferenceChange: setReferenceId,
+    referenceChoices,
+    providerId,
+    onProviderChange: setProviderId,
+    modelId,
+    onModelChange: setModelId,
+    modelGroups,
+    selectedCapabilities,
+    durationSeconds,
+    onDurationChange: setDurationSeconds,
+    running,
+    progressPercent,
+    progressMessage,
+    error,
+    canSubmit,
+    remoteCancellationUnavailable,
+    onSubmit: submit,
+    onCancel: cancel,
+  };
+}
+
+export function GeneratePanel({
+  generation,
+  onClose,
+}: {
+  generation: GeneratePanelController;
+  onClose: () => void;
+}) {
+  const {
+    providers,
+    type,
+    onTypeChange,
+    prompt,
+    onPromptChange,
+    referenceId,
+    onReferenceChange,
+    referenceChoices,
+    providerId,
+    onProviderChange,
+    modelId,
+    onModelChange,
+    modelGroups,
+    selectedCapabilities,
+    durationSeconds,
+    onDurationChange,
+    running,
+    progressPercent,
+    progressMessage,
+    error,
+    canSubmit,
+    remoteCancellationUnavailable,
+    onSubmit,
+    onCancel,
+  } = generation;
+  const [panelHeight, setPanelHeight] = useState(GENERATE_PANEL_DEFAULT_HEIGHT);
+  const panelRef = useRef<HTMLElement>(null);
+  const panelDragRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const [containerHeight, setContainerHeight] = useState(0);
+
+  // Track the media column height (the MediaGrid ResizeObserver pattern)
+  // so the effective panel height is clamped on open, on reset and on
+  // container resize — not only while dragging — leaving the grid above
+  // its share at small window heights.
+  useEffect(() => {
+    const container = panelRef.current?.parentElement;
+    if (!container) return;
+    setContainerHeight(container.clientHeight);
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) setContainerHeight(entry.contentRect.height);
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  const effectivePanelHeight = clampGeneratePanelHeight(panelHeight, containerHeight);
 
   return (
     <section
@@ -375,7 +494,7 @@ export function GeneratePanel({
       data-generate-panel
       aria-labelledby="generate-title"
       className="relative flex shrink-0 flex-col border-t border-white/10 bg-surface-1"
-      style={{ height: panelHeight }}
+      style={{ height: effectivePanelHeight }}
     >
       <div
         role="separator"
@@ -387,12 +506,12 @@ export function GeneratePanel({
         onPointerDown={(event) => {
           event.preventDefault();
           event.currentTarget.setPointerCapture(event.pointerId);
-          panelDragRef.current = { startY: event.clientY, startHeight: panelHeight };
+          panelDragRef.current = { startY: event.clientY, startHeight: effectivePanelHeight };
         }}
         onPointerMove={(event) => {
           const drag = panelDragRef.current;
           if (!drag || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-          setPanelHeight(clampPanelHeight(drag.startHeight + (drag.startY - event.clientY)));
+          setPanelHeight(clampGeneratePanelHeight(drag.startHeight + (drag.startY - event.clientY), containerHeight));
         }}
         onPointerUp={() => {
           panelDragRef.current = null;
@@ -417,12 +536,7 @@ export function GeneratePanel({
                 <button
                   key={t}
                   disabled={running}
-                  onClick={() => {
-                    setType(t);
-                    // Only image models read a reference, so leaving the type
-                    // drops the selection rather than carrying it invisibly.
-                    if (t !== 'image') setReferenceId('');
-                  }}
+                  onClick={() => onTypeChange(t)}
                   className={`flex-1 rounded border px-2 py-1 text-[11px] transition ${
                     type === t
                       ? 'border-accent bg-accent/10 text-accent'
@@ -438,7 +552,7 @@ export function GeneratePanel({
           <Field label="Prompt">
             <textarea
               value={prompt}
-              onChange={(event) => setPrompt(event.target.value)}
+              onChange={(event) => onPromptChange(event.target.value)}
               rows={3}
               maxLength={2000}
               placeholder="Describe what to generate…"
@@ -450,7 +564,7 @@ export function GeneratePanel({
             <Field label="Reference image">
               <select
                 value={referenceId}
-                onChange={(event) => setReferenceId(event.target.value)}
+                onChange={(event) => onReferenceChange(event.target.value)}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-[11px] text-text-primary focus:border-accent focus:outline-none"
               >
                 <option value="">None (text-to-image)</option>
@@ -464,7 +578,7 @@ export function GeneratePanel({
           <Field label="Provider">
             <select
               value={providerId}
-              onChange={(event) => setProviderId(event.target.value)}
+              onChange={(event) => onProviderChange(event.target.value)}
               className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-[11px] text-text-primary focus:border-accent focus:outline-none"
             >
               {providers.length === 0 && <option value="">No configured providers</option>}
@@ -478,7 +592,7 @@ export function GeneratePanel({
             <Field label="Model">
               <select
                 value={modelId}
-                onChange={(event) => setModelId(event.target.value)}
+                onChange={(event) => onModelChange(event.target.value)}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 font-mono text-[11px] text-text-primary focus:border-accent focus:outline-none"
               >
                 {modelGroups.map((group) => (group.label ? (
@@ -508,7 +622,7 @@ export function GeneratePanel({
                 step={1}
                 value={durationSeconds}
                 disabled={running}
-                onChange={(event) => setDurationSeconds(Number(event.target.value))}
+                onChange={(event) => onDurationChange(Number(event.target.value))}
                 className="w-full accent-[var(--color-accent)]"
               />
             </Field>
@@ -536,7 +650,7 @@ export function GeneratePanel({
         <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/10 px-3 py-3">
           {running ? (
             <button
-              onClick={() => void cancel()}
+              onClick={() => void onCancel()}
               title={remoteCancellationUnavailable
                 ? 'This provider has no remote cancel API. The provider job may continue.'
                 : undefined}
@@ -553,7 +667,7 @@ export function GeneratePanel({
                 Cancel
               </button>
               <button
-                onClick={() => void submit()}
+                onClick={() => void onSubmit()}
                 disabled={!canSubmit}
                 className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-xs font-medium text-surface-0 hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
               >
