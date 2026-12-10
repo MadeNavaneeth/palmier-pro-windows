@@ -129,7 +129,7 @@ describe('transcribe_audio places cues identically to the Captions-tab flow', ()
       .toMatchObject({ type: 'video', name: 'Video 2' });
   });
 
-  it('keeps cue order and overlap: one clip per cue, at its own frame', async () => {
+  it('resolves overlapping cues in cue order: one clip per cue, at its own frame', async () => {
     const agentEditor = agentController();
     const executor = new ToolExecutor(agentEditor, {
       getTranscriptionRuntime: vi.fn().mockResolvedValue({ baseUrl: 'https://x/v1', apiKey: 'k' }),
@@ -148,19 +148,21 @@ describe('transcribe_audio places cues identically to the Captions-tab flow', ()
     const clips = agentEditor.getClips().filter((c) => c.trackId === data.trackId);
     // 30fps: 0.0->0, 0.4->12, 0.9->27, 1.8->54. Cue ends are the last word's
     // endSec, so cues 1/2 and 2/3 overlap: [0,24) [12,36) [27,45) [54,66).
-    // Upstream #510 gap closing extends cue 3 across its 9-frame gap to
-    // cue 4 (budget 15 frames at the 0.5s default): [27,54). The final
-    // cue's end is the timeline end here, so its trailing hold is capped
-    // to zero and it stays exact.
+    // Upstream's adjustedCaptionTiming resolves overlaps first (#506 in
+    // the #476 pass): each wider overlap truncates the previous caption
+    // at the next start ([0,12), [12,27)), then #510 gap closing extends
+    // cue 3 across its 9-frame gap to cue 4 (budget 15 frames at the 0.5s
+    // default): [27,54). The final cue's end is the timeline end here, so
+    // its trailing hold is capped to zero and it stays exact.
     expect(clips.map((c) => c.text)).toEqual(['Alpha', 'Bravo', 'Charlie', 'Delta']);
     expect(clips.map((c) => c.startFrame)).toEqual([0, 12, 27, 54]);
-    expect(clips.map((c) => c.durationFrames)).toEqual([24, 24, 27, 12]);
+    expect(clips.map((c) => c.durationFrames)).toEqual([12, 15, 27, 12]);
     expect(data.cues).toBe(4);
 
-    // Overlapping cues coexist: nothing is pushed, dropped, or shortened
-    // (only the positive 9-frame gap before cue 4 was closed, per #510).
-    expect(clips[0]!.startFrame + clips[0]!.durationFrames).toBeGreaterThan(clips[1]!.startFrame);
-    expect(clips[1]!.startFrame + clips[1]!.durationFrames).toBeGreaterThan(clips[2]!.startFrame);
+    // No caption overlaps its successor after resolution, and none was
+    // dropped: every cue still lands at its own start frame.
+    expect(clips[0]!.startFrame + clips[0]!.durationFrames).toBeLessThanOrEqual(clips[1]!.startFrame);
+    expect(clips[1]!.startFrame + clips[1]!.durationFrames).toBeLessThanOrEqual(clips[2]!.startFrame);
     // previewText still comes from the first planned cue.
     expect(data.previewText).toBe('Alpha');
   });
