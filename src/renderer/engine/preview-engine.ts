@@ -329,10 +329,14 @@ export class PreviewEngine {
    */
   private renderTitleLayer(clip: Clip, frame: Frame): void {
     if (!this.project) return;
+    // This canvas already holds the composited layers below, so an
+    // inverted-fill title difference-blends here exactly as export
+    // does (#525); the bake and GPU-raster callers opt out and keep
+    // the raw silhouette for their downstream blend.
     drawTitle(this.ctx, clip, {
       width: this.project.settings.width,
       height: this.project.settings.height,
-    }, frame);
+    }, frame, { differenceBlendInverted: true });
   }
 
   private async renderLayer(clip: Clip, currentFrame: Frame): Promise<void> {

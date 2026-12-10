@@ -164,6 +164,63 @@ describe('PreviewCompositor title layer geometry', () => {
     expect(layers[0]!.blend_mode).toBe(1); // multiply index, blend-mode.ts
   });
 
+  it('difference-blends an inverted-fill title layer (#525 preview parity with export)', async () => {
+    const clip = titleClip({ titleFillMode: 'inverted' });
+    const raster: TitleRasterInput = {
+      clipId: clip.id,
+      width: 1920,
+      height: 1080,
+      x: 0,
+      y: 0,
+      rgba: Buffer.alloc(1920 * 1080 * 4, 255),
+    };
+
+    const layers = await compositeWithFakeAddon(clip, [raster]);
+    expect(layers).toHaveLength(1);
+    // Difference index (blend-mode.ts) — the mode export's
+    // blend=all_mode=difference applies to the same silhouette, so
+    // preview inverts the backdrop instead of showing white glyphs.
+    expect(layers[0]!.blend_mode).toBe(10);
+  });
+
+  it('inverted fill overrides clip blendMode, matching the baked export graph', async () => {
+    // Export's baked branch never reads clip.blendMode for an inverted
+    // title: the silhouette always difference-blends. Preview must
+    // select the same mode or a multiply-tagged inverted title would
+    // preview differently from its delivery.
+    const clip = titleClip({ titleFillMode: 'inverted', blendMode: 'multiply', opacity: 0.5 });
+    const raster: TitleRasterInput = {
+      clipId: clip.id,
+      width: 1920,
+      height: 1080,
+      x: 0,
+      y: 0,
+      rgba: Buffer.alloc(1920 * 1080 * 4, 255),
+    };
+
+    const layers = await compositeWithFakeAddon(clip, [raster]);
+    expect(layers[0]!.blend_mode).toBe(10);
+    // Full strength regardless of clip opacity: export's blend reads
+    // the silhouette RGB, so its aa alpha scaling never weights the
+    // inversion. Mirrors the canvas preview rule in title-render.ts.
+    expect(layers[0]!.opacity).toBe(1);
+  });
+
+  it('keeps the clip blend mode for non-inverted advanced titles', async () => {
+    const clip = titleClip({ titleFillMode: 'footage', blendMode: 'multiply' });
+    const raster: TitleRasterInput = {
+      clipId: clip.id,
+      width: 1920,
+      height: 1080,
+      x: 0,
+      y: 0,
+      rgba: Buffer.alloc(1920 * 1080 * 4, 255),
+    };
+
+    const layers = await compositeWithFakeAddon(clip, [raster]);
+    expect(layers[0]!.blend_mode).toBe(1); // multiply, unchanged by #525
+  });
+
   it('offsets the title layer by a slide-in transition without altering its size', async () => {
     const clip = titleClip({
       x: 100,
