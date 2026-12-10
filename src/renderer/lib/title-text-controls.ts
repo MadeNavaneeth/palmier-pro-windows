@@ -28,14 +28,32 @@
  *   step, a repeated footage write preserves the matte, and returning
  *   to solid clears the mode while leaving the color (now the text
  *   color again) untouched.
+ * - letter tracking: integer -20..100 canvas points, 0 clears (#330).
+ * - drop shadow: routed through the shared `applyTitleShadowPatch` so
+ *   the Inspector cannot drift from the Agent patch semantics - a
+ *   six-digit color preserves the current opacity, an eight-digit
+ *   color replaces it, and a separate opacity (0..1) overrides either;
+ *   offsets clamp to -200..200 (defaults 0 and -2 clear) and blur
+ *   clamps to 0..100 (default 6 clears). Turning the shadow off
+ *   clears only the enabled flag, so re-enabling restores the stored
+ *   color, offsets, and blur.
  */
 
 import type { EditorController } from '../../shared/editor/controller';
 import {
+  TITLE_SHADOW_BLUR_MAX,
+  TITLE_SHADOW_BLUR_MIN,
+  TITLE_SHADOW_OFFSET_MAX,
+  TITLE_SHADOW_OFFSET_MIN,
+  TITLE_TRACKING_MAX,
+  TITLE_TRACKING_MIN,
   applyTitleFillMode,
+  applyTitleShadowPatch,
   titleAlignOf,
+  titleShadowOf,
   type TitleAlign,
   type TitleFontCase,
+  type TitleShadowPatchFields,
 } from '../../shared/editor/title';
 import type { Clip } from '../../shared/types/project';
 
@@ -48,6 +66,24 @@ export const TITLE_TILT_MAX_DEG = 89;
 /** Line-spacing bounds from the Agent schema (int 0-200, >0 renders). */
 export const TITLE_LINE_SPACING_MIN = 0;
 export const TITLE_LINE_SPACING_MAX = 200;
+/**
+ * Tracking and shadow ranges, owned by the shared title rules and
+ * re-exported so the Inspector reads every range from this lib, like
+ * the blur/tilt/line-spacing bounds above. Defaults (tracking 0,
+ * shadow offsets 0 / -2, blur 6, color #00000099) clear through the
+ * shared sanitizers and patch, never through a stored value.
+ */
+export {
+  TITLE_TRACKING_MIN,
+  TITLE_TRACKING_MAX,
+  TITLE_SHADOW_OFFSET_MIN,
+  TITLE_SHADOW_OFFSET_MAX,
+  TITLE_SHADOW_BLUR_MIN,
+  TITLE_SHADOW_BLUR_MAX,
+};
+/** Shadow opacity bounds (0..1, mapped to the #rrggbbaa alpha byte). */
+export const TITLE_SHADOW_OPACITY_MIN = 0;
+export const TITLE_SHADOW_OPACITY_MAX = 1;
 
 /** The fill choice the segmented control shows: solid is stored as absent. */
 export type TitleFillChoice = 'color' | 'footage' | 'inverted';
@@ -190,4 +226,131 @@ export function writeTitleAlign(
     else draft.titleAlign = align;
     return true;
   });
+}
+
+/** Set (or, at 0, clear) the letter tracking, clamped to -20..100. */
+export function writeTitleTracking(
+  controller: EditorController,
+  clipId: string,
+  value: number,
+): void {
+  const clip = titleClipOf(controller, clipId);
+  if (!clip) return;
+  const clean = clampInt(value, TITLE_TRACKING_MIN, TITLE_TRACKING_MAX);
+  if ((clip.titleTracking ?? 0) === clean) return;
+  controller.applyClipProperties([clipId], 'Title tracking', (draft) => {
+    if (draft.type !== 'title') return false;
+    if (clean === 0) delete draft.titleTracking;
+    else draft.titleTracking = clean;
+    return true;
+  });
+}
+
+/**
+ * One routed shadow write: exactly one `applyClipProperties` call whose
+ * mutator runs the shared `applyTitleShadowPatch`, so a six-digit color
+ * preserves the current alpha, a separate opacity wins over a color
+ * alpha, and every default-valued subfield clears instead of storing.
+ * Callers clamp first - the patch sanitizers drop out-of-range values
+ * rather than clamping them, which is the Agent contract.
+ */
+function writeTitleShadow(
+  controller: EditorController,
+  clipId: string,
+  label: string,
+  patch: TitleShadowPatchFields,
+): void {
+  controller.applyClipProperties([clipId], label, (draft) => {
+    if (draft.type !== 'title') return false;
+    applyTitleShadowPatch(draft, patch);
+    return true;
+  });
+}
+
+/**
+ * Turn the drop shadow on or off. Off clears only the enabled flag:
+ * the stored color, offsets, and blur stay put (inert while disabled),
+ * so re-enabling restores the shadow exactly as it was left.
+ */
+export function writeTitleShadowEnabled(
+  controller: EditorController,
+  clipId: string,
+  enabled: boolean,
+): void {
+  const clip = titleClipOf(controller, clipId);
+  if (!clip || titleShadowOf(clip).enabled === enabled) return;
+  writeTitleShadow(controller, clipId, 'Title drop shadow', { enabled });
+}
+
+/**
+ * Set the shadow color from the native color input (six digits). The
+ * six-digit form is the whole point: the patch preserves the current
+ * alpha byte, so picking a color never resets the opacity slider.
+ * Picking the resolved default black at the default 60% alpha stores
+ * nothing, because the patch sanitizer maps that color to absent.
+ */
+export function writeTitleShadowColor(
+  controller: EditorController,
+  clipId: string,
+  color: string,
+): void {
+  const clip = titleClipOf(controller, clipId);
+  if (!clip) return;
+  const rgb = color.trim().toLowerCase();
+  if (!/^#[0-9a-f]{6}$/.test(rgb)) return;
+  if (titleShadowOf(clip).color.slice(0, 7) === rgb) return;
+  writeTitleShadow(controller, clipId, 'Title shadow color', { color: rgb });
+}
+
+/**
+ * Set the shadow opacity (0..1), clamped, applied after any color in
+ * the patch so it wins over the color alpha (applyTitleShadowPatch).
+ * The resolved default (60% black) maps back to an absent color field;
+ * a zero opacity is a stored transparent shadow color, not a clear -
+ * opacity 0 is a real value here, unlike the offset/blur defaults.
+ */
+export function writeTitleShadowOpacity(
+  controller: EditorController,
+  clipId: string,
+  opacity: number,
+): void {
+  const clip = titleClipOf(controller, clipId);
+  if (!clip || !Number.isFinite(opacity)) return;
+  const clean = Math.max(TITLE_SHADOW_OPACITY_MIN, Math.min(TITLE_SHADOW_OPACITY_MAX, opacity));
+  const currentAlpha = parseInt(titleShadowOf(clip).color.slice(7, 9), 16);
+  if (currentAlpha === Math.round(clean * 255)) return;
+  writeTitleShadow(controller, clipId, 'Title shadow opacity', { opacity: clean });
+}
+
+/** Set (or, at its default, clear) one shadow offset axis, clamped to -200..200. */
+export function writeTitleShadowOffset(
+  controller: EditorController,
+  clipId: string,
+  axis: 'x' | 'y',
+  value: number,
+): void {
+  const clip = titleClipOf(controller, clipId);
+  if (!clip) return;
+  const clean = clampInt(value, TITLE_SHADOW_OFFSET_MIN, TITLE_SHADOW_OFFSET_MAX);
+  const shadow = titleShadowOf(clip);
+  if ((axis === 'x' ? shadow.offsetX : shadow.offsetY) === clean) return;
+  writeTitleShadow(
+    controller,
+    clipId,
+    axis === 'x' ? 'Title shadow offset X' : 'Title shadow offset Y',
+    axis === 'x' ? { offsetX: clean } : { offsetY: clean },
+  );
+}
+
+/** Set (or, at the default 6, clear) the shadow blur, clamped to 0..100. */
+export function writeTitleShadowBlur(
+  controller: EditorController,
+  clipId: string,
+  value: number,
+): void {
+  const clip = titleClipOf(controller, clipId);
+  if (!clip) return;
+  const clean = clampInt(value, TITLE_SHADOW_BLUR_MIN, TITLE_SHADOW_BLUR_MAX);
+  if (titleShadowOf(clip).blur === clean) return;
+  writeTitleShadow(controller, clipId, 'Title shadow blur', { blur: clean });
 }
