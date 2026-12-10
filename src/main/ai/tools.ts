@@ -93,7 +93,7 @@ export const tools = {
   // ── Timeline inspection ──────────────────────────────────────────────────────
   getTimeline: {
     name: 'get_timeline',
-    description: 'Read the current timeline state: tracks, clips, playhead position, and project settings.',
+    description: 'Read the current timeline state: tracks, clips, playhead position, and project settings. Title clips also carry anchorX/anchorY: the normalized (0-1) alignment-relative anchor (x = left edge / centre / right edge per titleAlign, y = vertical centre) that add_texts/set_title_text write.',
     parameters: z.object({
       scopeTimelineId: z.string().optional().describe('Nested timeline id to read instead of the main timeline. Omit for the main timeline.'),
     }),
@@ -495,7 +495,11 @@ export const tools = {
     name: 'add_texts',
     description:
       'Add one or more title text clips to the timeline. Titles are rendered in preview '
-      + 'and export. Each entry needs trackId, startFrame, durationFrames and text.',
+      + 'and export. Each entry needs trackId, startFrame, durationFrames and text. '
+      + 'Optional x/y set the alignment-relative anchor (upstream #509): x is the left '
+      + 'edge for left alignment, the centre for center, the right edge for right; y is '
+      + 'the vertical centre. Boxes always fit their content (#507) — width/height are '
+      + 'rejected as unknown fields. Unknown fields are rejected.',
     parameters: z.object({
       entries: z.array(z.object({
         trackId: z.string().describe('Target video track ID.'),
@@ -511,6 +515,10 @@ export const tools = {
           .describe('Font family name (e.g. "Arial", "Georgia"). Defaults to sans-serif.'),
         align: z.enum(['left', 'center', 'right']).optional()
           .describe('Horizontal alignment within the clip box. Defaults to center.'),
+        x: z.number().finite().min(0).max(1).optional()
+          .describe('Normalized horizontal anchor (0-1): left edge for left alignment, centre for center, right edge for right (#509). When x or y is set, the omitted one defaults to 0.5 (centred).'),
+        y: z.number().finite().min(0).max(1).optional()
+          .describe('Normalized vertical centre (0-1) of the title (#509).'),
         backgroundColor: z.string().regex(/^#[0-9a-fA-F]{8}$/).optional()
           .describe('Background box color as #RRGGBBAA (e.g. #00000080). Omit for no box.'),
         backgroundPadding: z.number().int().min(0).max(128).optional()
@@ -535,8 +543,8 @@ export const tools = {
           .describe('Variable-font slant axis (slnt -90..90 degrees, default 0). Same behavior as variationWght.'),
         variationItal: z.number().finite().min(0).max(1).optional()
           .describe('Variable-font italic axis (ital 0-1, default 0). Same behavior as variationWght.'),
-      })).min(1).describe('Titles to add.'),
-    }),
+      }).strict()).min(1).describe('Titles to add.'),
+    }).strict(),
   },
 
   importSrtTool: {
@@ -567,7 +575,7 @@ export const tools = {
 
   setTitleTextTool: {
     name: 'set_title_text',
-    description: "Update the text and/or style of an existing title clip.",
+    description: "Update the text and/or style of an existing title clip. align/x/y move the alignment-relative anchor (#509): omitted fields keep the current anchor, and changing align preserves the anchor point. Unknown fields (including width/height, #507) are rejected.",
     parameters: z.object({
       clipId: z.string().describe('The title clip to update.'),
       text: z.string().min(1).max(300).optional().describe('New title text.'),
@@ -575,6 +583,12 @@ export const tools = {
       color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional().describe('New text color as #RRGGBB.'),
       bold: z.boolean().optional().describe('Bold text.'),
       fontFamily: z.string().optional().describe('Font family name.'),
+      align: z.enum(['left', 'center', 'right']).optional()
+        .describe('New horizontal alignment. The anchor point is preserved when align changes without x.'),
+      x: z.number().finite().min(0).max(1).optional()
+        .describe('Normalized horizontal anchor (0-1): left edge for left alignment, centre for center, right edge for right (#509).'),
+      y: z.number().finite().min(0).max(1).optional()
+        .describe('Normalized vertical centre (0-1) (#509).'),
       backgroundColor: z.string().regex(/^#[0-9a-fA-F]{8}$/).nullable().optional()
         .describe('Background box color (#RRGGBBAA) or null to remove the background.'),
       backgroundPadding: z.number().int().min(0).max(128).optional()
@@ -599,9 +613,10 @@ export const tools = {
         .describe('Variable-font slant axis (slnt -90..90 degrees). 0 clears.'),
       variationItal: z.number().finite().min(0).max(1).optional()
         .describe('Variable-font italic axis (ital 0-1). 0 clears.'),
-    }).refine(
+    }).strict().refine(
       (op) => op.text !== undefined || op.fontSize !== undefined || op.color !== undefined
-        || op.bold !== undefined || op.fontFamily !== undefined || op.backgroundColor !== undefined
+        || op.bold !== undefined || op.fontFamily !== undefined || op.align !== undefined
+        || op.x !== undefined || op.y !== undefined || op.backgroundColor !== undefined
         || op.backgroundPadding !== undefined || op.lineSpacing !== undefined
         || op.fontCase !== undefined || op.fillMode !== undefined || op.blurRadius !== undefined
         || op.tiltX !== undefined || op.tiltY !== undefined

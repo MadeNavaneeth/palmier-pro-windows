@@ -18,6 +18,9 @@ import type { Clip } from '../../shared/types/project';
 import {
   TITLE_BACKGROUND_PADDING_DEFAULT,
   applyTitleFontCase,
+  titleAlignOf,
+  titleAnchorXPx,
+  titleTextLeftPx,
   titleTextScaleAt,
   titleFootageMatteColor,
   titleTiltCorners,
@@ -168,8 +171,13 @@ export function drawTitle(
   const weight = clip.titleBold ? 'bold ' : '';
   const family = clip.titleFontFamily || 'system-ui, sans-serif';
   const font = `${weight}${fontSize}px ${family}`;
-  const align = clip.titleAlign === 'left' ? 'left' : clip.titleAlign === 'right' ? 'right' : 'center';
-  const centerX = clip.x + clip.width / 2;
+  const align = titleAlignOf(clip);
+  // Shared anchor semantics (#509): text is placed at the alignment anchor
+  // (box left edge / centre / right edge), NOT always the box centre, so
+  // preview, bake, and drawtext export put glyphs at the same point. The
+  // tilt pivot below stays the box centre.
+  const anchorX = titleAnchorXPx(clip);
+  const boxCenterX = clip.x + clip.width / 2;
   const centerY = clip.y + clip.height / 2;
 
   // Case is applied to the string itself so background measurement, stroke,
@@ -210,7 +218,7 @@ export function drawTitle(
       const blockH = textLines.length * fontSize * 1.2 + (textLines.length - 1) * lineSpacing;
       g.fillStyle = clip.titleBackgroundColor;
       g.fillRect(
-        centerX - maxW / 2 - pad,
+        titleTextLeftPx(anchorX, align, maxW) - pad,
         centerY - blockH / 2 - pad,
         maxW + pad * 2,
         blockH + pad * 2,
@@ -227,13 +235,13 @@ export function drawTitle(
       g.lineJoin = 'round';
       for (const [i, line] of textLines.entries()) {
         const y = centerY + (i - (textLines.length - 1) / 2) * lineH;
-        g.strokeText(line, centerX, y);
+        g.strokeText(line, anchorX, y);
       }
     }
 
     for (const [i, line] of textLines.entries()) {
       const y = centerY + (i - (textLines.length - 1) / 2) * lineH;
-      g.fillText(line, centerX, y);
+      g.fillText(line, anchorX, y);
     }
     g.restore();
   };
@@ -275,18 +283,20 @@ export function drawTitle(
     const pad = Math.round(clip.titleBackgroundPadding ?? TITLE_BACKGROUND_PADDING_DEFAULT);
     const blockH = textLines.length * fontSize * 1.2 + (textLines.length - 1) * lineSpacing;
     lctx.fillStyle = bg;
-    lctx.fillRect(centerX - maxW / 2 - pad, centerY - blockH / 2 - pad, maxW + pad * 2, blockH + pad * 2);
+    lctx.fillRect(titleTextLeftPx(anchorX, align, maxW) - pad, centerY - blockH / 2 - pad, maxW + pad * 2, blockH + pad * 2);
     lctx.globalCompositeOperation = 'destination-out';
     lctx.fillStyle = '#ffffff';
+    lctx.textAlign = align;
     for (const [i, line] of textLines.entries()) {
-      lctx.fillText(line, centerX, centerY + (i - (textLines.length - 1) / 2) * lineH);
+      lctx.fillText(line, anchorX, centerY + (i - (textLines.length - 1) / 2) * lineH);
     }
   } else if (clip.titleFillMode === 'inverted') {
     // Inverted: opaque white silhouette; the export graph difference-blends
     // it, and preview mirrors that with the same composite operation below.
     lctx.fillStyle = '#ffffff';
+    lctx.textAlign = align;
     for (const [i, line] of textLines.entries()) {
-      lctx.fillText(line, centerX, centerY + (i - (textLines.length - 1) / 2) * lineH);
+      lctx.fillText(line, anchorX, centerY + (i - (textLines.length - 1) / 2) * lineH);
     }
   } else {
     drawSolid(lctx);
@@ -313,7 +323,7 @@ export function drawTitle(
     // peak glyphs outside the logical frame still survive the tilt.
     const corners = titleTiltCorners(
       { minX: 0, minY: 0, maxX: logicalWidth, maxY: logicalHeight },
-      { x: centerX, y: centerY },
+      { x: boxCenterX, y: centerY },
       tiltX,
       tiltY,
       { width: logicalWidth, height: logicalHeight },
