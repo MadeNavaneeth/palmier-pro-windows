@@ -46,6 +46,10 @@ describe('TimelineIndexBrowser (#504/#552)', () => {
     expect(html).toContain('>Transcript<');
     expect(html).toContain('>Markers<');
     expect(html).toContain('aria-selected="true"');
+    expect(html).toContain('id="timeline-index-tab-markers"');
+    expect(html).toContain('aria-controls="timeline-index-panel-markers"');
+    expect(html).toContain('id="timeline-index-panel-markers"');
+    expect(html).toContain('aria-labelledby="timeline-index-tab-markers"');
     expect(html).toContain('Opening beat');
     expect(html).toContain('aria-label="Timeline markers"');
   });

@@ -116,6 +116,8 @@ export function MarkerIndexBrowser() {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<MarkerStatus | null>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const emptyStateRef = useRef<HTMLDivElement>(null);
 
   const filtered = useMemo(
     () => filterMarkerIndex(markers, query, statusFilter),
@@ -140,7 +142,14 @@ export function MarkerIndexBrowser() {
     if (successor) {
       requestAnimationFrame(() => focusJumpButton(successor.id));
     } else {
-      requestAnimationFrame(() => listRef.current?.focus());
+      // Deleting the last matching row unmounts the list (and deleting the
+      // last marker unmounts the toolbar too), so fall back to whichever
+      // focusable surface remains mounted.
+      requestAnimationFrame(() => {
+        if (listRef.current) listRef.current.focus();
+        else if (searchInputRef.current) searchInputRef.current.focus();
+        else emptyStateRef.current?.focus();
+      });
     }
   };
 
@@ -151,6 +160,7 @@ export function MarkerIndexBrowser() {
     const target = event.target as HTMLElement;
     if (target.closest('input, textarea, select')) return;
     if (event.key === 'Escape') {
+      event.stopPropagation();
       clearMarkerSelection();
       return;
     }
@@ -163,13 +173,20 @@ export function MarkerIndexBrowser() {
     const current = activeIndex < 0 ? 0 : activeIndex;
     const next = nextMarkerRowIndex(current, event.key, buttons.length);
     event.preventDefault();
+    // The global shortcut listener does not check defaultPrevented, so a
+    // handled movement key must not also dispatch timeline navigation.
+    event.stopPropagation();
     buttons[next]?.focus();
     buttons[next]?.scrollIntoView({ block: 'nearest' });
   };
 
   if (markers.length === 0) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
+      <div
+        ref={emptyStateRef}
+        tabIndex={-1}
+        className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center outline-none"
+      >
         <Flag size={18} className="text-text-muted" />
         <p className="text-xs font-medium text-text-secondary">No markers</p>
         <p className="text-xs text-text-muted">Press M in the timeline to add a marker.</p>
@@ -183,6 +200,7 @@ export function MarkerIndexBrowser() {
         <div className="flex flex-1 items-center gap-1 rounded-sm border border-white/10 bg-surface-0 px-1.5 py-1">
           <Search size={12} className="shrink-0 text-text-muted" />
           <input
+            ref={searchInputRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
@@ -273,13 +291,23 @@ function MarkerIndexRow({
 
   const [timeDraft, setTimeDraft] = useState(() => frameToTimecode(marker.startFrame, fps));
   const [timeFocused, setTimeFocused] = useState(false);
+  // A field only commits text the user actually typed: the seconds display
+  // for duration is lossy (31 frames reads as 1.0s), so re-parsing an
+  // untouched draft on blur would silently rewrite the marker. Escape sets
+  // the cancel ref synchronously so the blur it triggers cannot commit the
+  // pre-cancel draft either.
+  const timeDirtyRef = useRef(false);
+  const timeCancelledRef = useRef(false);
   const [durationDraft, setDurationDraft] = useState(() =>
     marker.durationFrames === 0 ? '' : (marker.durationFrames / fps).toFixed(1));
   const [durationFocused, setDurationFocused] = useState(false);
+  const durationDirtyRef = useRef(false);
+  const durationCancelledRef = useRef(false);
 
   const [commentDraft, setCommentDraft] = useState(marker.comment);
   const [commentFocused, setCommentFocused] = useState(false);
   const commentBaselineRef = useRef(marker.comment);
+  const commentCancelledRef = useRef(false);
 
   const [colorOpen, setColorOpen] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
@@ -320,6 +348,14 @@ function MarkerIndexRow({
   };
 
   const commitTime = () => {
+    if (timeCancelledRef.current) {
+      timeCancelledRef.current = false;
+      timeDirtyRef.current = false;
+      setTimeDraft(frameToTimecode(marker.startFrame, fps));
+      return;
+    }
+    if (!timeDirtyRef.current) return;
+    timeDirtyRef.current = false;
     const parsed = parseMarkerFrameInput(timeDraft, fps);
     if (parsed === null || parsed === marker.startFrame) {
       setTimeDraft(frameToTimecode(marker.startFrame, fps));
@@ -329,6 +365,14 @@ function MarkerIndexRow({
   };
 
   const commitDuration = () => {
+    if (durationCancelledRef.current) {
+      durationCancelledRef.current = false;
+      durationDirtyRef.current = false;
+      setDurationDraft(marker.durationFrames === 0 ? '' : (marker.durationFrames / fps).toFixed(1));
+      return;
+    }
+    if (!durationDirtyRef.current) return;
+    durationDirtyRef.current = false;
     const parsed = parseMarkerDurationInput(durationDraft, fps);
     if (parsed === null || parsed === marker.durationFrames) {
       setDurationDraft(marker.durationFrames === 0 ? '' : (marker.durationFrames / fps).toFixed(1));
@@ -338,6 +382,12 @@ function MarkerIndexRow({
   };
 
   const commitComment = () => {
+    if (commentCancelledRef.current) {
+      commentCancelledRef.current = false;
+      setCommentDraft(marker.comment);
+      commentBaselineRef.current = marker.comment;
+      return;
+    }
     if (commentDraft === marker.comment) return;
     // The comment changed underneath this draft (another window or the
     // Agent); keep the stored text rather than overwriting it blind.
@@ -347,6 +397,23 @@ function MarkerIndexRow({
       return;
     }
     onUpdate(marker.id, { comment: commentDraft });
+  };
+
+  // Arrow keys inside the color/status menus move between their own
+  // options; without this they bubble to the list handler, which would
+  // jump focus to an unrelated marker row.
+  const handleMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button')];
+    if (buttons.length === 0) return;
+    const activeIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const current = activeIndex < 0 ? 0 : activeIndex;
+    const key = event.key === 'ArrowLeft' ? 'ArrowUp'
+      : event.key === 'ArrowRight' ? 'ArrowDown' : event.key;
+    const next = nextMarkerRowIndex(current, key, buttons.length);
+    event.preventDefault();
+    event.stopPropagation();
+    buttons[next]?.focus();
   };
 
   const closeColor = (buttonRef: React.RefObject<HTMLButtonElement | null>) => {
@@ -423,13 +490,22 @@ function MarkerIndexRow({
               type="button"
               data-marker-jump={marker.id}
               onClick={() => onJump(marker)}
+              onKeyDown={(event) => {
+                if (event.key === 'F2') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setNameDraft(marker.name);
+                  nameCancelledRef.current = false;
+                  setEditingName(true);
+                }
+              }}
               onDoubleClick={() => {
                 setNameDraft(marker.name);
                 nameCancelledRef.current = false;
                 setEditingName(true);
               }}
               className="min-w-0 flex-1 truncate text-left text-xs italic text-text-primary"
-              title={`${marker.name} - ${frameToTimecode(marker.startFrame, fps)} (double-click to rename)`}
+              title={`${marker.name} - ${frameToTimecode(marker.startFrame, fps)} (double-click or F2 to rename)`}
             >
               {marker.name}
             </button>
@@ -466,6 +542,7 @@ function MarkerIndexRow({
         {colorOpen && (
           <div
             role="group"
+            onKeyDown={handleMenuKeyDown}
             aria-label={`Marker color for ${marker.name}`}
             className="flex flex-wrap gap-1 rounded-sm border border-white/10 bg-surface-0 p-1"
           >
@@ -492,6 +569,7 @@ function MarkerIndexRow({
         {statusOpen && (
           <div
             role="menu"
+            onKeyDown={handleMenuKeyDown}
             aria-label={`Status for ${marker.name}`}
             className="flex items-center gap-1 rounded-sm border border-white/10 bg-surface-0 p-1"
           >
@@ -521,8 +599,15 @@ function MarkerIndexRow({
         <div className="flex items-center gap-1">
           <input
             value={timeDraft}
-            onChange={(event) => setTimeDraft(event.target.value)}
-            onFocus={() => setTimeFocused(true)}
+            onChange={(event) => {
+              timeDirtyRef.current = true;
+              setTimeDraft(event.target.value);
+            }}
+            onFocus={() => {
+              timeDirtyRef.current = false;
+              timeCancelledRef.current = false;
+              setTimeFocused(true);
+            }}
             onBlur={() => {
               setTimeFocused(false);
               commitTime();
@@ -531,6 +616,7 @@ function MarkerIndexRow({
               if (event.key === 'Enter') commitTime();
               if (event.key === 'Escape') {
                 event.stopPropagation();
+                timeCancelledRef.current = true;
                 setTimeDraft(frameToTimecode(marker.startFrame, fps));
                 (event.target as HTMLInputElement).blur();
               }
@@ -541,8 +627,15 @@ function MarkerIndexRow({
           />
           <input
             value={durationDraft}
-            onChange={(event) => setDurationDraft(event.target.value)}
-            onFocus={() => setDurationFocused(true)}
+            onChange={(event) => {
+              durationDirtyRef.current = true;
+              setDurationDraft(event.target.value);
+            }}
+            onFocus={() => {
+              durationDirtyRef.current = false;
+              durationCancelledRef.current = false;
+              setDurationFocused(true);
+            }}
             onBlur={() => {
               setDurationFocused(false);
               commitDuration();
@@ -551,6 +644,7 @@ function MarkerIndexRow({
               if (event.key === 'Enter') commitDuration();
               if (event.key === 'Escape') {
                 event.stopPropagation();
+                durationCancelledRef.current = true;
                 setDurationDraft(
                   marker.durationFrames === 0 ? '' : (marker.durationFrames / fps).toFixed(1),
                 );
@@ -585,6 +679,7 @@ function MarkerIndexRow({
             }
             if (event.key === 'Escape') {
               event.stopPropagation();
+              commentCancelledRef.current = true;
               setCommentDraft(marker.comment);
               commentBaselineRef.current = marker.comment;
               (event.target as HTMLTextAreaElement).blur();
