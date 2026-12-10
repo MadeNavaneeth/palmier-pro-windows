@@ -66,6 +66,8 @@ function drawLayerWithTilt(
   logicalHeight: number,
   offsetX = 0,
   offsetY = 0,
+  rasterWidth = logicalWidth,
+  rasterHeight = logicalHeight,
 ): void {
   type Pt = { x: number; y: number };
   const lerpPt = (a: Pt, b: Pt, t: number): Pt => ({
@@ -80,29 +82,34 @@ function drawLayerWithTilt(
       v,
     );
 
-  const slices = Math.min(180, Math.max(24, Math.round(logicalHeight / 8)));
-  const sliceSrcH = logicalHeight / slices;
+  const slices = Math.min(180, Math.max(24, Math.round(rasterHeight / 8)));
+  const sliceSrcH = rasterHeight / slices;
+  // Coverage extends past the logical rect into the padding: u/v below
+  // extrapolate the SAME logical-corner bilinear patch, so interior
+  // points map exactly as the unpadded preview does (swapping in
+  // extended-rect corners would re-interpolate the whole quad and shift
+  // interior placement). Only the sampled source region grows.
+  const uMin = -offsetX / logicalWidth;
+  const uMax = (rasterWidth - offsetX) / logicalWidth;
   for (let i = 0; i < slices; i++) {
-    const v0 = i / slices;
-    const v1 = (i + 1) / slices;
+    const srcY = i * sliceSrcH;
+    const v0 = (srcY - offsetY) / logicalHeight;
+    const v1 = (srcY + sliceSrcH - offsetY) / logicalHeight;
 
     // Affine approximation anchored on the strip's own left edge: origin at
     // its top, u-axis along that row, v-axis down to the row below.
-    const topLeftRow = P(0, v0);
-    const topRightRow = P(1, v0);
-    const bottomLeftRow = P(0, v1);
+    const topLeftRow = P(uMin, v0);
+    const topRightRow = P(uMax, v0);
+    const bottomLeftRow = P(uMin, v1);
 
-    const ux = (topRightRow.x - topLeftRow.x) / logicalWidth;
-    const uy = (topRightRow.y - topLeftRow.y) / logicalWidth;
+    const ux = (topRightRow.x - topLeftRow.x) / rasterWidth;
+    const uy = (topRightRow.y - topLeftRow.y) / rasterWidth;
     const vx = (bottomLeftRow.x - topLeftRow.x) / sliceSrcH;
     const vy = (bottomLeftRow.y - topLeftRow.y) / sliceSrcH;
 
     ctx.save();
     ctx.transform(ux, uy, vx, vy, topLeftRow.x, topLeftRow.y);
-    // Source rect is offset into the padded raster; the destination
-    // transform already runs under drawTitle's offset translate, so
-    // strips land at logical+offset raster positions.
-    ctx.drawImage(layer, offsetX, i * sliceSrcH + offsetY, logicalWidth, sliceSrcH, 0, 0, logicalWidth, sliceSrcH);
+    ctx.drawImage(layer, 0, srcY, rasterWidth, sliceSrcH, 0, 0, rasterWidth, sliceSrcH);
     ctx.restore();
   }
 }
@@ -267,25 +274,21 @@ export function drawTitle(
   if (tilted) {
     // Project through the same corner math upstream's TextTiltGeometry uses,
     // pivoting on the clip box center over a full-canvas raster.
-    // Project the EXTENDED rect (logical bounds plus raster padding) so
-    // strips sample the full padded layer -- glyphs outside the logical
-    // frame at peak must survive the tilt to be warped back in during
-    // export. Focal length still derives from the logical canvas size,
-    // so padding cannot change the projection itself. At offset 0 the
-    // extended rect is the logical rect, byte-identical to before.
+    // Corners stay on the LOGICAL rect: strips extrapolate this same
+    // bilinear patch into the padding (see drawLayerWithTilt), so
+    // interior placement matches the unpadded preview exactly while
+    // peak glyphs outside the logical frame still survive the tilt.
     const corners = titleTiltCorners(
-      {
-        minX: -offsetX,
-        minY: -offsetY,
-        maxX: logicalWidth + (settings.width - logicalWidth - offsetX),
-        maxY: logicalHeight + (settings.height - logicalHeight - offsetY),
-      },
+      { minX: 0, minY: 0, maxX: logicalWidth, maxY: logicalHeight },
       { x: centerX, y: centerY },
       tiltX,
       tiltY,
       { width: logicalWidth, height: logicalHeight },
     );
-    drawLayerWithTilt(ctx, layer, corners, settings.width, settings.height, 0, 0);
+    drawLayerWithTilt(
+      ctx, layer, corners, logicalWidth, logicalHeight, offsetX, offsetY,
+      settings.width, settings.height,
+    );
     if (offset) ctx.restore();
     return;
   }

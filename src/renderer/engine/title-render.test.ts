@@ -259,30 +259,66 @@ describe('drawTitle oversize raster (peak bake padding)', () => {
       getContext() { return layerCtx; }
     });
     try {
-      const ctx = new RecordingContext();
       const tilted = clip({ titleTiltYDeg: 45 });
-      drawTitle(
-        ctx as unknown as CanvasRenderingContext2D,
-        tilted,
-        { width: 3840, height: 2160 },
-        undefined,
-        { offsetX: 960, offsetY: 540, logicalWidth: 1920, logicalHeight: 1080 },
-      );
-      // Projection rect extends past the logical frame by the padding
-      // (960x540 each side here), with focal length from logical dims.
       const logical = titleTiltCorners(
-        { minX: -960, minY: -540, maxX: 2880, maxY: 1620 },
+        { minX: 0, minY: 0, maxX: 1920, maxY: 1080 },
         { x: 400, y: 100 },
         0,
         45,
         { width: 1920, height: 1080 },
       );
-      const first = ctx.transforms[0]!;
-      expect(first[4]).toBeCloseTo(logical.topLeft.x, 6);
-      expect(first[5]).toBeCloseTo(logical.topLeft.y, 6);
-      // Strips sample the FULL padded raster (3840 wide), not just the
-      // logical window -- peak glyphs outside the logical frame survive.
-      expect(ctx.imageCalls[0]!.slice(1, 5)).toEqual([0, 0, 3840, 12]);
+      // Bilinear over the logical corners, extrapolated to (u,v): the
+      // same patch the unpadded preview interpolates.
+      const bilinear = (u: number, v: number) => ({
+        x: logical.topLeft.x + (logical.topRight.x - logical.topLeft.x) * u
+          + (logical.bottomLeft.x - logical.topLeft.x) * v
+          + (logical.topLeft.x - logical.topRight.x - logical.bottomLeft.x + logical.bottomRight.x) * u * v,
+        y: logical.topLeft.y + (logical.topRight.y - logical.topLeft.y) * u
+          + (logical.bottomLeft.y - logical.topLeft.y) * v
+          + (logical.topLeft.y - logical.topRight.y - logical.bottomLeft.y + logical.bottomRight.y) * u * v,
+      });
+      const destOf = (rec: RecordingContext, px: number, py: number) => {
+        for (let i = 0; i < rec.transforms.length; i++) {
+          const src = rec.imageCalls[i]!;
+          const sx = src[1] as number; const sy = src[2] as number;
+          const sw = src[3] as number; const sh = src[4] as number;
+          if (px >= sx && px < sx + sw && py >= sy && py < sy + sh) {
+            const [a, b, c, d, e, f] = rec.transforms[i]!;
+            const lx = px - sx; const ly = py - sy;
+            return { x: a * lx + c * ly + e, y: b * lx + d * ly + f };
+          }
+        }
+        throw new Error(`no strip contains ${px},${py}`);
+      };
+
+      const padded = new RecordingContext();
+      drawTitle(
+        padded as unknown as CanvasRenderingContext2D,
+        tilted,
+        { width: 3840, height: 2160 },
+        undefined,
+        { offsetX: 960, offsetY: 540, logicalWidth: 1920, logicalHeight: 1080 },
+      );
+      // First strip starts at the extrapolated patch corner (-0.5,-0.5),
+      // and strips sample the FULL padded raster (3840 wide).
+      const extrapolated = bilinear(-0.5, -0.5);
+      expect(padded.transforms[0]![4]).toBeCloseTo(extrapolated.x, 6);
+      expect(padded.transforms[0]![5]).toBeCloseTo(extrapolated.y, 6);
+      expect(padded.imageCalls[0]!.slice(1, 5)).toEqual([0, 0, 3840, 12]);
+
+      const unpadded = new RecordingContext();
+      drawTitle(
+        unpadded as unknown as CanvasRenderingContext2D,
+        tilted,
+        { width: 1920, height: 1080 },
+      );
+      // Interior regression: the same logical point (960,540) must land
+      // at (nearly) the same destination with and without padding --
+      // extended-rect corners would shift it by tens of pixels.
+      const fromPadded = destOf(padded, 960 + 960, 540 + 540);
+      const fromUnpadded = destOf(unpadded, 960, 540);
+      expect(Math.abs(fromPadded.x - fromUnpadded.x)).toBeLessThan(4);
+      expect(Math.abs(fromPadded.y - fromUnpadded.y)).toBeLessThan(4);
     } finally {
       vi.unstubAllGlobals();
     }
