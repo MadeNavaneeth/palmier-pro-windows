@@ -301,10 +301,14 @@ export function ShapeOverlay({
       ) {
         return false;
       }
-      // Rendered opacity at the playhead (tracks + fades), mirroring the
-      // compositor eligibility in PreviewHitTester upstream; inverted
-      // fill difference-blends at full strength regardless of opacity.
-      return clip.titleFillMode === 'inverted' || effectiveAnimatedOpacity(clip, playhead) > 0.01;
+      // Displayed opacity in the GPU preview: the raster bakes the static
+      // alpha (drawSolid) and the compositor applies the effective
+      // track/fade opacity once more, so eligibility follows the product
+      // — a static-0 title stays invisible (and unclickable) even with a
+      // unity opacity track. Inverted fill is exempt: it difference-
+      // blends at full strength regardless of opacity.
+      return clip.titleFillMode === 'inverted'
+        || clip.opacity * effectiveAnimatedOpacity(clip, playhead) > 0.01;
     })
     .sort((a, b) => {
       const orderA = tracks.find((track) => track.id === a.trackId)?.order ?? 0;
