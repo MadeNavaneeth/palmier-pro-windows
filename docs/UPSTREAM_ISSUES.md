@@ -1073,7 +1073,7 @@ to any IPC payload, so the wire shape is unchanged.
 
 Upstream: no analogue. Upstream retired before the cross-process undo question
 existed, and the whole two-controller mirror is a Windows-architecture artifact,
-so PR #331's parity row stayed `Partial` at that point; the later merged-order coordination, turn grouping and closed-branch materialization documented in the parity ledger close the user-visible divergence, and live-window ownership transfer, rebasing and a versioned-push gate remain documented Different-by-design sub-decisions (the renderer window is the authoritative project owner, and whole-project snapshot pushes carry no serializable operation log to replay or rebase against), so the parity row is now `Implemented` with no open remainder.
+so PR #331's parity row stayed `Partial` at that point; the later merged-order coordination, turn grouping and closed-branch materialization documented in the parity ledger leave one designed surface difference, recorded in the parity row rather than claimed closed: after an agent edit followed by a local window edit, Agent/MCP undo refuses ('another window has newer edits') until the user undoes the local branch in the window, while UI undo walks the local branch and delegated main steps — the designed guard against resurrecting a stale captured inverse. Live-window ownership transfer, rebasing and a versioned-push gate remain documented Different-by-design sub-decisions (the renderer window is the authoritative project owner, and whole-project snapshot pushes carry no serializable operation log to replay or rebase against), so the parity row is now `Implemented` with that designed difference stated in-row and no undesigned remainder.
 
 ### Earlier adopted work
 
