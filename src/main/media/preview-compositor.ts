@@ -297,7 +297,14 @@ export class PreviewCompositor {
           // raster's glyphs per frame, so this layer stays identity.
           x: Math.round(raster.x + titleDx + slide.dx),
           y: Math.round(raster.y + titleDy + slide.dy),
-          opacity: effectiveAnimatedOpacity(clip, frameIndex),
+          // Inverted fill (#525) difference-blends at full strength:
+          // export's blend reads the silhouette RGB planes, so the
+          // baked alpha scaling (clip opacity, opacity track, fades)
+          // never weights the inversion — opacity 0 still inverts in
+          // delivery. Every other title keeps its effective opacity.
+          opacity: clip.titleFillMode === 'inverted'
+            ? 1
+            : effectiveAnimatedOpacity(clip, frameIndex),
           // Export's title paths (drawtext and the baked overlay) never
           // rotate, scale, or offset-anchor a title, so this layer keeps an
           // identity transform to match -- a rotated/scaled title in preview

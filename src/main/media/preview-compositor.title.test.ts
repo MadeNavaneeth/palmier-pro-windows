@@ -188,7 +188,7 @@ describe('PreviewCompositor title layer geometry', () => {
     // title: the silhouette always difference-blends. Preview must
     // select the same mode or a multiply-tagged inverted title would
     // preview differently from its delivery.
-    const clip = titleClip({ titleFillMode: 'inverted', blendMode: 'multiply' });
+    const clip = titleClip({ titleFillMode: 'inverted', blendMode: 'multiply', opacity: 0.5 });
     const raster: TitleRasterInput = {
       clipId: clip.id,
       width: 1920,
@@ -200,6 +200,10 @@ describe('PreviewCompositor title layer geometry', () => {
 
     const layers = await compositeWithFakeAddon(clip, [raster]);
     expect(layers[0]!.blend_mode).toBe(10);
+    // Full strength regardless of clip opacity: export's blend reads
+    // the silhouette RGB, so its aa alpha scaling never weights the
+    // inversion. Mirrors the canvas preview rule in title-render.ts.
+    expect(layers[0]!.opacity).toBe(1);
   });
 
   it('keeps the clip blend mode for non-inverted advanced titles', async () => {

@@ -384,22 +384,25 @@ describe('drawTitle inverted fill (#525 preview parity with export)', () => {
     return layerCtx;
   }
 
-  it('difference-blends the silhouette at the clip opacity when the preview opts in', () => {
+  it('difference-blends at full strength regardless of clip opacity when the preview opts in', () => {
     const layerCtx = stubLayers();
     try {
       const ctx = new RecordingContext();
       drawTitle(
         ctx as unknown as CanvasRenderingContext2D,
-        clip({ titleFillMode: 'inverted', opacity: 0.5 }),
+        clip({ titleFillMode: 'inverted', opacity: 0 }),
         size,
         undefined,
         { differenceBlendInverted: true },
       );
       // One layer composite, with the difference operator export's
-      // blend=all_mode=difference applies, weighted by clip opacity
-      // the way export weights the baked alpha before blending.
+      // blend=all_mode=difference applies. Full strength even at
+      // opacity 0: export's blend reads the silhouette RGB planes and
+      // its aa stage scales only alpha, so delivery inverts at any
+      // opacity — weighting by clip opacity would preview a weaker
+      // inversion than export makes.
       expect(ctx.compositeOps).toEqual(['difference']);
-      expect(ctx.drawAlphas).toEqual([0.5]);
+      expect(ctx.drawAlphas).toEqual([1]);
       expect(layerCtx.filled).toEqual(['Hello']);
     } finally {
       vi.unstubAllGlobals();
@@ -415,9 +418,10 @@ describe('drawTitle inverted fill (#525 preview parity with export)', () => {
         clip({ titleFillMode: 'inverted', opacity: 0.5 }),
         size,
       );
-      // No difference and no baked-in opacity: downstream applies both
-      // (export-args to the PNG alpha, the GPU shader to the layer), so
-      // the raster itself must stay the opaque white silhouette.
+      // No difference and no baked-in opacity: downstream blends the
+      // silhouette itself (export-args over the PNG, the GPU shader
+      // over this raster), so the raster must stay the opaque white
+      // silhouette those blends expect.
       expect(ctx.compositeOps).toEqual(['source-over']);
       expect(ctx.drawAlphas).toEqual([1]);
     } finally {
@@ -459,7 +463,7 @@ describe('drawTitle inverted fill (#525 preview parity with export)', () => {
       // ...and the target sees exactly one difference draw, so seam
       // overlaps cannot double-invert a pixel back to the backdrop.
       expect(ctx.compositeOps).toEqual(['difference']);
-      expect(ctx.drawAlphas).toEqual([0.75]);
+      expect(ctx.drawAlphas).toEqual([1]);
       expect(ctx.imageCalls).toHaveLength(1);
     } finally {
       vi.unstubAllGlobals();

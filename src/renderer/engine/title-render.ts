@@ -51,11 +51,12 @@ export interface TitleRasterOptions {
    * draws onto already-composited pixels. Default false keeps the raw
    * white silhouette for the other callers, which draw onto a
    * transparent canvas and blend later — the export bake PNG
-   * (export-args applies the difference blend and the clip opacity and
-   * fades to its alpha) and the GPU-preview raster (preview-compositor
-   * selects the difference blend for the layer and applies opacity
-   * there). Baking opacity or difference into those rasters would apply
-   * them twice, and a difference drawn strip-by-strip under tilt could
+   * (export-args difference-blends its RGB planes; the aa opacity and
+   * fade alpha scaling never weight that blend, so delivery inverts
+   * at full strength even at opacity 0) and the GPU-preview raster
+   * (preview-compositor selects the difference blend at full strength
+   * for the layer). Baking difference into those rasters would apply
+   * it twice, and a difference drawn strip-by-strip under tilt could
    * double-blend seam pixels into holes.
    */
   differenceBlendInverted?: boolean;
@@ -294,11 +295,12 @@ export function drawTitle(
   // Inverted fill (upstream #525) inverts whatever is underneath the
   // glyphs. Only the live canvas preview difference-blends here (see
   // TitleRasterOptions.differenceBlendInverted); the bake and GPU-raster
-  // callers keep the silhouette above and blend it downstream, where
-  // export applies clip opacity to the baked alpha — here the direct
-  // draw carries the static clip opacity as globalAlpha, the same
-  // weight the solid path applies, so a half-opacity silhouette only
-  // half-inverts.
+  // callers keep the silhouette above and blend it downstream. The
+  // blend is full-strength regardless of clip opacity: export's
+  // blend filter reads the silhouette RGB planes while its aa/fade
+  // stages scale only the alpha plane, so delivery inverts even at
+  // opacity 0 — weighting this draw by globalAlpha would preview a
+  // half-inversion export never makes.
   const invertedDifference = clip.titleFillMode === 'inverted'
     && raster?.differenceBlendInverted === true;
 
@@ -327,7 +329,6 @@ export function drawTitle(
         settings.width, settings.height,
       );
       ctx.save();
-      ctx.globalAlpha = clip.opacity;
       ctx.globalCompositeOperation = 'difference';
       ctx.drawImage(tiltedLayer, -offsetX, -offsetY);
       ctx.restore();
@@ -349,7 +350,6 @@ export function drawTitle(
       return;
     }
     ctx.save();
-    ctx.globalAlpha = clip.opacity;
     ctx.globalCompositeOperation = 'difference';
     ctx.drawImage(layer, -offsetX, -offsetY);
     ctx.restore();

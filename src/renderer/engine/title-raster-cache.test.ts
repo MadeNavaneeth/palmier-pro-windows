@@ -142,10 +142,9 @@ describe('rasterizeTitle geometry contract', () => {
   it('keeps an inverted raster as the raw silhouette for the GPU blend (#525)', () => {
     // Full-canvas like every advanced title, but the raster itself must
     // stay the opaque white silhouette drawn source-over at full alpha:
-    // preview-compositor selects the difference blend for this layer
-    // and applies clip opacity in the shader, so baking either into
-    // the raster would double-apply it (and diverge from the bake PNG
-    // export difference-blends).
+    // preview-compositor selects the difference blend at full strength
+    // for this layer, so baking the blend into the raster would apply
+    // it twice (and diverge from the bake PNG export blends).
     const clip = titleClip({ titleFillMode: 'inverted', opacity: 0.5 });
     const result = rasterizeTitle(clip, 1920, 1080);
 
