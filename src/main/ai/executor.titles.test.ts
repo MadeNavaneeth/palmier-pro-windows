@@ -415,6 +415,9 @@ describe('set_title_text tool (R3)', () => {
     // Width 0 and enabled false both remove the width; the color survives.
     await executor.execute('set_title_text', { clipId: id, style: { outline: { width: 0 } } });
     expect(editor.getClips().find((c) => c.id === id)!.titleStrokeWidth).toBeUndefined();
+    // An explicit width 0 wins over the enabled default (never restored to 4).
+    await executor.execute('set_title_text', { clipId: id, style: { outline: { enabled: true, width: 0 } } });
+    expect(editor.getClips().find((c) => c.id === id)!.titleStrokeWidth).toBeUndefined();
     await executor.execute('set_title_text', { clipId: id, style: { outline: { width: 7 } } });
     await executor.execute('set_title_text', { clipId: id, style: { outline: { enabled: false } } });
     clip = editor.getClips().find((c) => c.id === id)!;
@@ -461,6 +464,11 @@ describe('set_title_text tool (R3)', () => {
     // Nested fontCase takes upstream values, not the flat spellings.
     expect((await executor.execute('set_title_text', {
       clipId: id, style: { fontCase: 'upper' },
+    })).success).toBe(false);
+    // Fractional outline widths would vanish in drawtext export (borderw
+    // rounds to 0), so the nested width is whole pixels only.
+    expect((await executor.execute('set_title_text', {
+      clipId: id, style: { outline: { width: 0.4 } },
     })).success).toBe(false);
     expect(editor.getClips().find((c) => c.id === id)).toMatchObject(before);
   });

@@ -62,7 +62,7 @@ export const titleStylePatchSchema = z
       .object({
         enabled: z.boolean().optional().describe('Outline on/off. false removes the stroke width.'),
         color: nestedHexColorSchema.optional().describe('Outline color as #RGB, #RRGGBB or #RRGGBBAA.'),
-        width: z.number().finite().min(0).max(40).optional().describe('Stroke width in pixels. 0 removes the outline.'),
+        width: z.number().int().min(0).max(40).optional().describe('Stroke width in whole pixels. 0 removes the outline.'),
       })
       .strict()
       .optional()
@@ -289,13 +289,18 @@ export function applyTitleStyleOutlinePatch(
   if (outline.color !== undefined) {
     draft.titleStrokeColor = normalizeTitleStyleHexColor(outline.color);
   }
+  // Enable defaults first (only for parts the patch does not set), so an
+  // explicit width - including 0, which removes the outline - always wins
+  // over the enabled default instead of being restored to 4 afterwards.
+  if (outline.enabled === true) {
+    if (outline.width === undefined && draft.titleStrokeWidth === undefined) {
+      draft.titleStrokeWidth = TITLE_OUTLINE_DEFAULT_WIDTH;
+    }
+    if (draft.titleStrokeColor === undefined) draft.titleStrokeColor = TITLE_OUTLINE_DEFAULT_COLOR;
+  }
   if (outline.width !== undefined) {
     if (outline.width === 0) delete draft.titleStrokeWidth;
     else draft.titleStrokeWidth = outline.width;
-  }
-  if (outline.enabled === true) {
-    if (draft.titleStrokeWidth === undefined) draft.titleStrokeWidth = TITLE_OUTLINE_DEFAULT_WIDTH;
-    if (draft.titleStrokeColor === undefined) draft.titleStrokeColor = TITLE_OUTLINE_DEFAULT_COLOR;
   }
   if (outline.width !== undefined && outline.width > 0 && draft.titleStrokeColor === undefined) {
     draft.titleStrokeColor = TITLE_OUTLINE_DEFAULT_COLOR;

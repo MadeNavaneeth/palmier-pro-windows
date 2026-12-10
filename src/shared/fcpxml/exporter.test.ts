@@ -203,6 +203,23 @@ describe('exportFcpxml (#154)', () => {
     expect(report.xml).not.toContain('tracking');
     expect(report.xml).not.toContain('shadow');
   });
+
+  it('reports an authored text outline as unrepresented in FCPXML (#330)', () => {
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Outlined',
+      titleStrokeWidth: 3, titleStrokeColor: '#000000',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 800, height: 200, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+    } as Project['timeline']['clips'][number]);
+
+    const report = exportFcpxmlWithReport(p);
+    expect(report.unsupported.some((note) => /text outline/.test(note))).toBe(true);
+    expect(report.xml).not.toContain('strokeColor');
+    expect(report.xml).not.toContain('strokeWidth');
+  });
   it('exports animated title size as upstream uniform scale param (#539)', () => {
     // Upstream titleTransformNodes (FCPXMLExporter.swift at 23ea305): one
     // scale param whose values are the static style scales times the
