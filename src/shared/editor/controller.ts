@@ -1640,6 +1640,7 @@ export class EditorController {  private project: Project;
         .map((clip) => clip.trackId),
     );
     if (seedSpans) {
+      const seededTracks = new Set(seedSpans.keys());
       let expanded = true;
       while (expanded) {
         expanded = false;
@@ -1647,7 +1648,7 @@ export class EditorController {  private project: Project;
           for (const coveringSpan of spansFor(covered.trackId).filter((s) => intersectsSpan(covered, s))) {
             for (const partnerId of this.expandLinkedClipIds([covered.id])) {
               const partner = others.find((clip) => clip.id === partnerId);
-              if (!partner || !intersectsSpan(partner, coveringSpan)) continue;
+              if (!partner || seededTracks.has(partner.trackId) || !intersectsSpan(partner, coveringSpan)) continue;
               const ranges = seedSpans.get(partner.trackId) ?? [];
               // A track that already carries ranges (seeded, or entered via an
               // earlier partner) inherits only the part of the covering span
@@ -1673,7 +1674,12 @@ export class EditorController {  private project: Project;
     const affected = others.filter((clip) => affectedTracks.has(clip.trackId));
     if (!this.canEditClipIds(affected.map((clip) => clip.id))) return null;
 
-    const spansByTrack = new Map([...affectedTracks].map((trackId) => [trackId, spansFor(trackId)]));
+    const spansByTrack = new Map(
+      [...affectedTracks].map((trackId) => [
+        trackId,
+        [...spansFor(trackId)].sort((a, b) => a.start - b.start || a.end - b.end),
+      ]),
+    );
     const cleared = this.clearTrackSpans(others, spansByTrack);
     const fragmentsById = new Map<string, Clip[]>();
     for (const fragment of cleared) {

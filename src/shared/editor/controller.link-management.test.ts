@@ -260,4 +260,21 @@ describe('overwriteClearSpan scoped spans', () => {
       expect(ctrl.getClips().find((clip) => clip.id === id)).toBeUndefined();
     }
   });
+  it('sorts accumulated per-track ranges before clearing', () => {
+    const ctrl = controllerWithMaterial();
+    const b = ctrl.addClip({ assetId: 'asset-video', trackId: 'v1', startFrame: 60, durationFrames: 10 });
+    const a = ctrl.addClip({ assetId: 'asset-video', trackId: 'v1', startFrame: 0, durationFrames: 50 });
+
+    const result = ctrl.overwriteClearSpan(
+      { start: 0, end: 50 },
+      [b],
+      new Map([['v1', [{ start: 30, end: 40 }, { start: 10, end: 20 }]]]),
+    );
+
+    expect(result).not.toBeNull();
+    const fragments = ctrl.getClips()
+      .filter((clip) => clip.id === a)
+      .map((clip) => [clip.startFrame, clip.startFrame + clip.durationFrames]);
+    expect(fragments).toEqual([[0, 10], [20, 30], [40, 50]]);
+  });
 });
