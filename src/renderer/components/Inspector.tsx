@@ -100,6 +100,24 @@ import {
   withoutTitleSizeKeyframe,
   writeTitleSizeEdit,
 } from '../lib/title-size-track';
+import {
+  TITLE_BLUR_RADIUS_MAX,
+  TITLE_BLUR_RADIUS_MIN,
+  TITLE_LINE_SPACING_MAX,
+  TITLE_LINE_SPACING_MIN,
+  TITLE_TILT_MAX_DEG,
+  TITLE_TILT_MIN_DEG,
+  titleAlignOf,
+  titleFillChoiceOf,
+  titleFontCaseOf,
+  writeTitleAlign,
+  writeTitleBlurRadius,
+  writeTitleFillMode,
+  writeTitleFontCase,
+  writeTitleLineSpacing,
+  writeTitleTilt,
+  type TitleFillChoice,
+} from '../lib/title-text-controls';
 import { curveForEditing } from '../lib/curve-editor';
 import { CurveEditor } from './CurveEditor';
 import { KeyframeLanes } from './KeyframeLanes';
@@ -377,11 +395,12 @@ export function Inspector() {
               <ShapeControls clipId={clip.id} clip={clip} controller={controller} />
             )}
 
-             {/* Variable-font axes (upstream issue #50): mechanical sliders
-                 only — one undo step per change, default clears the field so
-                 presence always means non-default (the bake-routing rule). */}
+             {/* Title text style (upstream #525/#529/#519/#330/#509): fill
+                 mode, blur, tilt, line spacing, font case, and alignment.
+                 Each row is one undoable write through
+                 lib/title-text-controls.ts. */}
             {clip.type === 'title' && (
-              <TitleVariationControls clipId={clip.id} clip={clip} controller={controller} />
+              <TitleTextStyleControls clipId={clip.id} clip={clip} controller={controller} />
             )}
 
             {/* Title color (upstream #530): the color control stays
@@ -389,6 +408,13 @@ export function Inspector() {
                 inverted hides it (upstream showsColorControl). */}
             {clip.type === 'title' && clip.titleFillMode !== 'inverted' && (
               <TitleColorControls clipId={clip.id} clip={clip} controller={controller} />
+            )}
+
+             {/* Variable-font axes (upstream issue #50): mechanical sliders
+                 only — one undo step per change, default clears the field so
+                 presence always means non-default (the bake-routing rule). */}
+            {clip.type === 'title' && (
+              <TitleVariationControls clipId={clip.id} clip={clip} controller={controller} />
             )}
 
              {/* Paired Size keyframes (upstream #535-541's Inspector Size row):
@@ -1465,6 +1491,7 @@ function GradeSlider({
   step,
   format,
   onChange,
+  ariaLabel,
 }: {
   label: string;
   value: number;
@@ -1473,6 +1500,8 @@ function GradeSlider({
   step: number;
   format: (value: number) => string;
   onChange: (value: number) => void;
+  /** Accessible name override; defaults to the color-grade wording. */
+  ariaLabel?: string;
 }) {
   return (
     <div className="flex flex-col gap-0.5">
@@ -1487,7 +1516,8 @@ function GradeSlider({
         step={step}
         value={value}
         onChange={(event) => onChange(Number(event.target.value))}
-        aria-label={`Color grade ${label.toLowerCase()}`}
+        aria-label={ariaLabel ?? `Color grade ${label.toLowerCase()}`}
+        aria-valuetext={format(value)}
         className="w-full accent-accent"
       />
     </div>
@@ -1664,7 +1694,7 @@ function ShapeControls({
  * white difference silhouette that ignores color (upstream
  * showsColorControl = fillMode != inverted).
  */
-function TitleColorControls({
+export function TitleColorControls({
   clipId,
   clip,
   controller,
@@ -1673,6 +1703,10 @@ function TitleColorControls({
   clip: Clip;
   controller: EditorController;
 }) {
+  // Inverted glyphs are a white difference silhouette that ignores color,
+  // so the row hides itself as well as at the callsite (upstream
+  // showsColorControl = fillMode != inverted).
+  if (clip.titleFillMode === 'inverted') return null;
   const footage = clip.titleFillMode === 'footage';
   const value = footage
     ? titleFootageMatteColor(clip)
@@ -1698,6 +1732,170 @@ function TitleColorControls({
           className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
         />
       </div>
+    </div>
+  );
+}
+
+/**
+ * One segmented row for a title text enum (fill mode, font case,
+ * alignment), following the CurveEditor channel picker's pattern: a
+ * labelled group of toggle buttons where the active segment is pressed.
+ * Native buttons keep every segment keyboard reachable and activatable.
+ */
+function TitleSegmentedRow<T extends string>({
+  label,
+  groupLabel,
+  value,
+  options,
+  onSelect,
+  dataAttribute,
+}: {
+  label: string;
+  groupLabel: string;
+  value: T;
+  options: readonly { value: T; label: string }[];
+  onSelect: (value: T) => void;
+  dataAttribute: string;
+}) {
+  return (
+    <div className="flex flex-col gap-0.5">
+      <span className="text-2xs text-text-muted uppercase tracking-wide">{label}</span>
+      <div role="group" aria-label={groupLabel} className="flex gap-0.5">
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            aria-pressed={option.value === value}
+            data-title-segment={option.value}
+            {...{ [dataAttribute]: option.value }}
+            onClick={() => onSelect(option.value)}
+            className={`flex-1 rounded border px-1 py-0.5 text-[9px] transition ${
+              option.value === value
+                ? 'border-surface-4 bg-surface-3 text-text-primary'
+                : 'border-surface-3 bg-surface-2 text-text-muted hover:bg-surface-3 hover:text-text-secondary'
+            }`}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const TITLE_FILL_OPTIONS: readonly { value: TitleFillChoice; label: string }[] = [
+  { value: 'color', label: 'Solid' },
+  { value: 'footage', label: 'Footage' },
+  { value: 'inverted', label: 'Inverted' },
+];
+
+const TITLE_FONT_CASE_OPTIONS = [
+  { value: 'original', label: 'Original' },
+  { value: 'upper', label: 'Upper' },
+  { value: 'lower', label: 'Lower' },
+] as const;
+
+const TITLE_ALIGN_OPTIONS = [
+  { value: 'left', label: 'Left' },
+  { value: 'center', label: 'Center' },
+  { value: 'right', label: 'Right' },
+] as const;
+
+/**
+ * Title text style (upstream #525/#529/#519/#330/#509): the fill-mode
+ * selector, blur radius, perspective tilt, line spacing, font case, and
+ * alignment rows. These fields already rendered through the shared
+ * canvas/bake/drawtext paths and were Agent-writable; this section is
+ * the Inspector surface for them.
+ *
+ * Mechanical only, mirroring the variation/color rows: segmented rows
+ * for the enums and shared GradeSliders (native range inputs, so every
+ * slider is keyboard-adjustable) for the numeric fields, each writing
+ * through one `applyClipProperties` call in `lib/title-text-controls.ts`
+ * as one undo step. Ranges and clear-at-default rules live there with
+ * the writes; the matte color row below stays the footage matte control
+ * and hides for inverted.
+ */
+export function TitleTextStyleControls({
+  clipId,
+  clip,
+  controller,
+}: {
+  clipId: string;
+  clip: Clip;
+  controller: EditorController;
+}) {
+  if (clip.type !== 'title') return null;
+  const blur = Math.max(TITLE_BLUR_RADIUS_MIN, Math.min(TITLE_BLUR_RADIUS_MAX, clip.titleBlurRadius ?? 0));
+  const tiltX = Math.max(TITLE_TILT_MIN_DEG, Math.min(TITLE_TILT_MAX_DEG, clip.titleTiltXDeg ?? 0));
+  const tiltY = Math.max(TITLE_TILT_MIN_DEG, Math.min(TITLE_TILT_MAX_DEG, clip.titleTiltYDeg ?? 0));
+  const lineSpacing = Math.max(TITLE_LINE_SPACING_MIN, Math.min(TITLE_LINE_SPACING_MAX, clip.titleLineSpacing ?? 0));
+  return (
+    <div className="flex flex-col gap-2 border-t border-white/10 pt-1">
+      <TitleSegmentedRow
+        label="Fill"
+        groupLabel="Title fill mode"
+        value={titleFillChoiceOf(clip)}
+        options={TITLE_FILL_OPTIONS}
+        onSelect={(mode) => writeTitleFillMode(controller, clipId, mode)}
+        dataAttribute="data-title-fill-mode"
+      />
+      <GradeSlider
+        label="Blur"
+        value={blur}
+        min={TITLE_BLUR_RADIUS_MIN}
+        max={TITLE_BLUR_RADIUS_MAX}
+        step={1}
+        format={(value) => `${Math.round(value)}px`}
+        ariaLabel="Title blur radius"
+        onChange={(value) => writeTitleBlurRadius(controller, clipId, value)}
+      />
+      <GradeSlider
+        label="Tilt X"
+        value={tiltX}
+        min={TITLE_TILT_MIN_DEG}
+        max={TITLE_TILT_MAX_DEG}
+        step={1}
+        format={(value) => `${Math.round(value)}°`}
+        ariaLabel="Title tilt X"
+        onChange={(value) => writeTitleTilt(controller, clipId, 'x', value)}
+      />
+      <GradeSlider
+        label="Tilt Y"
+        value={tiltY}
+        min={TITLE_TILT_MIN_DEG}
+        max={TITLE_TILT_MAX_DEG}
+        step={1}
+        format={(value) => `${Math.round(value)}°`}
+        ariaLabel="Title tilt Y"
+        onChange={(value) => writeTitleTilt(controller, clipId, 'y', value)}
+      />
+      <GradeSlider
+        label="Line spacing"
+        value={lineSpacing}
+        min={TITLE_LINE_SPACING_MIN}
+        max={TITLE_LINE_SPACING_MAX}
+        step={1}
+        format={(value) => `${Math.round(value)}px`}
+        ariaLabel="Title line spacing"
+        onChange={(value) => writeTitleLineSpacing(controller, clipId, value)}
+      />
+      <TitleSegmentedRow
+        label="Font case"
+        groupLabel="Title font case"
+        value={titleFontCaseOf(clip)}
+        options={TITLE_FONT_CASE_OPTIONS}
+        onSelect={(fontCase) => writeTitleFontCase(controller, clipId, fontCase)}
+        dataAttribute="data-title-font-case"
+      />
+      <TitleSegmentedRow
+        label="Alignment"
+        groupLabel="Title alignment"
+        value={titleAlignOf(clip)}
+        options={TITLE_ALIGN_OPTIONS}
+        onSelect={(align) => writeTitleAlign(controller, clipId, align)}
+        dataAttribute="data-title-align"
+      />
     </div>
   );
 }
