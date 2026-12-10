@@ -44,6 +44,21 @@ export interface TitleRasterOptions {
   offsetY?: number;
   logicalWidth?: number;
   logicalHeight?: number;
+  /**
+   * Difference-blend an inverted-fill silhouette onto the target instead
+   * of drawing it source-over (upstream #525: export difference-blends
+   * the white silhouette). Only the live canvas preview opts in: it
+   * draws onto already-composited pixels. Default false keeps the raw
+   * white silhouette for the other callers, which draw onto a
+   * transparent canvas and blend later — the export bake PNG
+   * (export-args applies the difference blend and the clip opacity and
+   * fades to its alpha) and the GPU-preview raster (preview-compositor
+   * selects the difference blend for the layer and applies opacity
+   * there). Baking opacity or difference into those rasters would apply
+   * them twice, and a difference drawn strip-by-strip under tilt could
+   * double-blend seam pixels into holes.
+   */
+  differenceBlendInverted?: boolean;
 }
 
 function makeLayer(width: number, height: number): { canvas: OffscreenCanvas; ctx: Ctx2D } {
@@ -276,6 +291,17 @@ export function drawTitle(
     drawSolid(lctx);
   }
 
+  // Inverted fill (upstream #525) inverts whatever is underneath the
+  // glyphs. Only the live canvas preview difference-blends here (see
+  // TitleRasterOptions.differenceBlendInverted); the bake and GPU-raster
+  // callers keep the silhouette above and blend it downstream, where
+  // export applies clip opacity to the baked alpha — here the direct
+  // draw carries the static clip opacity as globalAlpha, the same
+  // weight the solid path applies, so a half-opacity silhouette only
+  // half-inverts.
+  const invertedDifference = clip.titleFillMode === 'inverted'
+    && raster?.differenceBlendInverted === true;
+
   if (tilted) {
     // Project through the same corner math upstream's TextTiltGeometry uses,
     // pivoting on the clip box center over a full-canvas raster.
@@ -290,16 +316,43 @@ export function drawTitle(
       tiltY,
       { width: logicalWidth, height: logicalHeight },
     );
-    drawLayerWithTilt(
-      ctx, layer, corners, logicalWidth, logicalHeight, offsetX, offsetY,
-      settings.width, settings.height,
-    );
+    if (invertedDifference) {
+      // Difference is not idempotent: strips can overlap slightly at
+      // seams, so composite them onto an intermediate once (source-over)
+      // and difference-blend that single layer over the target.
+      const { canvas: tiltedLayer, ctx: tiltedCtx } = makeLayer(settings.width, settings.height);
+      if (offset) tiltedCtx.translate(offsetX, offsetY);
+      drawLayerWithTilt(
+        tiltedCtx, layer, corners, logicalWidth, logicalHeight, offsetX, offsetY,
+        settings.width, settings.height,
+      );
+      ctx.save();
+      ctx.globalAlpha = clip.opacity;
+      ctx.globalCompositeOperation = 'difference';
+      ctx.drawImage(tiltedLayer, -offsetX, -offsetY);
+      ctx.restore();
+    } else {
+      drawLayerWithTilt(
+        ctx, layer, corners, logicalWidth, logicalHeight, offsetX, offsetY,
+        settings.width, settings.height,
+      );
+    }
     if (offset) ctx.restore();
     return;
   }
 
   // Under the entry translate, drawing the padded layer at -offset puts
   // logical coords back at raster logical+offset positions.
-  withBlur(() => ctx.drawImage(layer, -offsetX, -offsetY));
+  withBlur(() => {
+    if (!invertedDifference) {
+      ctx.drawImage(layer, -offsetX, -offsetY);
+      return;
+    }
+    ctx.save();
+    ctx.globalAlpha = clip.opacity;
+    ctx.globalCompositeOperation = 'difference';
+    ctx.drawImage(layer, -offsetX, -offsetY);
+    ctx.restore();
+  });
   if (offset) ctx.restore();
 }

@@ -308,7 +308,14 @@ export class PreviewCompositor {
           scale_y: 1,
           anchor_x: 0,
           anchor_y: 0,
-          blend_mode: blendModeToIndex(clip.blendMode),
+          // Inverted fill (#525) is a title-internal effect, not the
+          // clip's blend mode: its raster is a white silhouette that
+          // export difference-blends over everything below, so this
+          // layer selects difference regardless of clip.blendMode.
+          // Every other title keeps its clip blend mode unchanged.
+          blend_mode: clip.titleFillMode === 'inverted'
+            ? blendModeToIndex('difference')
+            : blendModeToIndex(clip.blendMode),
           wipe_mode: wipe.mode,
           wipe_progress: wipe.progress,
           wipe_softness: wipe.softness,

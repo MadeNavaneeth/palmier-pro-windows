@@ -25,6 +25,8 @@ class FakeContext {
   textBaseline = 'middle';
   globalAlpha = 1;
   globalCompositeOperation = 'source-over';
+  drawImageOps: string[] = [];
+  drawImageAlphas: number[] = [];
   lineWidth = 0;
   lineJoin = 'miter';
   filter = 'none';
@@ -34,7 +36,10 @@ class FakeContext {
   fillRect(): void {}
   fillText(): void {}
   strokeText(): void {}
-  drawImage(): void {}
+  drawImage(): void {
+    this.drawImageOps.push(this.globalCompositeOperation);
+    this.drawImageAlphas.push(this.globalAlpha);
+  }
   transform(): void {}
   measureText() {
     return { width: 40 };
@@ -132,6 +137,22 @@ describe('rasterizeTitle geometry contract', () => {
     expect(result).not.toBeNull();
     expect(result).toMatchObject({ width: 1920, height: 1080, x: 0, y: 0 });
     expect(firstCanvas!.ctx.getImageDataCalls).toEqual([{ x: 0, y: 0, w: 1920, h: 1080 }]);
+  });
+
+  it('keeps an inverted raster as the raw silhouette for the GPU blend (#525)', () => {
+    // Full-canvas like every advanced title, but the raster itself must
+    // stay the opaque white silhouette drawn source-over at full alpha:
+    // preview-compositor selects the difference blend for this layer
+    // and applies clip opacity in the shader, so baking either into
+    // the raster would double-apply it (and diverge from the bake PNG
+    // export difference-blends).
+    const clip = titleClip({ titleFillMode: 'inverted', opacity: 0.5 });
+    const result = rasterizeTitle(clip, 1920, 1080);
+
+    expect(result).not.toBeNull();
+    expect(result).toMatchObject({ width: 1920, height: 1080, x: 0, y: 0 });
+    expect(firstCanvas!.ctx.drawImageOps).toEqual(['source-over']);
+    expect(firstCanvas!.ctx.drawImageAlphas).toEqual([1]);
   });
 
   it('keeps a full-canvas raster for a variable-font title (#50)', () => {

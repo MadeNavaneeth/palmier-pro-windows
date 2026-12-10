@@ -119,11 +119,13 @@ class RecordingContext {
   font = '';
   fontVariationSettings = '';
   fillStyle = '';
-  globalCompositeOperation = '';
   rects: Array<{ style: string; x: number; y: number; w: number; h: number }> = [];
   textAlign: CanvasTextAlign = 'center';
   textBaseline: CanvasTextBaseline = 'middle';
   globalAlpha = 1;
+  globalCompositeOperation = 'source-over';
+  compositeOps: string[] = [];
+  drawAlphas: number[] = [];
   filled: string[] = [];
   translated: Array<[number, number]> = [];
   transforms: number[][] = [];
@@ -135,7 +137,12 @@ class RecordingContext {
   transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
     this.transforms.push([a, b, c, d, e, f]);
   }
-  drawImage(...args: unknown[]): void { this.images.push(args.slice(-2)); this.imageCalls.push(args); }
+  drawImage(...args: unknown[]): void {
+    this.images.push(args.slice(-2));
+    this.imageCalls.push(args);
+    this.compositeOps.push(this.globalCompositeOperation);
+    this.drawAlphas.push(this.globalAlpha);
+  }
   fillRect(x = 0, y = 0, w = 0, h = 0): void {
     this.rects.push({ style: this.fillStyle, x, y, w, h });
   }
@@ -358,6 +365,102 @@ describe('drawTitle oversize raster (peak bake padding)', () => {
       const fromUnpadded = destOf(unpadded, 960, 540);
       expect(Math.abs(fromPadded.x - fromUnpadded.x)).toBeLessThan(4);
       expect(Math.abs(fromPadded.y - fromUnpadded.y)).toBeLessThan(4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('drawTitle inverted fill (#525 preview parity with export)', () => {
+  const size = { width: 1920, height: 1080 };
+
+  // Every layer canvas the stub hands out shares one recording context;
+  // the target context is the separate one passed to drawTitle.
+  function stubLayers() {
+    const layerCtx = new RecordingContext();
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return layerCtx; }
+    });
+    return layerCtx;
+  }
+
+  it('difference-blends the silhouette at the clip opacity when the preview opts in', () => {
+    const layerCtx = stubLayers();
+    try {
+      const ctx = new RecordingContext();
+      drawTitle(
+        ctx as unknown as CanvasRenderingContext2D,
+        clip({ titleFillMode: 'inverted', opacity: 0.5 }),
+        size,
+        undefined,
+        { differenceBlendInverted: true },
+      );
+      // One layer composite, with the difference operator export's
+      // blend=all_mode=difference applies, weighted by clip opacity
+      // the way export weights the baked alpha before blending.
+      expect(ctx.compositeOps).toEqual(['difference']);
+      expect(ctx.drawAlphas).toEqual([0.5]);
+      expect(layerCtx.filled).toEqual(['Hello']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps the raw silhouette source-over by default (export bake and GPU raster)', () => {
+    stubLayers();
+    try {
+      const ctx = new RecordingContext();
+      drawTitle(
+        ctx as unknown as CanvasRenderingContext2D,
+        clip({ titleFillMode: 'inverted', opacity: 0.5 }),
+        size,
+      );
+      // No difference and no baked-in opacity: downstream applies both
+      // (export-args to the PNG alpha, the GPU shader to the layer), so
+      // the raster itself must stay the opaque white silhouette.
+      expect(ctx.compositeOps).toEqual(['source-over']);
+      expect(ctx.drawAlphas).toEqual([1]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not difference-blend a non-inverted fill even when the preview opts in', () => {
+    stubLayers();
+    try {
+      const ctx = new RecordingContext();
+      drawTitle(
+        ctx as unknown as CanvasRenderingContext2D,
+        clip({ titleFillMode: 'footage' }),
+        size,
+        undefined,
+        { differenceBlendInverted: true },
+      );
+      expect(ctx.compositeOps).toEqual(['source-over']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('difference-blends a tilted inverted title once, not per strip', () => {
+    const layerCtx = stubLayers();
+    try {
+      const ctx = new RecordingContext();
+      drawTitle(
+        ctx as unknown as CanvasRenderingContext2D,
+        clip({ titleFillMode: 'inverted', titleTiltYDeg: 20, opacity: 0.75 }),
+        size,
+        undefined,
+        { differenceBlendInverted: true },
+      );
+      // Strips composite source-over onto the intermediate layer...
+      expect(layerCtx.compositeOps.length).toBeGreaterThan(1);
+      expect(new Set(layerCtx.compositeOps)).toEqual(new Set(['source-over']));
+      // ...and the target sees exactly one difference draw, so seam
+      // overlaps cannot double-invert a pixel back to the backdrop.
+      expect(ctx.compositeOps).toEqual(['difference']);
+      expect(ctx.drawAlphas).toEqual([0.75]);
+      expect(ctx.imageCalls).toHaveLength(1);
     } finally {
       vi.unstubAllGlobals();
     }
