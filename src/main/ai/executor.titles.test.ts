@@ -81,6 +81,130 @@ describe('add_texts tool (R3)', () => {
   });
 });
 
+describe('title alignment anchors (#509/#507)', () => {
+  // Default project is 1920x1080 and title boxes start full-canvas
+  // (0, 0, 1920, 1080), so centre-aligned anchor (0.5, 0.5).
+  async function timelineTitle(executor: ToolExecutor, clipId: string) {
+    const result = await executor.execute('get_timeline', {});
+    expect(result.success).toBe(true);
+    const clips = (result.data as { clips: Array<Record<string, unknown>> }).clips;
+    return clips.find((c) => c.id === clipId)!;
+  }
+
+  it('add_texts x/y position the aligned anchor and round-trip via get_timeline', async () => {
+    const { editor, executor } = executorWithTracks();
+    const result = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Anchored',
+        align: 'left', x: 0.25, y: 0.75,
+      }],
+    });
+    expect(result.success).toBe(true);
+    const clip = editor.getClips().find((c) => c.type === 'title')!;
+    // Left anchor: box starts at x = 0.25 * 1920; y centres the box on 0.75 * 1080.
+    expect(clip.x).toBeCloseTo(480);
+    expect(clip.y).toBeCloseTo(810 - 540);
+
+    const readback = await timelineTitle(executor, clip.id);
+    expect(readback.anchorX).toBeCloseTo(0.25);
+    expect(readback.anchorY).toBeCloseTo(0.75);
+    // The raw pixel box is still reported alongside the anchor.
+    expect(readback.x).toBeCloseTo(480);
+  });
+
+  it('add_texts centre/right anchors convert through the box centre/edge', async () => {
+    const { editor, executor } = executorWithTracks();
+    await executor.execute('add_texts', {
+      entries: [
+        { trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Centred', x: 0.25, y: 0.5 },
+        { trackId: 'v1', startFrame: 60, durationFrames: 30, text: 'Right', align: 'right', x: 0.8, y: 0.5 },
+      ],
+    });
+    const [centred, right] = editor.getClips().filter((c) => c.type === 'title');
+    expect(centred.x).toBeCloseTo(480 - 960); // centre at 480
+    expect(right.x + right.width).toBeCloseTo(0.8 * 1920); // right edge at 1536
+    expect((await timelineTitle(executor, centred.id)).anchorX).toBeCloseTo(0.25);
+    expect((await timelineTitle(executor, right.id)).anchorX).toBeCloseTo(0.8);
+  });
+
+  it('add_texts with only y defaults x to the centred 0.5 anchor', async () => {
+    const { editor, executor } = executorWithTracks();
+    await executor.execute('add_texts', {
+      entries: [{ trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Half', y: 0.25 }],
+    });
+    const clip = editor.getClips().find((c) => c.type === 'title')!;
+    expect(clip.x).toBeCloseTo(0); // full-canvas box already centred at 0.5
+    expect(clip.y).toBeCloseTo(270 - 540);
+    expect((await timelineTitle(executor, clip.id)).anchorX).toBeCloseTo(0.5);
+  });
+
+  it('set_title_text align preserves the anchor; text changes keep it too', async () => {
+    const { editor, executor } = executorWithTracks();
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Movable', startFrame: 0, durationFrames: 30 });
+    // Centre anchor at 0.25: box centre lands at 480.
+    expect((await executor.execute('set_title_text', { clipId: id, x: 0.25 })).success).toBe(true);
+    expect(editor.getClips().find((c) => c.id === id)!.x).toBeCloseTo(480 - 960);
+
+    // Align change without x: the anchor point stays at 0.25.
+    expect((await executor.execute('set_title_text', { clipId: id, align: 'left' })).success).toBe(true);
+    const left = editor.getClips().find((c) => c.id === id)!;
+    expect(left.titleAlign).toBe('left');
+    expect(left.x).toBeCloseTo(480);
+
+    // Content change (auto-fit at render) does not drift the anchor.
+    expect((await executor.execute('set_title_text', { clipId: id, text: 'A much longer title now' })).success).toBe(true);
+    const after = editor.getClips().find((c) => c.id === id)!;
+    expect(after.x).toBeCloseTo(480);
+    expect((await timelineTitle(executor, id)).anchorX).toBeCloseTo(0.25);
+  });
+
+  it('groups creation and anchor styling into one undo step per entry', async () => {
+    const { editor, executor } = executorWithTracks();
+    const result = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'One undo',
+        align: 'left', x: 0.25,
+      }],
+    });
+    expect(result.success).toBe(true);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(1);
+    // A single undo removes the whole entry (creation + position), not
+    // just the position with the title left behind.
+    expect(editor.undo()).toBe(true);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(0);
+    expect(editor.undo()).toBe(false);
+  });
+
+  it('rejects unknown fields at the add_texts root before creating anything', async () => {
+    const { editor, executor } = executorWithTracks();
+    const result = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Valid entry',
+      }],
+      width: 123,
+    });
+    expect(result.success).toBe(false);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(0);
+  });
+
+  it('rejects legacy width/height fields before any mutation (#507)', async () => {
+    const { editor, executor } = executorWithTracks();
+    const add = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Bad box', width: 0.5,
+      }],
+    });
+    expect(add.success).toBe(false);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(0);
+
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Keep me', startFrame: 0, durationFrames: 30 });
+    const before = { ...editor.getClips().find((c) => c.id === id)! };
+    const update = await executor.execute('set_title_text', { clipId: id, height: 0.5 });
+    expect(update.success).toBe(false);
+    expect(editor.getClips().find((c) => c.id === id)).toMatchObject(before);
+  });
+});
+
 describe('set_title_text tool (R3)', () => {
   it('updates text without touching timing', async () => {
     const { editor, executor } = executorWithTracks();

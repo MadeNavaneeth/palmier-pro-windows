@@ -127,6 +127,7 @@ class RecordingContext {
   compositeOps: string[] = [];
   drawAlphas: number[] = [];
   filled: string[] = [];
+  drawnText: Array<{ text: string; x: number; y: number }> = [];
   translated: Array<[number, number]> = [];
   transforms: number[][] = [];
   images: unknown[][] = [];
@@ -146,8 +147,9 @@ class RecordingContext {
   fillRect(x = 0, y = 0, w = 0, h = 0): void {
     this.rects.push({ style: this.fillStyle, x, y, w, h });
   }
-  fillText(text: string): void {
+  fillText(text: string, x = 0, y = 0): void {
     this.filled.push(text);
+    this.drawnText.push({ text, x, y });
   }
   strokeText(): void {}
   measureText() {
@@ -186,6 +188,44 @@ describe('drawTitle variable-font axes (#50)', () => {
       size,
     );
     expect(defaults.fontVariationSettings).toBe('');
+  });
+});
+
+describe('drawTitle alignment anchors (#509)', () => {
+  const size = { width: 1920, height: 1080 };
+
+  it('draws at the box edge/centre per alignment, not always the centre', () => {
+    // Box x=100 width=400 (centre 300), height 200 (centreY 100).
+    for (const [align, anchorX] of [['left', 100], ['center', 300], ['right', 500]] as const) {
+      const ctx = new RecordingContext();
+      drawTitle(
+        ctx as unknown as CanvasRenderingContext2D,
+        clip({ x: 100, y: 0, width: 400, height: 200, titleAlign: align }),
+        size,
+      );
+      expect(ctx.textAlign).toBe(align);
+      expect(ctx.drawnText).toEqual([{ text: 'Hello', x: anchorX, y: 100 }]);
+    }
+  });
+
+  it('hugs the background box to the measured block at the anchor', () => {
+    // measureText width is 40 in the recording context; padding default 8.
+    const left = new RecordingContext();
+    drawTitle(
+      left as unknown as CanvasRenderingContext2D,
+      clip({ x: 100, width: 400, titleAlign: 'left', titleBackgroundColor: '#00000080' }),
+      size,
+    );
+    expect(left.rects[0].x).toBe(100 - 8);
+    expect(left.rects[0].w).toBe(40 + 16);
+
+    const right = new RecordingContext();
+    drawTitle(
+      right as unknown as CanvasRenderingContext2D,
+      clip({ x: 100, width: 400, titleAlign: 'right', titleBackgroundColor: '#00000080' }),
+      size,
+    );
+    expect(right.rects[0].x).toBe(500 - 40 - 8);
   });
 });
 

@@ -70,6 +70,9 @@ import { mergeChromaKey } from '../../shared/editor/chroma-key';
 import {
   applyTitleFillMode,
   sanitizeTitleText,
+  titleAlignOf,
+  titleAnchorNormalized,
+  titleBoxOriginForAnchor,
   sanitizeTitleVariationItal,
   sanitizeTitleVariationSlnt,
   sanitizeTitleVariationWdth,
@@ -876,6 +879,15 @@ export class ToolExecutor {
           success: true,
           data: {
             ...timeline,
+            // Title readback carries the normalized alignment-relative
+            // anchor (#509) alongside the raw pixel box, so agents can
+            // read back exactly the x/y they set. Copies only — the
+            // project clips themselves are never annotated.
+            clips: timeline.clips.map((clip) => {
+              if (clip.type !== 'title') return clip;
+              const anchor = titleAnchorNormalized(clip, project.settings.width, project.settings.height);
+              return { ...clip, anchorX: anchor.x, anchorY: anchor.y };
+            }),
             settings: project.settings,
             width: project.settings.width,
             height: project.settings.height,
@@ -1108,89 +1120,115 @@ export class ToolExecutor {
           const results: Array<{ clipId: string; text: string }> = [];
           const errors: string[] = [];
           for (const entry of args.entries) {
-            const clipId = this.editor.addTitleClip({
-              trackId: entry.trackId,
-              startFrame: entry.startFrame,
-              durationFrames: entry.durationFrames,
-              text: entry.text,
+            // Creation + styling are ONE undo step per entry (#509 review):
+            // an x/y-only entry used to publish "Add title" then "Style
+            // title", so one undo restored the position but kept the title.
+            const clipId = this.editor.transaction('Add title', () => {
+              const newClipId = this.editor.addTitleClip({
+                trackId: entry.trackId,
+                startFrame: entry.startFrame,
+                durationFrames: entry.durationFrames,
+                text: entry.text,
+              });
+              if (!newClipId) return '';
+              const styleFields = [
+                entry.fontSize !== undefined, entry.color !== undefined,
+                entry.bold !== undefined, entry.fontFamily !== undefined,
+                entry.align !== undefined, entry.x !== undefined, entry.y !== undefined,
+                entry.backgroundColor !== undefined,
+                entry.backgroundPadding !== undefined, entry.lineSpacing !== undefined,
+                entry.fontCase !== undefined, entry.fillMode !== undefined,
+                entry.blurRadius !== undefined, entry.tiltX !== undefined,
+                entry.tiltY !== undefined,
+                entry.variationWght !== undefined, entry.variationWdth !== undefined,
+                entry.variationSlnt !== undefined, entry.variationItal !== undefined,
+              ];
+              if (styleFields.some(Boolean)) {
+                this.editor.applyClipProperties([newClipId], 'Style title', (draft) => {
+                  if (entry.fontSize !== undefined) {
+                    draft.titleSizeRatio = entry.fontSize / this.editor.getProject().settings.height;
+                  }
+                  if (entry.color !== undefined) draft.titleColor = entry.color;
+                  if (entry.bold !== undefined) draft.titleBold = entry.bold;
+                  if (entry.fontFamily !== undefined) draft.titleFontFamily = entry.fontFamily;
+                  if (entry.align !== undefined) {
+                    draft.titleAlign = entry.align as 'left' | 'center' | 'right';
+                  }
+                  // Alignment-relative anchor (#509): when either coordinate
+                  // is set, the omitted one defaults to the centred 0.5
+                  // (upstream's centred add defaults); with neither set the
+                  // default full-canvas box is left untouched. The box
+                  // width/height never change here (#507 fitted sizes).
+                  if (entry.x !== undefined || entry.y !== undefined) {
+                    const settings = this.editor.getProject().settings;
+                    const origin = titleBoxOriginForAnchor(
+                      draft,
+                      { x: entry.x ?? 0.5, y: entry.y ?? 0.5 },
+                      titleAlignOf(draft),
+                      settings.width,
+                      settings.height,
+                    );
+                    draft.x = origin.x;
+                    draft.y = origin.y;
+                  }
+                  if (entry.backgroundColor !== undefined) {
+                    draft.titleBackgroundColor = entry.backgroundColor;
+                  }
+                  if (entry.backgroundPadding !== undefined) {
+                    draft.titleBackgroundPadding = entry.backgroundPadding;
+                  }
+                  if (entry.lineSpacing !== undefined) draft.titleLineSpacing = entry.lineSpacing;
+                  if (entry.fontCase !== undefined) draft.titleFontCase = entry.fontCase;
+                  // Absent stays solid; there is no explicit color entry here.
+                  // Absent stays solid; there is no explicit color entry here.
+                  // Upstream #530: entering footage stamps the matte into
+                  // the text color (entry.color here, else black).
+                  if (entry.fillMode !== undefined) {
+                    applyTitleFillMode(draft, entry.fillMode, entry.color);
+                  }
+                  if (entry.blurRadius !== undefined) {
+                    // 0 clears rather than storing a no-op radius.
+                    if (entry.blurRadius === 0) delete draft.titleBlurRadius;
+                    else draft.titleBlurRadius = entry.blurRadius;
+                  }
+                  if (entry.tiltX !== undefined) {
+                    if (entry.tiltX === 0) delete draft.titleTiltXDeg;
+                    else draft.titleTiltXDeg = entry.tiltX;
+                  }
+                  if (entry.tiltY !== undefined) {
+                    if (entry.tiltY === 0) delete draft.titleTiltYDeg;
+                    else draft.titleTiltYDeg = entry.tiltY;
+                  }
+                  // Variable-font axes (#50): sanitize maps defaults (400/100/
+                  // 0/0) to undefined, so a default clears like blur/tilt zeros.
+                  if (entry.variationWght !== undefined) {
+                    const clean = sanitizeTitleVariationWght(entry.variationWght);
+                    if (clean === undefined) delete draft.titleVariationWght;
+                    else draft.titleVariationWght = clean;
+                  }
+                  if (entry.variationWdth !== undefined) {
+                    const clean = sanitizeTitleVariationWdth(entry.variationWdth);
+                    if (clean === undefined) delete draft.titleVariationWdth;
+                    else draft.titleVariationWdth = clean;
+                  }
+                  if (entry.variationSlnt !== undefined) {
+                    const clean = sanitizeTitleVariationSlnt(entry.variationSlnt);
+                    if (clean === undefined) delete draft.titleVariationSlnt;
+                    else draft.titleVariationSlnt = clean;
+                  }
+                  if (entry.variationItal !== undefined) {
+                    const clean = sanitizeTitleVariationItal(entry.variationItal);
+                    if (clean === undefined) delete draft.titleVariationItal;
+                    else draft.titleVariationItal = clean;
+                  }
+                  return true;
+                });
+              }
+            return newClipId;
             });
             if (!clipId) {
               errors.push(`entries[${results.length}]: could not place title on track "${entry.trackId}".`);
               continue;
-            }
-            const styleFields = [
-              entry.fontSize !== undefined, entry.color !== undefined,
-              entry.bold !== undefined, entry.fontFamily !== undefined,
-              entry.align !== undefined, entry.backgroundColor !== undefined,
-              entry.backgroundPadding !== undefined, entry.lineSpacing !== undefined,
-              entry.fontCase !== undefined, entry.fillMode !== undefined,
-              entry.blurRadius !== undefined, entry.tiltX !== undefined,
-              entry.tiltY !== undefined,
-              entry.variationWght !== undefined, entry.variationWdth !== undefined,
-              entry.variationSlnt !== undefined, entry.variationItal !== undefined,
-            ];
-            if (styleFields.some(Boolean)) {
-              this.editor.applyClipProperties([clipId], 'Style title', (draft) => {
-                if (entry.fontSize !== undefined) {
-                  draft.titleSizeRatio = entry.fontSize / this.editor.getProject().settings.height;
-                }
-                if (entry.color !== undefined) draft.titleColor = entry.color;
-                if (entry.bold !== undefined) draft.titleBold = entry.bold;
-                if (entry.fontFamily !== undefined) draft.titleFontFamily = entry.fontFamily;
-                if (entry.align !== undefined) {
-                  draft.titleAlign = entry.align as 'left' | 'center' | 'right';
-                }
-                if (entry.backgroundColor !== undefined) {
-                  draft.titleBackgroundColor = entry.backgroundColor;
-                }
-                if (entry.backgroundPadding !== undefined) {
-                  draft.titleBackgroundPadding = entry.backgroundPadding;
-                }
-                if (entry.lineSpacing !== undefined) draft.titleLineSpacing = entry.lineSpacing;
-                if (entry.fontCase !== undefined) draft.titleFontCase = entry.fontCase;
-                // Absent stays solid; there is no explicit color entry here.
-                // Upstream #530: entering footage stamps the matte into
-                // the text color (entry.color here, else black).
-                if (entry.fillMode !== undefined) {
-                  applyTitleFillMode(draft, entry.fillMode, entry.color);
-                }
-                if (entry.blurRadius !== undefined) {
-                  // 0 clears rather than storing a no-op radius.
-                  if (entry.blurRadius === 0) delete draft.titleBlurRadius;
-                  else draft.titleBlurRadius = entry.blurRadius;
-                }
-                if (entry.tiltX !== undefined) {
-                  if (entry.tiltX === 0) delete draft.titleTiltXDeg;
-                  else draft.titleTiltXDeg = entry.tiltX;
-                }
-                if (entry.tiltY !== undefined) {
-                  if (entry.tiltY === 0) delete draft.titleTiltYDeg;
-                  else draft.titleTiltYDeg = entry.tiltY;
-                }
-                // Variable-font axes (#50): sanitize maps defaults (400/100/
-                // 0/0) to undefined, so a default clears like blur/tilt zeros.
-                if (entry.variationWght !== undefined) {
-                  const clean = sanitizeTitleVariationWght(entry.variationWght);
-                  if (clean === undefined) delete draft.titleVariationWght;
-                  else draft.titleVariationWght = clean;
-                }
-                if (entry.variationWdth !== undefined) {
-                  const clean = sanitizeTitleVariationWdth(entry.variationWdth);
-                  if (clean === undefined) delete draft.titleVariationWdth;
-                  else draft.titleVariationWdth = clean;
-                }
-                if (entry.variationSlnt !== undefined) {
-                  const clean = sanitizeTitleVariationSlnt(entry.variationSlnt);
-                  if (clean === undefined) delete draft.titleVariationSlnt;
-                  else draft.titleVariationSlnt = clean;
-                }
-                if (entry.variationItal !== undefined) {
-                  const clean = sanitizeTitleVariationItal(entry.variationItal);
-                  if (clean === undefined) delete draft.titleVariationItal;
-                  else draft.titleVariationItal = clean;
-                }
-                return true;
-              });
             }
             results.push({ clipId, text: entry.text });
           }
@@ -1270,7 +1308,13 @@ export class ToolExecutor {
           if (args.text !== undefined && !sanitizeTitleText(args.text)) {
             return { success: false, error: 'Title text is invalid.' };
           }
-          const styleFields = [args.fontSize, args.color, args.bold, args.fontFamily, args.backgroundColor, args.backgroundPadding, args.lineSpacing, args.fontCase, args.fillMode, args.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal];
+          const styleFields = [args.fontSize, args.color, args.bold, args.fontFamily, args.align, args.x, args.y, args.backgroundColor, args.backgroundPadding, args.lineSpacing, args.fontCase, args.fillMode, args.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal];
+          // Capture the pre-edit anchor (#509): content/style changes refit
+          // the measured text (renderers fit every frame), and an align
+          // change without x must keep this anchor point, exactly as
+          // upstream preserves it across auto-fit and layout changes.
+          const anchorSettings = this.editor.getProject().settings;
+          const originalAnchor = titleAnchorNormalized(clip, anchorSettings.width, anchorSettings.height);
           // One tool call is one undo step: text and style land together, so a
           // single undo reverts both. A scope collecting only one command
           // publishes it as-is, so a text-only or style-only call keeps its
@@ -1289,6 +1333,21 @@ export class ToolExecutor {
               if (args.color !== undefined) draft.titleColor = args.color;
               if (args.bold !== undefined) draft.titleBold = args.bold;
               if (args.fontFamily !== undefined) draft.titleFontFamily = args.fontFamily;
+              if (args.align !== undefined) draft.titleAlign = args.align;
+              if (args.align !== undefined || args.x !== undefined || args.y !== undefined) {
+                const origin = titleBoxOriginForAnchor(
+                  draft,
+                  {
+                    x: args.x ?? originalAnchor.x,
+                    y: args.y ?? originalAnchor.y,
+                  },
+                  titleAlignOf(draft),
+                  anchorSettings.width,
+                  anchorSettings.height,
+                );
+                draft.x = origin.x;
+                draft.y = origin.y;
+              }
               if (args.backgroundColor !== undefined) {
                 // Explicit null is the documented way to remove the box, so
                 // the field is cleared rather than stored as null.

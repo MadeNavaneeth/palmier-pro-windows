@@ -10,7 +10,7 @@ import { useTimelineStore } from '../store/timeline';
 import { drawTitle } from '../engine/title-render';
 import { drawShapeBox } from '../engine/shape-render';
 import { hasShapeContent } from '../../shared/editor/shape';
-import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale, titleAnchorXPx } from '../../shared/editor/title';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
@@ -247,6 +247,20 @@ export async function bakeExportLayers(
         }
       }
       const clip = representative;
+      // Clip geometry is project pixels; the bake canvas is output
+      // pixels. Scale positional geometry (x/y/width/height, hence the
+      // anchor) into output pixels so anchors land correctly at
+      // non-project-size exports; font size and tilt keep the logical
+      // export dims drawTitle already receives. Scale is 1 at project size.
+      const geomScaleX = project.settings.width > 0 ? width / project.settings.width : 1;
+      const geomScaleY = project.settings.height > 0 ? height / project.settings.height : 1;
+      const bakeClip = geomScaleX === 1 && geomScaleY === 1 ? clip : {
+        ...clip,
+        x: clip.x * geomScaleX,
+        y: clip.y * geomScaleY,
+        width: clip.width * geomScaleX,
+        height: clip.height * geomScaleY,
+      };
       const floorScale = Math.min(...floors);
       let bakeW = width;
       let bakeH = height;
@@ -265,7 +279,7 @@ export async function bakeExportLayers(
         // Glyphs at the peak factor can overflow the export frame while
         // still being visible warped down to smaller factors -- an
         // export-size bake would clip those pixels permanently. Pad the
-        // bake canvas about the clip centre by peak/min (the largest
+        // bake canvas about the title anchor by peak/min (the largest
         // magnification any visible glyph undergoes), capped at 64MP
         // (the gated-pad precedent in export-args), and carry the raster
         // size/origin to the graph with the layer.
@@ -275,8 +289,11 @@ export async function bakeExportLayers(
         if (ratio > 1) {
           bakeW = Math.ceil(width * ratio);
           bakeH = Math.ceil(height * ratio);
-          const centerX = clip.x + clip.width / 2;
-          const centerY = clip.y + clip.height / 2;
+          // Pad about the shared alignment anchor (#509), matching the
+          // warp pivot in export-args: glyphs grow from the anchor, so
+          // the oversize bake must cover the range from the anchor.
+          const centerX = titleAnchorXPx(bakeClip);
+          const centerY = bakeClip.y + bakeClip.height / 2;
           padLeft = Math.min(bakeW - width, Math.max(0, Math.round((ratio - 1) * centerX)));
           padTop = Math.min(bakeH - height, Math.max(0, Math.round((ratio - 1) * centerY)));
           meta = {
@@ -295,7 +312,7 @@ export async function bakeExportLayers(
       // coords (including out-of-frame ones, on BOTH the solid and the
       // layered paths) land at +pad in the oversize raster, while font
       // sizing and tilt projection keep using the logical export size.
-      drawTitle(targetCtx, clip, { width: bakeW, height: bakeH }, peak?.frame, {
+      drawTitle(targetCtx, bakeClip, { width: bakeW, height: bakeH }, peak?.frame, {
         offsetX: padLeft,
         offsetY: padTop,
         logicalWidth: width,
