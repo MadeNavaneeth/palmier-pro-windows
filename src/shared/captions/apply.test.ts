@@ -272,6 +272,8 @@ describe('applyCaptionCues (#91/#39 wiring)', () => {
 // pre-caption timeline end; 0 disables both. Budget frames floor like
 // upstream's maximumGapFrames. Windows generated title clips carry no
 // per-word timings, so upstream's word-cycle extension has no analogue.
+// Overlaps resolve first (upstream #476 pass refined by #506), even at a
+// zero budget; see the overlap tables below.
 
 describe('generation timing (#510)', () => {
   const at = (startFrame: number, durationFrames: number) => ({ startFrame, durationFrames });
@@ -326,20 +328,61 @@ describe('generation timing (#510)', () => {
     expect(durations(rows)).toEqual([16]);
   });
 
-  it('leaves overlapping placements exact (negative gaps never close, no final hold)', () => {
-    // Timeline room exists (end 100), so only the overlap guard can keep
-    // the final caption at 10 frames instead of holding it to 25.
+  // Overlap resolution (upstream adjustedCaptionTiming, #476 refined by
+  // #506): overlaps resolve BEFORE gap closing, even at a zero budget, and
+  // no caption is dropped. Tables mirror upstream's CaptionSpecBuilderTests
+  // overlap cases, with placement durations standing in for spec durations.
+  it.each([
+    // [placements, closeGapSec, timelineEndFrame, expected] with starts, durations
+    // trimsOverlapsWhenGapClosingIsDisabled: wider overlap truncates previous.
+    [[[0, 21], [20, 21]], 0, 1000, [[0, 20], [20, 21]]],
+    // shorterPreviousCaptionOwnsOverlappingFrames: 1-frame collision, the
+    // shorter original owns it, so the next caption shifts preserving its end.
+    [[[0, 5], [4, 21]], 0, 1000, [[0, 5], [5, 20]]],
+    // shorterNextCaptionOwnsOverlappingFrames: 1-frame overlap but the
+    // previous is longer, so the previous truncates at the next start.
+    [[[0, 21], [20, 5]], 0, 1000, [[0, 20], [20, 5]]],
+    // laterCaptionWinsEqualDurationTie: equal originals truncate previous.
+    [[[0, 5], [4, 5]], 0, 1000, [[0, 4], [4, 5]]],
+    // sameFrameCaptionsRemainSeparateAndCapped: previous capped to 1 frame,
+    // next shifted to the previous end preserving its own end.
+    [[[0, 21], [0, 5]], 0, 1000, [[0, 1], [1, 4]]],
+    // sameFrameCollisionChainPreservesEveryCaption.
+    [[[0, 3], [0, 2], [0, 1]], 0, 1000, [[0, 1], [1, 1], [2, 1]]],
+    // trimsNestedOverlapsWithoutExtendingAcrossALongGap (default 0.5s budget,
+    // timeline end 61): outer truncates at the nested start, the 16-frame gap
+    // exceeds the 15-frame budget, and the final caption holds 9 frames.
+    [[[0, 21], [10, 5], [31, 21]], 0.5, 61, [[0, 10], [10, 5], [31, 30]]],
+  ])('resolves overlaps per upstream (%j)', (placements, sec, timelineEndFrame, expected) => {
+    const rows = adjustCaptionPlacements(
+      (placements as Array<[number, number]>).map(([s, d]) => at(s, d)),
+      { closeGapSec: sec as number, fps: 30, timelineEndFrame: timelineEndFrame as number },
+    );
+    expect(rows).toEqual(
+      (expected as Array<[number, number]>).map(([s, d]) => at(s, d)),
+    );
+  });
+
+  it('resolves overlaps before the final hold (no earlier overlap suppresses it)', () => {
+    // Wider overlap truncates the first caption at the second start, then
+    // the final caption holds the full 15-frame budget into the room left.
     const rows = adjustCaptionPlacements(
       [at(0, 30), at(20, 10)],
       { closeGapSec: 0.5, fps: 30, timelineEndFrame: 100 },
     );
-    expect(rows).toEqual([at(0, 30), at(20, 10)]);
-    // An earlier caption wholly containing the final one counts too.
-    const containing = adjustCaptionPlacements(
-      [at(0, 100), at(20, 10)],
-      { closeGapSec: 0.5, fps: 30, timelineEndFrame: 100 },
-    );
-    expect(containing).toEqual([at(0, 100), at(20, 10)]);
+    expect(rows).toEqual([at(0, 20), at(20, 25)]);
+  });
+
+  it('places overlapping generated cues without overlap on the timeline', () => {
+    const editor = new EditorController();
+    const result = applyCaptionCues(editor, [
+      { startSec: 0, endSec: 1, text: 'one' },
+      { startSec: 0.9, endSec: 1.6, text: 'two' },
+    ]);
+    // Placements [0,30] and [27,21]: the overlap truncates 'one' at 27;
+    // the empty timeline gives the final hold no room.
+    expect(captionClips(editor, result.trackId).map((c) => [c.startFrame, c.durationFrames]))
+      .toEqual([[0, 27], [27, 21]]);
   });
 
   it('applies gap closing on the generation path, capped by the timeline end', () => {
