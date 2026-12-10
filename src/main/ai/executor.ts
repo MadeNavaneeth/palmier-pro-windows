@@ -3933,9 +3933,13 @@ export class ToolExecutor {
    * frames that no longer hold that speech.
    */
   getTranscriptDocumentForIndex(): TranscriptDocumentResult {
-    const fps = this.editor.getProject().settings.fps;
+    const project = this.editor.getProject();
+    const fps = project.settings.fps;
+    const projectUpdatedAt = project.updatedAt;
     const session = this.lastTranscriptSession;
-    if (!session) return { rows: [], fps, trackId: null, reason: 'no-session' };
+    if (!session) {
+      return { rows: [], fps, trackId: null, reason: 'no-session', timelineId: null, projectUpdatedAt };
+    }
     const trackId = session.scope.kind === 'track' ? session.scope.trackId : null;
     const targets = (session.scope.kind === 'track'
       ? resolveTrackTranscriptionTargets(this.editor.getClips(), this.editor.getMedia(), session.scope.trackId)
@@ -3947,7 +3951,9 @@ export class ToolExecutor {
       fps,
       targets,
     });
-    if (stale) return { rows: [], fps, trackId, reason: stale };
+    if (stale) {
+      return { rows: [], fps, trackId, reason: stale, timelineId: session.timelineId, projectUpdatedAt };
+    }
     if (this.transcriptDocumentCache?.session !== session) {
       this.transcriptDocumentCache = {
         session,
@@ -3955,7 +3961,14 @@ export class ToolExecutor {
       };
     }
     const rows = this.transcriptDocumentCache.rows;
-    return { rows, fps: session.fps, trackId, reason: rows.length === 0 ? 'empty' : null };
+    return {
+      rows,
+      fps: session.fps,
+      trackId,
+      reason: rows.length === 0 ? 'empty' : null,
+      timelineId: session.timelineId,
+      projectUpdatedAt,
+    };
   }
 
   /**

@@ -118,6 +118,53 @@ export function pickTranscriptSourceDocument(
   return usableDominant ?? captions[0];
 }
 
+export interface DominantDocumentExpectation {
+  projectUpdatedAt: string;
+  timelineId: string | null;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+
+/**
+ * Load the dominant document bound to one renderer snapshot. Main's
+ * mirror trails renderer edits by the sync debounce, and main does not
+ * know the renderer's active timeline, so a result is adopted only
+ * when its projectUpdatedAt and timelineId stamps match the snapshot
+ * the load started from; a lagged answer is retried until the mirror
+ * catches up (bounded), then the panel falls back. A snapshot that
+ * moved mid-load (isStale) abandons the load instead of adopting rows
+ * for the previous view.
+ */
+export async function loadDominantTranscriptDocument(
+  load: () => Promise<unknown>,
+  expected: DominantDocumentExpectation,
+  isStale: () => boolean,
+  options: { maxAttempts?: number; retryDelayMs?: number } = {},
+): Promise<TranscriptIndexDocument | null> {
+  const maxAttempts = options.maxAttempts ?? 12;
+  const retryDelayMs = options.retryDelayMs ?? 75;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (isStale()) return null;
+    let result: unknown;
+    try {
+      result = await load();
+    } catch {
+      return null;
+    }
+    if (isStale()) return null;
+    const stamps = (typeof result === 'object' && result !== null ? result : {}) as {
+      projectUpdatedAt?: unknown;
+      timelineId?: unknown;
+    };
+    if (stamps.projectUpdatedAt === expected.projectUpdatedAt
+      && stamps.timelineId === expected.timelineId) {
+      return transcriptIndexDocumentFromResult(result);
+    }
+    if (attempt + 1 < maxAttempts) await sleep(retryDelayMs);
+  }
+  return null;
+}
+
 function compareRows(a: TranscriptIndexRow, b: TranscriptIndexRow): number {
   return a.startFrame - b.startFrame || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
@@ -264,30 +311,36 @@ export function TranscriptIndexBrowser({
   const listRef = useRef<HTMLUListElement>(null);
 
   // Refetch the dominant document on mount and whenever the project
-  // changes under it (a placing transcribe lands captions and bumps
-  // updatedAt; a transcriptOnly refresh is picked up on the next mount
-  // or project change). Playhead moves do not bump updatedAt, so
-  // playback never spams the seam.
+  // or the active timeline changes under it (a placing transcribe lands
+  // captions and bumps updatedAt; opening a nested timeline changes the
+  // scope without one). Playhead moves do not bump updatedAt, so
+  // playback never spams the seam. Rows are cleared on every snapshot
+  // change and only re-adopted from a result stamped with that exact
+  // snapshot, because main's mirror trails renderer edits and main does
+  // not know this window's active timeline.
   const projectUpdatedAt = useTimelineStore((s) => s.project.updatedAt);
+  const activeTimelineId = useTimelineStore((s) => s.activeTimelineId);
   useEffect(() => {
     if (dominantDocumentProp !== undefined) return;
+    setFetchedDominant(null);
     let cancelled = false;
     const load = window.palmier?.editor?.getTranscriptDocument;
-    if (typeof load !== 'function') {
-      setFetchedDominant(null);
-      return;
-    }
-    load()
-      .then((result: unknown) => {
-        if (!cancelled) setFetchedDominant(transcriptIndexDocumentFromResult(result));
-      })
-      .catch(() => {
-        if (!cancelled) setFetchedDominant(null);
+    if (typeof load !== 'function') return;
+    const expected = { projectUpdatedAt, timelineId: activeTimelineId };
+    const isStale = () => {
+      if (cancelled) return true;
+      const state = useTimelineStore.getState();
+      return state.project.updatedAt !== expected.projectUpdatedAt
+        || state.activeTimelineId !== expected.timelineId;
+    };
+    void loadDominantTranscriptDocument(load, expected, isStale)
+      .then((document) => {
+        if (!isStale()) setFetchedDominant(document);
       });
     return () => {
       cancelled = true;
     };
-  }, [dominantDocumentProp, projectUpdatedAt]);
+  }, [dominantDocumentProp, projectUpdatedAt, activeTimelineId]);
 
   const dominantDocument = dominantDocumentProp !== undefined ? dominantDocumentProp : fetchedDominant;
   const documents = useMemo(

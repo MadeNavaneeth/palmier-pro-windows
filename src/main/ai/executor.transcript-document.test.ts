@@ -70,7 +70,8 @@ describe('getTranscriptDocumentForIndex (Index primary source seam)', () => {
     const h = harness();
     h.place(900);
     expect(h.executor.getTranscriptDocumentForIndex()).toEqual({
-      rows: [], fps: 30, trackId: null, reason: 'no-session',
+      rows: [], fps: 30, trackId: null, reason: 'no-session', timelineId: null,
+      projectUpdatedAt: expect.any(String),
     });
   });
 

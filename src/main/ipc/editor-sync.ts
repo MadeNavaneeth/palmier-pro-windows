@@ -844,7 +844,7 @@ export function registerEditorSyncHandlers(
   ipcMain.handle('editor:get-transcript-document', (event) => {
     const controller = controllerForSender(event.sender);
     if (!controller) {
-      return { rows: [], fps: 0, trackId: null, reason: 'no-session' };
+      return { rows: [], fps: 0, trackId: null, reason: 'no-session', timelineId: null, projectUpdatedAt: '' };
     }
     return executorFor(controller).getTranscriptDocumentForIndex();
   });

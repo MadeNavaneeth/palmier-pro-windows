@@ -27,6 +27,7 @@ vi.mock('../../store/timeline', () => ({
   useTimelineStore: Object.assign(
     (selector: (state: Record<string, unknown>) => unknown) => selector({
       project: { updatedAt: 1 },
+      activeTimelineId: null,
       getScopeTimeline: () => mockState.timeline,
       getProjectFps: () => 30,
       selectClip: (clipId: string) => { mockState.selected.push(clipId); },
@@ -46,6 +47,7 @@ const {
   filterTranscriptRows,
   jumpToTranscriptRow,
   nextTranscriptRowIndex,
+  loadDominantTranscriptDocument,
   pickTranscriptSourceDocument,
   transcriptDurationLabel,
   transcriptIndexDocumentFromResult,
@@ -234,6 +236,63 @@ describe('dominant-speech document (#504 primary source)', () => {
     );
     expect(mockState.selected).toEqual([]);
     expect(mockState.seeks).toEqual([900]);
+  });
+});
+
+describe('loadDominantTranscriptDocument (snapshot-bound adoption)', () => {
+  const rows = [{ id: 's:0:0', clipId: 's', text: 'Phrase.', startFrame: 0, endFrame: 10 }];
+  const stamped = (projectUpdatedAt: string, timelineId: string | null = null) => ({
+    rows, fps: 30, trackId: 'a-1', reason: null, timelineId, projectUpdatedAt,
+  });
+  const expected = { projectUpdatedAt: 't2', timelineId: null };
+
+  it('adopts a result stamped with the requested snapshot', async () => {
+    const doc = await loadDominantTranscriptDocument(
+      async () => stamped('t2'), expected, () => false,
+    );
+    expect(doc?.rows).toEqual(rows);
+  });
+
+  it('retries past a lagged main mirror until the stamps match', async () => {
+    let calls = 0;
+    const doc = await loadDominantTranscriptDocument(
+      async () => { calls += 1; return stamped(calls === 1 ? 't1' : 't2'); },
+      expected,
+      () => false,
+      { maxAttempts: 3, retryDelayMs: 1 },
+    );
+    expect(calls).toBe(2);
+    expect(doc?.rows).toEqual(rows);
+  });
+
+  it('falls back when the mirror never catches up or the timeline differs', async () => {
+    const lagged = await loadDominantTranscriptDocument(
+      async () => stamped('t1'), expected, () => false,
+      { maxAttempts: 2, retryDelayMs: 1 },
+    );
+    expect(lagged).toBeNull();
+    const otherTimeline = await loadDominantTranscriptDocument(
+      async () => stamped('t2', 'seq-1'), expected, () => false,
+      { maxAttempts: 2, retryDelayMs: 1 },
+    );
+    expect(otherTimeline).toBeNull();
+  });
+
+  it('abandons the load when the renderer snapshot moved mid-flight', async () => {
+    let checks = 0;
+    const doc = await loadDominantTranscriptDocument(
+      async () => stamped('t2'),
+      expected,
+      () => { checks += 1; return checks > 1; },
+    );
+    expect(doc).toBeNull();
+  });
+
+  it('falls back when the load rejects', async () => {
+    const doc = await loadDominantTranscriptDocument(
+      async () => { throw new Error('ipc down'); }, expected, () => false,
+    );
+    expect(doc).toBeNull();
   });
 });
 

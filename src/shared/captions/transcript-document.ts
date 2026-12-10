@@ -31,7 +31,11 @@
  * rows per session object), and a session that no longer describes the
  * current sources yields no rows with the reason named, mirroring
  * upstream cachedTimelineTranscript returning nil when the timeline
- * moved under a cached result.
+ * moved under a cached result. The session read is the editor
+ * executor's own: sessions remembered by other executor instances
+ * (in-app agent, MCP) stay invisible here, the same per-executor
+ * locality remove_words gating already has, so this panel falls back
+ * to captions rather than risking foreign rows.
  */
 
 import {
@@ -65,6 +69,16 @@ export interface TranscriptDocumentResult {
   /** Stable id of the session scope track, or null for an automatic scope. */
   trackId: string | null;
   reason: TranscriptDocumentReason | null;
+  /** Timeline the session was remembered on (null = main timeline). */
+  timelineId: string | null;
+  /**
+   * Main's project updatedAt in the same synchronous read that produced
+   * the rows. The renderer mirrors edits to main behind a debounce and
+   * does not sync its active timeline path, so it only adopts rows whose
+   * stamps match the snapshot it asked for; anything else is a lagged
+   * mirror answer and must not be shown against the current view.
+   */
+  projectUpdatedAt: string;
 }
 
 /** Upstream segmentRows run cap. */
