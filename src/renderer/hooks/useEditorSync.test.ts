@@ -1111,6 +1111,34 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('settles a known redo entry when its replay broadcast echoes the current project', async () => {
+    const before = createEmptyProject('Before only');
+    const after = projectWithWork('Only entry');
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    window.apply(JSON.stringify(after), { source: 'main', kind: 'edit', mainEntryId: 10 });
+    window.apply(JSON.stringify(before), {
+      source: 'main', kind: 'edit', mainUndoneEntryId: 10,
+    });
+    expect(controller().getHistoryRedoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().getProject()).toEqual(before);
+
+    // Agent redo in main replays the entry: the payload is byte-identical
+    // to the confirmed snapshot, so this arrives as an echo - but the
+    // identity names the entry on redo, which settles forward by id
+    // without touching the project.
+    window.apply(JSON.stringify(before), { source: 'main', kind: 'edit', mainEntryId: 10 });
+    expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().getHistoryRedoSnapshot()).toEqual([]);
+    expect(controller().canUndo()).toBe(true);
+    expect(controller().canRedo()).toBe(false);
+    expect(controller().getProject()).toEqual(before);
+    expect(window.pushes).toEqual([]);
+    window.sync.dispose();
+  });
+
   it('keeps both stacks intact and shows main’s reason when it refuses', async () => {
     const after = projectWithWork('After agent');
     const reason = 'Cannot undo: the project changed since that step was applied, so undoing '

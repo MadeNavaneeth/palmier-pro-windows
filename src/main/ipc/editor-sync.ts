@@ -1144,14 +1144,17 @@ export function attachSessionEditorPush(session: Session): void {
       const guardLedger = currentLedger(session);
       let forceUntagged = false;
       let syntheticBroadcast = false;
+      let pendingSyntheticId: number | null = null;
+      let syntheticOnlyExtension = false;
       if (guardLedger.forceUntaggedNextPush) {
         guardLedger.forceUntaggedNextPush = false;
+        pendingSyntheticId = guardLedger.pendingSyntheticEntryId;
         guardLedger.pendingSyntheticEntryId = null;
         forceUntagged = revisionDiff !== 1;
         syntheticBroadcast = revisionDiff === 1;
         const snapshotJson = guardLedger.transferredSnapshotJson;
         guardLedger.transferredSnapshotJson = null;
-        if (syntheticBroadcast) {
+        if (pendingSyntheticId !== null) {
           // Bind the synthetic tag to the snapshot it represents: a
           // survivor's authored write accepted after the transfer but
           // before this send changes the payload without advancing the
@@ -1172,6 +1175,16 @@ export function attachSessionEditorPush(session: Session): void {
           if (!snapshotMatches) {
             syntheticBroadcast = false;
             forceUntagged = true;
+          } else if (revisionDiff !== 1
+            && extension !== null && extension.length === 1
+            && extension[0] === pendingSyntheticId) {
+            // Intervening transitions netted out (a publish undone inside
+            // the window): the only new main step this payload carries is
+            // the synthetic itself, so it can still be stamped below -
+            // releasing the pending-undo guard after an untagged send
+            // would strand survivors that never received its identity.
+            syntheticOnlyExtension = true;
+            forceUntagged = false;
           }
         }
       }
@@ -1220,6 +1233,7 @@ export function attachSessionEditorPush(session: Session): void {
         : null;
       const mainEntryId = mainEntryIds !== null
         ? mainEntryIds[mainEntryIds.length - 1]
+        : syntheticOnlyExtension ? pendingSyntheticId
         : collapsedKind === 'edit' && !forceUntagged && revisionDiff === 1
           ? session.controller.getUndoEntryId()
           : null;
@@ -1255,7 +1269,7 @@ export function attachSessionEditorPush(session: Session): void {
         // Stamped only on the clean synthetic broadcast: a receiver that
         // already confirmed this exact payload as a sibling snapshot must
         // still register the synthetic identity (see useEditorSync).
-        ...(syntheticBroadcast && mainEntryId !== null ? { transferredBranch: true } : {}),
+        ...((syntheticBroadcast || syntheticOnlyExtension) && mainEntryId !== null ? { transferredBranch: true } : {}),
         ...(mainUndoneEntryId === null ? {} : { mainUndoneEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
         ...(documentEpoch > 0 ? { documentEpoch } : {}),

@@ -1447,6 +1447,26 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
             useTimelineStore.getState().syncFromController();
           }
         }
+        // An ordinary redo replay can likewise arrive as an echo when the
+        // branch's final project equals its pre-branch project: main
+        // moved the entry back to undo, but the payload is the snapshot
+        // this window already confirmed on settling it to redo. Settle the
+        // known redo entry forward by id (the project does not change)
+        // instead of leaving this window offering a redo main already
+        // replayed. Never above an authored local top, below which the
+        // replayed step belongs and no insert exists.
+        if (isMainSyncMetadata(metadata) && metadata.kind === 'edit'
+          && metadata.mainEntryId !== undefined && metadata.mainEntryIds === undefined
+          && echoSwitchEpoch === undefined && !pendingLocal
+          && outstandingTransmissions === 0 && !hasUnsentLocalEdit()) {
+          const echoRedoOrigin = controller.redoOrigin();
+          if (echoRedoOrigin !== null && !echoRedoOrigin.mainEntryIds
+            && echoRedoOrigin.mainEntryId === metadata.mainEntryId
+            && controller.getHistorySnapshot().at(-1)?.kind !== 'local') {
+            controller.settleDelegatedRedo();
+            reportHistory();
+          }
+        }
         // An echo can also be the first carrier of a NEW main history
         // identity for a project this window already confirmed: a sibling
         // adopted the panel's branch snapshot silently, and main's

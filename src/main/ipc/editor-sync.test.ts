@@ -1094,4 +1094,26 @@ describe('closed branch transfer broadcast (#331)', () => {
       source: 'main', kind: 'edit', sequence: 2, mainUndoneEntryId: onlyId,
     });
   });
+
+  it('7e. still stamps the synthetic when intervening transitions net out inside its window', async () => {
+    const { session, main, baseId } = await setupBranch();
+    expect(transferClosedBranch(session, 2)).toBe(true);
+    const syntheticId = session.controller.getUndoEntryId()!;
+    removeWindow(2);
+
+    // A main publish undone before the synthetic announcement fires:
+    // revisionDiff is 3 but the only net new step is the synthetic itself,
+    // so its announcement must still carry its identity before the
+    // pending-undo guard is released.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Transient' });
+    expect(session.controller.undo()).toBe(true);
+    await settle();
+
+    const last = main.calls[main.calls.length - 1]!;
+    expect(JSON.parse(last.args[0] as string).name).toBe('Branch');
+    expect(last.args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 3, mainEntryId: syntheticId, transferredBranch: true,
+    });
+    expect(baseId).toBeGreaterThan(0);
+  });
 });
