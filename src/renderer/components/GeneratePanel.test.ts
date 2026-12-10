@@ -239,10 +239,17 @@ describe('generatePanelMaxHeight / separator keyboard resize', () => {
     expect(generatePanelHeightForKey('End', false, 320, 0)).toBe(480);
   });
 
-  it('ignores keys the separator does not handle', () => {
-    expect(generatePanelHeightForKey('a', false, 320, 1000)).toBeNull();
-    expect(generatePanelHeightForKey('Tab', false, 320, 1000)).toBeNull();
-    expect(generatePanelHeightForKey('ArrowLeft', false, 320, 1000)).toBeNull();
+  it('ignores keys the separator does not handle (they keep propagating)', () => {
+    // The handled set is exactly {ArrowUp, ArrowDown, Home, End}: those
+    // are the keys the view preventDefaults + stopPropagation()s so the
+    // window shortcut listener never sees them (it ignores
+    // defaultPrevented). Everything else must stay null here.
+    for (const key of ['a', 'Tab', 'ArrowLeft', 'ArrowRight', 'Enter', ' ']) {
+      expect(generatePanelHeightForKey(key, false, 320, 1000)).toBeNull();
+    }
+    for (const key of ['ArrowUp', 'ArrowDown', 'Home', 'End']) {
+      expect(generatePanelHeightForKey(key, false, 320, 1000)).not.toBeNull();
+    }
   });
 });
 

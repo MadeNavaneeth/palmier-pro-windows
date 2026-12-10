@@ -586,6 +586,10 @@ export function GeneratePanel({
           );
           if (next === null) return;
           event.preventDefault();
+          // The global shortcut listener does not check defaultPrevented, so a
+          // handled resize key must not also run a timeline shortcut (Home
+          // jumps the playhead to 0). Unhandled keys keep propagating.
+          event.stopPropagation();
           onRequestedHeightChange(next);
         }}
         onPointerDown={(event) => {
