@@ -851,12 +851,18 @@ describe('closed branch transfer into main', () => {
       [{ kind: 'main', mainEntryId: baseId }],
       { redo: [{ kind: 'local', id: 50, name: 'addTrack' }] },
     ));
+    // A later owner push after the competing branch disappeared must not
+    // create the stash then either: the first-push rejection is durable.
+    sync(2, { ...session.controller.getProject(), name: 'W2 branch again' }, registration([
+      { kind: 'main', mainEntryId: baseId },
+      { kind: 'local', id: 10, name: 'moveClip' },
+    ], { instanceId: 'window-2' }));
     expectIneligible(session, 2);
     session.windows.delete(2);
     expect(session.controller.undo()).toBe(false);
     expect(session.controller.getUndoRefusal()).toBe('blocked');
     expect(session.controller.undoRefusalMessage('undo')).toContain('closed');
-    expect(session.controller.getProject().name).toBe('W2 branch');
+    expect(session.controller.getProject().name).toBe('W2 branch again');
   });
 
   it('3. an intervening playhead-only push stays eligible', () => {
