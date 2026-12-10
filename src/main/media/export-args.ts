@@ -30,6 +30,8 @@ import { selectExportClips } from '../../shared/media/export-eligibility';
 import {
   escapeDrawtext,
   drawtextStyleParams,
+  drawtextTitlePosition,
+  titleAnchorXPx,
   applyTitleFontCase,
   isAdvancedTitle,
   peakTitleTextScale,
@@ -630,7 +632,11 @@ export function buildFfmpegArgs(
         // the glyphs (preview keeps them constant), the warp point-
         // samples (cubic, no area filter) so deep shrinks alias a little,
         // and a tilted bake is scaled after its tilt instead of before.
-        const centerX = clip.x + clip.width / 2;
+        // Warp about the shared alignment anchor (#509), not the box
+        // centre: preview grows animated glyphs from the anchor, so the
+        // bake warp must scale about the same point (identical for
+        // center-aligned titles, where anchor and centre coincide).
+        const centerX = titleAnchorXPx(clip);
         const centerY = clip.y + clip.height / 2;
         const perspectiveTimeVar = rangeStart !== 0
           ? `((on-1)/${fps})+(${((rangeStart / fps).toFixed(6))})`
@@ -748,17 +754,15 @@ export function buildFfmpegArgs(
         ? `:fontsize='${animatedFontSize}'`
         : `:fontsize=${Math.round(baseFontPx)}`;
       const styleParams = drawtextStyleParams(clip, height);
-      const align = clip.titleAlign ?? 'center';
-      const xExpr = align === 'left'
-        ? `${Math.round(clip.x)}`
-        : align === 'right'
-          ? `w-text_w-${Math.round(clip.x + clip.width)}`
-          : '(w-text_w)/2';
+      // Shared anchor semantics (#509): drawtext x/y are the same anchor
+      // point the canvas renderer draws at, with text_w/text_h applying
+      // the measured size exactly as canvas textAlign does.
+      const { xExpr, yExpr } = drawtextTitlePosition(clip);
       filters.push(
         `${currentVideo}drawtext=text='${escapeDrawtext(applyTitleFontCase(clip.text, clip.titleFontCase))}'`
         + fontsizePart
         + `:fontcolor=${clip.titleColor ?? 'white'}`
-        + `:x=${xExpr}:y=(h-text_h)/2`
+        + `:x=${xExpr}:y=${yExpr}`
         + `:enable='between(t,${startSec},${endSec})'`
         + styleParams
         + `${outLabel}`,

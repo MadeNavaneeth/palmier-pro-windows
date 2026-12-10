@@ -30,7 +30,64 @@ import {
   titleFootageMatteColor,
   titleTextScaleAt,
   titleTextScaleExpression,
+  titleAnchorNormalized,
+  titleAnchorXPx,
+  titleBoxOriginForAnchor,
+  titleTextLeftPx,
+  drawtextTitlePosition,
 } from './title';
+
+describe('title alignment anchors (#509/#507)', () => {
+  // Canvas 1920x1080; box 480x200 at (240, 440): centre (480, 540).
+  const box = { x: 240, y: 440, width: 480, height: 200 };
+  const W = 1920;
+  const H = 1080;
+
+  it('anchors x at the aligned edge/centre and y at the vertical centre', () => {
+    expect(titleAnchorXPx({ ...box, titleAlign: 'left' })).toBe(240);
+    expect(titleAnchorXPx({ ...box, titleAlign: 'center' })).toBe(480);
+    expect(titleAnchorXPx({ ...box, titleAlign: 'right' })).toBe(720);
+    expect(titleAnchorXPx(box)).toBe(480); // unset defaults to center
+    expect(titleAnchorNormalized({ ...box, titleAlign: 'left' }, W, H)).toEqual({ x: 0.125, y: 0.5 });
+    expect(titleAnchorNormalized({ ...box, titleAlign: 'center' }, W, H)).toEqual({ x: 0.25, y: 0.5 });
+    expect(titleAnchorNormalized({ ...box, titleAlign: 'right' }, W, H)).toEqual({ x: 0.375, y: 0.5 });
+  });
+
+  it('round-trips normalized anchor -> box origin -> normalized anchor per alignment', () => {
+    for (const align of ['left', 'center', 'right'] as const) {
+      const origin = titleBoxOriginForAnchor(
+        { width: box.width, height: box.height }, { x: 0.3, y: 0.25 }, align, W, H,
+      );
+      const anchor = titleAnchorNormalized({ ...origin, width: box.width, height: box.height, titleAlign: align }, W, H);
+      expect(anchor.x).toBeCloseTo(0.3, 10);
+      expect(anchor.y).toBeCloseTo(0.25, 10);
+    }
+    // Left keeps the box starting at the anchor; right ends the box there.
+    expect(titleBoxOriginForAnchor(box, { x: 0.3, y: 0.25 }, 'left', W, H).x).toBeCloseTo(576);
+    expect(titleBoxOriginForAnchor(box, { x: 0.3, y: 0.25 }, 'right', W, H).x).toBeCloseTo(576 - 480);
+    expect(titleBoxOriginForAnchor(box, { x: 0.3, y: 0.25 }, 'center', W, H).y).toBeCloseTo(270 - 100);
+  });
+
+  it('places the measured text block left edge from the anchor per alignment', () => {
+    expect(titleTextLeftPx(500, 'left', 200)).toBe(500);
+    expect(titleTextLeftPx(500, 'center', 200)).toBe(400);
+    expect(titleTextLeftPx(500, 'right', 200)).toBe(300);
+  });
+
+  it('emits drawtext expressions anchored like the canvas renderer', () => {
+    expect(drawtextTitlePosition({ ...box, titleAlign: 'left' }))
+      .toEqual({ xExpr: '240', yExpr: '540-text_h/2' });
+    expect(drawtextTitlePosition({ ...box, titleAlign: 'center' }))
+      .toEqual({ xExpr: '480-text_w/2', yExpr: '540-text_h/2' });
+    expect(drawtextTitlePosition({ ...box, titleAlign: 'right' }))
+      .toEqual({ xExpr: '720-text_w', yExpr: '540-text_h/2' });
+    // Full-canvas default box: centre anchor is the canvas centre.
+    const full = { x: 0, y: 0, width: W, height: H };
+    expect(drawtextTitlePosition({ ...full, titleAlign: 'center' }).xExpr).toBe('960-text_w/2');
+    expect(drawtextTitlePosition({ ...full, titleAlign: 'left' }).xExpr).toBe('0');
+    expect(drawtextTitlePosition({ ...full, titleAlign: 'right' }).xExpr).toBe('1920-text_w');
+  });
+});
 
 describe('sanitizeTitleText', () => {
   it('trims and preserves intentional newlines', () => {

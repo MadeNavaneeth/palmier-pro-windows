@@ -70,6 +70,9 @@ import { mergeChromaKey } from '../../shared/editor/chroma-key';
 import {
   applyTitleFillMode,
   sanitizeTitleText,
+  titleAlignOf,
+  titleAnchorNormalized,
+  titleBoxOriginForAnchor,
   sanitizeTitleVariationItal,
   sanitizeTitleVariationSlnt,
   sanitizeTitleVariationWdth,
@@ -876,6 +879,15 @@ export class ToolExecutor {
           success: true,
           data: {
             ...timeline,
+            // Title readback carries the normalized alignment-relative
+            // anchor (#509) alongside the raw pixel box, so agents can
+            // read back exactly the x/y they set. Copies only — the
+            // project clips themselves are never annotated.
+            clips: timeline.clips.map((clip) => {
+              if (clip.type !== 'title') return clip;
+              const anchor = titleAnchorNormalized(clip, project.settings.width, project.settings.height);
+              return { ...clip, anchorX: anchor.x, anchorY: anchor.y };
+            }),
             settings: project.settings,
             width: project.settings.width,
             height: project.settings.height,
@@ -1121,7 +1133,8 @@ export class ToolExecutor {
             const styleFields = [
               entry.fontSize !== undefined, entry.color !== undefined,
               entry.bold !== undefined, entry.fontFamily !== undefined,
-              entry.align !== undefined, entry.backgroundColor !== undefined,
+              entry.align !== undefined, entry.x !== undefined, entry.y !== undefined,
+              entry.backgroundColor !== undefined,
               entry.backgroundPadding !== undefined, entry.lineSpacing !== undefined,
               entry.fontCase !== undefined, entry.fillMode !== undefined,
               entry.blurRadius !== undefined, entry.tiltX !== undefined,
@@ -1139,6 +1152,23 @@ export class ToolExecutor {
                 if (entry.fontFamily !== undefined) draft.titleFontFamily = entry.fontFamily;
                 if (entry.align !== undefined) {
                   draft.titleAlign = entry.align as 'left' | 'center' | 'right';
+                }
+                // Alignment-relative anchor (#509): when either coordinate
+                // is set, the omitted one defaults to the centred 0.5
+                // (upstream's centred add defaults); with neither set the
+                // default full-canvas box is left untouched. The box
+                // width/height never change here (#507 fitted sizes).
+                if (entry.x !== undefined || entry.y !== undefined) {
+                  const settings = this.editor.getProject().settings;
+                  const origin = titleBoxOriginForAnchor(
+                    draft,
+                    { x: entry.x ?? 0.5, y: entry.y ?? 0.5 },
+                    titleAlignOf(draft),
+                    settings.width,
+                    settings.height,
+                  );
+                  draft.x = origin.x;
+                  draft.y = origin.y;
                 }
                 if (entry.backgroundColor !== undefined) {
                   draft.titleBackgroundColor = entry.backgroundColor;
@@ -1270,7 +1300,13 @@ export class ToolExecutor {
           if (args.text !== undefined && !sanitizeTitleText(args.text)) {
             return { success: false, error: 'Title text is invalid.' };
           }
-          const styleFields = [args.fontSize, args.color, args.bold, args.fontFamily, args.backgroundColor, args.backgroundPadding, args.lineSpacing, args.fontCase, args.fillMode, args.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal];
+          const styleFields = [args.fontSize, args.color, args.bold, args.fontFamily, args.align, args.x, args.y, args.backgroundColor, args.backgroundPadding, args.lineSpacing, args.fontCase, args.fillMode, args.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal];
+          // Capture the pre-edit anchor (#509): content/style changes refit
+          // the measured text (renderers fit every frame), and an align
+          // change without x must keep this anchor point, exactly as
+          // upstream preserves it across auto-fit and layout changes.
+          const anchorSettings = this.editor.getProject().settings;
+          const originalAnchor = titleAnchorNormalized(clip, anchorSettings.width, anchorSettings.height);
           // One tool call is one undo step: text and style land together, so a
           // single undo reverts both. A scope collecting only one command
           // publishes it as-is, so a text-only or style-only call keeps its
@@ -1289,6 +1325,21 @@ export class ToolExecutor {
               if (args.color !== undefined) draft.titleColor = args.color;
               if (args.bold !== undefined) draft.titleBold = args.bold;
               if (args.fontFamily !== undefined) draft.titleFontFamily = args.fontFamily;
+              if (args.align !== undefined) draft.titleAlign = args.align;
+              if (args.align !== undefined || args.x !== undefined || args.y !== undefined) {
+                const origin = titleBoxOriginForAnchor(
+                  draft,
+                  {
+                    x: args.x ?? originalAnchor.x,
+                    y: args.y ?? originalAnchor.y,
+                  },
+                  titleAlignOf(draft),
+                  anchorSettings.width,
+                  anchorSettings.height,
+                );
+                draft.x = origin.x;
+                draft.y = origin.y;
+              }
               if (args.backgroundColor !== undefined) {
                 // Explicit null is the documented way to remove the box, so
                 // the field is cleared rather than stored as null.

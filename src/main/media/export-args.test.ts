@@ -192,11 +192,33 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(graph).toContain("drawtext=text='Episode\\: \\'One\\' 100\\%\\nTake two'");
     expect(graph).toContain('fontsize=108'); // 0.1 × 1080
     expect(graph).toContain('fontcolor=#ffcc00');
-    expect(graph).toContain(':x=(w-text_w)/2:y=(h-text_h)/2');
+    // Shared anchor (#509): full-canvas box centre, not canvas-relative.
+    expect(graph).toContain(':x=960-text_w/2:y=540-text_h/2');
     expect(graph).toContain("between(t,1.0000,3.0000)");
     // Chain order: composed video feeds the title filter; the map takes the last.
     expect(graph).toContain('[vout]drawtext=');
     expect(graph.match(/\[vt0\]/g)).toHaveLength(1);
+  });
+
+  it('anchors drawtext at the aligned box edge, matching canvas preview (#509)', () => {
+    const positioned = (titleAlign: 'left' | 'center' | 'right') => projectWithMedia(
+      [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        startFrame: 30,
+        durationFrames: 60,
+        text: 'Placed',
+        x: 240, y: 440, width: 480, height: 200,
+        titleAlign,
+      }],
+    );
+    const graphOf = (titleAlign: 'left' | 'center' | 'right') =>
+      build(positioned(titleAlign)).find((arg) => arg.includes('drawtext'))!;
+    // Box centre is (480, 540); left/right anchors are the box edges.
+    expect(graphOf('left')).toContain(':x=240:y=540-text_h/2');
+    expect(graphOf('center')).toContain(':x=480-text_w/2:y=540-text_h/2');
+    expect(graphOf('right')).toContain(':x=720-text_w:y=540-text_h/2');
   });
 
   it('emits a per-frame fontsize expression for animated text size (#539)', () => {
@@ -564,12 +586,13 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     };
     const media = [{ id: 'v', path: 'C:/media/v.mp4', type: 'video' as const, duration: 900 }];
 
-    // No bake: drawtext carries what it can, the rest is reported.
+    // No bake: drawtext carries what it can, the rest is reported. (x/y are
+    // the #509 anchor expressions for the full-canvas centre-aligned box.)
     const degradedWarnings: string[] = [];
     expect(build(projectWithMedia(media, [advanced]), undefined, degradedWarnings)).toEqual([
       '-y', '-f', 'lavfi', '-i', 'color=c=black:s=1920x1080:d=10:r=30',
       '-filter_complex',
-      "[0:v]drawtext=text='Angled':fontsize=97:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2"
+      "[0:v]drawtext=text='Angled':fontsize=97:fontcolor=white:x=960-text_w/2:y=540-text_h/2"
         + ":enable='between(t,1.0000,3.0000)'[vt0]",
       '-map', '[vt0]',
       '-c:v', 'libx264', '-preset', 'medium', '-crf', '20',

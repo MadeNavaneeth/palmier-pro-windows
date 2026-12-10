@@ -100,6 +100,105 @@ export function drawtextStyleParams(
   return parts.length > 0 ? ':' + parts.join(':') : '';
 }
 
+/**
+ * Alignment-relative title anchors (upstream #509, with the #507 fitted-box
+ * agent contract). ONE semantics shared by every title renderer:
+ *
+ * - The stored clip box is the anchor box. Left-aligned text anchors at the
+ *   box's left edge and grows rightward, center-aligned at the box centre,
+ *   right-aligned at the box's right edge growing leftward; vertically the
+ *   anchor is always the box centre. Canvas preview and the export bake
+ *   draw with textAlign at that anchor point (the measured text width is
+ *   applied by the renderer), and drawtext export emits the equivalent
+ *   text_w-relative expression, so the three paths place glyphs identically.
+ * - At the Agent boundary the anchor is normalized 0-1 (upstream's x/y):
+ *   x is the anchor edge/centre above, y the vertical centre. Conversions
+ *   keep the centre-based pixel box internally (upstream preserves
+ *   centre-based transforms and converts only at the boundary too).
+ * - Renderers measure and fit the text on every frame (canvas measureText /
+ *   drawtext text_w), so there is no stored fitted size to refit: changing
+ *   content or style changes the measured block, and the anchor edge stays
+ *   put. Agents cannot set a raw box width/height (upstream #507): size is
+ *   fitted, glyph stretching rides the style scales.
+ */
+export type TitleAlign = NonNullable<TitleStyle['align']>;
+
+/** The clip's alignment, defaulting to center for unset/invalid values. */
+export function titleAlignOf(clip: { titleAlign?: string }): TitleAlign {
+  return clip.titleAlign === 'left' || clip.titleAlign === 'right' ? clip.titleAlign : 'center';
+}
+
+/** Horizontal anchor point in canvas pixels: box left edge, centre, or right edge per alignment. */
+export function titleAnchorXPx(clip: { x: number; width: number; titleAlign?: string }): number {
+  const align = titleAlignOf(clip);
+  if (align === 'left') return clip.x;
+  if (align === 'right') return clip.x + clip.width;
+  return clip.x + clip.width / 2;
+}
+
+/** Normalized (0-1) anchor of a stored box: the x/y an agent reads back and writes. */
+export function titleAnchorNormalized(
+  clip: { x: number; y: number; width: number; height: number; titleAlign?: string },
+  canvasW: number,
+  canvasH: number,
+): { x: number; y: number } {
+  return {
+    x: canvasW > 0 ? titleAnchorXPx(clip) / canvasW : 0,
+    y: canvasH > 0 ? (clip.y + clip.height / 2) / canvasH : 0,
+  };
+}
+
+/**
+ * Box origin (pixels) that places a box of the given size so its anchor
+ * lands on the normalized anchor point. Upstream's textCenterX inverse:
+ * left adds width/2 to the anchor for the centre, right subtracts it.
+ */
+export function titleBoxOriginForAnchor(
+  box: { width: number; height: number },
+  anchor: { x: number; y: number },
+  align: TitleAlign,
+  canvasW: number,
+  canvasH: number,
+): { x: number; y: number } {
+  const anchorPx = anchor.x * canvasW;
+  const x = align === 'left'
+    ? anchorPx
+    : align === 'right'
+      ? anchorPx - box.width
+      : anchorPx - box.width / 2;
+  return { x, y: anchor.y * canvasH - box.height / 2 };
+}
+
+/** Left edge (pixels) of a measured text block drawn at the anchor point. */
+export function titleTextLeftPx(anchorXPx: number, align: TitleAlign, measuredWidthPx: number): number {
+  if (align === 'left') return anchorXPx;
+  if (align === 'right') return anchorXPx - measuredWidthPx;
+  return anchorXPx - measuredWidthPx / 2;
+}
+
+function formatPxExpr(value: number): string {
+  return Number.isInteger(value) ? String(value) : String(Math.round(value * 100) / 100);
+}
+
+/**
+ * Drawtext position expressions for the shared anchor semantics: the same
+ * anchor point the canvas renderer draws at, expressed with text_w/text_h
+ * so FFmpeg applies the measured size identically.
+ */
+export function drawtextTitlePosition(
+  clip: { x: number; y: number; width: number; height: number; titleAlign?: string },
+): { xExpr: string; yExpr: string } {
+  const align = titleAlignOf(clip);
+  const anchorX = titleAnchorXPx(clip);
+  const xExpr = align === 'left'
+    ? formatPxExpr(anchorX)
+    : align === 'right'
+      ? `${formatPxExpr(anchorX)}-text_w`
+      : `${formatPxExpr(anchorX)}-text_w/2`;
+  const centerY = clip.y + clip.height / 2;
+  return { xExpr, yExpr: `${formatPxExpr(centerY)}-text_h/2` };
+}
+
 /** Clean a raw user/agent string into storable title text, or null. */
 export function sanitizeTitleText(raw: string): string | null {
   if (typeof raw !== 'string') return null;
