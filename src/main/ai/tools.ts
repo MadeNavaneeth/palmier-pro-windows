@@ -544,7 +544,7 @@ export const tools = {
         variationItal: z.number().finite().min(0).max(1).optional()
           .describe('Variable-font italic axis (ital 0-1, default 0). Same behavior as variationWght.'),
       }).strict()).min(1).describe('Titles to add.'),
-    }),
+    }).strict(),
   },
 
   importSrtTool: {

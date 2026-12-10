@@ -175,6 +175,18 @@ describe('title alignment anchors (#509/#507)', () => {
     expect(editor.undo()).toBe(false);
   });
 
+  it('rejects unknown fields at the add_texts root before creating anything', async () => {
+    const { editor, executor } = executorWithTracks();
+    const result = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Valid entry',
+      }],
+      width: 123,
+    });
+    expect(result.success).toBe(false);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(0);
+  });
+
   it('rejects legacy width/height fields before any mutation (#507)', async () => {
     const { editor, executor } = executorWithTracks();
     const add = await executor.execute('add_texts', {
