@@ -520,7 +520,7 @@ export const tools = {
         fontCase: z.enum(['original', 'upper', 'lower']).optional()
           .describe('Case applied to the text before rendering. Default original.'),
         fillMode: z.enum(['footage', 'inverted']).optional()
-          .describe('Advanced fill (upstream TextFillMode). "footage" knocks the letters out of a matte band so the video shows through them; "inverted" difference-inverts the video inside the letterforms. Omit for solid color.'),
+          .describe('Advanced fill (upstream TextFillMode). "footage" knocks the letters out of a matte band set by color (black when color is omitted) so the video shows through them; "inverted" difference-inverts the video inside the letterforms. Omit for solid color.'),
         blurRadius: z.number().int().min(0).max(64).optional()
           .describe('Gaussian blur on the text layer, in pixels. Default 0.'),
         tiltX: z.number().finite().min(-89).max(89).optional()
@@ -584,7 +584,7 @@ export const tools = {
       fontCase: z.enum(['original', 'upper', 'lower']).optional()
         .describe('Case applied to the text before rendering. Default original.'),
       fillMode: z.enum(['color', 'footage', 'inverted']).optional()
-        .describe('Advanced fill. "footage"/"inverted" as in add_texts; "color" returns to solid styling.'),
+        .describe('Advanced fill. "footage"/"inverted" as in add_texts (footage matte = color, black when entering footage without color); "color" returns to solid styling.'),
       blurRadius: z.number().int().min(0).max(64).optional()
         .describe('Gaussian blur on the text layer, in pixels. 0 clears.'),
       tiltX: z.number().finite().min(-89).max(89).optional()

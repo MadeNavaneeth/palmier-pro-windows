@@ -221,6 +221,9 @@ export interface Clip {
    * Advanced fill mode (upstream TextFillMode): footage knocks the glyphs
    * out of a matte band so the video shows through; inverted difference-
    * blends a white silhouette against the frame. Absent = solid color.
+   * In footage mode the matte band takes titleColor (upstream #530, via
+   * titleFootageMatteColor/applyTitleFillMode in shared/editor/title.ts);
+   * titleBackgroundColor does not color the footage matte.
    */
   titleFillMode?: 'footage' | 'inverted';
   /** Gaussian blur applied to the rendered text layer, in px (#529). */
