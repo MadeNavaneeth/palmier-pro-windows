@@ -165,7 +165,7 @@ export const tools = {
   rippleDeleteRanges: {
     name: 'ripple_delete_ranges',
     description:
-      'Cut one or more project-frame ranges from a track and close them in one undoable edit. Overlapping ranges merge; linked and sync-locked tracks remain aligned.',
+      'Cut one or more project-frame ranges from a track and close them in one undoable edit. Overlapping ranges merge; linked and sync-locked tracks remain aligned. If the call refuses naming a sync-locked track that would have to change (e.g. a locked overlay track), pass that track ID in ignoreSyncLockedTracks to cut anyway, leaving its clips in place for this call only.',
     parameters: z.object({
       trackId: z.string().describe('Anchor track ID whose timeline ranges should be cut.'),
       ranges: z.array(
@@ -174,6 +174,9 @@ export const tools = {
           durationSchema.describe('Exclusive project-frame end.'),
         ]),
       ).min(1).describe('Project-frame ranges to remove.'),
+      ignoreSyncLockedTracks: z.array(z.string()).optional().describe(
+        'Track IDs to exempt from sync-lock for this call only. Their clips stay put instead of being cut or shifted to close the gap. Use to get past a refusal naming a sync-locked track when the cut does not touch its content. Linked partners still follow the cut, and the anchor track cannot exempt itself.',
+      ),
     }),
   },
 

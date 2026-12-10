@@ -2013,7 +2013,23 @@ export class EditorController {  private project: Project;
     return { removedClipIds: [], shiftedClipIds: [...shifts.keys()], ...markerDelta };
   }
 
-  rippleDeleteRanges(trackId: string, ranges: RippleRange[]): RippleRangesReport | null {
+  /**
+   * Ripple-deletes frame ranges on a track, cutting linked and sync-locked
+   * tracks in the same transaction. Tracks named in
+   * `options.ignoreSyncLockedTrackIds` are exempt from sync-lock for this
+   * call only (upstream `ignoreSyncLockTrackIndices`): their clips are
+   * neither cut nor shifted and stay in place. The exemption is not project
+   * state — it never mutates a track's sync-lock or lock, is not persisted,
+   * and adds no undo entry of its own. It does not exempt the anchor track
+   * (which is being cut), and a linked partner still follows the cut even
+   * when its track is named, exactly as upstream expands linked partners
+   * back into the clear set.
+   */
+  rippleDeleteRanges(
+    trackId: string,
+    ranges: RippleRange[],
+    options?: { ignoreSyncLockedTrackIds?: Iterable<string> },
+  ): RippleRangesReport | null {
     this.lastRippleRefusal = null;
     const anchorTrack = this.scopedTimeline().tracks.find((track) => track.id === trackId);
     const validRanges = ranges.flatMap((range) => {
@@ -2050,9 +2066,20 @@ export class EditorController {  private project: Project;
       });
     }
 
+    // Per-call sync-lock exemptions (upstream `ignoreSyncLockedTracks`):
+    // named tracks fall out of the clear set, so they are not cut, not
+    // shifted, and cannot refuse the edit as locked clear tracks. Unknown
+    // ids match nothing and are dropped, as upstream drops out-of-range
+    // indices. The anchor track is always cleared, and the linked-partner
+    // expansion below can re-add an exempted track whose partner is cut.
+    const ignoredTrackIds = new Set(options?.ignoreSyncLockedTrackIds ?? []);
     const clearTrackIds = new Set(
       this.scopedTimeline().tracks
-        .filter((track) => track.id === trackId || track.syncLocked !== false)
+        .filter(
+          (track) =>
+            track.id === trackId
+            || (track.syncLocked !== false && !ignoredTrackIds.has(track.id)),
+        )
         .map((track) => track.id),
     );
 

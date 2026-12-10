@@ -176,3 +176,181 @@ describe('atomic ripple range deletion', () => {
     expect(controller.undo()).toBe(false);
   });
 });
+
+describe('per-call sync-lock exemptions (ignoreSyncLockedTrackIds)', () => {
+  // Upstream scope (EditorViewModel+Ripple.swift rippleDeleteRangesOnTrack,
+  // ignoreSyncLockTrackIndices): tracks listed are unlocked for this call
+  // only — their clips stay put instead of being cut or shifted. There is
+  // no session toggle upstream, and no exemption on the other ripple paths.
+
+  function lockedFollower(): EditorController {
+    const tracks = createEmptyProject().timeline.tracks.map((track) =>
+      track.id === 'a1' ? { ...track, locked: true, name: 'Locked Audio' } : track,
+    );
+    return new EditorController(project([
+      clip('video', 'v1', 0, 100),
+      clip('audio', 'a1', 0, 100),
+    ], tracks));
+  }
+
+  it('leaves an exempted sync-locked track uncut and unshifted while the anchor closes', () => {
+    // Upstream RippleDeleteRangesTests.ignoreSyncLockedTracksLetsCutProceedAndLeavesThemInPlace.
+    const controller = new EditorController(project([
+      clip('c1', 'v1', 0, 100),
+      clip('a1c', 'a1', 0, 95),
+      clip('a2c', 'a1', 100, 50),
+    ]));
+
+    const report = controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }], {
+      ignoreSyncLockedTrackIds: ['a1'],
+    });
+
+    expect(report).not.toBeNull();
+    expect(report?.clearedTrackIds).toEqual(['v1']);
+    expect(spans(controller, 'v1')).toEqual([[0, 40], [40, 90]]);
+    expect(spans(controller, 'a1')).toEqual([[0, 95], [100, 150]]);
+  });
+
+  it('cuts and shifts the same sync-locked track when it is not exempted', () => {
+    const controller = new EditorController(project([
+      clip('c1', 'v1', 0, 100),
+      clip('a1c', 'a1', 0, 95),
+      clip('a2c', 'a1', 100, 50),
+    ]));
+
+    controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }]);
+
+    expect(spans(controller, 'a1')).toEqual([[0, 40], [40, 85], [90, 140]]);
+  });
+
+  it('lets the cut proceed past a locked sync-locked track without changing it or its lock, as one undo step', () => {
+    const controller = lockedFollower();
+
+    expect(controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }])).toBeNull();
+    expect(controller.getLastRippleRefusal()).toMatchObject({
+      code: 'track-locked',
+      trackIds: ['a1'],
+    });
+    expect(spans(controller, 'v1')).toEqual([[0, 100]]);
+
+    const report = controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }], {
+      ignoreSyncLockedTrackIds: ['a1'],
+    });
+
+    expect(report).not.toBeNull();
+    expect(controller.getLastRippleRefusal()).toBeNull();
+    expect(spans(controller, 'v1')).toEqual([[0, 40], [40, 90]]);
+    expect(spans(controller, 'a1')).toEqual([[0, 100]]);
+    expect(controller.getTracks().find((track) => track.id === 'a1'))
+      .toMatchObject({ locked: true, syncLocked: true });
+
+    expect(controller.undo()).toBe(true);
+    expect(spans(controller, 'v1')).toEqual([[0, 100]]);
+    expect(controller.getTracks().find((track) => track.id === 'a1'))
+      .toMatchObject({ locked: true, syncLocked: true });
+    expect(controller.undo()).toBe(false);
+  });
+
+  it('does not leak into the next call: without the exemption the locked track refuses again', () => {
+    const controller = lockedFollower();
+
+    expect(controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }], {
+      ignoreSyncLockedTrackIds: ['a1'],
+    })).not.toBeNull();
+
+    expect(controller.rippleDeleteRanges('v1', [{ start: 10, end: 20 }])).toBeNull();
+    expect(controller.getLastRippleRefusal()).toMatchObject({
+      code: 'track-locked',
+      trackIds: ['a1'],
+    });
+    expect(spans(controller, 'v1')).toEqual([[0, 40], [40, 90]]);
+  });
+
+  it('still cuts a linked partner on an exempted track', () => {
+    const tracks = createEmptyProject().timeline.tracks.map((track) =>
+      track.id === 'a1' ? { ...track, syncLocked: false } : track,
+    );
+    const controller = new EditorController(project([
+      clip('video', 'v1', 0, 100, { linkGroupId: 'source' }),
+      clip('audio', 'a1', 0, 100, { linkGroupId: 'source' }),
+    ], tracks));
+
+    const report = controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }], {
+      ignoreSyncLockedTrackIds: ['a1'],
+    });
+
+    expect(report).not.toBeNull();
+    expect(report?.clearedTrackIds).toContain('a1');
+    expect(spans(controller, 'a1')).toEqual([[0, 40], [40, 90]]);
+  });
+
+  it('still refuses on a locked linked partner even when its track is exempted', () => {
+    const tracks = createEmptyProject().timeline.tracks.map((track) =>
+      track.id === 'a1' ? { ...track, locked: true, syncLocked: false } : track,
+    );
+    const controller = new EditorController(project([
+      clip('video', 'v1', 0, 100, { linkGroupId: 'source' }),
+      clip('audio', 'a1', 0, 100, { linkGroupId: 'source' }),
+    ], tracks));
+
+    expect(controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }], {
+      ignoreSyncLockedTrackIds: ['a1'],
+    })).toBeNull();
+    expect(controller.getLastRippleRefusal()).toMatchObject({
+      code: 'track-locked',
+      trackIds: ['a1'],
+    });
+    expect(controller.getClips()).toHaveLength(2);
+    expect(controller.undo()).toBe(false);
+  });
+
+  it('cannot exempt the anchor track itself', () => {
+    const tracks = createEmptyProject().timeline.tracks.map((track) =>
+      track.id === 'v1' ? { ...track, locked: true } : track,
+    );
+    const controller = new EditorController(project([
+      clip('video', 'v1', 0, 100),
+    ], tracks));
+
+    expect(controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }], {
+      ignoreSyncLockedTrackIds: ['v1'],
+    })).toBeNull();
+    expect(controller.getLastRippleRefusal()).toMatchObject({
+      code: 'track-locked',
+      trackIds: ['v1'],
+    });
+  });
+
+  it('drops unknown track ids instead of failing, like upstream drops out-of-range indices', () => {
+    const controller = lockedFollower();
+
+    expect(controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }], {
+      ignoreSyncLockedTrackIds: ['no-such-track'],
+    })).toBeNull();
+    expect(controller.getLastRippleRefusal()?.code).toBe('track-locked');
+
+    expect(controller.rippleDeleteRanges('v1', [{ start: 40, end: 50 }], {
+      ignoreSyncLockedTrackIds: ['no-such-track', 'a1'],
+    })).not.toBeNull();
+  });
+
+  it('reports no-change when the only track that would move is exempted', () => {
+    const controller = new EditorController(project([
+      clip('video', 'v1', 0, 50),
+      clip('audio', 'a1', 100, 50),
+    ]));
+
+    expect(controller.rippleDeleteRanges('v1', [{ start: 60, end: 70 }], {
+      ignoreSyncLockedTrackIds: ['a1'],
+    })).toBeNull();
+    expect(controller.getLastRippleRefusal()?.code).toBe('no-change');
+    expect(spans(controller, 'a1')).toEqual([[100, 150]]);
+
+    const plain = new EditorController(project([
+      clip('video', 'v1', 0, 50),
+      clip('audio', 'a1', 100, 50),
+    ]));
+    expect(plain.rippleDeleteRanges('v1', [{ start: 60, end: 70 }])).not.toBeNull();
+    expect(spans(plain, 'a1')).toEqual([[90, 140]]);
+  });
+});

@@ -1890,6 +1890,7 @@ export class ToolExecutor {
             start: clampFrame(start),
             end: clampFrame(end),
           })),
+          { ignoreSyncLockedTrackIds: args.ignoreSyncLockedTracks },
         );
         return report
           ? { success: true, data: report }
