@@ -107,7 +107,7 @@ export interface ExportOptions {
    * PNGs for advanced titles and box-sized RGBA PNGs for shapes, keyed by
    * clip id, composited instead of drawtext for those clips.
    */
-  bakedTitles?: ReadonlyArray<{ clipId: string; path: string }>;
+  bakedTitles?: ReadonlyArray<{ clipId: string; path: string; bakeTextScale?: number }>;
   /** Directory holding `bakedTitles`; removed when the export settles. */
   bakedTempDir?: string;
 }

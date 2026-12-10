@@ -10,7 +10,7 @@ import { useTimelineStore } from '../store/timeline';
 import { drawTitle } from '../engine/title-render';
 import { drawShapeBox } from '../engine/shape-render';
 import { hasShapeContent } from '../../shared/editor/shape';
-import { isAdvancedTitle } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, peakTitleTextScale } from '../../shared/editor/title';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
@@ -174,6 +174,8 @@ export function collectBakeCandidates(project: Project): BakeCandidates {
 export interface BakedLayer {
   clipId: string;
   path: string;
+  /** Peak text-scale factor an animated title was baked at; see export-args. */
+  bakeTextScale?: number;
 }
 
 /**
@@ -197,11 +199,20 @@ export async function bakeExportLayers(
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext('2d')!;
     const files: Array<{ clipId: string; bytes: ArrayBuffer }> = [];
+    // Peak text-scale factor per file index (titles only; shapes stay
+    // undefined). An animated (#539) advanced title bakes at its PEAK
+    // factor -- drawTitle sampled at the peak frame -- and export warps
+    // that one raster down per frame by factor(t)/peak (export-args), so
+    // no per-frame bake service is needed. Static titles record nothing,
+    // keeping their bakedTitles entries byte-identical to before.
+    const fileTextScales: Array<number | undefined> = [];
     for (const clip of titles) {
       ctx.clearRect(0, 0, width, height);
-      drawTitle(ctx, clip, { width, height });
+      const peak = hasAnimatedTitleSize(clip) ? peakTitleTextScale(clip) : undefined;
+      drawTitle(ctx, clip, { width, height }, peak?.frame);
       const blob = await canvas.convertToBlob({ type: 'image/png' });
       files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
+      fileTextScales.push(peak?.scale);
     }
     for (const clip of shapes) {
       const boxW = Math.max(1, Math.round(clip.width));
@@ -212,13 +223,18 @@ export async function bakeExportLayers(
       drawShapeBox(boxCtx, clip, { width: boxW, height: boxH });
       const blob = await box.convertToBlob({ type: 'image/png' });
       files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
+      fileTextScales.push(undefined);
     }
     const res = await window.palmier.export.bakeTitles(files) as {
       success: boolean; dir?: string; paths?: string[]; error?: string;
     };
     if (res.success && res.dir && res.paths) {
       return {
-        bakedTitles: res.paths.map((path, index) => ({ clipId: files[index]!.clipId, path })),
+        bakedTitles: res.paths.map((path, index) => ({
+          clipId: files[index]!.clipId,
+          path,
+          ...(fileTextScales[index] !== undefined ? { bakeTextScale: fileTextScales[index] } : {}),
+        })),
         bakedTempDir: res.dir,
       };
     }

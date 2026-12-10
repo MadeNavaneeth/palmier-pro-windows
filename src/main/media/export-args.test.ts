@@ -253,7 +253,7 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(graph).toContain("between(t,0.0000,1.0000)");
   });
 
-  it('warns that a baked advanced title keeps static size (#539 remainder)', () => {
+  it('warps a peak-baked animated title per frame instead of freezing it (#539 remainder)', () => {
     const project = projectWithMedia(
       [],
       [{
@@ -270,11 +270,119 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     );
 
     const warnings: string[] = [];
-    build(project, { bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png' }] }, warnings);
+    const args = build(project, {
+      bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png', bakeTextScale: 2 }],
+    }, warnings);
+    expect(warnings).toEqual([]);
+    const graph = args.find((arg) => arg.includes('perspective='))!;
+    expect(graph).toBeDefined();
+    // Constant-size warp about the clip centre (test clip: 1920x1080 box
+    // at 0,0, so centre 960x540, +16px pad = 976x556 in padded coords),
+    // divided by the bake's peak factor so it only ever warps down.
+    expect(graph).toContain('fps=30,format=rgba,pad=1952:1112:16:16:color=black@0');
+    expect(graph).toContain('(976.000000)');
+    expect(graph).toContain('(556.000000)');
+    expect(graph).toContain('/(2.000000)');
+    expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
+    expect(graph).toContain('crop=1920:1080:16:16');
+    expect(graph).toContain("[bk0]overlay=eof_action=pass:enable='between(t,0.0000,1.0000)'");
+    expect(args.some((arg) => arg.includes('drawtext'))).toBe(false);
+  });
+
+  it('warns and scales the static raster when a bake carries no peak scale', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Animated knockout',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Knockout',
+        titleFillMode: 'footage',
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      }],
+    );
+
+    const warnings: string[] = [];
+    const args = build(project, { bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png' }] }, warnings);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatch(/Animated knockout/);
     expect(warnings[0]).toMatch(/animated text size/);
     expect(warnings[0]).toMatch(/static size/);
+    // The animation is still transported (by upscaling the static
+    // raster), which is exactly what the warning above names.
+    expect(args.join(' ')).toContain('perspective=');
+    expect(args.join(' ')).toContain('/(1.000000)');
+  });
+
+  it('clamps a baked animated title before its first keyframe, on the perspective clock', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 90,
+        text: 'Late growth',
+        titleFillMode: 'footage',
+        motionScaleX: [{ frame: 60, value: 1 }, { frame: 90, value: 2 }],
+      }],
+    );
+    const graph = build(project, {
+      bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png', bakeTextScale: 2 }],
+    }).find((arg) => arg.includes('perspective='))!;
+    // Same before-first clamp as the drawtext fontsize expression, but
+    // keyed to perspective's (on-1)/fps clock instead of bare t: at
+    // canvas frame 45 preview holds factor 1, never the extrapolated 0.5.
+    expect(graph).toContain('if(lt((on-1)/30,2.000000),1.0000,');
+
+    // A ranged export rebases clip starts while keyframes stay absolute,
+    // so the perspective clock needs the same range-start shift t gets.
+    const ranged = buildFfmpegArgs(
+      project,
+      {
+        outputPath: 'out.mp4',
+        format: 'mp4',
+        quality: 'normal',
+        range: { start: 60, end: 90 },
+        bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png', bakeTextScale: 2 }],
+      },
+      1920,
+      1080,
+      30,
+      30,
+    );
+    const rangedGraph = ranged.find((arg) => arg.includes('perspective='))!;
+    expect(rangedGraph).toContain('if(lt(((on-1)/30)+(2.000000),2.000000),1.0000,');
+    expect(rangedGraph).toContain("enable='between(t,0.0000,1.0000)'");
+  });
+
+  it('warps an inverted animated bake before the difference blend (#539 remainder)', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Inverse',
+        titleFillMode: 'inverted',
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      }],
+    );
+    const graph = build(project, {
+      bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/inv.png', bakeTextScale: 2 }],
+    }).find((arg) => arg.includes('blend='))!;
+    // The warp restores a constant canvas-size frame (pad -> perspective
+    // -> crop) before the blend, so the difference node is unchanged.
+    expect(graph).toContain('perspective=');
+    expect(graph).toContain('crop=1920:1080:16:16');
+    expect(graph).toContain('blend=all_mode=difference');
+    expect(graph).not.toContain('drawtext');
   });
 
   it('applies font case to the drawtext text and emits line spacing (#330)', () => {
@@ -567,6 +675,103 @@ describe('variable-font title export end to end (real ffmpeg, #50)', { timeout: 
   });
 });
 
+describe('animated baked title export end to end (real ffmpeg, #539 remainder)', { timeout: REAL_PROCESS_TIMEOUT_MS }, () => {
+  let tmpDir = '';
+  let bakePath = '';
+
+  beforeAll(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-bakedtitle-export-'));
+    bakePath = path.join(tmpDir, 'bake-0.png');
+    // Stand-in peak bake: an 80x80 white square centred on a transparent
+    // 320x240 canvas (the full-canvas shape the delivery baker emits).
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=white:s=80x80:d=1',
+      '-vf', 'pad=320:240:120:80:black@0', '-frames:v', '1', bakePath,
+    ]);
+  }, REAL_PROCESS_TIMEOUT_MS);
+
+  afterAll(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  /** Bright-pixel bounding box of one extracted gray frame. */
+  async function brightBox(grayPath: string): Promise<{ width: number; centerX: number; centerY: number }> {
+    const buf = await fs.readFile(grayPath);
+    let minX = 320; let maxX = -1; let minY = 240; let maxY = -1;
+    for (let y = 0; y < 240; y++) {
+      for (let x = 0; x < 320; x++) {
+        if (buf[y * 320 + x]! > 128) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    expect(maxX).toBeGreaterThanOrEqual(minX);
+    return { width: maxX - minX + 1, centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2 };
+  }
+
+  it('grows the baked square about its centre as the size factor rises', async () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 60,
+        x: 60,
+        y: 70,
+        width: 200,
+        height: 100,
+        text: 'Grow',
+        titleFillMode: 'footage',
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 60, value: 2 }],
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const outputPath = path.join(tmpDir, 'grown.mp4');
+    const warnings: string[] = [];
+    const args = buildFfmpegArgs(
+      project,
+      {
+        outputPath,
+        format: 'mp4',
+        quality: 'draft',
+        bakedTitles: [{ clipId: 'clip-0', path: bakePath, bakeTextScale: 2 }],
+      },
+      320,
+      240,
+      30,
+      60,
+      warnings,
+    );
+    expect(warnings).toEqual([]);
+    expect(args.join(' ')).toContain('perspective=');
+    await execFileAsync('ffmpeg', args);
+    // Baked at factor 2, warped by factor/2: frame 0 shows the square at
+    // half size (40px), the last frame near full size (80px), both centred
+    // on the clip centre (160, 120).
+    const boxes: Array<{ width: number; centerX: number; centerY: number }> = [];
+    for (const n of [0, 59]) {
+      const grayPath = path.join(tmpDir, `frame${n}.gray`);
+      await execFileAsync('ffmpeg', [
+        '-y', '-i', outputPath,
+        '-vf', `select='eq(n\\,${n})'`,
+        '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', grayPath,
+      ]);
+      boxes.push(await brightBox(grayPath));
+    }
+    expect(boxes[0]!.width).toBeGreaterThan(20);
+    expect(boxes[1]!.width).toBeGreaterThan(boxes[0]!.width * 1.5);
+    for (const box of boxes) {
+      expect(Math.abs(box.centerX - 160)).toBeLessThan(6);
+      expect(Math.abs(box.centerY - 120)).toBeLessThan(6);
+    }
+  }, REAL_PROCESS_TIMEOUT_MS);
+});
 describe('clarity export end to end (real ffmpeg)', { timeout: REAL_PROCESS_TIMEOUT_MS }, () => {
   let tmpDir = '';
   let sourcePath = '';
@@ -654,7 +859,7 @@ describe('opacityTrack export end to end (real ffmpeg)', { timeout: REAL_PROCESS
 
 function build(
   project: Project,
-  options?: { bakedTitles?: Array<{ clipId: string; path: string }> },
+  options?: { bakedTitles?: Array<{ clipId: string; path: string; bakeTextScale?: number }> },
   warnings?: string[],
 ): string[] {
   return buildFfmpegArgs(
