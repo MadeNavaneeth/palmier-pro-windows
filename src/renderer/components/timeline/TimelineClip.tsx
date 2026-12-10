@@ -13,7 +13,7 @@ import {
   resolveClipHitZone,
   showsTrimHandles,
 } from '../../lib/timeline-clip-hit';
-import { visibleClipDetail } from '../../lib/timeline-clip-detail';
+import { titleParagraphDetail, visibleClipDetail } from '../../lib/timeline-clip-detail';
 import { clipTrimSeconds } from '../../../shared/media/source-time';
 import { slicePeaks } from '../../../shared/audio/waveform';
 import { getWaveformPeaks } from '../../lib/waveform-cache';
@@ -320,6 +320,10 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   // Text and overlays inside the clip body are width-gated; the clip rect,
   // selection and hit-testing are not (#372).
   const detail = visibleClipDetail(width);
+  // Titles render a wrapped paragraph, not the label-plus-duration stack
+  // other clip types use (#482); same width gate, own clamp bound.
+  const titleDetail = titleParagraphDetail(width);
+  const titleText = clip.type === 'title' ? (clip.text || clip.assetId) : undefined;
 
   /** Visible filmstrip slots for the clip's trimmed window. */
   const stripSlots = useMemo(() => {
@@ -676,21 +680,34 @@ export function TimelineClip({ clip }: TimelineClipProps) {
             className="w-full rounded-sm border border-accent/60 bg-surface-0 px-1 text-2xs text-text-primary outline-none"
             aria-label="Title text"
           />
+        ) : clip.type === 'title' ? (
+          // Titles show wrapped paragraph text filling the clip (#482):
+          // no one-line label bar and no duration line stealing its second
+          // line. The full text stays reachable as the tooltip and the
+          // accessible name when the clamp ellipsizes the visible wrap.
+          titleDetail.paragraph && titleText && (
+            <span
+              className="overflow-hidden whitespace-pre-wrap break-words text-2xs font-medium text-white/90"
+              style={{
+                display: '-webkit-box',
+                WebkitBoxOrient: 'vertical',
+                WebkitLineClamp: titleDetail.maxLines,
+              }}
+              title={titleText}
+              aria-label={titleText}
+              onDoubleClick={(event) => {
+                event.stopPropagation();
+                startTitleEdit();
+              }}
+            >
+              {titleText}
+            </span>
+          )
         ) : (
           <>
             {detail.label && (
-              <span
-                className="block truncate text-2xs font-medium text-white/90"
-                onDoubleClick={
-                  clip.type === 'title'
-                    ? (event) => {
-                        event.stopPropagation();
-                        startTitleEdit();
-                      }
-                    : undefined
-                }
-              >
-                {clip.type === 'title' ? (clip.text || clip.assetId) : (clip.label || clip.assetId)}
+              <span className="block truncate text-2xs font-medium text-white/90">
+                {clip.label || clip.assetId}
               </span>
             )}
             {detail.timecode && (

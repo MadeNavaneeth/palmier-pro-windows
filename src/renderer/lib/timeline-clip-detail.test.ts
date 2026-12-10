@@ -13,6 +13,8 @@ import {
   MIN_FADE_CLIP_WIDTH,
   MIN_LABEL_CLIP_WIDTH,
   MIN_TIMECODE_CLIP_WIDTH,
+  TITLE_PARAGRAPH_MAX_LINES,
+  titleParagraphDetail,
   visibleClipDetail,
 } from './timeline-clip-detail';
 import { MIN_PRECISION_CLIP_WIDTH } from './timeline-clip-hit';
@@ -70,5 +72,23 @@ describe('visibleClipDetail', () => {
       badges: true,
       fades: true,
     });
+  });
+});
+
+describe('titleParagraphDetail', () => {
+  it('clamps the wrapped paragraph to two lines at every width', () => {
+    // 36 px of content height at a 14 px line height: two full lines fit,
+    // a third would be half-cut, and the row height never changes with zoom.
+    expect(TITLE_PARAGRAPH_MAX_LINES).toBe(2);
+    for (const width of [0, 40, 41, 200, 2000]) {
+      expect(titleParagraphDetail(width).maxLines, `width=${width}`).toBe(2);
+    }
+  });
+
+  it('reuses the strict label gate: hidden at 40 px, shown above it', () => {
+    expect(titleParagraphDetail(0).paragraph).toBe(false);
+    expect(titleParagraphDetail(MIN_LABEL_CLIP_WIDTH).paragraph).toBe(false);
+    expect(titleParagraphDetail(MIN_LABEL_CLIP_WIDTH + 0.5).paragraph).toBe(true);
+    expect(titleParagraphDetail(200).paragraph).toBe(true);
   });
 });
