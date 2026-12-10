@@ -31,6 +31,7 @@ import {
   worldToBox,
   type EffectiveBox,
 } from './shape-overlay';
+import { titleClipTiltCorners } from '../../shared/editor/title';
 
 /** Short alias so handle tests read cleanly. */
 const rotateHandle = rotateHandlePoint;
@@ -224,6 +225,50 @@ describe('hitTestOverlay', () => {
     const handle = rotateHandle(chrome.box, chrome.rotateOffset);
     const beyond = { x: handle.x + ROTATE_HIT_RADIUS_PX + 1, y: handle.y };
     expect(hitTestOverlay(beyond, chrome, [])).toBeNull();
+  });
+});
+
+describe('hitTestOverlay with a tilted-title quad body (#519)', () => {
+  // 320x180 canvas, centred 192x36 box at 60 degree Y tilt.
+  const quad = titleClipTiltCorners(
+    { x: 64, y: 72, width: 192, height: 36, titleTiltYDeg: 60 },
+    { width: 320, height: 180 },
+  );
+  const titleBody = {
+    clipId: 'title-1',
+    box: box({ x: 64, y: 72, width: 192, height: 36 }),
+    quad,
+  };
+
+  it('hits inside the projected quad where the axis box also covers', () => {
+    expect(hitTestOverlay({ x: 160, y: 90 }, null, [titleBody])).toEqual({
+      kind: 'body',
+      clipId: 'title-1',
+    });
+  });
+
+  it('misses inside the axis box but outside the projected quad', () => {
+    expect(pointInBox(titleBody.box, { x: 90, y: 90 })).toBe(true);
+    expect(hitTestOverlay({ x: 90, y: 90 }, null, [titleBody])).toBeNull();
+  });
+
+  it('hits exactly on the quad boundary', () => {
+    const onEdge = {
+      x: (quad.topLeft.x + quad.topRight.x) / 2,
+      y: (quad.topLeft.y + quad.topRight.y) / 2,
+    };
+    expect(hitTestOverlay(onEdge, null, [titleBody])).toEqual({
+      kind: 'body',
+      clipId: 'title-1',
+    });
+  });
+
+  it('keeps earlier (shape) bodies ahead of the title quad', () => {
+    const shapeBody = { clipId: 'shape-1', box: box({ x: 0, y: 0, width: 320, height: 180 }) };
+    expect(hitTestOverlay({ x: 160, y: 90 }, null, [shapeBody, titleBody])).toEqual({
+      kind: 'body',
+      clipId: 'shape-1',
+    });
   });
 });
 

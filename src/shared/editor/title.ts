@@ -326,6 +326,81 @@ export function titleTiltCorners(
   };
 }
 
+/**
+ * Point-in-quad containment for projected tilt corners (#519), a port of
+ * upstream TextTiltCorners.contains: same-sign edge cross products, with
+ * the boundary inclusive (a zero cross is neither positive nor negative).
+ */
+export function tiltCornersContainPoint(
+  corners: TiltCorners,
+  point: { x: number; y: number },
+): boolean {
+  const quad = [corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft];
+  let hasPositive = false;
+  let hasNegative = false;
+  for (let index = 0; index < quad.length; index += 1) {
+    const start = quad[index]!;
+    const end = quad[(index + 1) % quad.length]!;
+    const cross = (end.x - start.x) * (point.y - start.y)
+      - (end.y - start.y) * (point.x - start.x);
+    hasPositive = hasPositive || cross > 0;
+    hasNegative = hasNegative || cross < 0;
+  }
+  return !(hasPositive && hasNegative);
+}
+
+/** Whether a clip carries a non-zero perspective tilt on either axis (#519). */
+export function isTitleTilted(clip: {
+  titleTiltXDeg?: number;
+  titleTiltYDeg?: number;
+}): boolean {
+  return (clip.titleTiltXDeg ?? 0) !== 0 || (clip.titleTiltYDeg ?? 0) !== 0;
+}
+
+/**
+ * The projected corners of a title clip's own box (#519): the clip rect
+ * tilted about its centre through the same projection the renderer uses
+ * (upstream PreviewHitTester.textHit / TransformOverlayView.tiltOverlay).
+ * The renderer pivots on the box centre too, so the hit quad and the
+ * drawn glyphs share one pivot; untilted, the corners are the box itself.
+ */
+export function titleClipTiltCorners(
+  clip: Pick<Clip, 'x' | 'y' | 'width' | 'height' | 'titleTiltXDeg' | 'titleTiltYDeg'>,
+  canvasSize: { width: number; height: number },
+): TiltCorners {
+  return titleTiltCorners(
+    {
+      minX: clip.x,
+      minY: clip.y,
+      maxX: clip.x + clip.width,
+      maxY: clip.y + clip.height,
+    },
+    { x: clip.x + clip.width / 2, y: clip.y + clip.height / 2 },
+    clip.titleTiltXDeg ?? 0,
+    clip.titleTiltYDeg ?? 0,
+    canvasSize,
+  );
+}
+
+/**
+ * Whether a canvas-space point lands on a title clip (#519). Untilted this
+ * is plain inclusive box containment, identical to the pre-tilt behaviour;
+ * tilted it is containment in the projected quad above. A tilted clip with
+ * a degenerate box never hits (upstream's positive-size guard).
+ */
+export function pointInTitleClip(
+  point: { x: number; y: number },
+  clip: Pick<Clip, 'x' | 'y' | 'width' | 'height' | 'titleTiltXDeg' | 'titleTiltYDeg'>,
+  canvasSize: { width: number; height: number },
+): boolean {
+  if (!isTitleTilted(clip)) {
+    return point.x >= clip.x && point.x <= clip.x + clip.width
+      && point.y >= clip.y && point.y <= clip.y + clip.height;
+  }
+  if (!(clip.width > 0 && clip.height > 0)) return false;
+  return tiltCornersContainPoint(titleClipTiltCorners(clip, canvasSize), point);
+}
+
 // ─── Variable-font axes (upstream issue #50) ─────────────────────────────
 // Original design: upstream has no variable-font implementation at b4b1333,
 // so the axis set follows CSS `font-variation-settings` reality — the four
