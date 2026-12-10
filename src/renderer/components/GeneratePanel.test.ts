@@ -3,11 +3,14 @@ import type { MediaProbeResult } from '../../main/ipc/media';
 import type { MediaAsset } from '../../shared/types/project';
 import { EditorController } from '../../shared/editor/controller';
 import {
+  GENERATE_PANEL_DEFAULT_HEIGHT,
+  GENERATE_PANEL_MIN_HEIGHT,
+  clampGeneratePanelHeight,
   generatedMediaAssetFromProbe,
   generationStartRequest,
   groupModelsByCapability,
   referenceImageChoices,
-} from './GenerateDialog';
+} from './GeneratePanel';
 
 const probe: MediaProbeResult = {
   path: 'C:/generated/clip.mp4',
@@ -170,5 +173,28 @@ describe('GenerateDialog reference image selection', () => {
       extra: { model: 'fal-ai/kling-video/v1/standard/text-to-video' },
       durationSeconds: 8,
     });
+  });
+});
+
+describe('clampGeneratePanelHeight (upstream PR #559 docking)', () => {
+  it('keeps heights inside the minimum and the container-relative maximum', () => {
+    // 1000px container -> max 700: the grid above always keeps >= 30%.
+    expect(clampGeneratePanelHeight(200, 1000)).toBe(200);
+    expect(clampGeneratePanelHeight(10_000, 1000)).toBe(700);
+    expect(clampGeneratePanelHeight(1, 1000)).toBe(GENERATE_PANEL_MIN_HEIGHT);
+  });
+
+  it('falls back to a fixed maximum when the container height is unknown', () => {
+    expect(clampGeneratePanelHeight(10_000)).toBe(480);
+    expect(clampGeneratePanelHeight(10_000, 0)).toBe(480);
+  });
+
+  it('never lets the maximum drop below the minimum in a tiny container', () => {
+    expect(clampGeneratePanelHeight(10_000, 100)).toBe(GENERATE_PANEL_MIN_HEIGHT);
+  });
+
+  it('returns the default height for non-finite values', () => {
+    expect(clampGeneratePanelHeight(Number.NaN, 1000)).toBe(GENERATE_PANEL_DEFAULT_HEIGHT);
+    expect(clampGeneratePanelHeight(Number.POSITIVE_INFINITY, 1000)).toBe(GENERATE_PANEL_DEFAULT_HEIGHT);
   });
 });

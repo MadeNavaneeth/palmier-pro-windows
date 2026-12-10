@@ -1,8 +1,11 @@
 /**
- * GenerateDialog - launch a media generation from the library (PR #406
- * family). Type, prompt, reference image, provider/model, duration; progress
- * streams from generation:progress and a settled run is probed into the
- * library like any other import.
+ * GeneratePanel - launch a media generation from the library (PR #406
+ * family), docked under the media grid (upstream PR #559). Type, prompt,
+ * reference image, provider/model, duration; progress streams from
+ * generation:progress and a settled run is probed into the library like
+ * any other import. The panel is a flat strip in the media column flow —
+ * the grid above it stays visible and scrollable — with a top divider
+ * drag handle (the workspace Divider pattern) that resizes it.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -107,7 +110,7 @@ export function referenceImageChoices(assets: MediaAsset[]): MediaAsset[] {
 }
 
 /**
- * The `generation:start` payload for the dialog's current state. A reference is
+ * The `generation:start` payload for the panel's current state. A reference is
  * only sent for image generation (the video/audio models read no image input),
  * and an unselected reference is omitted entirely, so a text-to-image run sends
  * exactly what it sent before the field existed.
@@ -131,7 +134,28 @@ export function generationStartRequest(state: {
   };
 }
 
-export function GenerateDialog({
+/** Docked generation panel height bounds (upstream PR #559's resize handle). */
+export const GENERATE_PANEL_DEFAULT_HEIGHT = 320;
+export const GENERATE_PANEL_MIN_HEIGHT = 160;
+const GENERATE_PANEL_FALLBACK_MAX_HEIGHT = 480;
+const GENERATE_PANEL_MAX_FRACTION = 0.7;
+
+/**
+ * Clamp a docked panel height: never below the minimum, and never above
+ * 70% of its container (or a fixed fallback when the container height is
+ * unknown) so the media grid above the panel always stays visible —
+ * upstream PR #559's docking invariant. Non-finite values fall back to
+ * the default height.
+ */
+export function clampGeneratePanelHeight(value: number, containerHeight = 0): number {
+  if (!Number.isFinite(value)) return GENERATE_PANEL_DEFAULT_HEIGHT;
+  const max = containerHeight > 0
+    ? Math.max(GENERATE_PANEL_MIN_HEIGHT, Math.floor(containerHeight * GENERATE_PANEL_MAX_FRACTION))
+    : GENERATE_PANEL_FALLBACK_MAX_HEIGHT;
+  return Math.min(max, Math.max(GENERATE_PANEL_MIN_HEIGHT, Math.round(value)));
+}
+
+export function GeneratePanel({
   projectFps,
   onClose,
   onImported,
@@ -152,6 +176,9 @@ export function GenerateDialog({
   const [running, setRunning] = useState(false);
   const [requestId, setRequestId] = useState('');
   const cancelWaiters = useRef(new Map<string, () => void>());
+  const [panelHeight, setPanelHeight] = useState(GENERATE_PANEL_DEFAULT_HEIGHT);
+  const panelRef = useRef<HTMLElement>(null);
+  const panelDragRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const [progressPercent, setProgressPercent] = useState(0);
   const [progressMessage, setProgressMessage] = useState('');
   const [error, setError] = useState('');
@@ -293,7 +320,7 @@ export function GenerateDialog({
 
   const cancel = useCallback(async () => {
     if (!requestId) return;
-    // The dialog stops waiting immediately. The main process independently
+    // The panel stops waiting immediately. The main process independently
     // suppresses any late completion, so neither path can probe/import it.
     cancelWaiters.current.get(requestId)?.();
 
@@ -339,16 +366,43 @@ export function GenerateDialog({
   );
   const selectedCapabilities = selectedProvider?.modelCapabilities?.[modelId];
 
+  const clampPanelHeight = (value: number) =>
+    clampGeneratePanelHeight(value, panelRef.current?.parentElement?.clientHeight ?? 0);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+    <section
+      ref={panelRef}
+      data-generate-panel
+      aria-labelledby="generate-title"
+      className="relative flex shrink-0 flex-col border-t border-white/10 bg-surface-1"
+      style={{ height: panelHeight }}
+    >
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="generate-title"
-        className="w-[400px] rounded-lg border border-surface-3 bg-surface-1 shadow-2xl"
-      >
-        <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-          <h2 id="generate-title" className="text-sm font-medium text-text-primary">
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize generation panel"
+        data-generate-resize-handle
+        className="h-[5px] shrink-0 cursor-row-resize rounded bg-transparent transition-colors hover:bg-white/15"
+        onDoubleClick={() => setPanelHeight(GENERATE_PANEL_DEFAULT_HEIGHT)}
+        onPointerDown={(event) => {
+          event.preventDefault();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          panelDragRef.current = { startY: event.clientY, startHeight: panelHeight };
+        }}
+        onPointerMove={(event) => {
+          const drag = panelDragRef.current;
+          if (!drag || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          setPanelHeight(clampPanelHeight(drag.startHeight + (drag.startY - event.clientY)));
+        }}
+        onPointerUp={() => {
+          panelDragRef.current = null;
+        }}
+        onPointerCancel={() => {
+          panelDragRef.current = null;
+        }}
+      />
+        <div className="panel-header flex items-center justify-between px-3">
+          <h2 id="generate-title" className="text-[11px] font-medium text-text-primary">
             AI Generate
           </h2>
           <button onClick={onClose} aria-label="Close" className="rounded p-0.5 text-text-muted hover:bg-white/10 hover:text-text-primary">
@@ -356,7 +410,7 @@ export function GenerateDialog({
           </button>
         </div>
 
-        <div className="space-y-3 px-4 py-3">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
           <Field label="Type">
             <div className="flex gap-1.5">
               {(Object.keys(TYPE_LABELS) as GenType[]).map((t) => (
@@ -388,7 +442,7 @@ export function GenerateDialog({
               rows={3}
               maxLength={2000}
               placeholder="Describe what to generate…"
-              className="w-full resize-none rounded border border-surface-3 bg-surface-2 px-2 py-1.5 text-[11px] text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
+              className="w-full resize-none rounded-lg border border-surface-3 bg-surface-2 px-2 py-1.5 text-[11px] text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
             />
           </Field>
 
@@ -479,7 +533,7 @@ export function GenerateDialog({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-white/10 px-4 py-3">
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/10 px-3 py-3">
           {running ? (
             <button
               onClick={() => void cancel()}
@@ -509,8 +563,7 @@ export function GenerateDialog({
             </>
           )}
         </div>
-      </div>
-    </div>
+    </section>
   );
 }
 

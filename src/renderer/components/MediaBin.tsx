@@ -37,7 +37,7 @@ import type { MediaAsset, MediaFolder } from '../../shared/types/project';
 import { formatImportErrors } from '../../shared/media/import-summary';
 import { formatDuration } from '../../shared/utils/time';
 import { ASSET_DND_MIME, getDroppedFilePath, setDraggingAsset } from '../lib/dnd';
-import { GenerateDialog } from './GenerateDialog';
+import { GeneratePanel } from './GeneratePanel';
 import { applyFcpxmlPlan, type ApplyFcpxmlResult } from '../../shared/fcpxml/apply';
 import { applyCaptionCues } from '../../shared/captions/apply';
 import { CaptionPrepQueue } from '../../shared/captions/prep';
@@ -324,10 +324,12 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
               Import
             </button>
             <button
-              onClick={() => setGenerateOpen(true)}
+              onClick={() => setGenerateOpen((open) => !open)}
               className="icon-button"
               title="AI Generate media"
               aria-label="AI Generate media"
+              aria-expanded={generateOpen}
+              data-active={generateOpen}
               data-generate-open
             >
               <Sparkles size={14} strokeWidth={1.7} />
@@ -422,6 +424,20 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
             )}
           </div>
 
+          {/* Generation docks under the media grid (upstream PR #559): the
+              grid above stays visible and scrollable while Generate is open,
+              and the empty state renders in the grid area above the panel. */}
+          {generateOpen && (
+            <GeneratePanel
+              projectFps={fps}
+              onClose={() => setGenerateOpen(false)}
+              onImported={(asset) => {
+                controller.importMediaAssets([asset]);
+                useProjectStore.getState().markDirty();
+              }}
+            />
+          )}
+
           {isFileDragActive && (
             <div className="pointer-events-none absolute inset-2 z-10 flex items-center justify-center rounded-md border border-dashed border-white/60 bg-surface-1/95 text-center shadow-2xl">
               <div>
@@ -432,16 +448,6 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
             </div>
           )}
 
-          {generateOpen && (
-            <GenerateDialog
-              projectFps={fps}
-              onClose={() => setGenerateOpen(false)}
-              onImported={(asset) => {
-                controller.importMediaAssets([asset]);
-                useProjectStore.getState().markDirty();
-              }}
-            />
-          )}
         </div>
         ) : activeTab === 'index' ? (
         <TimelineIndexBrowser onOpenCaptions={() => setActiveTab('captions')} />
