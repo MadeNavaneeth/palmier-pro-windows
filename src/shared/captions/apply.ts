@@ -20,6 +20,18 @@
  * 3. SANITIZE. Cue text goes through the title sanitizer and a cue that does
  *    not survive is skipped, exactly as the importer skips it; a skipped cue
  *    is not counted.
+ * 4. GENERATION TIMING (upstream PR #510). Generated captions extend across
+ *    a following gap of at most the close-gaps budget (default 0.5s, frame-
+ *    floored like upstream's maximumGapFrames; 0 disables), and the final
+ *    generated caption is held for up to that budget past its last word,
+ *    capped at the pre-caption timeline end so generation can never create
+ *    a black tail. This layer is generation-only: the SRT/VTT importer
+ *    places through placeCaptionCue directly and keeps exact cue timing,
+ *    as upstream's importer does. Upstream also extends word-cycle word
+ *    timing on resize; generated Windows title clips carry no per-word
+ *    timings, so that half has no analogue here. Overlapping placements
+ *    keep today's exact ranges (upstream resolves overlaps in the same
+ *    pass; that pre-#510 behavior is not part of this slice).
  *
  * The whole placement — the new track and every cue — is ONE assignment:
  * one project mutation and one undo step, never a per-clip add.
@@ -29,6 +41,7 @@ import type { EditorController } from '../editor/controller';
 import { sanitizeTitleText } from '../editor/title';
 import type { Frame } from '../types/project';
 import { clampFrame, MAX_FRAME } from '../utils/safe-number';
+import { CAPTION_CLOSE_GAP_DEFAULT_SEC } from './planner';
 import type { CaptionCue } from './planner';
 
 export interface AppliedCaptions {
@@ -96,7 +109,7 @@ export function resolveCaptionPlacements(
   fps: number,
 ): Array<{ text: string; startFrame: Frame; durationFrames: Frame }> {
   return cues
-    .filter((cue) => sanitizeTitleText(cue.text) !== '')
+    .filter((cue) => sanitizeTitleText(cue.text) !== null)
     .map((cue) => ({ text: cue.text, ...placeCaptionCue(base, cue, fps) }));
 }
 
@@ -106,12 +119,92 @@ export function resolveCaptionPlacements(
  * multi-source form the timeline-track scope needs so clips transcribed
  * from several anchors still land together or not at all.
  */
+export interface CaptionGapAdjustmentOptions {
+  /**
+   * Close-gaps budget in seconds (upstream #510). Omitted or unusable
+   * values use the upstream default (0.5s); generation callers pass the
+   * narrowed plan option, so an out-of-range request arrives here as
+   * undefined and lands on the same default. 0 disables both extensions.
+   */
+  closeGapSec?: number;
+  fps: number;
+  /** Pre-caption timeline end: the hold may not pass it (no black tail). */
+  timelineEndFrame: number;
+}
+
+/**
+ * Upstream #510's adjustedCaptionTiming, adapted to frame placements:
+ * sort by start (stable), extend each caption across a following gap of
+ * at most `floor(closeGapSec * fps)` frames (upstream rounds the budget
+ * down to whole frames), then hold only the final caption by up to the
+ * same budget, capped at `timelineEndFrame`. A zero budget, a non-positive
+ * fps, or gaps above the budget return the placements with every range
+ * byte-identical. Negative gaps (overlapping placements) are left exact.
+ */
+export function adjustCaptionPlacements<T extends { startFrame: Frame; durationFrames: Frame }>(
+  placements: readonly T[],
+  options: CaptionGapAdjustmentOptions,
+): T[] {
+  const sec = options.closeGapSec !== undefined
+    && Number.isFinite(options.closeGapSec)
+    && options.closeGapSec >= 0
+    && options.closeGapSec <= 2
+    ? options.closeGapSec
+    : CAPTION_CLOSE_GAP_DEFAULT_SEC;
+  const { fps, timelineEndFrame } = options;
+  const maximumGapFrames = sec > 0 && Number.isFinite(fps) && fps > 0 && Number.isFinite(timelineEndFrame)
+    ? Math.floor(sec * fps)
+    : 0;
+  if (maximumGapFrames <= 0 || placements.length === 0) {
+    return placements.map((placement) => ({ ...placement }));
+  }
+  const adjusted = [...placements]
+    .sort((a, b) => a.startFrame - b.startFrame)
+    .map((placement) => ({ ...placement }));
+  for (let i = 0; i + 1 < adjusted.length; i++) {
+    const current = adjusted[i]!;
+    const next = adjusted[i + 1]!;
+    const gap = next.startFrame - (current.startFrame + current.durationFrames);
+    if (gap > 0 && gap <= maximumGapFrames) {
+      current.durationFrames = clampFrame(next.startFrame - current.startFrame, 1);
+    }
+  }
+  const last = adjusted[adjusted.length - 1]!;
+  // The hold never applies to a final caption that overlaps an earlier
+  // one: overlapping placements keep exact ranges, gaps included. (The
+  // gap-close loop above already only touches positive gaps.)
+  const previousEnd = adjusted.slice(0, -1)
+    .reduce((end, p) => Math.max(end, p.startFrame + p.durationFrames), 0);
+  if (previousEnd <= last.startFrame) {
+    const lastEnd = last.startFrame + last.durationFrames;
+    const hold = Math.min(maximumGapFrames, timelineEndFrame - lastEnd, MAX_FRAME - lastEnd);
+    if (hold > 0) {
+      last.durationFrames = clampFrame(last.durationFrames + hold, 1);
+    }
+  }
+  return adjusted;
+}
+
 export function applyCaptionPlacements(
   editor: EditorController,
   placements: ReadonlyArray<{ text: string; startFrame: Frame; durationFrames: Frame }>,
+  options: { closeGapSec?: number } = {},
 ): AppliedCaptions {
-  const surviving = placements.filter((entry) => sanitizeTitleText(entry.text) !== '');
-  const { trackId, clipIds } = editor.addTitleClipsOnNewTrack(surviving);
+  // sanitizeTitleText returns null (never '') for refused text, so the
+  // survival check is !== null: a cue the controller will drop must not
+  // participate in gap closing or swallow the final caption's hold.
+  const surviving = placements.filter((entry) => sanitizeTitleText(entry.text) !== null);
+  // The timeline end is read before anything lands: this is the pre-caption
+  // snapshot upstream passes as timelineEndFrame, taken from the same
+  // editor state the placements were resolved against.
+  const timelineEndFrame = editor.getClips()
+    .reduce((end, clip) => Math.max(end, clip.startFrame + clip.durationFrames), 0);
+  const adjusted = adjustCaptionPlacements(surviving, {
+    closeGapSec: options.closeGapSec,
+    fps: editor.getProject().settings.fps,
+    timelineEndFrame,
+  });
+  const { trackId, clipIds } = editor.addTitleClipsOnNewTrack(adjusted);
   return { trackId, count: clipIds.length };
 }
 
@@ -122,6 +215,8 @@ export interface ApplyCaptionCuesOptions {
    * the playhead is the intended base.
    */
   assetId?: string;
+  /** Close-gaps budget (sec, upstream #510); omitted uses the 0.5s default. */
+  closeGapSec?: number;
 }
 
 export function applyCaptionCues(
@@ -136,5 +231,7 @@ export function applyCaptionCues(
   // controller assignment: the fresh track and every clip land together or
   // not at all (#372 bulk placement). No per-clip add can leave partial state,
   // and the reported count is exactly what the assignment created.
-  return applyCaptionPlacements(editor, resolveCaptionPlacements(base, cues, fps));
+  return applyCaptionPlacements(editor, resolveCaptionPlacements(base, cues, fps), {
+    closeGapSec: options.closeGapSec,
+  });
 }
