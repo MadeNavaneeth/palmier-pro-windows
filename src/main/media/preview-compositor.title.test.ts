@@ -74,7 +74,7 @@ function projectWithTitle(clip: Clip): Project {
 function fakeNativeAddon() {
   const captured: CapturedLayerDesc[][] = [];
   const addon = {
-    compositeFrameGpu: (layersJson: string, _buffers: Buffer, width: number, height: number): Buffer => {
+    compositeFrameGpu: async (layersJson: string, _buffers: Buffer, width: number, height: number): Promise<Buffer> => {
       captured.push(JSON.parse(layersJson));
       return Buffer.alloc(width * height * 4);
     },

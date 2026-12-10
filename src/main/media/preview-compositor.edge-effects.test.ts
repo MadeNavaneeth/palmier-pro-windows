@@ -101,7 +101,7 @@ async function runPreview(clip: Clip): Promise<Buffer> {
     // One layer means the uploaded source buffer is the composited result for
     // these focused pixel assertions; this still exercises the active
     // decode -> grade/effects -> edge-mask -> GPU path.
-    compositeFrameGpu: (_layersJson: string, buffers: Buffer): Buffer => buffers,
+    compositeFrameGpu: async (_layersJson: string, buffers: Buffer): Promise<Buffer> => buffers,
   });
   compositor.setProject(makeProject(clip));
 

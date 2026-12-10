@@ -74,9 +74,9 @@ const READBACK_SPIN_BUDGET_MS: u64 = 4;
 /// How many non-blocking polls run between yields.
 ///
 /// Every pass is a `GetCompletedValue` plus three lock acquisitions. Yielding
-/// periodically is what stops a spin from starving whatever else the Electron
-/// main process is trying to do — this runs inside a synchronous `#[napi]`
-/// call, on the thread that owns every window's timers and IPC. Also measured
+/// periodically is what stops a spin from burning the libuv pool thread it
+/// now runs on (the entry point is an `AsyncTask`) while it waits out the
+/// fence. Also measured
 /// as not sensitive (1, 4, 8, 32 and 128 all landed within noise), so this is
 /// the smallest value that reliably hands the timeslice back.
 const POLLS_BETWEEN_YIELDS: u32 = 8;
@@ -88,9 +88,10 @@ const POLLS_BETWEEN_YIELDS: u32 = 8;
 /// advancing, so the submission is never triaged and the buffer is never
 /// mapped (`Device::lose` says so outright: "Future calls to poll_devices will
 /// continue to check the work queues until they are cleared") — so an untimed
-/// receive parks the calling thread permanently. On the Electron main thread
-/// that is a frozen application with no error and no way out. A slot can be
-/// polled, so the readback can give up.
+/// receive parks the calling thread permanently. On the libuv pool thread
+/// that at best exhausts the pool for every other async napi caller, and
+/// with no error and no way out. A slot can be polled, so the readback can
+/// give up.
 #[derive(Clone, Default)]
 struct MapSlot(Arc<Mutex<Option<std::result::Result<(), wgpu::BufferAsyncError>>>>);
 
@@ -124,10 +125,12 @@ impl MapSlot {
 /// frame. Recycling makes it one allocation per canvas shape for the life of
 /// the pipeline.
 ///
-/// Two is the depth the synchronous napi boundary allows: a buffer is handed
-/// back before `composite` returns, so a frame never finds the list empty, and
-/// a deeper ring would only matter once the entry point goes async and frame
-/// N+1 can be submitted while frame N's map is still outstanding.
+/// Two is the depth that suffices now the entry point is an `AsyncTask`:
+/// overlapping calls can be in flight on the pool, but `composite` holds the
+/// canvas lock for its whole body (readback included), so only one frame is
+/// ever mapped at a time and a buffer is handed back before the next frame
+/// acquires — a frame never finds the list empty. A deeper ring would only
+/// matter if that serialization ever goes away.
 const READBACK_POOL_DEPTH: usize = 2;
 
 struct ReadbackPool {
@@ -191,8 +194,8 @@ impl ReadbackPool {
 ///   callback never fires, because `Device::lose` leaves the queue submissions
 ///   untriaged ("future calls to poll_devices will continue to check the work
 ///   queues until they are cleared") and the fence stops advancing. So the
-///   failure mode of the old path was a permanently frozen Electron main
-///   thread with no error, not a slow frame.
+///   failure mode of the old path was a permanently parked calling thread
+///   with no error, not a slow frame.
 /// - `Maintain::Poll` takes the same three locks for one non-blocking pass and
 ///   releases them, so a poll can be abandoned and a genuine failure reported.
 ///
@@ -227,9 +230,9 @@ fn await_mapped(device: &wgpu::Device, slot: &MapSlot) -> std::result::Result<()
         // Checked before the escalation, not after it. On a lost device the
         // map callback is never invoked, so the only outcomes are "spin until
         // the budget expires" and "sit in a `Maintain::Wait` for up to 60 s
-        // waiting for a fence that will never advance". Both are a frozen
-        // Electron main thread; the first check here turns the second into an
-        // immediate, reportable failure.
+        // waiting for a fence that will never advance". Both park the calling
+        // (pool) thread indefinitely; the first check here turns the second
+        // into an immediate, reportable failure.
         if gpu::is_lost() || Instant::now() >= deadline {
             if !gpu::is_lost() {
                 device.poll(wgpu::Maintain::Wait);

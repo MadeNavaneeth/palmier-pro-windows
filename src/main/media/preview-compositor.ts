@@ -491,7 +491,7 @@ export class PreviewCompositor {
     // Call native compositor
     const addon = this.nativeAddon;
     if (addon?.compositeFrameGpu && !this.nativeCompositeFailed) {
-      const composed = this.composeNative(addon, layerDescs, concatenated, width, height);
+      const composed = await this.composeNative(addon, layerDescs, concatenated, width, height);
       if (composed) return composed;
     }
     // Fallback: the bottom visible layer alone, on a correctly sized canvas.
@@ -520,15 +520,18 @@ export class PreviewCompositor {
    * site, a bad buffer, a validation failure -- is a build problem that will not
    * fix itself per frame, and keeps the latch.
    */
-  private composeNative(
+  private async composeNative(
     addon: NativeCompositeAddon,
     layerDescs: GpuLayerDesc[],
     concatenated: Buffer,
     width: number,
     height: number,
-  ): Buffer | null {
+  ): Promise<Buffer | null> {
     try {
-      return addon.compositeFrameGpu(
+      // Awaited: the addon entry is a napi AsyncTask, so the GPU readback
+      // wait happens on the libuv threadpool, not here. A rejection lands in
+      // the same catch the old synchronous throw did.
+      return await addon.compositeFrameGpu(
         JSON.stringify(layerDescs),
         concatenated,
         width,
