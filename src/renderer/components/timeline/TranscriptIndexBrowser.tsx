@@ -12,10 +12,17 @@
  * start, the playhead's row reads in the accent color, and a jump button
  * scrolls the current row into view.
  *
- * Windows adaptation, by data evidence: there is no renderer transcript
- * document and no captionGroupId on Clip. The main-process TranscriptSession
- * words (#146/#147) live in the executor and reach only agent receipts, so
- * they cannot feed this panel without new IPC. What the renderer already
+ * The primary document now also reaches this panel: a read-only IPC
+ * seam (editor:get-transcript-document) returns phrase rows grouped in
+ * main from the live TranscriptSession words (#146/#147), and upstream
+ * precedence applies — the dominant-speech document is the automatic
+ * source, caption documents are the fallback the switcher selects.
+ * Windows has no transcript cache and the session retains no provider
+ * segments, so the grouping applies upstream's own word-derived
+ * segmentRows rules instead (shared/captions/transcript-document.ts);
+ * the document is empty until a timeline-scoped transcribe has run in
+ * this app session, and empty again when the session's sources drift.
+ * What the renderer already
  * owns is the placed captions themselves: every caption surface here lands
  * title clips (the planner output via applyCaptionCues, SRT/VTT import),
  * and the rest of the app already treats title clips as the caption layer
@@ -26,7 +33,10 @@
  * clips, visible tracks first like upstream's fallback ordering. Manually
  * added titles on a track therefore appear too - the same all-title-clips
  * contract the sidecar export already uses, since nothing in the saved
- * project distinguishes a caption title from a manual one.
+ * project distinguishes a caption title from a manual one. A dominant
+ * row's clipId is the speech clip its phrase was mapped through, so
+ * jumping selects that clip when it is still on the timeline and seeks
+ * only when it is not.
  *
  * Rows show the row number, the start timecode, the "1.5s" duration label
  * and the cue text: upstream's shape plus the number, with the end of the
@@ -40,7 +50,7 @@
  * clears the query.
  */
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Crosshair, Search, Subtitles } from 'lucide-react';
 import type { Clip, Timeline } from '../../../shared/types/project';
 import { useTimelineStore } from '../../store/timeline';
@@ -60,6 +70,99 @@ export interface TranscriptIndexDocument {
   trackId: string;
   trackName: string;
   rows: TranscriptIndexRow[];
+}
+
+/** Source key for the dominant-speech document (upstream sourceTrackId nil). */
+export const DOMINANT_TRANSCRIPT_SOURCE_KEY = '__transcript__';
+
+/**
+ * Narrow the IPC transcript document to an index document, or null when
+ * it carries no usable rows (no session, a stale session, or an empty
+ * transcript — main names the reason; the panel just falls back).
+ */
+export function transcriptIndexDocumentFromResult(result: unknown): TranscriptIndexDocument | null {
+  if (typeof result !== 'object' || result === null) return null;
+  const rows = (result as { rows?: unknown }).rows;
+  if (!Array.isArray(rows)) return null;
+  const valid: TranscriptIndexRow[] = [];
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null) continue;
+    const candidate = row as Record<string, unknown>;
+    const { id, clipId, text, startFrame, endFrame } = candidate;
+    if (typeof id !== 'string' || id.length === 0) continue;
+    if (typeof clipId !== 'string' || clipId.length === 0) continue;
+    if (typeof text !== 'string' || text.trim().length === 0) continue;
+    if (!Number.isFinite(startFrame) || !Number.isFinite(endFrame)) continue;
+    if (!(Number(endFrame) > Number(startFrame))) continue;
+    valid.push({ id, clipId, text, startFrame: Number(startFrame), endFrame: Number(endFrame) });
+  }
+  if (valid.length === 0) return null;
+  return { trackId: DOMINANT_TRANSCRIPT_SOURCE_KEY, trackName: 'Transcript', rows: valid };
+}
+
+/**
+ * Upstream IndexTab precedence (displayedTranscript, .automatic): the
+ * dominant-speech document first, then the first caption document. An
+ * explicit selection key picks its document when it still exists.
+ */
+export function pickTranscriptSourceDocument(
+  dominant: TranscriptIndexDocument | null,
+  captions: readonly TranscriptIndexDocument[],
+  selectedKey: string | null,
+): TranscriptIndexDocument | undefined {
+  const usableDominant = dominant !== null && dominant.rows.length > 0 ? dominant : null;
+  if (selectedKey === DOMINANT_TRANSCRIPT_SOURCE_KEY) return usableDominant ?? captions[0];
+  if (selectedKey !== null) {
+    return captions.find((entry) => entry.trackId === selectedKey) ?? usableDominant ?? captions[0];
+  }
+  return usableDominant ?? captions[0];
+}
+
+export interface DominantDocumentExpectation {
+  projectUpdatedAt: string;
+  timelineId: string | null;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+
+/**
+ * Load the dominant document bound to one renderer snapshot. Main's
+ * mirror trails renderer edits by the sync debounce, and main does not
+ * know the renderer's active timeline, so a result is adopted only
+ * when its projectUpdatedAt and timelineId stamps match the snapshot
+ * the load started from; a lagged answer is retried until the mirror
+ * catches up (bounded), then the panel falls back. A snapshot that
+ * moved mid-load (isStale) abandons the load instead of adopting rows
+ * for the previous view.
+ */
+export async function loadDominantTranscriptDocument(
+  load: () => Promise<unknown>,
+  expected: DominantDocumentExpectation,
+  isStale: () => boolean,
+  options: { maxAttempts?: number; retryDelayMs?: number } = {},
+): Promise<TranscriptIndexDocument | null> {
+  const maxAttempts = options.maxAttempts ?? 12;
+  const retryDelayMs = options.retryDelayMs ?? 75;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (isStale()) return null;
+    let result: unknown;
+    try {
+      result = await load();
+    } catch {
+      return null;
+    }
+    if (isStale()) return null;
+    const stamps = (typeof result === 'object' && result !== null ? result : {}) as {
+      projectUpdatedAt?: unknown;
+      timelineId?: unknown;
+    };
+    if (stamps.projectUpdatedAt === expected.projectUpdatedAt
+      && stamps.timelineId === expected.timelineId) {
+      return transcriptIndexDocumentFromResult(result);
+    }
+    if (attempt + 1 < maxAttempts) await sleep(retryDelayMs);
+  }
+  return null;
 }
 
 function compareRows(a: TranscriptIndexRow, b: TranscriptIndexRow): number {
@@ -141,14 +244,20 @@ export function currentTranscriptRow(
   return fallback !== null && frame < fallback.endFrame ? fallback : null;
 }
 
-/** Select a row's caption clip and seek the playhead to its start. */
+/**
+ * Select a row's clip and seek the playhead to its start. When the
+ * row's clip is no longer on the timeline (a dominant-speech phrase
+ * whose source clip was deleted after the session was remembered),
+ * seek only instead of selecting nothing.
+ */
 export function jumpToTranscriptRow(
   row: TranscriptIndexRow,
   selectClip: (clipId: string) => void,
   clearMarkerSelection: () => void,
   setPlayhead: (frame: number) => void,
+  clipExists: (clipId: string) => boolean = () => true,
 ): void {
-  selectClip(row.clipId);
+  if (clipExists(row.clipId)) selectClip(row.clipId);
   clearMarkerSelection();
   setPlayhead(row.startFrame);
 }
@@ -175,9 +284,17 @@ export function nextTranscriptRowIndex(current: number, key: string, count: numb
 
 export function TranscriptIndexBrowser({
   onOpenCaptions,
+  dominantDocument: dominantDocumentProp,
 }: {
   /** Switch the panel to the Captions tab (generation lives there). */
   onOpenCaptions?: () => void;
+  /**
+   * The dominant-speech document to browse first (upstream precedence).
+   * When omitted the panel fetches it through the read-only
+   * editor:get-transcript-document seam; passing null pins the
+   * caption-only fallback, which is how tests render it statically.
+   */
+  dominantDocument?: TranscriptIndexDocument | null;
 }) {
   const timeline = useTimelineStore((s) => s.getScopeTimeline());
   const fps = useTimelineStore((s) => s.getProjectFps());
@@ -189,14 +306,54 @@ export function TranscriptIndexBrowser({
   const selectedClipIds = useTimelineStore((s) => s.selectedClipIds);
 
   const [query, setQuery] = useState('');
-  const [sourceTrackId, setSourceTrackId] = useState<string | null>(null);
+  const [sourceKey, setSourceKey] = useState<string | null>(null);
+  const [fetchedDominant, setFetchedDominant] = useState<TranscriptIndexDocument | null>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
+  // Refetch the dominant document on mount and whenever the project
+  // or the active timeline changes under it (a placing transcribe lands
+  // captions and bumps updatedAt; opening a nested timeline changes the
+  // scope without one). Playhead moves do not bump updatedAt, so
+  // playback never spams the seam. Rows are cleared on every snapshot
+  // change and only re-adopted from a result stamped with that exact
+  // snapshot, because main's mirror trails renderer edits and main does
+  // not know this window's active timeline.
+  const projectUpdatedAt = useTimelineStore((s) => s.project.updatedAt);
+  const activeTimelineId = useTimelineStore((s) => s.activeTimelineId);
+  useEffect(() => {
+    if (dominantDocumentProp !== undefined) return;
+    setFetchedDominant(null);
+    let cancelled = false;
+    const load = window.palmier?.editor?.getTranscriptDocument;
+    if (typeof load !== 'function') return;
+    const expected = { projectUpdatedAt, timelineId: activeTimelineId };
+    const isStale = () => {
+      if (cancelled) return true;
+      const state = useTimelineStore.getState();
+      return state.project.updatedAt !== expected.projectUpdatedAt
+        || state.activeTimelineId !== expected.timelineId;
+    };
+    void loadDominantTranscriptDocument(load, expected, isStale)
+      .then((document) => {
+        if (!isStale()) setFetchedDominant(document);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dominantDocumentProp, projectUpdatedAt, activeTimelineId]);
+
+  const dominantDocument = dominantDocumentProp !== undefined ? dominantDocumentProp : fetchedDominant;
   const documents = useMemo(
     () => buildTranscriptDocuments(timeline),
     [timeline],
   );
-  const sourceDocument = documents.find((entry) => entry.trackId === sourceTrackId) ?? documents[0];
+  const sourceDocument = pickTranscriptSourceDocument(dominantDocument, documents, sourceKey);
+  const sources = useMemo(() => {
+    const usable = dominantDocument !== null && dominantDocument.rows.length > 0
+      ? [dominantDocument]
+      : [];
+    return [...usable, ...documents];
+  }, [dominantDocument, documents]);
   const rows = useMemo(
     () => (sourceDocument ? filterTranscriptRows(sourceDocument.rows, query) : []),
     [sourceDocument, query],
@@ -204,12 +361,18 @@ export function TranscriptIndexBrowser({
   const currentRow = sourceDocument ? currentTranscriptRow(sourceDocument.rows, playhead) : null;
   const rowNumbers = useMemo(() => {
     const numbers = new Map<string, number>();
-    sourceDocument?.rows.forEach((row, index) => numbers.set(row.clipId, index + 1));
+    sourceDocument?.rows.forEach((row, index) => numbers.set(row.id, index + 1));
     return numbers;
   }, [sourceDocument]);
 
   const jump = (row: TranscriptIndexRow) =>
-    jumpToTranscriptRow(row, selectClip, clearMarkerSelection, setPlayhead);
+    jumpToTranscriptRow(
+      row,
+      selectClip,
+      clearMarkerSelection,
+      setPlayhead,
+      (clipId) => timeline.clips.some((clip) => clip.id === clipId),
+    );
 
   const jumpToPlayheadRow = () => {
     if (!currentRow) return;
@@ -218,7 +381,7 @@ export function TranscriptIndexBrowser({
     setQuery('');
     requestAnimationFrame(() => {
       listRef.current
-        ?.querySelector<HTMLButtonElement>(`[data-transcript-jump="${CSS.escape(currentRow.clipId)}"]`)
+        ?.querySelector<HTMLButtonElement>(`[data-transcript-jump="${CSS.escape(currentRow.id)}"]`)
         ?.scrollIntoView({ block: 'center' });
     });
   };
@@ -290,15 +453,15 @@ export function TranscriptIndexBrowser({
             aria-label="Search transcript"
           />
         </div>
-        {documents.length > 1 && (
+        {sources.length > 1 && (
           <select
             value={sourceDocument.trackId}
-            onChange={(event) => setSourceTrackId(event.target.value)}
+            onChange={(event) => setSourceKey(event.target.value)}
             className="max-w-28 rounded-sm border border-white/10 bg-surface-0 px-1 py-1 text-xs text-text-primary outline-none"
             aria-label="Transcript source"
             title="Transcript source"
           >
-            {documents.map((entry) => (
+            {sources.map((entry) => (
               <option key={entry.trackId} value={entry.trackId}>
                 {entry.trackName || 'Transcript'}
               </option>
@@ -333,29 +496,29 @@ export function TranscriptIndexBrowser({
           className="flex-1 overflow-auto outline-none"
         >
           {rows.map((row) => {
-            const isCurrent = currentRow !== null && row.clipId === currentRow.clipId;
+            const isCurrent = currentRow !== null && row.id === currentRow.id;
             const isSelected = selectedClipIds.has(row.clipId);
             const startTimecode = frameToTimecode(row.startFrame, fps);
             const endTimecode = frameToTimecode(row.endFrame, fps);
             const durationLabel = transcriptDurationLabel(row.endFrame - row.startFrame, fps);
             return (
               <li
-                key={row.clipId}
-                data-transcript-row={row.clipId}
+                key={row.id}
+                data-transcript-row={row.id}
                 data-current={isCurrent}
                 data-selected={isSelected}
                 className={`border-b border-white/[0.06] transition ${isCurrent ? 'bg-accent/15' : isSelected ? 'bg-white/[0.06]' : 'hover:bg-white/[0.04]'}`}
               >
                 <button
                   type="button"
-                  data-transcript-jump={row.clipId}
+                  data-transcript-jump={row.id}
                   onClick={() => jump(row)}
                   aria-current={isCurrent ? 'true' : undefined}
                   title={`${startTimecode} – ${endTimecode}`}
                   className="flex w-full items-baseline gap-2 px-2 py-1.5 text-left"
                 >
                   <span className="w-6 shrink-0 text-right font-mono text-[10px] text-text-muted">
-                    {rowNumbers.get(row.clipId) ?? ''}
+                    {rowNumbers.get(row.id) ?? ''}
                   </span>
                   <span className="shrink-0 font-mono text-[10px] font-medium text-text-muted">
                     {startTimecode}

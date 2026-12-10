@@ -6,10 +6,11 @@
  * compact Transcript / Markers mode tabs, separate from the Captions
  * generation tab. Windows follows the same grouping: this surface owns the
  * mode tabs, the Markers mode is the marker review browser
- * (`MarkerIndexBrowser`), and the Transcript mode is the caption browser
- * (`TranscriptIndexBrowser`), which lists the timeline's placed caption
- * clips and keeps the honest empty state (routing to the Captions tab)
- * when none exist yet.
+ * (`MarkerIndexBrowser`), and the Transcript mode is the transcript
+ * browser (`TranscriptIndexBrowser`): the dominant-speech document
+ * from the remembered transcript session first (upstream precedence),
+ * placed caption clips as switchable fallbacks, and the honest empty
+ * state (routing to the Captions tab) only when neither exists.
  */
 
 import React, { useRef, useState } from 'react';
