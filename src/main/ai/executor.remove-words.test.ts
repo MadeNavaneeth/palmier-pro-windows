@@ -15,6 +15,7 @@ import path from 'path';
 import os from 'os';
 import { ToolExecutor } from './executor';
 import { EditorController } from '../../shared/editor/controller';
+import { createSession, resetSessions } from '../sessions';
 import type { TranscriptionResult } from './transcribe';
 
 const mocks = vi.hoisted(() => ({ transcribeAudio: vi.fn() }));
@@ -247,6 +248,49 @@ describe('remove_words index removal', () => {
     const result = await h.executor.execute('remove_words', { words: [0] });
     expect(result.success).toBe(false);
     expect(errorOf(result)).toContain('timeline sources from the previous transcribe have changed');
+  });
+
+  it('does not carry the session across a document switch on another executor', async () => {
+    // The editor-sync executor and the cached HTTP MCP executor are
+    // different instances over one controller. A switch performed through
+    // one clears only its own copy; the other's remembered session is
+    // stale by document epoch and must not cut the new document.
+    const session = createSession();
+    try {
+      const editor = session.controller;
+      editor.addMedia({
+        id: 'speechA', path: wavA, filename: 'a.wav', type: 'audio',
+        duration: 6, fileSize: 64, addedAt: new Date().toISOString(),
+      });
+      const audioTrack = editor.getTracks().find((t) => t.type === 'audio')!;
+      const audioTrackIndex = editor.getTracks().findIndex((t) => t.id === audioTrack.id);
+      editor.addClip({ assetId: 'speechA', trackId: audioTrack.id, startFrame: 900, durationFrames: 180 });
+      const deps = {
+        getTranscriptionRuntime: vi.fn(async () => ({ baseUrl: 'https://x/v1', apiKey: 'k' })),
+      };
+      const httpExecutor = new ToolExecutor(editor, deps);
+      const editorSyncExecutor = new ToolExecutor(editor, deps);
+
+      const transcribed = await httpExecutor.execute('transcribe_audio', {
+        timelineTrackIndex: audioTrackIndex, transcriptOnly: true,
+      });
+      expect(transcribed.success).toBe(true);
+
+      const switched = await editorSyncExecutor.execute('new_project', { name: 'Other Doc' });
+      expect(switched.success).toBe(true);
+
+      const indexed = await httpExecutor.execute('remove_words', { words: [0] });
+      expect(indexed.success).toBe(false);
+      expect(errorOf(indexed)).toContain('belongs to a different document');
+
+      // Matches fall back to a fresh automatic transcript on the NEW
+      // document (empty here) instead of the previous document's words.
+      const matched = await httpExecutor.execute('remove_words', { matches: ['um'] });
+      expect(matched.success).toBe(false);
+      expect(errorOf(matched)).toContain('No transcribable speech on the timeline');
+    } finally {
+      resetSessions();
+    }
   });
 
   it('rejects a remembered session from another timeline for indices', async () => {

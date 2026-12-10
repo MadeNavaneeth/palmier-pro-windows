@@ -104,6 +104,19 @@ describe('wordCutRanges (upstream WordCutPlanner)', () => {
     expect(wordCutRanges(words, 10, 100, 0)).toEqual([{ start: 10, end: 40 }]);
   });
 
+  it('alternating selections stay linear and exact', () => {
+    // 2000 words, every other selected, keepGap 0: each selected word is
+    // its own range. (The prefix-max rescan this replaced was quadratic
+    // on exactly this shape; the ranges must be identical either way.)
+    const alternating = Array.from({ length: 2000 }, (_, i) => ({
+      startFrame: i * 10, endFrame: i * 10 + 5, selected: i % 2 === 0,
+    }));
+    const ranges = wordCutRanges(alternating, 0, 20000, 0);
+    expect(ranges).toHaveLength(1000);
+    expect(ranges[0]).toEqual({ start: 0, end: 10 });
+    expect(ranges[999]).toEqual({ start: 19975, end: 19990 });
+  });
+
   it('gap conversions follow upstream milliseconds', () => {
     expect(CUT_AGGRESSIVENESS_KEPT_GAP_MS).toEqual({ tight: 60, balanced: 150, loose: 320 });
     expect(msToFrames(150, 30)).toBe(5);

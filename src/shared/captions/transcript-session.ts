@@ -107,6 +107,14 @@ export interface SessionWord {
 }
 
 export interface TranscriptSession {
+  /**
+   * The owning session's document epoch at transcribe time (see
+   * sessionDocumentEpochOf): drawn by every main-initiated document switch,
+   * whichever executor performed it. A session remembered before a switch
+   * belongs to the previous document even when another executor (the
+   * cached HTTP MCP executor) is the one asked to use it later.
+   */
+  documentEpoch: number;
   /** Active timeline identity at transcribe time (null = main timeline). */
   timelineId: string | null;
   fps: number;
@@ -327,15 +335,22 @@ export function wordCutRanges(
   const half = Math.max(0, Math.floor(keepGapFrames / 2));
   const ranges: RippleRange[] = [];
   let k = 0;
+  // Pause expansion is bounded by the latest preceding SPEECH end, not
+  // just the previous row's end: start-sorted rows can overlap, and the
+  // previous row may end before an earlier unselected word does. The
+  // prefix maximum is maintained incrementally as k advances (single
+  // pass — rescanning all preceding rows per run is quadratic on
+  // alternating selections).
+  let precedingMaxEnd = clipStart;
   while (k < kept.length) {
-    if (!kept[k]!.selected) { k += 1; continue; }
+    if (!kept[k]!.selected) {
+      precedingMaxEnd = Math.max(precedingMaxEnd, kept[k]!.endFrame);
+      k += 1;
+      continue;
+    }
     let l = k;
     while (l + 1 < kept.length && kept[l + 1]!.selected) l += 1;
-    // Pause expansion is bounded by the latest preceding SPEECH end, not
-    // just the previous row's end: start-sorted rows can overlap, and the
-    // previous row may end before an earlier unselected word does.
-    let left = clipStart;
-    for (let j = 0; j < k; j += 1) left = Math.max(left, kept[j]!.endFrame);
+    const left = precedingMaxEnd;
     const right = l + 1 < kept.length ? kept[l + 1]!.startFrame : clipEnd;
     const runStart = kept[k]!.startFrame;
     // The run's end is its MAXIMUM end frame: a selected word that starts
@@ -347,6 +362,7 @@ export function wordCutRanges(
     const start = Math.max(clipStart, Math.min(left + keepBefore, runStart));
     const end = Math.min(clipEnd, Math.max(runEnd, right - keepAfter));
     if (end > start) ranges.push({ start, end });
+    for (let j = k; j <= l; j += 1) precedingMaxEnd = Math.max(precedingMaxEnd, kept[j]!.endFrame);
     k = l + 1;
   }
   return mergeRippleRanges(ranges);

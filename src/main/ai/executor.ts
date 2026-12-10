@@ -189,7 +189,7 @@ import { createEmptyProject } from '../../shared/types/project';
 import type { Clip, MediaAsset, ProjectSettings } from '../../shared/types/project';
 import type { ExportEventSink, ExportOptions } from '../media/exporter';
 import { EditorController } from '../../shared/editor/controller';
-import { markSessionDocumentSwitch } from '../session-project-path';
+import { markSessionDocumentSwitch, sessionDocumentEpochOf } from '../session-project-path';
 import { sessionForController } from '../sessions';
 
 export interface ToolResult {
@@ -3860,6 +3860,12 @@ export class ToolExecutor {
     return { byAssetId, provider: resolution.kind, model: resolvedModel };
   }
 
+  /** The owning session's document epoch (0 when no session owns this controller). */
+  private currentDocumentEpoch(): number {
+    const session = sessionForController(this.editor);
+    return session ? sessionDocumentEpochOf(session) : 0;
+  }
+
   /**
    * Remember the transcript session for a timeline-scoped transcribe
    * (upstream `lastTranscriptSession = session` in `get_transcript`):
@@ -3885,6 +3891,7 @@ export class ToolExecutor {
     const sourcePathsByAssetId = new Map<string, string>();
     for (const target of args.targets) sourcePathsByAssetId.set(target.asset.id, target.asset.path);
     this.lastTranscriptSession = {
+      documentEpoch: this.currentDocumentEpoch(),
       timelineId: this.editor.getActiveTimelineId(),
       fps: args.fps,
       provider: args.provider,
@@ -4049,9 +4056,15 @@ export class ToolExecutor {
 
     let words: SessionWord[];
     let provider: string;
+    // A session remembered before a main-initiated document switch belongs
+    // to the previous document — whichever executor performed the switch
+    // (the editor-sync executor clears only its own copy; the cached HTTP
+    // executor's copy is caught here by the epoch it recorded).
+    const rememberedFromPreviousDocument = remembered !== null
+      && remembered.documentEpoch !== this.currentDocumentEpoch();
     try {
       if (hasWords) {
-        if (remembered && remembered.timelineId === timelineId) {
+        if (remembered && !rememberedFromPreviousDocument && remembered.timelineId === timelineId) {
           const currentTargets = remembered.scope.kind === 'track'
             ? resolveTrackTranscriptionTargets(this.editor.getClips(), this.editor.getMedia(), remembered.scope.trackId)
             : resolveAutomaticTranscriptionTargets(this.editor.getClips(), this.editor.getMedia());
@@ -4066,13 +4079,15 @@ export class ToolExecutor {
           words = remembered.words;
           provider = remembered.provider;
         } else if (remembered) {
-          return refuse('The previous transcribe belongs to a different timeline. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.');
+          return refuse(rememberedFromPreviousDocument
+            ? 'The previous transcribe belongs to a different document. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.'
+            : 'The previous transcribe belongs to a different timeline. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.');
         } else {
           const fresh = await this.freshAutomaticTranscriptWords({ language: args.language });
           words = fresh.words;
           provider = fresh.provider;
         }
-      } else if (remembered && remembered.timelineId === timelineId) {
+      } else if (remembered && !rememberedFromPreviousDocument && remembered.timelineId === timelineId) {
         words = await this.recomputeSessionWords(remembered, { language: args.language });
         provider = remembered.provider;
       } else {
