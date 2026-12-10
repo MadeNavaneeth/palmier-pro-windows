@@ -109,7 +109,7 @@ export function resolveCaptionPlacements(
   fps: number,
 ): Array<{ text: string; startFrame: Frame; durationFrames: Frame }> {
   return cues
-    .filter((cue) => sanitizeTitleText(cue.text) !== '')
+    .filter((cue) => sanitizeTitleText(cue.text) !== null)
     .map((cue) => ({ text: cue.text, ...placeCaptionCue(base, cue, fps) }));
 }
 
@@ -183,7 +183,10 @@ export function applyCaptionPlacements(
   placements: ReadonlyArray<{ text: string; startFrame: Frame; durationFrames: Frame }>,
   options: { closeGapSec?: number } = {},
 ): AppliedCaptions {
-  const surviving = placements.filter((entry) => sanitizeTitleText(entry.text) !== '');
+  // sanitizeTitleText returns null (never '') for refused text, so the
+  // survival check is !== null: a cue the controller will drop must not
+  // participate in gap closing or swallow the final caption's hold.
+  const surviving = placements.filter((entry) => sanitizeTitleText(entry.text) !== null);
   // The timeline end is read before anything lands: this is the pre-caption
   // snapshot upstream passes as timelineEndFrame, taken from the same
   // editor state the placements were resolved against.

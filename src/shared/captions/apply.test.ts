@@ -345,6 +345,34 @@ describe('generation timing (#510)', () => {
     expect(captionClips(editor, result.trackId).map((c) => c.durationFrames)).toEqual([27, 21]);
   });
 
+  it('never lets a sanitizer-rejected cue steer surviving timing', () => {
+    const editor = new EditorController();
+    const result = applyCaptionCues(editor, [
+      { startSec: 0, endSec: 1, text: 'one' },
+      // 301 chars: sanitizeTitleText refuses it (null), so it must not
+      // attract a gap-close extension from 'one' nor count as placed.
+      { startSec: 1.2, endSec: 2, text: 'x'.repeat(TITLE_TEXT_MAX_LENGTH + 1) },
+      { startSec: 3, endSec: 4, text: 'three' },
+    ]);
+    const clips = captionClips(editor, result.trackId);
+    expect(clips.map((c) => c.text)).toEqual(['one', 'three']);
+    // 'one' stays 30 frames: the rejected cue at frame 36 never closes it,
+    // and the real 60-frame gap to 'three' exceeds the 15-frame budget.
+    expect(clips.map((c) => c.durationFrames)).toEqual([30, 30]);
+    expect(result.count).toBe(2);
+  });
+
+  it('holds the surviving final caption when the last cue is rejected', () => {
+    const { editor } = podcastAt(900);
+    const result = applyCaptionCues(editor, [
+      { startSec: 0, endSec: 1, text: 'one' },
+      { startSec: 1.2, endSec: 1.4, text: 'x'.repeat(TITLE_TEXT_MAX_LENGTH + 1) },
+    ], { assetId: 'podcast' });
+    // The rejected cue is not the final caption: 'one' is, and its hold
+    // (+15 frames) must not be swallowed by the dropped cue after it.
+    expect(captionClips(editor, result.trackId).map((c) => c.durationFrames)).toEqual([45]);
+  });
+
   it('keeps exact cue timing when closeGapSec is 0', () => {
     const { editor } = podcastAt(900);
     const result = applyCaptionCues(editor, [

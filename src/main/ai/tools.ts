@@ -909,8 +909,8 @@ export const tools = {
         .describe('Maximum lines per caption. Default 2.'),
       pauseBreakSec: z.number().finite().min(0.1).max(3).optional()
         .describe('Silence in seconds that forces a caption break. Default 0.6.'),
-      closeGapSec: z.number().finite().min(0).max(2).optional()
-        .describe('Extend each caption to close a shorter gap before the next, and hold the final caption for up to this many seconds past its last word (capped at the timeline end; upstream #510). Default 0.5; 0 disables both.'),
+      closeGapSec: z.number().finite().optional()
+        .describe('Extend each caption to close a shorter gap before the next, and hold the final caption for up to this many seconds past its last word (capped at the timeline end; upstream #510). Default 0.5; 0 disables both. Out-of-range values are ignored and the default applies.'),
     }),
   },
 
