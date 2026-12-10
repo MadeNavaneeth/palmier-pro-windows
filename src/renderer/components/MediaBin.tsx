@@ -114,7 +114,7 @@ export function formatImportSummary(result: ApplyFcpxmlResult, offline: number):
   return `Imported: ${parts.join(', ')}.`;
 }
 
-export function MediaBin() {
+export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {}) {
   const project = useTimelineStore((state) => state.project);
   const controller = useTimelineStore((state) => state.controller);
   const offlinePaths = useTimelineStore((state) => state.offlinePaths);
@@ -446,7 +446,7 @@ export function MediaBin() {
         ) : activeTab === 'index' ? (
         <TimelineIndexBrowser onOpenCaptions={() => setActiveTab('captions')} />
       ) : activeTab === 'captions' ? (
-        <CaptionsPanel />
+        <CaptionsPanel panelVisible={panelVisible} />
       ) : (
         <PanelPlaceholder tab={activeTab} />
       )}
@@ -1306,7 +1306,7 @@ export function CaptionPreviewToggle({
   );
 }
 
-function CaptionsPanel() {
+function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
   const candidates = project.media.filter(
@@ -1320,15 +1320,20 @@ function CaptionsPanel() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
   // Caption preview overlay (#511): session-only UI state. While this tab
-  // is shown and the media panel itself is shown (upstream publishes only
-  // while its media panel is visible), the panel engages the preview over
-  // the timeline viewer; hiding either withdraws it and restores the
-  // default center. Hiding the panel unmounts this component, so the
-  // cleanup below is the release on the ordinary path.
+  // is shown, the media panel itself is shown (upstream publishes only
+  // while its media panel is visible), and this panel is the active tab of
+  // its region (tabbed panels stay mounted while hidden), the panel
+  // engages the preview over the timeline viewer; hiding any of those
+  // withdraws it and restores the default center. Hiding the panel
+  // unmounts this component, so the cleanup below is the release on the
+  // ordinary path. The state is per-window like every ui store slice and
+  // the preview canvas lives in the main window, so widening this to a
+  // detached media window would need cross-window sync; detaching Media
+  // therefore leaves the preview unavailable instead of half-driven.
   const captionPreviewEnabled = useUiStore((s) => s.captionPreviewEnabled);
   const setCaptionPreviewEnabled = useUiStore((s) => s.setCaptionPreviewEnabled);
   const mediaPanelVisible = useUiStore(
-    (s) => s.panels.media && !s.detached.includes('media'),
+    (s) => s.panels.media && !s.detached.includes('media') && panelVisible,
   );
   useEffect(() => {
     if (!mediaPanelVisible) {

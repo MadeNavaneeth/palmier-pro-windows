@@ -25,7 +25,7 @@ describe('caption preview placement (#511)', () => {
     expect(CAPTION_PREVIEW_CENTER_SNAP_THRESHOLD).toBe(0.02);
     expect(CAPTION_PREVIEW_DEFAULT_CENTER).toEqual({ x: 0.5, y: 0.9 });
     expect(CAPTION_PREVIEW_SAMPLE_TEXT).toBe('Captions will look like this');
-    expect(CAPTION_PREVIEW_KEYBOARD_STEP).toBe(0.01);
+    expect(CAPTION_PREVIEW_KEYBOARD_STEP).toBeGreaterThan(CAPTION_PREVIEW_CENTER_SNAP_THRESHOLD);
   });
 
   it('snaps only strictly within the threshold', () => {
@@ -81,6 +81,19 @@ describe('caption preview placement (#511)', () => {
       { x: Number.NaN, y: 0.5 },
       { width: 200, height: 200 },
     )).toEqual({ width: 0, height: 0 });
+  });
+
+  it('one keyboard step escapes the snapped center, approaching snaps back', () => {
+    // From the snapped center, a single step must leave the snap region or
+    // repeated presses would accumulate onto the same snapped value.
+    const escaped = nudgedCaptionPreviewCenter({ x: 0.5, y: 0.9 }, { x: -CAPTION_PREVIEW_KEYBOARD_STEP, y: 0 });
+    expect(escaped.x).toBeCloseTo(0.5 - CAPTION_PREVIEW_KEYBOARD_STEP);
+    // Approaching from just outside the threshold lands inside it and snaps.
+    const approached = nudgedCaptionPreviewCenter(
+      { x: 0.5 + CAPTION_PREVIEW_CENTER_SNAP_THRESHOLD + 0.005, y: 0.9 },
+      { x: -CAPTION_PREVIEW_KEYBOARD_STEP, y: 0 },
+    );
+    expect(approached.x).toBe(0.5);
   });
 
   it('nudges by keyboard deltas and snaps onto the center', () => {

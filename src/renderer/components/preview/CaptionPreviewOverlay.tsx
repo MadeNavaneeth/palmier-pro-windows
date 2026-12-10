@@ -24,7 +24,7 @@
  *   1.4 / -0.4) and so does this layer: the drag is unbounded, per the
  *   shared placement math in shared/captions/preview.
  * - Keyboard movement and the close button are Windows additions: the
- *   sample is focusable, arrow keys nudge it (Shift for ten steps), and
+ *   sample is focusable, arrow keys nudge it (Shift for larger steps), and
  *   Escape or the tag's close button dismisses the preview.
  *
  * Pointer events belong to the sample and the close button alone: the
@@ -151,7 +151,7 @@ export function CaptionPreviewOverlayView({
     if (!delta) return;
     event.preventDefault();
     event.stopPropagation();
-    const step = event.shiftKey ? 10 : 1;
+    const step = event.shiftKey ? 4 : 1;
     onCenterChange(nudgedCaptionPreviewCenter(center, { x: delta.x * step, y: delta.y * step }));
   };
 
@@ -212,6 +212,13 @@ export function CaptionPreviewOverlayView({
           transform: 'translate(-50%, -50%)',
           cursor: dragging ? 'grabbing' : 'grab',
           touchAction: 'none',
+          // Position-independent layout width: an absolutely positioned
+          // shrink-to-fit box narrows as it moves right (its available
+          // width shrinks with the left offset), which would reflow the
+          // sample while dragging. max-content sizes the text once; the
+          // 90% max-width cap above still bounds it on narrow frames,
+          // and the -50% translation keeps the block centered.
+          width: 'max-content',
           ...captionPreviewSampleStyle(displayHeight),
         }}
       >

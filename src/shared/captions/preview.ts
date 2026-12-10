@@ -48,8 +48,15 @@ export const CAPTION_PREVIEW_CENTER_SNAP_THRESHOLD = 0.02;
  */
 export const CAPTION_PREVIEW_DEFAULT_CENTER: CaptionPreviewCenter = { x: 0.5, y: 0.9 };
 
-/** Arrow-key step in normalized coordinates; Shift multiplies it by ten. */
-export const CAPTION_PREVIEW_KEYBOARD_STEP = 0.01;
+/**
+ * Arrow-key step in normalized coordinates; Shift multiplies it by four.
+ * The step is deliberately larger than the snap threshold: a 0.01 step from
+ * the snapped center would land inside the threshold and snap straight back,
+ * so repeated presses could never leave the center. At 0.025 one press
+ * escapes the snap region, and presses that approach the center still land
+ * within the threshold and snap onto it.
+ */
+export const CAPTION_PREVIEW_KEYBOARD_STEP = 0.025;
 
 /** Snap one normalized coordinate to the center when within the threshold. */
 export function snappedCaptionPreviewCoordinate(value: number): number {

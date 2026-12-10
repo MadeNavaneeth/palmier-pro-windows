@@ -45,6 +45,8 @@ describe('CaptionPreviewOverlay (#511)', () => {
     // Default center: horizontally centered (left 50%), near the bottom.
     expect(markup).toContain('left:50%');
     expect(markup).toContain('top:90%');
+    // Position-independent layout width, so dragging cannot reflow it.
+    expect(markup).toContain('width:max-content');
   });
 
   it('styles the sample at project scale from the title style', () => {
