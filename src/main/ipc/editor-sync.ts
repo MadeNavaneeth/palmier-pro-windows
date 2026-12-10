@@ -672,6 +672,15 @@ function noteBranchStashOnPush(
   // remembered, never retried on a later push.
   if (ledger.branchStashAttempted.has(windowId)) return;
   ledger.branchStashAttempted.add(windowId);
+  // A base that already contains another window's outstanding local edits
+  // can never be the branch's true before-project: materializing onto it
+  // would resurrect those edits if their owner undoes them alive before
+  // this window closes. The attempted mark above makes the rejection
+  // durable even after the competing branch disappears.
+  for (const [otherId, otherReport] of ledger.windows) {
+    if (otherId === windowId) continue;
+    if (otherReport.undo.some((entry) => entry.kind === 'local')) return;
+  }
   const previous = ledger.windows.get(windowId);
   if (previous
     && (previous.epoch !== registration.epoch
@@ -1100,9 +1109,11 @@ export function attachSessionEditorPush(session: Session): void {
       // below still advance, so the following burst re-baselines cleanly.
       const guardLedger = currentLedger(session);
       let forceUntagged = false;
+      let syntheticBroadcast = false;
       if (guardLedger.forceUntaggedNextPush) {
         guardLedger.forceUntaggedNextPush = false;
         forceUntagged = revisionDiff !== 1;
+        syntheticBroadcast = revisionDiff === 1;
       }
       // A group is only offered when this window can actually extend the
       // ledger prefix it reports: it must be the session's sole live window
@@ -1172,6 +1183,10 @@ export function attachSessionEditorPush(session: Session): void {
         sequence,
         ...(mainEntryId === null ? {} : { mainEntryId }),
         ...(mainEntryIds === null ? {} : { mainEntryIds }),
+        // Stamped only on the clean synthetic broadcast: a receiver that
+        // already confirmed this exact payload as a sibling snapshot must
+        // still register the synthetic identity (see useEditorSync).
+        ...(syntheticBroadcast && mainEntryId !== null ? { transferredBranch: true } : {}),
         ...(filePath === undefined ? {} : { filePath }),
         ...(documentEpoch > 0 ? { documentEpoch } : {}),
       };

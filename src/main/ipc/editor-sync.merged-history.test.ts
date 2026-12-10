@@ -825,6 +825,40 @@ describe('closed branch transfer into main', () => {
     expect(session.controller.getProject().name).toBe('Sibling');
   });
 
+  it('2g. refuses when the stash base contains another window branch, durably', () => {
+    const session = setup([1, 2]);
+    const baseId = mainSideEdit(session, 'Base');
+    report(1, registration([{ kind: 'main', mainEntryId: baseId }]));
+    report(2, registration([{ kind: 'main', mainEntryId: baseId }], { instanceId: 'window-2' }));
+
+    // Window 1 branches and its edits reach main's project.
+    sync(1, { ...session.controller.getProject(), name: 'W1 branch' }, registration([
+      { kind: 'main', mainEntryId: baseId },
+      { kind: 'local', id: 50, name: 'addTrack' },
+    ]));
+    // Window 2 adopts that project and branches on top of it. Its stash
+    // base would contain window 1's outstanding edits, so the first-push
+    // attempt is rejected - durably, as the attempted mark below proves.
+    const w2Project = { ...session.controller.getProject(), name: 'W2 branch' };
+    sync(2, w2Project, registration([
+      { kind: 'main', mainEntryId: baseId },
+      { kind: 'local', id: 10, name: 'moveClip' },
+    ], { instanceId: 'window-2' }));
+
+    // Window 1 undoes its branch alive; only window 2 remains local-topped,
+    // with its base tip still main's top and the project matching its push.
+    sync(1, w2Project, registration(
+      [{ kind: 'main', mainEntryId: baseId }],
+      { redo: [{ kind: 'local', id: 50, name: 'addTrack' }] },
+    ));
+    expectIneligible(session, 2);
+    session.windows.delete(2);
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('closed');
+    expect(session.controller.getProject().name).toBe('W2 branch');
+  });
+
   it('3. an intervening playhead-only push stays eligible', () => {
     const { session, baseId } = branchSetup();
     const played = {

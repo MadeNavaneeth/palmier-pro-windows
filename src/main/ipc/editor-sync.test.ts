@@ -984,7 +984,7 @@ describe('closed branch transfer broadcast (#331)', () => {
     const last = main.calls[main.calls.length - 1]!;
     expect(JSON.parse(last.args[0] as string).name).toBe('Branch');
     expect(last.args[1]).toEqual({
-      source: 'main', kind: 'edit', sequence: 3, mainEntryId: syntheticId,
+      source: 'main', kind: 'edit', sequence: 3, mainEntryId: syntheticId, transferredBranch: true,
     });
   });
 

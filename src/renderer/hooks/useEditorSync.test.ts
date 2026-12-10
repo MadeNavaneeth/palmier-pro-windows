@@ -940,6 +940,54 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('registers a synthetic main identity that arrives as an echo of a sibling snapshot', async () => {
+    const before = createEmptyProject('Before branch');
+    const branch = projectWithWork('Branch');
+    const requestMainHistory = vi.fn(async () => ({ success: true, data: before }));
+    const historyReports: HistoryRegistration[] = [];
+    const window = mount({
+      requestMainHistory,
+      reportHistory: async (registration) => {
+        historyReports.push(registration);
+        return { success: true };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    // The panel branch arrives first as a sibling snapshot: adopted silently
+    // and confirmed, with no main identity registered for it here.
+    window.apply(JSON.stringify(branch), { source: 'renderer', sequence: 5 });
+    expect(controller().getProject().name).toBe('Branch');
+    expect(controller().getHistorySnapshot()).toEqual([]);
+    expect(window.pushes).toEqual([]);
+
+    // Main's synthetic transfer then broadcasts the same project tagged with
+    // the new synthetic id. The payload is an echo; the identity is not.
+    window.apply(JSON.stringify(branch), {
+      source: 'main', kind: 'edit', sequence: 6, mainEntryId: 10, transferredBranch: true,
+    });
+    expect(controller().getProject().name).toBe('Branch');
+    expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 10 });
+    expect(window.pushes).toEqual([]);
+    expect(historyReports[historyReports.length - 1]?.undo)
+      .toEqual([{ kind: 'main', mainEntryId: 10 }]);
+
+    // The identity is registered now, so a replay keeps ordinary dedupe.
+    window.apply(JSON.stringify(branch), {
+      source: 'main', kind: 'edit', sequence: 7, mainEntryId: 10,
+    });
+    expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+
+    // And the delegated undo names the synthetic step, not the older base.
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', 10);
+    expect(controller().getProject().name).toBe('Before branch');
+    window.sync.dispose();
+  });
+
   it('keeps both stacks intact and shows main’s reason when it refuses', async () => {
     const after = projectWithWork('After agent');
     const reason = 'Cannot undo: the project changed since that step was applied, so undoing '

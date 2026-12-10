@@ -93,6 +93,13 @@ interface MainSyncMetadata {
    * edit stands for a grouped turn. mainEntryId then names the top one.
    */
   mainEntryIds?: number[];
+  /**
+   * Present only on the one broadcast that materializes a closed window's
+   * branch as a synthetic main step. An ordinary tagged echo keeps the
+   * snapshot dedupe; this identity must register even when the payload was
+   * already confirmed here as a sibling snapshot.
+   */
+  transferredBranch?: boolean;
   filePath?: string | null;
   /**
    * The session's document epoch: how many main-initiated document switches
@@ -1344,6 +1351,42 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           && outstandingTransmissions === 0
           && !hasUnsentLocalEdit()) {
           adoptDocumentSwitch(project, echoSwitchEpoch);
+        }
+        // An echo can also be the first carrier of a NEW main history
+        // identity for a project this window already confirmed: a sibling
+        // adopted the panel's branch snapshot silently, and main's
+        // synthetic transfer step then broadcasts that same project tagged
+        // with its synthetic id. The payload is an echo, but the identity
+        // is not redundant - without registering it here the window keeps
+        // shadowing the older step, its delegated undo is refused for
+        // naming the wrong entry, and a later tagged adopt would skip the
+        // synthetic in its report and fail main's prefix check. Register
+        // the shadow step (the project itself does not move) unless this
+        // window already shadows that entry. Gated like the epoch above:
+        // while local work is outstanding the confirmed snapshot may
+        // already be superseded locally, and publishing a shadow over it
+        // would replace the unsent edit.
+        const echoOrigin = mainOriginOf(metadata);
+        if (echoOrigin !== undefined && echoSwitchEpoch === undefined
+          && isMainSyncMetadata(metadata) && metadata.transferredBranch === true
+          && !pendingLocal && outstandingTransmissions === 0
+          && !hasUnsentLocalEdit()) {
+          const alreadyShadowed = [
+            ...controller.getHistorySnapshot(),
+            ...controller.getHistoryRedoSnapshot(),
+          ].some((entry) => entry.kind === 'main'
+            && (entry.mainEntryId === echoOrigin.mainEntryId
+              || entry.mainEntryIds?.includes(echoOrigin.mainEntryId)));
+          if (!alreadyShadowed) {
+            adopting = true;
+            try {
+              adoptIntoStore(project, echoOrigin);
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+            mirror.markConfirmed(incoming);
+          }
         }
         return;
       }
