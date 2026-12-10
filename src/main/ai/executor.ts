@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Tool Executor — runs tool calls against the EditorController.
  * Shared by both the in-app agent and the MCP server.
  */
@@ -4062,6 +4062,7 @@ export class ToolExecutor {
     // executor's copy is caught here by the epoch it recorded).
     const rememberedFromPreviousDocument = remembered !== null
       && remembered.documentEpoch !== this.currentDocumentEpoch();
+    const epochAtStart = this.currentDocumentEpoch();
     try {
       if (hasWords) {
         if (remembered && !rememberedFromPreviousDocument && remembered.timelineId === timelineId) {
@@ -4097,6 +4098,12 @@ export class ToolExecutor {
       }
     } catch (err: unknown) {
       return refuse(err instanceof Error ? err.message : String(err));
+    }
+    // A document switch DURING an awaited transcription (another executor
+    // opening a project while this call waits) also stales the words:
+    // updatedAt equality cannot be trusted across two files, the epoch can.
+    if (this.currentDocumentEpoch() !== epochAtStart) {
+      return refuse('The document changed while remove_words was transcribing; nothing was removed. Run transcribe_audio with timelineTrackIndex again (transcriptOnly: true) before remove_words.');
     }
     if (words.length === 0) {
       return refuse('No transcribable speech on the timeline.');

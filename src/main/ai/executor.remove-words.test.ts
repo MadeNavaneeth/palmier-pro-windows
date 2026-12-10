@@ -293,6 +293,55 @@ describe('remove_words index removal', () => {
     }
   });
 
+  it('refuses when the document switches during the recompute transcription', async () => {
+    const session = createSession();
+    try {
+      const editor = session.controller;
+      editor.addMedia({
+        id: 'speechA', path: wavA, filename: 'a.wav', type: 'audio',
+        duration: 6, fileSize: 64, addedAt: new Date().toISOString(),
+      });
+      editor.addMedia({
+        id: 'speechB', path: wavB, filename: 'b.wav', type: 'audio',
+        duration: 6, fileSize: 64, addedAt: new Date().toISOString(),
+      });
+      const audioTrack = editor.getTracks().find((t) => t.type === 'audio')!;
+      const audioTrackIndex = editor.getTracks().findIndex((t) => t.id === audioTrack.id);
+      editor.addClip({ assetId: 'speechA', trackId: audioTrack.id, startFrame: 900, durationFrames: 180 });
+      const deps = {
+        getTranscriptionRuntime: vi.fn(async () => ({ baseUrl: 'https://x/v1', apiKey: 'k' })),
+      };
+      const httpExecutor = new ToolExecutor(editor, deps);
+      const otherExecutor = new ToolExecutor(editor, deps);
+
+      const transcribed = await httpExecutor.execute('transcribe_audio', {
+        timelineTrackIndex: audioTrackIndex, transcriptOnly: true,
+      });
+      expect(transcribed.success).toBe(true);
+
+      // A clip from an unseen asset joins the remembered track, forcing the
+      // matches call into the awaited cache-miss transcription.
+      editor.addClip({ assetId: 'speechB', trackId: audioTrack.id, startFrame: 3600, durationFrames: 180 });
+      let switched = false;
+      mocks.transcribeAudio.mockImplementationOnce(async () => {
+        if (!switched) {
+          switched = true;
+          await otherExecutor.execute('new_project', { name: 'Replacement Doc' });
+        }
+        return cloudResult(WORDS_B, 'Um again');
+      });
+
+      const result = await httpExecutor.execute('remove_words', { matches: ['um'] });
+      expect(result.success).toBe(false);
+      expect(errorOf(result)).toMatch(/document changed while remove_words was transcribing|timeline changed while transcribing/);
+    } finally {
+      resetSessions();
+      // Restore the shared mock to its per-file default implementation.
+      mocks.transcribeAudio.mockImplementation(async (_runtime: unknown, filePath: string) =>
+        filePath === wavB ? cloudResult(WORDS_B, 'Um again') : cloudResult(WORDS_A, 'Um hello um world'));
+    }
+  });
+
   it('rejects a remembered session from another timeline for indices', async () => {
     const h = harness();
     h.place('speechA', 900);
