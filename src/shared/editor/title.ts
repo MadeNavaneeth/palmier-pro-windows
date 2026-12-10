@@ -482,10 +482,37 @@ export function titleFontSizeExpression(
   return `max(8,${baseFontPx.toFixed(4)}*(${factor}))`;
 }
 
-/** Peak animated text scale over a clip's span, and a frame attaining it. */
-export interface TitleTextScalePeak {
+/** An extreme animated text scale over a clip span, and a frame attaining it. */
+export interface TitleTextScaleExtremum {
   frame: number;
   scale: number;
+}
+
+/** Sorted union breakpoints of a clip span: endpoints plus every scale keyframe clamped inside. */
+function titleScaleBreakpoints(clip: Clip, start: number, end: number): number[] {
+  const breakpoints = new Set<number>([start, end]);
+  for (const track of [clip.motionScaleX, clip.motionScaleY]) {
+    for (const point of track ?? []) {
+      if (Number.isFinite(point?.frame)) {
+        breakpoints.add(Math.min(end, Math.max(start, point.frame)));
+      }
+    }
+  }
+  return [...breakpoints].sort((a, b) => a - b);
+}
+
+/** Shared span/invalid-static preamble for the peak/min scans below. */
+function titleScaleSpan(clip: Clip): { start: number; end: number } | null {
+  const start = Number.isFinite(clip.startFrame) ? clip.startFrame : 0;
+  const duration = Number.isFinite(clip.durationFrames) && clip.durationFrames > 0
+    ? clip.durationFrames
+    : 0;
+  if (clip.type !== 'title' || !hasAnimatedTitleSize(clip)) return null;
+  // An invalid static scale on an animated axis degrades the whole
+  // factor to 1 everywhere (titleTextScaleAt), so there is no extremum.
+  if (clip.motionScaleX?.length && validStaticScale(clip.scaleX) === null) return null;
+  if (clip.motionScaleY?.length && validStaticScale(clip.scaleY) === null) return null;
+  return { start, end: start + duration };
 }
 
 /**
@@ -503,33 +530,18 @@ export interface TitleTextScalePeak {
  * Static/invalid clips peak at 1 on their start frame, matching
  * titleTextScaleAt's degrade-to-static rule.
  */
-export function peakTitleTextScale(clip: Clip): TitleTextScalePeak {
+export function peakTitleTextScale(clip: Clip): TitleTextScaleExtremum {
+  const span = titleScaleSpan(clip);
   const start = Number.isFinite(clip.startFrame) ? clip.startFrame : 0;
-  const duration = Number.isFinite(clip.durationFrames) && clip.durationFrames > 0
-    ? clip.durationFrames
-    : 0;
-  const end = start + duration;
-  const fallback: TitleTextScalePeak = { frame: start, scale: 1 };
-  if (clip.type !== 'title' || !hasAnimatedTitleSize(clip)) return fallback;
-  // An invalid static scale on an animated axis degrades the whole
-  // factor to 1 everywhere (titleTextScaleAt), so there is no peak.
-  if (clip.motionScaleX?.length && validStaticScale(clip.scaleX) === null) return fallback;
-  if (clip.motionScaleY?.length && validStaticScale(clip.scaleY) === null) return fallback;
+  if (!span) return { frame: start, scale: 1 };
+  const end = span.end;
   const axisRatio = (axis: 'x' | 'y', frame: number): number => {
     const track = axis === 'x' ? clip.motionScaleX : clip.motionScaleY;
     const base = axis === 'x' ? clip.scaleX : clip.scaleY;
     return (evaluateMotion(track, frame) ?? base) / (base as number);
   };
-  const breakpoints = new Set<number>([start, end]);
-  for (const track of [clip.motionScaleX, clip.motionScaleY]) {
-    for (const point of track ?? []) {
-      if (Number.isFinite(point?.frame)) {
-        breakpoints.add(Math.min(end, Math.max(start, point.frame)));
-      }
-    }
-  }
-  const sorted = [...breakpoints].sort((a, b) => a - b);
-  let best: TitleTextScalePeak = { frame: start, scale: titleTextScaleAt(clip, start) };
+  const sorted = titleScaleBreakpoints(clip, span.start, end);
+  let best: TitleTextScaleExtremum = { frame: span.start, scale: titleTextScaleAt(clip, span.start) };
   const consider = (frame: number): void => {
     const scale = titleTextScaleAt(clip, frame);
     if (scale > best.scale) best = { frame, scale };
@@ -552,6 +564,26 @@ export function peakTitleTextScale(clip: Clip): TitleTextScalePeak {
       }
       consider((lo + hi) / 2);
     }
+  }
+  return best;
+}
+
+/**
+ * The minimum titleTextScaleAt factor over the clip span (see
+ * peakTitleTextScale for the scan). The baker pads its peak raster by
+ * peak/min about the clip centre so glyphs visible at the smallest
+ * factor are not clipped out of the peak bake. The min of the factor
+ * on a monotonic segment sits at a segment endpoint, so breakpoints
+ * suffice (no interior bisection: a crossing is a peak of the min).
+ */
+export function minTitleTextScale(clip: Clip): TitleTextScaleExtremum {
+  const span = titleScaleSpan(clip);
+  const start = Number.isFinite(clip.startFrame) ? clip.startFrame : 0;
+  if (!span) return { frame: start, scale: 1 };
+  let best: TitleTextScaleExtremum = { frame: span.start, scale: titleTextScaleAt(clip, span.start) };
+  for (const frame of titleScaleBreakpoints(clip, span.start, span.end)) {
+    const scale = titleTextScaleAt(clip, frame);
+    if (scale < best.scale) best = { frame, scale };
   }
   return best;
 }

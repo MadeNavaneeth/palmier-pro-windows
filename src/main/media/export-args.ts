@@ -34,7 +34,6 @@ import {
   isAdvancedTitle,
   peakTitleTextScale,
   titleFontSizeExpression,
-  titleTextScaleExpression,
 } from '../../shared/editor/title';
 import { colorGradeOf, toFfmpegColorChain, toFfmpegPostLutChain, toFfmpegPreLutChain } from '../../shared/editor/color-grade';
 import {
@@ -84,6 +83,18 @@ export interface ExportArgOptions {
      * raster up and the shortfall is reported through warnings.
      */
     bakeTextScale?: number;
+    /**
+     * Peak-bake raster geometry when the bake canvas is larger than the
+     * export canvas (glyphs at peak may overflow the frame yet be visible
+     * warped down; the panel pads about the clip centre by peak/min,
+     * capped). bakeWidth/bakeHeight are the PNG dimensions and
+     * bakePadLeft/bakePadTop the export canvas origin inside it. Absent =
+     * a full-canvas export-size bake at the origin.
+     */
+    bakeWidth?: number;
+    bakeHeight?: number;
+    bakePadLeft?: number;
+    bakePadTop?: number;
   }>;
   /**
    * HDR delivery profile (upstream #59): absent/'sdr' keeps the Rec.709
@@ -624,14 +635,15 @@ export function buildFfmpegArgs(
         const perspectiveTimeVar = rangeStart !== 0
           ? `((on-1)/${fps})+(${((rangeStart / fps).toFixed(6))})`
           : `(on-1)/${fps}`;
-        const textScaleExpr = titleTextScaleExpression(clip, 1 / fps, perspectiveTimeVar);
+        const baseFontPx = (clip.titleSizeRatio ?? 0.09) * height;
+        const fontExpr = titleFontSizeExpression(clip, baseFontPx, 1 / fps, perspectiveTimeVar);
         const bakeScaleRaw = bakedEntry.bakeTextScale;
         const bakeScale = typeof bakeScaleRaw === 'number' && Number.isFinite(bakeScaleRaw) && bakeScaleRaw > 0
           ? bakeScaleRaw
           : 1;
         const geometryOk = Number.isFinite(centerX) && Number.isFinite(centerY)
           && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
-        const animatedBake = textScaleExpr !== undefined && geometryOk;
+        const animatedBake = fontExpr !== undefined && geometryOk;
         // A bake supplied without its peak scale was rasterized at the
         // static size; growing then upscales that raster. Name it only
         // when growth actually happens (a shrink-only bake at factor 1
@@ -655,13 +667,30 @@ export function buildFfmpegArgs(
           const st = Math.max(0, (clip.durationFrames - clip.fadeOutFrames) / fps);
           chain += `,fade=t=out:st=${st.toFixed(4)}:d=${(clip.fadeOutFrames / fps).toFixed(4)}:alpha=1`;
         }
-        if (animatedBake && textScaleExpr !== undefined) {
+        if (animatedBake && fontExpr !== undefined) {
           const margin = 16;
-          const paddedWidth = width + margin * 2;
-          const paddedHeight = height + margin * 2;
-          const paddedCenterX = centerX + margin;
-          const paddedCenterY = centerY + margin;
-          const warp = `((${textScaleExpr})/(${bakeScale.toFixed(6)}))`;
+          const bakeWidth = typeof bakedEntry.bakeWidth === 'number' && Number.isFinite(bakedEntry.bakeWidth) && bakedEntry.bakeWidth > 0
+            ? Math.round(bakedEntry.bakeWidth)
+            : width;
+          const bakeHeight = typeof bakedEntry.bakeHeight === 'number' && Number.isFinite(bakedEntry.bakeHeight) && bakedEntry.bakeHeight > 0
+            ? Math.round(bakedEntry.bakeHeight)
+            : height;
+          const bakePadLeft = typeof bakedEntry.bakePadLeft === 'number' && Number.isFinite(bakedEntry.bakePadLeft) && bakedEntry.bakePadLeft >= 0
+            ? Math.round(bakedEntry.bakePadLeft)
+            : 0;
+          const bakePadTop = typeof bakedEntry.bakePadTop === 'number' && Number.isFinite(bakedEntry.bakePadTop) && bakedEntry.bakePadTop >= 0
+            ? Math.round(bakedEntry.bakePadTop)
+            : 0;
+          const paddedWidth = bakeWidth + margin * 2;
+          const paddedHeight = bakeHeight + margin * 2;
+          const paddedCenterX = centerX + bakePadLeft + margin;
+          const paddedCenterY = centerY + bakePadTop + margin;
+          // Ratio of RENDERED sizes, 8px floor on both sides (drawTitle
+          // and drawtext clamp tiny sizes to 8px): a title shrinking
+          // below 8px stays 8px instead of warping to ~2px, and the bake
+          // denominator is the size actually rasterized at bakeScale.
+          const bakeRenderedPx = Math.max(8, baseFontPx * bakeScale);
+          const warp = `((${fontExpr})/(${bakeRenderedPx.toFixed(4)}))`;
           const pcx = paddedCenterX.toFixed(6);
           const pcy = paddedCenterY.toFixed(6);
           const cornerX0 = `(${pcx})-(${warp})*(${pcx})`;
@@ -672,7 +701,7 @@ export function buildFfmpegArgs(
             + `,perspective=x0='${cornerX0}':y0='${cornerY0}':x1='${cornerX1}':y1='${cornerY0}'`
             + `:x2='${cornerX0}':y2='${cornerY2}':x3='${cornerX1}':y3='${cornerY2}'`
             + ':sense=destination:interpolation=cubic:eval=frame'
-            + `,crop=${width}:${height}:${margin}:${margin}`;
+            + `,crop=${width}:${height}:${bakePadLeft + margin}:${bakePadTop + margin}`;
         }
         const baked = `[bk${titleIndex}]`;
         filters.push(`${chain}${baked}`);

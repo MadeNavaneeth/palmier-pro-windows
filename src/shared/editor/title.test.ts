@@ -22,6 +22,7 @@ import {
   sanitizeTitleVariationWght,
   titleVariationSettings,
   hasAnimatedTitleSize,
+  minTitleTextScale,
   peakTitleTextScale,
   titleFontSizeExpression,
   titleTextScaleAt,
@@ -509,5 +510,24 @@ describe('animated text size (#539: scale tracks reuse)', () => {
       scaleX: 0,
       motionScaleX: [{ frame: 5, value: 1 }, { frame: 35, value: 2 }],
     } as Partial<Clip>))).toEqual({ frame: 5, scale: 1 });
+  });
+
+  it('finds the minimum factor the baker pads against', () => {
+    const shrunk = scaleClip({
+      startFrame: 10,
+      durationFrames: 30,
+      motionScaleX: [{ frame: 10, value: 1 }, { frame: 40, value: 0.5 }],
+    } as Partial<Clip>);
+    expect(minTitleTextScale(shrunk)).toEqual({ frame: 40, scale: 0.5 });
+    const grown = scaleClip({
+      startFrame: 0,
+      durationFrames: 30,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      motionScaleY: [{ frame: 0, value: 2 }, { frame: 30, value: 1 }],
+    } as Partial<Clip>);
+    // Crossing axes: min-of-ratios dips to 1 at both ends, peaks mid-way.
+    expect(minTitleTextScale(grown)).toEqual({ frame: 0, scale: 1 });
+    expect(minTitleTextScale(scaleClip({ startFrame: 5, durationFrames: 30 } as Partial<Clip>)))
+      .toEqual({ frame: 5, scale: 1 });
   });
 });

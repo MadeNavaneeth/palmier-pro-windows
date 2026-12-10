@@ -282,7 +282,10 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(graph).toContain('fps=30,format=rgba,pad=1952:1112:16:16:color=black@0');
     expect(graph).toContain('(976.000000)');
     expect(graph).toContain('(556.000000)');
-    expect(graph).toContain('/(2.000000)');
+    // Warp ratio is clamped rendered sizes: max(8, 97.2*factor) over
+    // the bake-time max(8, 97.2*2) = 194.4px.
+    expect(graph).toContain('max(8,97.2000*(');
+    expect(graph).toContain('/(194.4000)');
     expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
     expect(graph).toContain('crop=1920:1080:16:16');
     expect(graph).toContain("[bk0]overlay=eof_action=pass:enable='between(t,0.0000,1.0000)'");
@@ -314,7 +317,7 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     // The animation is still transported (by upscaling the static
     // raster), which is exactly what the warning above names.
     expect(args.join(' ')).toContain('perspective=');
-    expect(args.join(' ')).toContain('/(1.000000)');
+    expect(args.join(' ')).toContain('/(97.2000)');
   });
 
   it('clamps a baked animated title before its first keyframe, on the perspective clock', () => {
@@ -383,6 +386,65 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(graph).toContain('crop=1920:1080:16:16');
     expect(graph).toContain('blend=all_mode=difference');
     expect(graph).not.toContain('drawtext');
+  });
+
+  it('floors the baked warp ratio at the 8px rendered minimum', () => {
+    // 24px base shrinking to factor 0.1: preview/drawtext clamp at 8px,
+    // so the warp ratio must floor at 8/24, not shrink glyphs to ~2px.
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Tiny',
+        titleSizeRatio: 24 / 1080,
+        titleFillMode: 'footage',
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 0.1 }],
+      }],
+    );
+    const warnings: string[] = [];
+    const graph = build(project, {
+      bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png', bakeTextScale: 1 }],
+    }, warnings).find((arg) => arg.includes('perspective='))!;
+    expect(warnings).toEqual([]);
+    expect(graph).toContain('max(8,24.0000*(');
+    expect(graph).toContain('/(24.0000)');
+  });
+
+  it('warps an oversize peak bake from its padded origin', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Wide grower',
+        titleFillMode: 'footage',
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      }],
+    );
+    const graph = build(project, {
+      bakedTitles: [{
+        clipId: 'clip-0',
+        path: 'C:/baked/clip-0.png',
+        bakeTextScale: 2,
+        bakeWidth: 3840,
+        bakeHeight: 2160,
+        bakePadLeft: 960,
+        bakePadTop: 540,
+      }],
+    }).find((arg) => arg.includes('perspective='))!;
+    // Source frame is the 3840x2160 bake + 16px margin; the clip centre
+    // (960,540) sits at 960+960+16=1936 in it, and the crop returns the
+    // export canvas at the bake origin offset.
+    expect(graph).toContain('pad=3872:2192:16:16:color=black@0');
+    expect(graph).toContain('(1936.000000)');
+    expect(graph).toContain('crop=1920:1080:976:556');
   });
 
   it('applies font case to the drawtext text and emits line spacing (#330)', () => {
@@ -682,11 +744,12 @@ describe('animated baked title export end to end (real ffmpeg, #539 remainder)',
   beforeAll(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-bakedtitle-export-'));
     bakePath = path.join(tmpDir, 'bake-0.png');
-    // Stand-in peak bake: an 80x80 white square centred on a transparent
-    // 320x240 canvas (the full-canvas shape the delivery baker emits).
+    // Stand-in peak bake: an 80x80 white square on the oversize peak
+    // canvas (640x480, export origin padded by 160x120), centred on the
+    // clip centre (160,120) in export coordinates.
     await execFileAsync('ffmpeg', [
       '-y', '-f', 'lavfi', '-i', 'color=c=white:s=80x80:d=1',
-      '-vf', 'pad=320:240:120:80:black@0', '-frames:v', '1', bakePath,
+      '-vf', 'pad=640:480:280:200:black@0', '-frames:v', '1', bakePath,
     ]);
   }, REAL_PROCESS_TIMEOUT_MS);
 
@@ -740,7 +803,15 @@ describe('animated baked title export end to end (real ffmpeg, #539 remainder)',
         outputPath,
         format: 'mp4',
         quality: 'draft',
-        bakedTitles: [{ clipId: 'clip-0', path: bakePath, bakeTextScale: 2 }],
+        bakedTitles: [{
+          clipId: 'clip-0',
+          path: bakePath,
+          bakeTextScale: 2,
+          bakeWidth: 640,
+          bakeHeight: 480,
+          bakePadLeft: 160,
+          bakePadTop: 120,
+        }],
       },
       320,
       240,
@@ -859,7 +930,15 @@ describe('opacityTrack export end to end (real ffmpeg)', { timeout: REAL_PROCESS
 
 function build(
   project: Project,
-  options?: { bakedTitles?: Array<{ clipId: string; path: string; bakeTextScale?: number }> },
+  options?: { bakedTitles?: Array<{
+    clipId: string;
+    path: string;
+    bakeTextScale?: number;
+    bakeWidth?: number;
+    bakeHeight?: number;
+    bakePadLeft?: number;
+    bakePadTop?: number;
+  }> },
   warnings?: string[],
 ): string[] {
   return buildFfmpegArgs(

@@ -10,7 +10,7 @@ import { useTimelineStore } from '../store/timeline';
 import { drawTitle } from '../engine/title-render';
 import { drawShapeBox } from '../engine/shape-render';
 import { hasShapeContent } from '../../shared/editor/shape';
-import { hasAnimatedTitleSize, isAdvancedTitle, peakTitleTextScale } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale } from '../../shared/editor/title';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
@@ -176,6 +176,11 @@ export interface BakedLayer {
   path: string;
   /** Peak text-scale factor an animated title was baked at; see export-args. */
   bakeTextScale?: number;
+  /** Oversize peak-bake raster geometry (see export-args); absent = export-size. */
+  bakeWidth?: number;
+  bakeHeight?: number;
+  bakePadLeft?: number;
+  bakePadTop?: number;
 }
 
 /**
@@ -205,14 +210,75 @@ export async function bakeExportLayers(
     // that one raster down per frame by factor(t)/peak (export-args), so
     // no per-frame bake service is needed. Static titles record nothing,
     // keeping their bakedTitles entries byte-identical to before.
-    const fileTextScales: Array<number | undefined> = [];
+    const fileBakeMeta: Array<{
+      bakeTextScale: number;
+      bakeWidth?: number;
+      bakeHeight?: number;
+      bakePadLeft?: number;
+      bakePadTop?: number;
+    } | undefined> = [];
     for (const clip of titles) {
-      ctx.clearRect(0, 0, width, height);
       const peak = hasAnimatedTitleSize(clip) ? peakTitleTextScale(clip) : undefined;
-      drawTitle(ctx, clip, { width, height }, peak?.frame);
-      const blob = await canvas.convertToBlob({ type: 'image/png' });
+      let bakeW = width;
+      let bakeH = height;
+      let padLeft = 0;
+      let padTop = 0;
+      let meta = peak ? { bakeTextScale: peak.scale } as {
+        bakeTextScale: number;
+        bakeWidth?: number;
+        bakeHeight?: number;
+        bakePadLeft?: number;
+        bakePadTop?: number;
+      } : undefined;
+      let drawClip = clip;
+      let targetCanvas: OffscreenCanvas = canvas;
+      let targetCtx = ctx;
+      if (peak) {
+        // Glyphs at the peak factor can overflow the export frame while
+        // still being visible warped down to smaller factors -- an
+        // export-size bake would clip those pixels permanently. Pad the
+        // bake canvas about the clip centre by peak/min (the largest
+        // magnification any visible glyph undergoes), capped at 64MP
+        // (the gated-pad precedent in export-args), and carry the raster
+        // size/origin to the graph with the layer.
+        const floor = minTitleTextScale(clip);
+        const wanted = floor.scale > 0 ? peak.scale / floor.scale : 1;
+        const capRatio = Math.sqrt((64 * 1024 * 1024) / Math.max(1, width * height));
+        const ratio = Math.min(wanted, capRatio);
+        if (ratio > 1) {
+          bakeW = Math.ceil(width * ratio);
+          bakeH = Math.ceil(height * ratio);
+          const centerX = clip.x + clip.width / 2;
+          const centerY = clip.y + clip.height / 2;
+          padLeft = Math.min(bakeW - width, Math.max(0, Math.round((ratio - 1) * centerX)));
+          padTop = Math.min(bakeH - height, Math.max(0, Math.round((ratio - 1) * centerY)));
+          meta = {
+            bakeTextScale: peak.scale,
+            bakeWidth: bakeW,
+            bakeHeight: bakeH,
+            bakePadLeft: padLeft,
+            bakePadTop: padTop,
+          };
+          targetCanvas = new OffscreenCanvas(bakeW, bakeH);
+          targetCtx = targetCanvas.getContext('2d')!;
+          // drawTitle sizes glyphs off settings.height, so the size
+          // ratio compensates exactly and rasterized px are unchanged.
+          drawClip = {
+            ...clip,
+            titleSizeRatio: (clip.titleSizeRatio ?? 0.09) * (height / bakeH),
+          };
+        }
+      }
+      targetCtx.clearRect(0, 0, bakeW, bakeH);
+      if (padLeft || padTop) {
+        targetCtx.save();
+        targetCtx.translate(padLeft, padTop);
+      }
+      drawTitle(targetCtx, drawClip, { width: bakeW, height: bakeH }, peak?.frame);
+      if (padLeft || padTop) targetCtx.restore();
+      const blob = await targetCanvas.convertToBlob({ type: 'image/png' });
       files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
-      fileTextScales.push(peak?.scale);
+      fileBakeMeta.push(meta);
     }
     for (const clip of shapes) {
       const boxW = Math.max(1, Math.round(clip.width));
@@ -223,7 +289,7 @@ export async function bakeExportLayers(
       drawShapeBox(boxCtx, clip, { width: boxW, height: boxH });
       const blob = await box.convertToBlob({ type: 'image/png' });
       files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
-      fileTextScales.push(undefined);
+      fileBakeMeta.push(undefined);
     }
     const res = await window.palmier.export.bakeTitles(files) as {
       success: boolean; dir?: string; paths?: string[]; error?: string;
@@ -233,7 +299,7 @@ export async function bakeExportLayers(
         bakedTitles: res.paths.map((path, index) => ({
           clipId: files[index]!.clipId,
           path,
-          ...(fileTextScales[index] !== undefined ? { bakeTextScale: fileTextScales[index] } : {}),
+          ...(fileBakeMeta[index] ? fileBakeMeta[index] : {}),
         })),
         bakedTempDir: res.dir,
       };

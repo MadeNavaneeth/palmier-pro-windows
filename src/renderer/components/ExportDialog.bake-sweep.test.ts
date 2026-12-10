@@ -69,6 +69,7 @@ class FakeContext {
   strokeText(): void {}
   drawImage(): void {}
   transform(): void {}
+  translate(): void {}
   beginPath(): void {}
   rect(): void {}
   ellipse(): void {}
@@ -462,6 +463,9 @@ describe('export bake sweep across compound nesting', () => {
     const entry = result!.bakedTitles.find((e) => e.clipId === 'animated-title')!;
     expect(entry.path).toBe(`${BAKE_DIR}/animated-title.png`);
     expect(entry.bakeTextScale).toBe(2);
+    // Peak/min = 2 pads the bake 2x about the clip centre (160,120 on a
+    // 320x240 canvas) so peak glyphs overflowing the frame survive.
+    expect(entry).toMatchObject({ bakeWidth: 640, bakeHeight: 480, bakePadLeft: 160, bakePadTop: 120 });
     // drawTitle was sampled at the peak frame (30): 0.09 * 240 * 2 = 43px,
     // so the one PNG is the supersampled raster export warps down from.
     expect(drawnFonts.some((font) => font.includes('43px'))).toBe(true);
