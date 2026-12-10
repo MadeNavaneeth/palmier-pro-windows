@@ -15,8 +15,8 @@ mod pipeline;
 use std::borrow::Cow;
 use std::ops::Range;
 
-use napi::bindgen_prelude::Buffer;
-use napi::{Error, Result, Status};
+use napi::bindgen_prelude::{AsyncTask, Buffer, Task};
+use napi::{Env, Error, Result, Status};
 use pipeline::GpuLayer;
 
 /// Initialize the GPU device. Call once at app startup.
@@ -58,65 +58,138 @@ pub fn composite_frame(
 /// boundary twice, and `Buffer.concat` on the JS side is the only thing that
 /// ever made that affordable.
 ///
-/// Returns the composited RGBA frame as a Buffer of exactly
-/// `output_width * output_height * 4` bytes.
+/// Resolves to the composited RGBA frame as a Buffer of exactly
+/// `output_width * output_height * 4` bytes. This is a napi
+/// AsyncTask: submission, the bounded readback poll and the de-pad run
+/// on the libuv threadpool and JS awaits the promise, so none of that
+/// wait sits on the main thread (see CompositeTask below). Validation
+/// and input problems reject the promise with the same errors the
+/// synchronous entry threw.
 #[napi]
 pub fn composite_frame_gpu(
     layers_json: String,
     frame_buffers: Buffer,
     output_width: u32,
     output_height: u32,
-) -> Result<Buffer> {
-    let descriptors: Vec<GpuLayerDesc> = serde_json_parse(&layers_json)?;
-    validate_canvas(output_width, output_height)?;
-    let frame_buffers: &[u8] = frame_buffers.as_ref();
+) -> AsyncTask<CompositeTask> {
+    AsyncTask::new(CompositeTask {
+        layers_json,
+        // Copied out of JS-owned memory before dispatch: the task runs on a
+        // libuv pool thread, where a view of the JS Buffer would be a view of
+        // memory nothing guarantees still exists. One memcpy on the main
+        // thread replaces the readback wait that used to sit here.
+        frame_buffers: frame_buffers.as_ref().to_vec(),
+        output_width,
+        output_height,
+    })
+}
 
-    // Split frame_buffers into per-layer slices. The bytes are copied out of
-    // the JS-owned buffer per layer, so nothing holds a view of JS memory
-    // across the upload.
-    let ranges = layer_byte_ranges(&descriptors, frame_buffers.len())?;
-    let gpu_layers: Vec<GpuLayer> = descriptors
-        .into_iter()
-        .zip(ranges)
-        .map(|(desc, range)| desc.into_gpu_layer_ref(&frame_buffers[range]))
-        .collect();
+/// Thread-safety verdict for running the composite off-thread: the device
+/// lives in gpu::GPU_STATE, an Arc<GpuState> in a static RwLock, which
+/// already requires GpuState: Send + Sync to exist at all — wgpu's
+/// Device/Queue and the pipeline's handles are all Send + Sync, and the
+/// pipeline serializes frames itself (its canvas lock is held for a whole
+/// composite). compute clones the Arc locally, so no device handle is
+/// stored in the task at all. This assertion keeps that verdict compiled
+/// in: if a future wgpu type stops being Send + Sync, the build fails
+/// here rather than at some later move.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<std::sync::Arc<gpu::GpuState>>();
+};
 
-    // Try GPU path first, fall back to CPU
-    match gpu::state_for_composite() {
-        gpu::Composite::Ready(state) => state
-            .pipeline
-            .composite(&state.device, &state.queue, &gpu_layers, output_width, output_height)
-            .map(Buffer::from)
-            .map_err(|e| {
-                // A frame that fails *and* a device that went away are the same
-                // event seen from two sides: wgpu never completes a pending map
-                // on a lost device, so the readback is what reports it. Saying
-                // so is what keeps the caller from latching a permanent CPU
-                // fallback over something the addon rebuilds on the next call.
-                if gpu::is_lost() {
-                    Error::new(
-                        Status::GenericFailure,
-                        gpu::device_lost_message(
-                            &gpu::lost_reason().unwrap_or_else(|| e.clone()),
-                        ),
+/// The work behind composite_frame_gpu, executed by napi's AsyncTask on
+/// the libuv threadpool: GPU submission, the bounded readback poll in
+/// pipeline.rs (await_mapped, deadline semantics unchanged) and the
+/// de-pad all run there, so the JS main thread only pays for the input copy
+/// above and is free for timers/IPC while the fence is outstanding. The
+/// compositor code itself is untouched — same pipeline, same pixel output;
+/// only the execution context moved. Pixel-identical by construction: the
+/// exact composite() call below is the one the synchronous entry made.
+pub struct CompositeTask {
+    layers_json: String,
+    frame_buffers: Vec<u8>,
+    output_width: u32,
+    output_height: u32,
+}
+
+impl Task for CompositeTask {
+    type Output = Vec<u8>;
+    type JsValue = Buffer;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let descriptors: Vec<GpuLayerDesc> = serde_json_parse(&self.layers_json)?;
+        validate_canvas(self.output_width, self.output_height)?;
+        let frame_buffers: &[u8] = &self.frame_buffers;
+
+        // Split frame_buffers into per-layer slices. The bytes are copied out
+        // of the task-owned buffer per layer (queue.write_texture copies them
+        // GPU-side), so nothing holds a view of JS memory across the upload —
+        // the task owns its copy outright (see composite_frame_gpu).
+        let ranges = layer_byte_ranges(&descriptors, frame_buffers.len())?;
+        let gpu_layers: Vec<GpuLayer> = descriptors
+            .into_iter()
+            .zip(ranges)
+            .map(|(desc, range)| desc.into_gpu_layer_ref(&frame_buffers[range]))
+            .collect();
+
+        // Try GPU path first, fall back to CPU. The fallback runs here too:
+        // it is synchronous compute with no GPU wait, and running it on the
+        // pool thread is strictly better for the main thread than running it
+        // there — its math is unchanged either way.
+        match gpu::state_for_composite() {
+            gpu::Composite::Ready(state) => {
+                // The generation this task is actually compositing on. A
+                // concurrent task may recover and install a successor while
+                // this one is still settling; classification below must ask
+                // about *this* device, not the global current one.
+                let generation = state.generation;
+                state
+                    .pipeline
+                    .composite(
+                        &state.device,
+                        &state.queue,
+                        &gpu_layers,
+                        self.output_width,
+                        self.output_height,
                     )
-                } else {
-                    Error::new(Status::GenericFailure, format!("GPU composite: {e}"))
-                }
-            }),
-        // CPU fallback — construct pixel-based composite without file loading
-        gpu::Composite::Absent => cpu_composite_from_buffers(&gpu_layers, output_width, output_height)
-            .map(Buffer::from),
-        // A device that existed and was lost is not the same answer as one that
-        // was never there, and the caller has to be able to tell them apart:
-        // the marker is what `preview-compositor.ts` branches on to retry the
-        // next frame instead of latching the preview onto the CPU compositor
-        // for the rest of the session. The dead device has already been
-        // dropped, so the retry is a real rebuild rather than a repeat.
-        gpu::Composite::Lost(reason) => Err(Error::new(
-            Status::GenericFailure,
-            gpu::device_lost_message(&reason),
-        )),
+                    .map_err(|e| {
+                        // A frame that fails *and* a device that went away are the same
+                        // event seen from two sides: wgpu never completes a pending map
+                        // on a lost device, so the readback is what reports it. Saying
+                        // so is what keeps the caller from latching a permanent CPU
+                        // fallback over something the addon rebuilds on the next call.
+                        if gpu::is_lost_for(generation) {
+                            Error::new(
+                                Status::GenericFailure,
+                                gpu::device_lost_message(
+                                    &gpu::lost_reason().unwrap_or_else(|| e.clone()),
+                                ),
+                            )
+                        } else {
+                            Error::new(Status::GenericFailure, format!("GPU composite: {e}"))
+                        }
+                    })
+            }
+            // CPU fallback — construct pixel-based composite without file loading
+            gpu::Composite::Absent => {
+                cpu_composite_from_buffers(&gpu_layers, self.output_width, self.output_height)
+            }
+            // A device that existed and was lost is not the same answer as one that
+            // was never there, and the caller has to be able to tell them apart:
+            // the marker is what preview-compositor.ts branches on to retry the
+            // next frame instead of latching the preview onto the CPU compositor
+            // for the rest of the session. The dead device has already been
+            // dropped, so the retry is a real rebuild rather than a repeat.
+            gpu::Composite::Lost(reason) => Err(Error::new(
+                Status::GenericFailure,
+                gpu::device_lost_message(&reason),
+            )),
+        }
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(Buffer::from(output))
     }
 }
 

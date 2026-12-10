@@ -52,7 +52,7 @@ function spyAddon() {
   const calls: { layers: unknown[]; bytes: number; width: number; height: number }[] = [];
   return {
     calls,
-    compositeFrameGpu(layersJson: string, rgba: Buffer, width: number, height: number): Buffer {
+    async compositeFrameGpu(layersJson: string, rgba: Buffer, width: number, height: number): Promise<Buffer> {
       calls.push({ layers: JSON.parse(layersJson), bytes: rgba.length, width, height });
       return Buffer.alloc(width * height * 4, 7);
     },
@@ -313,7 +313,7 @@ describe('native addon wiring into production preview compositors', () => {
   it('degrades and does not throw when the addon call itself fails', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     loadNativeAddon.mockResolvedValue({
-      compositeFrameGpu: () => {
+      compositeFrameGpu: async () => {
         throw new Error('Given napi value is not an array');
       },
     });
@@ -344,7 +344,7 @@ describe('native addon wiring into production preview compositors', () => {
     const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
     let calls = 0;
     loadNativeAddon.mockResolvedValue({
-      compositeFrameGpu: (_layersJson: string, rgba: Buffer, width: number, height: number) => {
+      compositeFrameGpu: async (_layersJson: string, rgba: Buffer, width: number, height: number) => {
         calls += 1;
         if (calls === 1) {
           throw new Error(
@@ -370,6 +370,68 @@ describe('native addon wiring into production preview compositors', () => {
     expect(warnings).toHaveBeenCalledTimes(1);
     expect(errors, 'a recoverable loss is not a permanent addon failure').not.toHaveBeenCalled();
     disposePreviewCompositor('device-lost');
+  });
+
+  /**
+   * The addon entry is a napi AsyncTask: it resolves a Promise from the
+   * libuv threadpool once the GPU work (readback wait included) is done.
+   * This pins the TS side of that contract: composeNative must await the
+   * promise — publishing from the unresolved value would ship a Promise as
+   * pixels — and the wait must leave the event loop free, so a timer queued
+   * while the composite is outstanding fires before the native call lands.
+   */
+  it('awaits the async native composite and does not block the event loop on it', async () => {
+    const order: string[] = [];
+    loadNativeAddon.mockResolvedValue({
+      compositeFrameGpu: async (_layersJson: string, _rgba: Buffer, width: number, height: number) => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        order.push('native');
+        return Buffer.alloc(width * height * 4, 7);
+      },
+    });
+    const { getPreviewCompositorFor, disposePreviewCompositor } = await freshCompositors();
+
+    const compositor = getPreviewCompositorFor('async-addon');
+    await settle();
+    const { win, send } = fakeWin(151);
+    compositor.setProject(projectWithVideoClip());
+
+    const pending = compositor.compositeFrame(0, win);
+    setTimeout(() => order.push('timer'), 0);
+    await pending;
+
+    expect(order).toEqual(['timer', 'native']);
+    expectPixels(frames(send), 320 * 180 * 4, 7);
+    disposePreviewCompositor('async-addon');
+  });
+
+  /**
+   * A request superseded while it is still decoding must never reach the
+   * native dispatch: copying its input and queuing it behind the GPU's
+   * serialized composite is pure waste, and under sustained load those
+   * queued obsolete frames are what starve the newest request of a
+   * publishable completion. Playback normally coalesces before IPC
+   * (PlaybackEngine), so this guards the other issuers (seek bursts).
+   */
+  it('skips the native dispatch for a request superseded while decoding', async () => {
+    const addon = spyAddon();
+    loadNativeAddon.mockResolvedValue(addon);
+    const { getPreviewCompositorFor, disposePreviewCompositor } = await freshCompositors();
+
+    const compositor = getPreviewCompositorFor('superseded');
+    await settle();
+    const { win, send } = fakeWin(161);
+    compositor.setProject(projectWithVideoClip());
+
+    // Both begin before either reaches dispatch (decode yields first), so
+    // frame 0 is already superseded when its decode lands.
+    const first = compositor.compositeFrame(0, win);
+    const second = compositor.compositeFrame(1, win);
+    await Promise.all([first, second]);
+
+    expect(addon.calls, 'only the newest request may reach the addon').toHaveLength(1);
+    expectPixels(frames(send), 320 * 180 * 4, 7);
+    disposePreviewCompositor('superseded');
   });
 
   /**

@@ -224,7 +224,9 @@ export class PreviewCompositor {
       return;
     }
 
-    const composited = await this.composeToBuffer(project, frameIndex, width, height, request, titles);
+    const composited = await this.composeToBuffer(
+      project, frameIndex, width, height, request, () => this.requests.isCurrent(request), titles,
+    );
     if (composited === null || !this.requests.isCurrent(request)) return;
 
     this.renderCache.set(cacheKey, composited, composited.length);
@@ -242,6 +244,7 @@ export class PreviewCompositor {
     width: number,
     height: number,
     request: RequestToken<number>,
+    isCurrent: () => boolean,
     titles: TitleRasterInput[] = [],
   ): Promise<Buffer | null> {
     // Compound clips expand to ordinary clips with composed transforms
@@ -485,13 +488,21 @@ export class PreviewCompositor {
       return Buffer.alloc(width * height * 4);
     }
 
+    // Superseded while decoding: skip the concat + native dispatch (the
+    // expensive copy and GPU queue) for a frame nobody will publish. The
+    // callers' post-composite freshness check still guards publishing
+    // itself; this one only avoids paying for obsolete work. Playback
+    // normally never reaches here stale (PlaybackEngine coalesces to one
+    // in flight) — this covers the other issuers (seeks, bursts).
+    if (!isCurrent()) return null;
+
     // Concatenate all layer buffers
     const concatenated = Buffer.concat(buffers);
 
     // Call native compositor
     const addon = this.nativeAddon;
     if (addon?.compositeFrameGpu && !this.nativeCompositeFailed) {
-      const composed = this.composeNative(addon, layerDescs, concatenated, width, height);
+      const composed = await this.composeNative(addon, layerDescs, concatenated, width, height);
       if (composed) return composed;
     }
     // Fallback: the bottom visible layer alone, on a correctly sized canvas.
@@ -520,15 +531,18 @@ export class PreviewCompositor {
    * site, a bad buffer, a validation failure -- is a build problem that will not
    * fix itself per frame, and keeps the latch.
    */
-  private composeNative(
+  private async composeNative(
     addon: NativeCompositeAddon,
     layerDescs: GpuLayerDesc[],
     concatenated: Buffer,
     width: number,
     height: number,
-  ): Buffer | null {
+  ): Promise<Buffer | null> {
     try {
-      return addon.compositeFrameGpu(
+      // Awaited: the addon entry is a napi AsyncTask, so the GPU readback
+      // wait happens on the libuv threadpool, not here. A rejection lands in
+      // the same catch the old synchronous throw did.
+      return await addon.compositeFrameGpu(
         JSON.stringify(layerDescs),
         concatenated,
         width,
@@ -580,7 +594,9 @@ export class PreviewCompositor {
     if (cached) return cached;
 
     const request = this.thumbnailRequests.begin(0);
-    const composited = await this.composeToBuffer(project, frameIndex, width, height, request, titles);
+    const composited = await this.composeToBuffer(
+      project, frameIndex, width, height, request, () => this.thumbnailRequests.isCurrent(request), titles,
+    );
     if (composited === null || !this.thumbnailRequests.isCurrent(request)) return null;
 
     const result = {

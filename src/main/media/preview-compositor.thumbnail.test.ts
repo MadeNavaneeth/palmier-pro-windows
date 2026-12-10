@@ -44,7 +44,7 @@ describe('PreviewCompositor.renderThumbnail (#552)', () => {
     const compositor = new PreviewCompositor();
     const captured: unknown[][] = [];
     compositor.setNativeAddon({
-      compositeFrameGpu: (layersJson: string, _buffers: Buffer, width: number, height: number) => {
+      compositeFrameGpu: async (layersJson: string, _buffers: Buffer, width: number, height: number) => {
         captured.push(JSON.parse(layersJson));
         return Buffer.alloc(width * height * 4);
       },

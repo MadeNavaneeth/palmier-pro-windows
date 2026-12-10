@@ -74,9 +74,9 @@ const READBACK_SPIN_BUDGET_MS: u64 = 4;
 /// How many non-blocking polls run between yields.
 ///
 /// Every pass is a `GetCompletedValue` plus three lock acquisitions. Yielding
-/// periodically is what stops a spin from starving whatever else the Electron
-/// main process is trying to do — this runs inside a synchronous `#[napi]`
-/// call, on the thread that owns every window's timers and IPC. Also measured
+/// periodically is what stops a spin from burning the libuv pool thread it
+/// now runs on (the entry point is an `AsyncTask`) while it waits out the
+/// fence. Also measured
 /// as not sensitive (1, 4, 8, 32 and 128 all landed within noise), so this is
 /// the smallest value that reliably hands the timeslice back.
 const POLLS_BETWEEN_YIELDS: u32 = 8;
@@ -88,9 +88,10 @@ const POLLS_BETWEEN_YIELDS: u32 = 8;
 /// advancing, so the submission is never triaged and the buffer is never
 /// mapped (`Device::lose` says so outright: "Future calls to poll_devices will
 /// continue to check the work queues until they are cleared") — so an untimed
-/// receive parks the calling thread permanently. On the Electron main thread
-/// that is a frozen application with no error and no way out. A slot can be
-/// polled, so the readback can give up.
+/// receive parks the calling thread permanently. On the libuv pool thread
+/// that at best exhausts the pool for every other async napi caller, and
+/// with no error and no way out. A slot can be polled, so the readback can
+/// give up.
 #[derive(Clone, Default)]
 struct MapSlot(Arc<Mutex<Option<std::result::Result<(), wgpu::BufferAsyncError>>>>);
 
@@ -124,10 +125,12 @@ impl MapSlot {
 /// frame. Recycling makes it one allocation per canvas shape for the life of
 /// the pipeline.
 ///
-/// Two is the depth the synchronous napi boundary allows: a buffer is handed
-/// back before `composite` returns, so a frame never finds the list empty, and
-/// a deeper ring would only matter once the entry point goes async and frame
-/// N+1 can be submitted while frame N's map is still outstanding.
+/// Two is the depth that suffices now the entry point is an `AsyncTask`:
+/// overlapping calls can be in flight on the pool, but `composite` holds the
+/// canvas lock for its whole body (readback included), so only one frame is
+/// ever mapped at a time and a buffer is handed back before the next frame
+/// acquires — a frame never finds the list empty. A deeper ring would only
+/// matter if that serialization ever goes away.
 const READBACK_POOL_DEPTH: usize = 2;
 
 struct ReadbackPool {
@@ -191,8 +194,8 @@ impl ReadbackPool {
 ///   callback never fires, because `Device::lose` leaves the queue submissions
 ///   untriaged ("future calls to poll_devices will continue to check the work
 ///   queues until they are cleared") and the fence stops advancing. So the
-///   failure mode of the old path was a permanently frozen Electron main
-///   thread with no error, not a slow frame.
+///   failure mode of the old path was a permanently parked calling thread
+///   with no error, not a slow frame.
 /// - `Maintain::Poll` takes the same three locks for one non-blocking pass and
 ///   releases them, so a poll can be abandoned and a genuine failure reported.
 ///
@@ -200,16 +203,27 @@ impl ReadbackPool {
 /// error the caller can act on by dropping the device and rebuilding. The spin
 /// is what makes the wait interruptible; the escalation is what keeps the
 /// common case cheap.
-fn await_mapped(device: &wgpu::Device, slot: &MapSlot) -> std::result::Result<(), String> {
+fn await_mapped(
+    device: &wgpu::Device,
+    slot: &MapSlot,
+    generation: u64,
+) -> std::result::Result<(), String> {
     /// A landed callback is the answer. An absent one is either a device that
     /// went away -- in which case wgpu will *never* complete the map, so waiting
     /// longer is exactly wrong -- or a fence that has stopped advancing.
+    ///
+    /// Loss is judged against `generation` — the device this readback was
+    /// submitted to — not the global flag: a concurrent recovery may already
+    /// have cleared that flag for its successor device, and reporting this
+    /// task's loss as a plain timeout would make the JS side latch the addon
+    /// off for the session over a loss that was already recovered from.
     fn settle(
         taken: Option<std::result::Result<(), wgpu::BufferAsyncError>>,
+        generation: u64,
     ) -> std::result::Result<(), String> {
         match taken {
             Some(result) => result.map_err(|e| format!("Buffer map failed: {e}")),
-            None if gpu::is_lost() => Err(gpu::device_lost_message(
+            None if gpu::is_lost_for(generation) => Err(gpu::device_lost_message(
                 &gpu::lost_reason().unwrap_or_else(|| "lost during the readback".to_string()),
             )),
             None => Err(format!(
@@ -222,19 +236,19 @@ fn await_mapped(device: &wgpu::Device, slot: &MapSlot) -> std::result::Result<()
     let mut passes: u32 = 0;
     loop {
         if slot.landed() {
-            return settle(slot.take());
+            return settle(slot.take(), generation);
         }
         // Checked before the escalation, not after it. On a lost device the
         // map callback is never invoked, so the only outcomes are "spin until
         // the budget expires" and "sit in a `Maintain::Wait` for up to 60 s
-        // waiting for a fence that will never advance". Both are a frozen
-        // Electron main thread; the first check here turns the second into an
-        // immediate, reportable failure.
-        if gpu::is_lost() || Instant::now() >= deadline {
-            if !gpu::is_lost() {
+        // waiting for a fence that will never advance". Both park the calling
+        // (pool) thread indefinitely; the first check here turns the second
+        // into an immediate, reportable failure.
+        if gpu::is_lost_for(generation) || Instant::now() >= deadline {
+            if !gpu::is_lost_for(generation) {
                 device.poll(wgpu::Maintain::Wait);
             }
-            return settle(slot.take());
+            return settle(slot.take(), generation);
         }
         device.poll(wgpu::Maintain::Poll);
         passes = passes.wrapping_add(1);
@@ -396,6 +410,10 @@ fn layer_screen_bounds(
 }
 
 pub struct CompositorPipeline {
+    /// Generation of the device this pipeline was built for, so a readback
+    /// can classify a failure against its own device even after a recovery
+    /// has installed a successor (see `gpu::is_lost_for`).
+    device_generation: u64,
     render_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -405,7 +423,7 @@ pub struct CompositorPipeline {
 }
 
 impl CompositorPipeline {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, device_generation: u64) -> Self {
         let shader_source = include_str!("shaders/composite.wgsl");
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compositor-shader"),
@@ -505,6 +523,7 @@ impl CompositorPipeline {
         });
 
         Self {
+            device_generation,
             render_pipeline,
             bind_group_layout,
             sampler,
@@ -827,7 +846,7 @@ impl CompositorPipeline {
             let slot = slot.clone();
             move |result| slot.set(result)
         });
-        await_mapped(device, &slot)?;
+        await_mapped(device, &slot, self.device_generation)?;
 
         let frame = {
             let mapped = buffer_slice.get_mapped_range();

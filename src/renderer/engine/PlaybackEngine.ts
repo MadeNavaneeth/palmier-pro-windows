@@ -47,6 +47,14 @@ export class PlaybackEngine {
   private loopEnd = 0;
   private consecutiveCompositeFailures = 0;
   private hasReportedCompositeFailure = false;
+  /**
+   * The one composite currently outstanding to main, and the newest frame
+   * requested while it was in flight (null = none queued). See
+   * `requestComposite` for why playback coalesces through these instead of
+   * issuing an IPC call per tick.
+   */
+  private compositeInFlight: Promise<void> | null = null;
+  private pendingCompositeFrame: number | null = null;
   /** Per-tick observers (preview audio reconciliation, R2). */
   private tickListeners = new Set<(playhead: number) => void>();
 
@@ -222,13 +230,62 @@ export class PlaybackEngine {
   };
 
   /**
-   * Ask the main process to composite one frame.
+   * Ask the main process to composite one frame, coalesced to one in flight.
+   *
+   * The tick loop issues this detached every advanced tick, so without
+   * coalescing a composite slower than the frame interval queues one IPC
+   * (and one input-buffer copy + native dispatch) per tick behind the
+   * compositor's serialized GPU work. Each queued completion then arrives
+   * already superseded by a newer main-side request and is discarded by
+   * main's freshness gate — under sustained load no frame ever publishes
+   * and playback appears frozen even though the compositor is busy.
+   *
+   * So while a composite is outstanding, requests collapse to the newest
+   * frame only (`pendingCompositeFrame`, replaced wholesale); when the
+   * in-flight composite lands, the newest queued frame dispatches next.
+   * Every completion is therefore the newest *dispatched* work and main's
+   * freshness gate lets it publish. A seek during flight lands in the same
+   * pending slot, so it dispatches as soon as the current composite
+   * finishes — one composite of latency, never queued behind obsolete
+   * frames. Intermediates are dropped, which is the same trade the tick
+   * loop already makes (detached on purpose, clock keeps moving).
+   *
+   * This layer, not the compositor, owns the coalescing: it is the only
+   * issuer of preview composites at frame rate, and main's gate can only
+   * drop work after the IPC + decode + copy have already been paid for.
+   * (Main still checks currency before its own native dispatch, which
+   * covers the non-playback issuers.)
+   */
+  private requestComposite(frame: number): Promise<void> {
+    if (this.compositeInFlight) {
+      this.pendingCompositeFrame = frame;
+      return this.compositeInFlight;
+    }
+    const drain = async (): Promise<void> => {
+      let current = frame;
+      for (;;) {
+        await this.dispatchComposite(current);
+        const pending = this.pendingCompositeFrame;
+        this.pendingCompositeFrame = null;
+        if (pending === null || this.disposed) break;
+        current = pending;
+      }
+    };
+    this.compositeInFlight = drain().finally(() => {
+      this.compositeInFlight = null;
+    });
+    return this.compositeInFlight;
+  }
+
+  /**
+   * Composite exactly one frame now (the coalescing loop above decides
+   * when, and never calls this while another dispatch is outstanding).
    *
    * A miss is non-fatal — dropping a frame is better than stalling the clock —
    * but a sustained run of misses is a real fault and is reported once rather
    * than discarded silently (#89).
    */
-  private async requestComposite(frame: number): Promise<void> {
+  private async dispatchComposite(frame: number): Promise<void> {
     const store = useTimelineStore.getState();
     const startedAt = this.state === 'playing' ? performance.now() : null;
     try {

@@ -31,12 +31,19 @@ export interface GpuInitAddon {
  * types the addon, and it must be kept in step with the Rust exports.
  */
 export interface NativeCompositorAddon extends GpuInitAddon {
+  /**
+   * A Promise, not a Buffer: the Rust entry is a napi `AsyncTask`, so the
+   * composite and its bounded GPU readback poll run on the libuv threadpool
+   * and this resolves with the frame. That is what keeps the readback wait
+   * off the main thread; callers must await it (a rejection carries the same
+   * errors the old synchronous call threw).
+   */
   compositeFrameGpu(
     layersJson: string,
     frameBuffers: Buffer,
     width: number,
     height: number,
-  ): Buffer;
+  ): Promise<Buffer>;
 }
 
 /**

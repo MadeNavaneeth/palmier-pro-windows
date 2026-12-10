@@ -131,7 +131,7 @@ async function runPreview(
   const sent: Buffer[] = [];
   const compositor = new PreviewCompositor();
   compositor.setNativeAddon({
-    compositeFrameGpu: (layersJson: string, buffers: Buffer): Buffer => {
+    compositeFrameGpu: async (layersJson: string, buffers: Buffer): Promise<Buffer> => {
       captured.push((JSON.parse(layersJson) as CapturedLayer[])[0]!);
       return buffers;
     },
