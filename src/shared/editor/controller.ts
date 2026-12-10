@@ -27,6 +27,7 @@ import {
   ReplaceClipsCommand,
   ReplaceTracksCommand,
   ReplaceProjectCommand,
+  TransferredBranchCommand,
   ReplaceMarkersCommand,
   ReplaceMediaCommand,
   scopeTimeline,
@@ -5293,6 +5294,40 @@ export class EditorController {  private project: Project;
    */
   adoptProject(project: Project, label = 'AI edit', origin?: HistoryEntryOrigin): void {
     this.execute(new ReplaceProjectCommand(project, label), origin);
+  }
+
+  /**
+   * Publish a closed window's branch as one synthetic step in this history,
+   * without executing it: the current project already is the branch result,
+   * and the caller proved (in the session ledger) that nothing since the
+   * branch diverged from it. Undo returns beforeProject, redo returns the
+   * captured branch project. Notifying as a default edit is load-bearing:
+   * the session push then tags this broadcast with the synthetic id at
+   * revisionDiff 1, re-baselines its send state, and live windows adopt a
+   * normal shadow step that phase-1 delegation can undo against main.
+   */
+  publishTransferredBranch(beforeProject: Project, label: string): void {
+    this.history.publishExisting(
+      new TransferredBranchCommand(beforeProject, this.project, label),
+    );
+    this.notify();
+  }
+
+  /**
+   * Register a main step this window already holds the project of, without
+   * replacing the current project. The shadow command captures the current
+   * project as its previous state and is published in place, so the project
+   * (including any cursor move made since the confirmed snapshot) is
+   * preserved exactly; a delegated undo settles the entry without ever
+   * executing it here. Notified as a playhead because no project change
+   * happened: subscribers that report history on adoption still see it,
+   * and nothing is marked dirty or armed for a push.
+   */
+  registerAdoptedMainEntry(project: Project, origin: HistoryEntryOrigin): void {
+    const command = new ReplaceProjectCommand(project, 'AI edit');
+    command.execute(this.project);
+    this.history.publishExisting(command, origin);
+    this.notify('playhead');
   }
 
   reset(): void {

@@ -33,7 +33,7 @@ import { sweepRecentProjectResidue } from './services/recent-projects';
 import { registerMediaHandlers } from './ipc/media';
 import { registerSystemHandlers } from './ipc/system';
 import { registerAutosaveHandlers } from './ipc/autosave';
-import { registerEditorSyncHandlers, attachSessionEditorPush } from './ipc/editor-sync';
+import { registerEditorSyncHandlers, attachSessionEditorPush, transferClosedBranch } from './ipc/editor-sync';
 import {
   disposePreviewCompositor,
   getPreviewCompositorFor,
@@ -199,6 +199,10 @@ function createDetachedWindow(panel: DetachablePanel, sessionId: string): Browse
   win.on('closed', () => {
     // Panel closed from its own chrome while the session lives on: drop just
     // this window. (Closing the whole session tears its windows down itself.)
+    // Materialize a cleanly-closed branch in main first, while the session
+    // and its ledger still resolve this window; removal touches no ledger.
+    const liveSession = getSession(sessionId);
+    if (liveSession) transferClosedBranch(liveSession, contentsId);
     removeWindow(contentsId);
   });
 

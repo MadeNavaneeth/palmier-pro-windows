@@ -93,6 +93,20 @@ interface MainSyncMetadata {
    * edit stands for a grouped turn. mainEntryId then names the top one.
    */
   mainEntryIds?: number[];
+  /**
+   * The main entry an undo moved to redo when that undo emptied main's undo
+   * stack, so there is no destination entry to name in mainEntryId. The
+   * receiver settles exactly that shadow step to its redo stack instead of
+   * adopting the restored snapshot as a new local step over it.
+   */
+  mainUndoneEntryId?: number;
+  /**
+   * Present only on the one broadcast that materializes a closed window's
+   * branch as a synthetic main step. An ordinary tagged echo keeps the
+   * snapshot dedupe; this identity must register even when the payload was
+   * already confirmed here as a sibling snapshot.
+   */
+  transferredBranch?: boolean;
   filePath?: string | null;
   /**
    * The session's document epoch: how many main-initiated document switches
@@ -135,6 +149,7 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
     kind?: unknown;
     mainEntryId?: unknown;
     mainEntryIds?: unknown;
+    mainUndoneEntryId?: unknown;
     filePath?: unknown;
     sequence?: unknown;
   };
@@ -152,6 +167,12 @@ function isMainSyncMetadata(value: unknown): value is MainSyncMetadata {
     && (typeof candidate.mainEntryId !== 'number'
       || !Number.isSafeInteger(candidate.mainEntryId)
       || candidate.mainEntryId < 1)) {
+    return false;
+  }
+  if (candidate.mainUndoneEntryId !== undefined
+    && (typeof candidate.mainUndoneEntryId !== 'number'
+      || !Number.isSafeInteger(candidate.mainUndoneEntryId)
+      || candidate.mainUndoneEntryId < 1)) {
     return false;
   }
   // Same whole-tag rule for a grouped turn: a group that cannot be enumerated
@@ -564,6 +585,19 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * a sibling push would be replaced by the reply's older snapshot.
    */
   const queuedInboundPushes: Array<{ project: unknown; incoming: string; metadata?: unknown }> = [];
+  /**
+   * A synthetic transfer identity that arrived as an echo while a local
+   * write was outstanding, retained until that write settles (see the echo
+   * branch in applyMainPush). The revision is the history revision at
+   * retention: any transition since means the identity can no longer be
+   * placed exactly where it belongs, and it is dropped rather than
+   * misregistered.
+   */
+  let retainedTransferredEcho: {
+    origin: HistoryEntryOrigin;
+    project: unknown;
+    revision: number;
+  } | null = null;
   const instanceId = historyInstanceId(controller);
   let lastReportedRevision = -1;
   let lastReportedEpoch = -1;
@@ -698,6 +732,51 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
     }
   }
 
+  /** Whether either stack already shadows this main entry (a group member counts). */
+  function mainEntryShadowed(origin: HistoryEntryOrigin): boolean {
+    return [
+      ...controller.getHistorySnapshot(),
+      ...controller.getHistoryRedoSnapshot(),
+    ].some((entry) => entry.kind === 'main'
+      && (entry.mainEntryId === origin.mainEntryId
+        || entry.mainEntryIds?.includes(origin.mainEntryId)));
+  }
+
+  /**
+   * Register a retained synthetic transfer identity once the local write it
+   * arrived behind has settled, preserving the latest local project. Called
+   * at the head of the main-push drain, before any held push applies, so
+   * the identity lands below every step that followed it. Registration is
+   * refused (and the retention either kept for a later drain or dropped)
+   * when the stacks have moved since retention - a newer adopted step, a
+   * settle, a clear - or when an authored local entry is on top, below
+   * which the synthetic belongs and no insert exists; leaving it
+   * unregistered keeps main's refusal safe where registering it on top
+   * would invert the undo order.
+   */
+  function reconcileRetainedTransferredEcho(): void {
+    if (!retainedTransferredEcho || delegating) return;
+    if (pendingLocal || outstandingTransmissions > 0 || hasUnsentLocalEdit()) return;
+    const retained = retainedTransferredEcho;
+    if (controller.getHistoryRevision() !== retained.revision) {
+      retainedTransferredEcho = null;
+      return;
+    }
+    if (mainEntryShadowed(retained.origin)) {
+      retainedTransferredEcho = null;
+      return;
+    }
+    if (controller.getHistorySnapshot().at(-1)?.kind === 'local') return;
+    retainedTransferredEcho = null;
+    adopting = true;
+    try {
+      controller.registerAdoptedMainEntry(retained.project as never, retained.origin);
+    } finally {
+      adopting = false;
+    }
+    useTimelineStore.getState().syncFromController();
+  }
+
   /**
    * Settle the main pushes held behind a local write now that it has settled.
    *
@@ -783,6 +862,9 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    */
   function drainQueuedMainPushes(refuseAll = false): void {
     if (pendingLocal || delegating || outstandingTransmissions > 0) return;
+    // A synthetic identity retained behind the settled write registers
+    // before any held push applies, so it lands below them in the stacks.
+    if (!refuseAll) reconcileRetainedTransferredEcho();
     const watermark = refuseAll ? Number.POSITIVE_INFINITY : rendererSequence;
     const epoch = controller.getHistoryEpoch();
     let highestRenderer: { sequence: number; project: unknown } | undefined;
@@ -1345,6 +1427,90 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           && !hasUnsentLocalEdit()) {
           adoptDocumentSwitch(project, echoSwitchEpoch);
         }
+        // The sole-entry undo broadcast can likewise arrive as an echo
+        // (this window already confirmed the restored snapshot): settle
+        // the named shadow to redo in place instead of deduping it away.
+        if (isMainSyncMetadata(metadata) && metadata.kind === 'edit'
+          && metadata.mainUndoneEntryId !== undefined && echoSwitchEpoch === undefined
+          && !pendingLocal && outstandingTransmissions === 0
+          && !hasUnsentLocalEdit()) {
+          const echoTopOrigin = controller.undoOrigin();
+          if (echoTopOrigin !== null && !echoTopOrigin.mainEntryIds
+            && echoTopOrigin.mainEntryId === metadata.mainUndoneEntryId) {
+            adopting = true;
+            try {
+              controller.settleDelegatedUndo();
+              controller.setProjectAnnounced(project as never);
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+          }
+        }
+        // An ordinary redo replay can likewise arrive as an echo when the
+        // branch's final project equals its pre-branch project: main
+        // moved the entry back to undo, but the payload is the snapshot
+        // this window already confirmed on settling it to redo. Settle the
+        // known redo entry forward by id (the project does not change)
+        // instead of leaving this window offering a redo main already
+        // replayed. Never above an authored local top, below which the
+        // replayed step belongs and no insert exists.
+        if (isMainSyncMetadata(metadata) && metadata.kind === 'edit'
+          && metadata.mainEntryId !== undefined && metadata.mainEntryIds === undefined
+          && echoSwitchEpoch === undefined && !pendingLocal
+          && outstandingTransmissions === 0 && !hasUnsentLocalEdit()) {
+          const echoRedoOrigin = controller.redoOrigin();
+          if (echoRedoOrigin !== null && !echoRedoOrigin.mainEntryIds
+            && echoRedoOrigin.mainEntryId === metadata.mainEntryId
+            && controller.getHistorySnapshot().at(-1)?.kind !== 'local') {
+            controller.settleDelegatedRedo();
+            reportHistory();
+          }
+        }
+        // An echo can also be the first carrier of a NEW main history
+        // identity for a project this window already confirmed: a sibling
+        // adopted the panel's branch snapshot silently, and main's
+        // synthetic transfer step then broadcasts that same project tagged
+        // with its synthetic id. The payload is an echo, but the identity
+        // is not redundant - without registering it here the window keeps
+        // shadowing the older step, its delegated undo is refused for
+        // naming the wrong entry, and a later tagged adopt would skip the
+        // synthetic in its report and fail main's prefix check. Register
+        // the shadow step (the project itself does not move) unless this
+        // window already shadows that entry. While local work is
+        // outstanding the confirmed snapshot may already be superseded
+        // locally, so the identity is retained for the settle drain
+        // instead of replacing the unsent edit with this snapshot.
+        const echoOrigin = mainOriginOf(metadata);
+        if (echoOrigin !== undefined && echoSwitchEpoch === undefined
+          && isMainSyncMetadata(metadata) && metadata.transferredBranch === true
+          && !mainEntryShadowed(echoOrigin)) {
+          if (!pendingLocal && outstandingTransmissions === 0
+            && !hasUnsentLocalEdit()
+            && controller.getHistorySnapshot().at(-1)?.kind !== 'local') {
+            adopting = true;
+            try {
+              controller.registerAdoptedMainEntry(project as never, echoOrigin);
+            } finally {
+              adopting = false;
+            }
+            useTimelineStore.getState().syncFromController();
+            mirror.markConfirmed(incoming);
+          } else {
+            // Behind an outstanding local write (a cursor move is enough:
+            // it arms pendingLocal without publishing an entry), or above
+            // an authored local entry the synthetic belongs below. Adopting
+            // the echoed snapshot now would replace that write, and
+            // dropping the identity would lose it forever - main stamps it
+            // once. Retain it for the settle drain, which registers it
+            // without touching the latest local project.
+            retainedTransferredEcho = {
+              origin: echoOrigin,
+              project,
+              revision: controller.getHistoryRevision(),
+            };
+          }
+        }
         return;
       }
 
@@ -1453,6 +1619,48 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // the local transport's move would give it.
         adoptRendererState(project, false);
         return;
+      }
+
+      // An undo that emptied main's stack names the entry it moved to redo
+      // instead of a destination entry: settle exactly that shadow step
+      // across, rather than adopting the restored snapshot as a new local
+      // step over it (which would strand the shadow on undo and make
+      // main's redo prefix check refuse the replay forever).
+      if (isMainSyncMetadata(metadata) && metadata.kind === 'edit'
+        && metadata.mainUndoneEntryId !== undefined) {
+        const topOrigin = controller.undoOrigin();
+        if (topOrigin !== null && !topOrigin.mainEntryIds
+          && topOrigin.mainEntryId === metadata.mainUndoneEntryId) {
+          adopting = true;
+          try {
+            controller.settleDelegatedUndo();
+            controller.setProjectAnnounced(project as never);
+          } finally {
+            adopting = false;
+          }
+          useTimelineStore.getState().syncFromController();
+          mirror.markConfirmed(incoming);
+          return;
+        }
+        // Already settled to redo (this window delegated the undo, or an
+        // earlier broadcast settled it) and a later broadcast of the same
+        // transition carries a changed snapshot - a playhead move in the
+        // same window does it. Adopt that project without publishing a
+        // entry over the redo step: entered by id, never by snapshot
+        // equality, so the redo survives for its own delegation.
+        const redoOrigin = controller.redoOrigin();
+        if (redoOrigin !== null && !redoOrigin.mainEntryIds
+          && redoOrigin.mainEntryId === metadata.mainUndoneEntryId) {
+          adopting = true;
+          try {
+            controller.setProjectAnnounced(project as never);
+          } finally {
+            adopting = false;
+          }
+          useTimelineStore.getState().syncFromController();
+          mirror.markConfirmed(incoming);
+          return;
+        }
       }
 
       // A tagged edit is not always a NEW main step: after an agent undo or

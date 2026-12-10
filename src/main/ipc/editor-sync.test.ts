@@ -14,6 +14,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import {
   attachSessionEditorPush,
   registerEditorSyncHandlers,
+  transferClosedBranch,
 } from './editor-sync';
 import {
   addWindow,
@@ -924,5 +925,195 @@ describe('editor:undo / editor:redo', () => {
     expect(undone.success).toBe(true);
     expect(undone).not.toHaveProperty('error');
     expect(session.controller.getProject().name).not.toBe('Agent rename');
+  });
+});
+
+describe('closed branch transfer broadcast (#331)', () => {
+  async function syncRegistered(
+    windowId: number,
+    project: unknown,
+    registration: unknown,
+  ): Promise<unknown> {
+    const handlerFn = electronMocks.handlers.get('editor:sync-from-renderer');
+    if (!handlerFn) throw new Error('editor sync handler was not registered');
+    return handlerFn({ sender: { id: windowId } }, JSON.stringify(project), undefined, registration);
+  }
+
+  function branchRegistration(baseId: number): unknown {
+    return {
+      instanceId: 'window-2',
+      epoch: 0,
+      undo: [
+        { kind: 'main', mainEntryId: baseId },
+        { kind: 'local', id: 10, name: 'moveClip' },
+      ],
+      redo: [],
+      unhistoryedWrites: 0,
+    };
+  }
+
+  async function setupBranch() {
+    const session = createSession();
+    const main = fakeWindow(1);
+    const panel = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, panel);
+    attachSessionEditorPush(session);
+    reportHistory(1, []);
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Base' });
+    const baseId = session.controller.getUndoEntryId()!;
+    await settle();
+    reportHistory(1, [{ kind: 'main', mainEntryId: baseId }]);
+    reportHistory(2, [{ kind: 'main', mainEntryId: baseId }]);
+    const branchProject = { ...session.controller.getProject(), name: 'Branch' };
+    await syncRegistered(2, branchProject, branchRegistration(baseId));
+    return { session, main, panel, baseId };
+  }
+
+  it('7a. tags the clean synthetic broadcast with kind edit, the synthetic id and a drawn sequence', async () => {
+    const { session, main, baseId } = await setupBranch();
+    expect(main.calls).toHaveLength(2);
+
+    expect(transferClosedBranch(session, 2)).toBe(true);
+    const syntheticId = session.controller.getUndoEntryId()!;
+    expect(syntheticId).toBe(baseId + 1);
+    removeWindow(2);
+    await settle();
+
+    expect(main.calls).toHaveLength(3);
+    const last = main.calls[main.calls.length - 1]!;
+    expect(JSON.parse(last.args[0] as string).name).toBe('Branch');
+    expect(last.args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 3, mainEntryId: syntheticId, transferredBranch: true,
+    });
+  });
+
+  it('7b. forces a same-window agent burst untagged, then groups the next burst excluding the synthetic', async () => {
+    const { session, main, baseId } = await setupBranch();
+
+    expect(transferClosedBranch(session, 2)).toBe(true);
+    const syntheticId = session.controller.getUndoEntryId()!;
+    removeWindow(2);
+    // Agent edits landing in the same 30ms window as the synthetic publish
+    // collapse into its broadcast: the guard forces that broadcast untagged
+    // so the synthetic id cannot become the first group member.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Agent One' });
+    const agentOneId = session.controller.getUndoEntryId()!;
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Agent Two' });
+    const agentTwoId = session.controller.getUndoEntryId()!;
+    await settle();
+
+    expect(main.calls).toHaveLength(3);
+    const collapsed = main.calls[main.calls.length - 1]!;
+    expect(JSON.parse(collapsed.args[0] as string).name).toBe('Agent Two');
+    expect(collapsed.args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 3 });
+
+    // The window reports the shadow stack it now holds; the send baselines
+    // moved past the synthetic and the collapsed burst in that send.
+    reportHistory(1, [baseId, syntheticId, agentOneId, agentTwoId]
+      .map((mainEntryId) => ({ kind: 'main', mainEntryId })));
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Next One' });
+    const nextOneId = session.controller.getUndoEntryId()!;
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Next Two' });
+    const nextTwoId = session.controller.getUndoEntryId()!;
+    await settle();
+
+    expect(main.calls).toHaveLength(4);
+    const groupedCall = main.calls[main.calls.length - 1]!;
+    expect(JSON.parse(groupedCall.args[0] as string).name).toBe('Next Two');
+    expect(groupedCall.args[1]).toEqual({
+      source: 'main',
+      kind: 'edit',
+      sequence: 4,
+      mainEntryId: nextTwoId,
+      mainEntryIds: [nextOneId, nextTwoId],
+    });
+
+    // Whole-group delegation still works after: expanded to singles, each
+    // member undoes in main one at a time.
+    const singles = [baseId, syntheticId, agentOneId, agentTwoId, nextOneId, nextTwoId]
+      .map((mainEntryId) => ({ kind: 'main', mainEntryId }));
+    reportHistory(1, singles);
+    expect(session.controller.undo()).toBe(true);
+    expect(session.controller.getProject().name).toBe('Next One');
+    reportHistory(1, singles.slice(0, singles.length - 1));
+    expect(session.controller.undo()).toBe(true);
+    expect(session.controller.getProject().name).toBe('Agent Two');
+  });
+
+  it('7c. leaves the synthetic broadcast untagged when a survivor write landed after the transfer', async () => {
+    const { session, main, baseId } = await setupBranch();
+
+    expect(transferClosedBranch(session, 2)).toBe(true);
+    removeWindow(2);
+    // The survivor's authored write is accepted by main after the transfer
+    // published but before its broadcast fires. It changes main's project
+    // without advancing the history revision, so the tag must be bound to
+    // the snapshot the synthetic represents, not stamped on this payload.
+    await syncRegistered(1, { ...session.controller.getProject(), name: 'Survivor edit' }, {
+      instanceId: 'window-1',
+      epoch: 0,
+      undo: [
+        { kind: 'main', mainEntryId: baseId },
+        { kind: 'local', id: 77, name: 'survivorEdit' },
+      ],
+      redo: [],
+      unhistoryedWrites: 0,
+    });
+    await settle();
+
+    const last = main.calls[main.calls.length - 1]!;
+    expect(JSON.parse(last.args[0] as string).name).toBe('Survivor edit');
+    expect(last.args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 4 });
+  });
+
+  it('7d. stamps the undone entry when an undo empties the main stack', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+    reportHistory(1, []);
+    const initialName = session.controller.getProject().name;
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Only' });
+    const onlyId = session.controller.getUndoEntryId()!;
+    await settle();
+    expect(main.calls[main.calls.length - 1]!.args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 1, mainEntryId: onlyId,
+    });
+    reportHistory(1, [{ kind: 'main', mainEntryId: onlyId }]);
+
+    // Agent undo of the sole entry: no destination id exists to tag, so the
+    // broadcast names the entry that moved to redo instead of arriving
+    // untagged for the survivor to adopt as a fresh local step.
+    expect(session.controller.undo()).toBe(true);
+    await settle();
+    const last = main.calls[main.calls.length - 1]!;
+    expect(JSON.parse(last.args[0] as string).name).toBe(initialName);
+    expect(last.args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 2, mainUndoneEntryId: onlyId,
+    });
+  });
+
+  it('7e. still stamps the synthetic when intervening transitions net out inside its window', async () => {
+    const { session, main, baseId } = await setupBranch();
+    expect(transferClosedBranch(session, 2)).toBe(true);
+    const syntheticId = session.controller.getUndoEntryId()!;
+    removeWindow(2);
+
+    // A main publish undone before the synthetic announcement fires:
+    // revisionDiff is 3 but the only net new step is the synthetic itself,
+    // so its announcement must still carry its identity before the
+    // pending-undo guard is released.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Transient' });
+    expect(session.controller.undo()).toBe(true);
+    await settle();
+
+    const last = main.calls[main.calls.length - 1]!;
+    expect(JSON.parse(last.args[0] as string).name).toBe('Branch');
+    expect(last.args[1]).toEqual({
+      source: 'main', kind: 'edit', sequence: 3, mainEntryId: syntheticId, transferredBranch: true,
+    });
+    expect(baseId).toBeGreaterThan(0);
   });
 });

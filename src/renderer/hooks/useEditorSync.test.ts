@@ -940,6 +940,205 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 
+  it('registers a synthetic main identity that arrives as an echo of a sibling snapshot', async () => {
+    const before = createEmptyProject('Before branch');
+    const branch = projectWithWork('Branch');
+    const requestMainHistory = vi.fn(async () => ({ success: true, data: before }));
+    const historyReports: HistoryRegistration[] = [];
+    const window = mount({
+      requestMainHistory,
+      reportHistory: async (registration) => {
+        historyReports.push(registration);
+        return { success: true };
+      },
+    });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    // The panel branch arrives first as a sibling snapshot: adopted silently
+    // and confirmed, with no main identity registered for it here.
+    window.apply(JSON.stringify(branch), { source: 'renderer', sequence: 5 });
+    expect(controller().getProject().name).toBe('Branch');
+    expect(controller().getHistorySnapshot()).toEqual([]);
+    expect(window.pushes).toEqual([]);
+
+    // Main's synthetic transfer then broadcasts the same project tagged with
+    // the new synthetic id. The payload is an echo; the identity is not.
+    window.apply(JSON.stringify(branch), {
+      source: 'main', kind: 'edit', sequence: 6, mainEntryId: 10, transferredBranch: true,
+    });
+    expect(controller().getProject().name).toBe('Branch');
+    expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 10 });
+    expect(window.pushes).toEqual([]);
+    expect(historyReports[historyReports.length - 1]?.undo)
+      .toEqual([{ kind: 'main', mainEntryId: 10 }]);
+
+    // The identity is registered now, so a replay keeps ordinary dedupe.
+    window.apply(JSON.stringify(branch), {
+      source: 'main', kind: 'edit', sequence: 7, mainEntryId: 10,
+    });
+    expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+
+    // And the delegated undo names the synthetic step, not the older base.
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', 10);
+    expect(controller().getProject().name).toBe('Before branch');
+    window.sync.dispose();
+  });
+
+  it('retains a synthetic echo identity arriving behind a cursor move and registers it at settle', async () => {
+    const before = createEmptyProject('Before branch');
+    const branch = projectWithWork('Branch');
+    const requestMainHistory = vi.fn(async () => ({ success: true, data: before }));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    window.apply(JSON.stringify(branch), { source: 'renderer', sequence: 5 });
+    expect(controller().getHistorySnapshot()).toEqual([]);
+
+    // A cursor move arms a pending local write without publishing an entry,
+    // and the synthetic echo arrives behind it. The identity must be
+    // retained, not adopted over the cursor and not dropped: main stamps
+    // the transfer marker exactly once.
+    controller().setPlayhead(50);
+    window.apply(JSON.stringify(branch), {
+      source: 'main', kind: 'edit', sequence: 6, mainEntryId: 10, transferredBranch: true,
+    });
+    expect(controller().getHistorySnapshot()).toEqual([]);
+    expect(controller().getProject().name).toBe('Branch');
+    expect(controller().getProject().timeline.playheadFrame).toBe(50);
+    expect(window.pushes).toEqual([]);
+
+    // The cursor push settles: the retained identity registers in place,
+    // preserving the latest local project (cursor included) exactly.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    await flushDelegation();
+    expect(window.pushes).toHaveLength(1);
+    expect(JSON.parse(window.pushes[0]!).timeline.playheadFrame).toBe(50);
+    expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().getProject().name).toBe('Branch');
+    expect(controller().getProject().timeline.playheadFrame).toBe(50);
+
+    // And the delegated undo names the synthetic step.
+    useTimelineStore.getState().undo();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledWith('undo', 10);
+    expect(controller().getProject().name).toBe('Before branch');
+    window.sync.dispose();
+  });
+
+  it('does not register a synthetic echo above an authored local edit', async () => {
+    const branch = projectWithWork('Branch');
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    // The survivor adopts the panel branch silently, then authors its own
+    // edit on top of it and settles that push.
+    window.apply(JSON.stringify(branch), { source: 'renderer', sequence: 5 });
+    controller().addTrack('video', 'Survivor edit');
+    const trackCount = controller().getProject().timeline.tracks.length;
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    await flushDelegation();
+    expect(controller().getHistorySnapshot().at(-1)?.kind).toBe('local');
+
+    // The synthetic echo now arrives carrying the survivor's own confirmed
+    // project. Registering it above the local edit would invert the undo
+    // order (undoing the synthetic in main would restore the pre-panel
+    // snapshot and discard the survivor edit), so it stays unregistered
+    // and the local project is preserved exactly.
+    window.apply(JSON.stringify(controller().getProject()), {
+      source: 'main', kind: 'edit', sequence: 9, mainEntryId: 10, transferredBranch: true,
+    });
+    expect(controller().getHistorySnapshot().some(
+      (entry) => entry.kind === 'main' && entry.mainEntryId === 10,
+    )).toBe(false);
+    expect(controller().getHistorySnapshot().at(-1)?.kind).toBe('local');
+    expect(controller().getProject().timeline.tracks).toHaveLength(trackCount);
+    window.sync.dispose();
+  });
+
+  it('settles the sole shadow when a main undo empties the stack', async () => {
+    const before = createEmptyProject('Before only');
+    const after = projectWithWork('Only entry');
+    const requestMainHistory = vi.fn(async (direction: 'undo' | 'redo') => (
+      direction === 'undo'
+        ? { success: true, data: before }
+        : { success: true, data: after, entryId: 10 }
+    ));
+    const window = mount({ requestMainHistory });
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    window.apply(JSON.stringify(after), { source: 'main', kind: 'edit', mainEntryId: 10 });
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 10 });
+
+    // Agent undo in main emptied its stack: the broadcast names the entry
+    // that moved to redo. The shadow settles across instead of the restored
+    // snapshot stacking as a new local step over it.
+    window.apply(JSON.stringify(before), {
+      source: 'main', kind: 'edit', mainUndoneEntryId: 10,
+    });
+    expect(controller().getProject().name).toBe('Before only');
+    expect(controller().getHistorySnapshot()).toEqual([]);
+    expect(controller().getHistoryRedoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().canUndo()).toBe(false);
+    expect(controller().canRedo()).toBe(true);
+    expect(window.pushes).toEqual([]);
+
+    // A later broadcast of the same transition carrying a changed snapshot
+    // (a playhead move in main's window) must not publish over that redo:
+    // the named entry is matched by id on redo and the project is adopted
+    // entry-free, so the redo survives.
+    window.apply(JSON.stringify({
+      ...before,
+      timeline: { ...before.timeline, playheadFrame: 42 },
+    }), { source: 'main', kind: 'edit', mainUndoneEntryId: 10 });
+    expect(controller().getProject().timeline.playheadFrame).toBe(42);
+    expect(controller().getHistorySnapshot()).toEqual([]);
+    expect(controller().getHistoryRedoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().canRedo()).toBe(true);
+
+    // The UI redo delegates the settled step back to main.
+    useTimelineStore.getState().redo();
+    await flushDelegation();
+    expect(requestMainHistory).toHaveBeenCalledWith('redo', 10);
+    expect(controller().getProject().name).toBe('Only entry');
+    expect(controller().undoOrigin()).toEqual({ origin: 'main', mainEntryId: 10 });
+    window.sync.dispose();
+  });
+
+  it('settles a known redo entry when its replay broadcast echoes the current project', async () => {
+    const before = createEmptyProject('Before only');
+    const after = projectWithWork('Only entry');
+    const window = mount();
+    await window.sync.ready;
+    window.pushes.length = 0;
+
+    window.apply(JSON.stringify(after), { source: 'main', kind: 'edit', mainEntryId: 10 });
+    window.apply(JSON.stringify(before), {
+      source: 'main', kind: 'edit', mainUndoneEntryId: 10,
+    });
+    expect(controller().getHistoryRedoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().getProject()).toEqual(before);
+
+    // Agent redo in main replays the entry: the payload is byte-identical
+    // to the confirmed snapshot, so this arrives as an echo - but the
+    // identity names the entry on redo, which settles forward by id
+    // without touching the project.
+    window.apply(JSON.stringify(before), { source: 'main', kind: 'edit', mainEntryId: 10 });
+    expect(controller().getHistorySnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().getHistoryRedoSnapshot()).toEqual([]);
+    expect(controller().canUndo()).toBe(true);
+    expect(controller().canRedo()).toBe(false);
+    expect(controller().getProject()).toEqual(before);
+    expect(window.pushes).toEqual([]);
+    window.sync.dispose();
+  });
+
   it('keeps both stacks intact and shows main’s reason when it refuses', async () => {
     const after = projectWithWork('After agent');
     const reason = 'Cannot undo: the project changed since that step was applied, so undoing '
