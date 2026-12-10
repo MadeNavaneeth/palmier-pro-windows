@@ -161,6 +161,12 @@ import {
   type SourceWord,
   type TranscriptSession,
 } from '../../shared/captions/transcript-session';
+import {
+  groupSessionWordsIntoPhrases,
+  staleReasonForTranscriptSession,
+  type TranscriptDocumentResult,
+  type TranscriptDocumentRow,
+} from '../../shared/captions/transcript-document';
 import type { TranscriptionResult } from './transcribe';
 import {
   DEFAULT_LOCAL_MODEL,
@@ -534,6 +540,14 @@ export class ToolExecutor {
    * local analog of upstream's bindProject clearing it.
    */
   private lastTranscriptSession: TranscriptSession | null = null;
+  /**
+   * Grouped Index rows for the remembered session, cached per session
+   * object: a transcribe refresh remembers a new session object and a
+   * document switch clears both, so identity is the invalidation.
+   * Source drift between refreshes is caught by the snapshot check in
+   * getTranscriptDocumentForIndex, not by this cache.
+   */
+  private transcriptDocumentCache: { session: TranscriptSession; rows: TranscriptDocumentRow[] } | null = null;
   constructor(private editor: EditorController, deps: ToolExecutorDeps = {}) {
     this.deps = deps;
     this.gradePresets = deps.gradePresets ?? getGradePresetRepository();
@@ -552,6 +566,7 @@ export class ToolExecutor {
    */
   private rememberSessionPath(filePath: string | null): void {
     this.lastTranscriptSession = null;
+    this.transcriptDocumentCache = null;
     // A document switch, not a path write: this is the main-initiated
     // replacement of the session's document (new_project / open_project
     // below, the only callers), so it also draws the next document epoch.
@@ -3905,6 +3920,42 @@ export class ToolExecutor {
       sourcePathsByAssetId,
     };
     return words;
+  }
+
+  /**
+   * The Index browser's primary transcript document (upstream PR #504):
+   * phrase rows grouped from the remembered session's words by the
+   * shared transcript-document rules (upstream segmentRows adaptation).
+   * Read-only and in-memory only. A missing session, a foreign document
+   * epoch or timeline, or sources that drifted from the session
+   * snapshot (a clip move/trim/delete, a remove_words cut, a relink)
+   * return no rows with the reason named instead of serving phrases at
+   * frames that no longer hold that speech.
+   */
+  getTranscriptDocumentForIndex(): TranscriptDocumentResult {
+    const fps = this.editor.getProject().settings.fps;
+    const session = this.lastTranscriptSession;
+    if (!session) return { rows: [], fps, trackId: null, reason: 'no-session' };
+    const trackId = session.scope.kind === 'track' ? session.scope.trackId : null;
+    const targets = (session.scope.kind === 'track'
+      ? resolveTrackTranscriptionTargets(this.editor.getClips(), this.editor.getMedia(), session.scope.trackId)
+      : resolveAutomaticTranscriptionTargets(this.editor.getClips(), this.editor.getMedia())
+    ).map((target) => snapshotTarget(target.clip, target.asset));
+    const stale = staleReasonForTranscriptSession(session, {
+      documentEpoch: this.currentDocumentEpoch(),
+      timelineId: this.editor.getActiveTimelineId(),
+      fps,
+      targets,
+    });
+    if (stale) return { rows: [], fps, trackId, reason: stale };
+    if (this.transcriptDocumentCache?.session !== session) {
+      this.transcriptDocumentCache = {
+        session,
+        rows: groupSessionWordsIntoPhrases(session.words, session.fps),
+      };
+    }
+    const rows = this.transcriptDocumentCache.rows;
+    return { rows, fps: session.fps, trackId, reason: rows.length === 0 ? 'empty' : null };
   }
 
   /**

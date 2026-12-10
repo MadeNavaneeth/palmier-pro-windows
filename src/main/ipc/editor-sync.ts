@@ -837,6 +837,17 @@ export function registerEditorSyncHandlers(
       return executorFor(controller).execute(commandName, args);
     },
   );
+  // The Index browser's primary transcript rows (upstream PR #504),
+  // grouped read-only from the session executor's remembered transcript
+  // session. No session, or one that no longer describes this sender's
+  // document, answers empty rows with the reason named.
+  ipcMain.handle('editor:get-transcript-document', (event) => {
+    const controller = controllerForSender(event.sender);
+    if (!controller) {
+      return { rows: [], fps: 0, trackId: null, reason: 'no-session' };
+    }
+    return executorFor(controller).getTranscriptDocumentForIndex();
+  });
   // The session's authoritative project, plus the file it is held in. A window
   // that reloaded rebuilt its store around a fresh empty controller, so this
   // pull is the only thing that puts the document back in front of the user; the

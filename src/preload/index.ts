@@ -195,6 +195,10 @@ const api = {
     undo: (entryId?: number) => ipcRenderer.invoke('editor:undo', entryId),
     redo: (entryId?: number) => ipcRenderer.invoke('editor:redo', entryId),
     getState: () => ipcRenderer.invoke('editor:get-state'),
+    // Index Transcript mode's primary rows: grouped phrases from the
+    // remembered transcript session (empty with a reason when none/
+    // stale). Read-only; see shared/captions/transcript-document.ts.
+    getTranscriptDocument: () => ipcRenderer.invoke('editor:get-transcript-document'),
     syncState: (projectJson: string, filePath?: string | null, history?: unknown) =>
       ipcRenderer.invoke('editor:sync-from-renderer', projectJson, filePath, history),
     // The window's undo/redo stacks as identity, so the session can order them

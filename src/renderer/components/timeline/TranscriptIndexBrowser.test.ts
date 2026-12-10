@@ -26,6 +26,7 @@ const mockState = vi.hoisted(() => ({
 vi.mock('../../store/timeline', () => ({
   useTimelineStore: Object.assign(
     (selector: (state: Record<string, unknown>) => unknown) => selector({
+      project: { updatedAt: 1 },
       getScopeTimeline: () => mockState.timeline,
       getProjectFps: () => 30,
       selectClip: (clipId: string) => { mockState.selected.push(clipId); },
@@ -45,7 +46,10 @@ const {
   filterTranscriptRows,
   jumpToTranscriptRow,
   nextTranscriptRowIndex,
+  pickTranscriptSourceDocument,
   transcriptDurationLabel,
+  transcriptIndexDocumentFromResult,
+  DOMINANT_TRANSCRIPT_SOURCE_KEY,
 } = await import('./TranscriptIndexBrowser');
 
 function track(id: string, name: string, visible = true): Track {
@@ -172,6 +176,67 @@ describe('jumpToTranscriptRow', () => {
   });
 });
 
+describe('dominant-speech document (#504 primary source)', () => {
+  const dominant = {
+    trackId: DOMINANT_TRANSCRIPT_SOURCE_KEY,
+    trackName: 'Transcript',
+    rows: [row('speech-1:0:900', 'Dominant phrase.', 900, 930)],
+  };
+  const captions = buildTranscriptDocuments({
+    tracks: [track('t-1', 'Video 1')],
+    clips: [clip({ id: 'cap-1', trackId: 't-1', startFrame: 0, text: 'Caption cue' })],
+  });
+
+  it('wins the automatic source, with captions as the explicit fallback', () => {
+    expect(pickTranscriptSourceDocument(dominant, captions, null)?.trackId)
+      .toBe(DOMINANT_TRANSCRIPT_SOURCE_KEY);
+    expect(pickTranscriptSourceDocument(dominant, captions, 't-1')?.rows[0].text)
+      .toBe('Caption cue');
+    expect(pickTranscriptSourceDocument(dominant, captions, DOMINANT_TRANSCRIPT_SOURCE_KEY)?.trackId)
+      .toBe(DOMINANT_TRANSCRIPT_SOURCE_KEY);
+  });
+
+  it('falls back to the first caption document when no dominant document exists', () => {
+    expect(pickTranscriptSourceDocument(null, captions, null)?.rows[0].text).toBe('Caption cue');
+    expect(pickTranscriptSourceDocument(null, captions, DOMINANT_TRANSCRIPT_SOURCE_KEY)?.rows[0].text)
+      .toBe('Caption cue');
+    expect(pickTranscriptSourceDocument(null, [], null)).toBeUndefined();
+  });
+
+  it('narrows IPC results and drops unusable payloads', () => {
+    const doc = transcriptIndexDocumentFromResult({
+      rows: dominant.rows, fps: 30, trackId: 'audio-1', reason: null,
+    });
+    expect(doc).toEqual(dominant);
+    // Stale/no-session answers carry no rows, so the panel falls back.
+    expect(transcriptIndexDocumentFromResult({ rows: [], reason: 'stale-mapping' })).toBeNull();
+    expect(transcriptIndexDocumentFromResult(null)).toBeNull();
+    expect(transcriptIndexDocumentFromResult('junk')).toBeNull();
+    expect(transcriptIndexDocumentFromResult({
+      rows: [
+        { id: 'x', clipId: 'c', text: 'ok', startFrame: 0, endFrame: 10 },
+        { id: 'y', clipId: 'c', text: 'backwards', startFrame: 20, endFrame: 10 },
+        { id: 'z', clipId: 'c', text: ' ', startFrame: 0, endFrame: 10 },
+      ],
+    })?.rows.map((r) => r.id)).toEqual(['x']);
+  });
+
+  it('seeks without selecting when the row clip is gone from the timeline', () => {
+    mockState.selected = [];
+    mockState.seeks = [];
+    const target = row('speech-1:0:900', 'Dominant phrase.', 900, 930);
+    jumpToTranscriptRow(
+      target,
+      (clipId) => mockState.selected.push(clipId),
+      () => { mockState.clearedMarkers += 1; },
+      (frame) => mockState.seeks.push(frame),
+      () => false,
+    );
+    expect(mockState.selected).toEqual([]);
+    expect(mockState.seeks).toEqual([900]);
+  });
+});
+
 describe('nextTranscriptRowIndex', () => {
   it('moves by arrow keys and clamps at both ends, Home/End jump', () => {
     expect(nextTranscriptRowIndex(0, 'ArrowDown', 3)).toBe(1);
@@ -246,5 +311,60 @@ describe('TranscriptIndexBrowser static markup', () => {
     expect(html).toContain('Generate captions in the Captions tab');
     expect(html).toContain('Open Captions');
     expect(html).not.toContain('Search transcript');
+  });
+
+  it('browses dominant-speech rows when the timeline has no caption clips', () => {
+    mockState.selectedClipIds = new Set(['speech-1']);
+    mockState.timeline = {
+      tracks: [track('a-1', 'Audio 1')],
+      playheadFrame: 905,
+      clips: [clip({ id: 'speech-1', trackId: 'a-1', type: 'audio', text: '' })],
+    } as unknown as Timeline;
+    const html = renderToStaticMarkup(
+      React.createElement(TranscriptIndexBrowser, {
+        dominantDocument: {
+          trackId: DOMINANT_TRANSCRIPT_SOURCE_KEY,
+          trackName: 'Transcript',
+          rows: [
+            { id: 'speech-1:0:900', clipId: 'speech-1', text: 'Dominant phrase.', startFrame: 900, endFrame: 930 },
+            { id: 'speech-1:1:936', clipId: 'speech-1', text: 'Second phrase', startFrame: 936, endFrame: 960 },
+          ],
+        },
+      }),
+    );
+    expect(html).toContain('Dominant phrase.');
+    expect(html).toContain('Second phrase');
+    expect(html).not.toContain('No transcript to browse yet');
+    // Two phrases from one speech clip keep distinct row identities,
+    // the playhead row is current, and the source clip reads selected.
+    expect(html).toContain('data-transcript-jump="speech-1:0:900"');
+    expect(html).toContain('data-transcript-jump="speech-1:1:936"');
+    expect(html).toContain('data-transcript-row="speech-1:0:900" data-current="true" data-selected="true"');
+    expect(html).toContain('2 transcript rows shown');
+  });
+
+  it('shows the dominant document first and keeps caption sources in the switcher', () => {
+    mockState.selectedClipIds = new Set();
+    mockState.timeline = {
+      tracks: [track('t-1', 'Video 1')],
+      playheadFrame: 0,
+      clips: [clip({ id: 'cap-1', trackId: 't-1', startFrame: 0, text: 'Caption cue' })],
+    } as unknown as Timeline;
+    const html = renderToStaticMarkup(
+      React.createElement(TranscriptIndexBrowser, {
+        dominantDocument: {
+          trackId: DOMINANT_TRANSCRIPT_SOURCE_KEY,
+          trackName: 'Transcript',
+          rows: [
+            { id: 'speech-1:0:900', clipId: 'speech-1', text: 'Dominant phrase.', startFrame: 900, endFrame: 930 },
+          ],
+        },
+      }),
+    );
+    expect(html).toContain('Dominant phrase.');
+    expect(html).not.toContain('Caption cue');
+    expect(html).toContain('aria-label="Transcript source"');
+    expect(html).toContain('>Transcript<');
+    expect(html).toContain('>Video 1<');
   });
 });
