@@ -14,6 +14,7 @@ import { COLOR_GRADE_CURVE_LIMITS, COLOR_GRADE_HUE_CURVE_LIMITS } from '../../sh
 import { GRADE_PRESET_NAME_MAX, GRADE_PRESET_PROPAGATE_MODES } from '../../shared/editor/grade-preset-store';
 import { MAX_LUT_PATH_CHARS } from '../../shared/editor/lut';
 import { MEDIA_FOLDER_NAME_MAX_LENGTH } from '../../shared/media/folders';
+import { titleStylePatchSchema } from './title-style-patch';
 
 // ─── Shared numeric schemas ──────────────────────────────────────────────────
 // Every frame-typed argument is bounded: finite, integer, non-negative, and
@@ -499,13 +500,16 @@ export const tools = {
       + 'Optional x/y set the alignment-relative anchor (upstream #509): x is the left '
       + 'edge for left alignment, the centre for center, the right edge for right; y is '
       + 'the vertical centre. Boxes always fit their content (#507) — width/height are '
-      + 'rejected as unknown fields. Unknown fields are rejected.',
+      + 'rejected as unknown fields. Unknown fields are rejected. Styling can '
+      + 'also be sent as one nested style patch per entry (upstream #330); flat '
+      + 'fields keep working and the nested value wins on conflict.',
     parameters: z.object({
       entries: z.array(z.object({
         trackId: z.string().describe('Target video track ID.'),
         startFrame: frameSchema.describe('Frame position where the title should start.'),
         durationFrames: frameSchema.describe('Duration in frames.'),
         text: z.string().min(1).max(300).describe('Title text.'),
+        style: titleStylePatchSchema.optional(),
         fontSize: z.number().finite().min(8).max(400).optional()
           .describe('Font size in pixels. Defaults to ~9% of project height.'),
         color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional()
@@ -588,10 +592,11 @@ export const tools = {
 
   setTitleTextTool: {
     name: 'set_title_text',
-    description: "Update the text and/or style of an existing title clip. align/x/y move the alignment-relative anchor (#509): omitted fields keep the current anchor, and changing align preserves the anchor point. Unknown fields (including width/height, #507) are rejected.",
+    description: "Update the text and/or style of an existing title clip. align/x/y move the alignment-relative anchor (#509): omitted fields keep the current anchor, and changing align preserves the anchor point. Unknown fields (including width/height, #507) are rejected. Styling can also be sent as one nested style patch (upstream #330); flat fields keep working and the nested value wins on conflict.",
     parameters: z.object({
       clipId: z.string().describe('The title clip to update.'),
       text: z.string().min(1).max(300).optional().describe('New title text.'),
+      style: titleStylePatchSchema.optional(),
       fontSize: z.number().finite().min(8).max(400).optional().describe('New font size in pixels.'),
       color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional().describe('New text color as #RRGGBB.'),
       bold: z.boolean().optional().describe('Bold text.'),
@@ -640,7 +645,7 @@ export const tools = {
       variationItal: z.number().finite().min(0).max(1).optional()
         .describe('Variable-font italic axis (ital 0-1). 0 clears.'),
     }).strict().refine(
-      (op) => op.text !== undefined || op.fontSize !== undefined || op.color !== undefined
+      (op) => op.text !== undefined || op.style !== undefined || op.fontSize !== undefined || op.color !== undefined
         || op.bold !== undefined || op.fontFamily !== undefined || op.align !== undefined
         || op.x !== undefined || op.y !== undefined || op.backgroundColor !== undefined
         || op.backgroundPadding !== undefined || op.lineSpacing !== undefined
