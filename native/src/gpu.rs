@@ -87,13 +87,17 @@ static RECOVERY_SPENT: AtomicBool = AtomicBool::new(false);
 /// `GENERATION` always belong to the device that wins installation.
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
-/// The generation most recently reported lost (0 = none ever).
-///
-/// Kept separately from `DEVICE_LOST` because a recovery clears that flag
-/// for the *new* device while an older in-flight composite still needs to
-/// learn that *its* device — an earlier generation — was lost. See
-/// `is_lost_for`.
-static LAST_LOST_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Every generation reported lost, kept so `is_lost_for` can answer for a
+/// readback still pending on an older device after a recovery cleared the
+/// global flag for its successor — and after that successor has itself
+/// been lost and replaced. A single "latest lost" slot is not enough: the
+/// second loss would overwrite the first, and the older readback would
+/// then misreport as a plain timeout (which the JS side latches as a
+/// permanent failure). Entries older than the last 128 generations are
+/// pruned when a device installs; a live readback settles within its
+/// bounded wait, so none can still be pending 128 loss/recovery cycles on.
+static LOST_GENERATIONS: std::sync::LazyLock<Mutex<std::collections::HashSet<u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 /// Initialize the GPU, or re-initialize it if the current device was lost.
 ///
@@ -177,19 +181,19 @@ pub fn is_lost() -> bool {
 /// older task still settling a readback on the lost device would then read
 /// `false` and misreport its failure as an unmarked timeout — which the JS
 /// side treats as a permanent addon failure and latches for the session,
-/// even though recovery already succeeded. `LAST_LOST_GENERATION` survives
+/// even though recovery already succeeded. `LOST_GENERATIONS` survives
 /// that reset, so `is_lost_for(used_generation)` still answers true for the
 /// task that was actually on the lost device.
 pub fn is_lost_for(generation: u64) -> bool {
-    generation_was_lost(LAST_LOST_GENERATION.load(Ordering::Acquire), generation)
+    generation_was_lost(&lock(&LOST_GENERATIONS), generation)
 }
 
 /// Pure core of `is_lost_for`, split so the classification is testable
 /// without a device or by mutating the process-wide loss statics. Generation
 /// 0 is never a real device (generations start at 1), so it is never
 /// "lost" even before any loss has been recorded.
-fn generation_was_lost(lost_generation: u64, generation: u64) -> bool {
-    generation != 0 && lost_generation == generation
+fn generation_was_lost(lost: &std::collections::HashSet<u64>, generation: u64) -> bool {
+    generation != 0 && lost.contains(&generation)
 }
 
 /// What the driver said about the loss, if it said anything.
@@ -265,6 +269,9 @@ fn watch_for_loss(device: &wgpu::Device) -> u64 {
     DEVICE_LOST.store(false, Ordering::Release);
     *lock(&DEVICE_LOST_REASON) = None;
     RECOVERY_SPENT.store(false, Ordering::Release);
+    // Bound the lost-generation record (see its declaration): generations
+    // more than 128 installs behind this one can have no readback pending.
+    lock(&LOST_GENERATIONS).retain(|g| *g >= generation.saturating_sub(128));
 
     device.set_device_lost_callback(move |reason, message| {
         record_loss(generation, format!("device lost ({reason:?}): {message}"));
@@ -294,7 +301,7 @@ fn record_loss(callback_generation: u64, message: String) {
     }
     // Recorded before the flag, for the same reason the reason is: a reader
     // that sees `DEVICE_LOST` also sees which generation was lost.
-    LAST_LOST_GENERATION.store(callback_generation, Ordering::Release);
+    lock(&LOST_GENERATIONS).insert(callback_generation);
     // Released last, so a reader that sees the flag also sees the reason.
     DEVICE_LOST.store(true, Ordering::Release);
 }
@@ -372,20 +379,40 @@ mod tests {
     /// lost, while the successor generation must not inherit that verdict.
     #[test]
     fn generation_classification_ties_loss_to_the_device_that_was_used() {
-        assert!(generation_was_lost(7, 7), "the lost generation itself");
+        let lost: std::collections::HashSet<u64> = [7].into_iter().collect();
+        assert!(generation_was_lost(&lost, 7), "the lost generation itself");
         assert!(
-            !generation_was_lost(7, 8),
+            !generation_was_lost(&lost, 8),
             "the recovered successor is healthy"
         );
         assert!(
-            !generation_was_lost(7, 6),
+            !generation_was_lost(&lost, 6),
             "an older generation is not this loss"
         );
         assert!(
-            !generation_was_lost(0, 0),
+            !generation_was_lost(&lost, 0),
             "generation 0 is never a real device"
         );
-        assert!(!generation_was_lost(0, 1), "no loss recorded yet");
+        assert!(
+            !generation_was_lost(&std::collections::HashSet::new(), 1),
+            "no loss recorded yet"
+        );
+    }
+
+    /// Two losses in a row (the delta-review scenario): generation 7 is
+    /// lost, 8 is installed over it and then lost too, while a readback on
+    /// 7 is still pending. A single "latest lost" slot would forget 7 and
+    /// the pending readback would misreport as a timeout; the set keeps
+    /// both generations classified as lost.
+    #[test]
+    fn every_lost_generation_stays_classified_not_just_the_latest() {
+        let lost: std::collections::HashSet<u64> = [7, 8].into_iter().collect();
+        assert!(generation_was_lost(&lost, 7), "the older pending readback");
+        assert!(generation_was_lost(&lost, 8), "the newer loss");
+        assert!(
+            !generation_was_lost(&lost, 9),
+            "the next successor is healthy"
+        );
     }
 
     /// `is_lost_for` reads the same record: a generation that was never
