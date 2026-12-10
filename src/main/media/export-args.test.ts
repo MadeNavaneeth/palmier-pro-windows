@@ -243,6 +243,39 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(graph).toContain(':x=640-text_w/2:y=360-text_h/2');
   });
 
+  it('scales the animated-bake warp pivot to output pixels (#509 review)', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 90,
+        text: 'Scaled bake',
+        titleFillMode: 'footage',
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 90, value: 2 }],
+        motionScaleY: [{ frame: 0, value: 1 }, { frame: 90, value: 2 }],
+      }],
+    );
+    const args = buildFfmpegArgs(
+      project,
+      {
+        outputPath: 'out.mp4',
+        format: 'mp4',
+        quality: 'normal',
+        bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png', bakeTextScale: 2 }],
+      },
+      1280, 720, 30, 300,
+    );
+    const graph = args.find((arg) => arg.includes('perspective='))!;
+    // Default centred anchor (960, 540) project px -> (640, 360) output
+    // px, plus the 16px bake margin: padded centre (656, 376).
+    expect(graph).toContain("x0='(656.000000)-(");
+    expect(graph).toContain("y0='(376.000000)-(");
+    expect(graph).toContain('crop=1280:720:16:16');
+  });
+
   it('emits a per-frame fontsize expression for animated text size (#539)', () => {
     const project = projectWithMedia(
       [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],

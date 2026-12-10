@@ -636,8 +636,12 @@ export function buildFfmpegArgs(
         // centre: preview grows animated glyphs from the anchor, so the
         // bake warp must scale about the same point (identical for
         // center-aligned titles, where anchor and centre coincide).
-        const centerX = titleAnchorXPx(clip);
-        const centerY = clip.y + clip.height / 2;
+        // Same project->output scaling as the bake draw (#509 review):
+        // bakePadLeft in the meta is already in raster (output) pixels.
+        const centerX = titleAnchorXPx(clip)
+          * (project.settings.width > 0 ? width / project.settings.width : 1);
+        const centerY = (clip.y + clip.height / 2)
+          * (project.settings.height > 0 ? height / project.settings.height : 1);
         const perspectiveTimeVar = rangeStart !== 0
           ? `((on-1)/${fps})+(${((rangeStart / fps).toFixed(6))})`
           : `(on-1)/${fps}`;
