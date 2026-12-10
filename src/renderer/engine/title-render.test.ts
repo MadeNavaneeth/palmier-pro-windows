@@ -6,7 +6,7 @@
  * pin identity when untilted and perspective foreshortening (area shrink,
  * edge convergence) when tilted.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { Clip } from '../../shared/types/project';
 import { isAdvancedTitle, titleTiltCorners } from '../../shared/editor/title';
 import { drawTitle } from './title-render';
@@ -123,8 +123,16 @@ class RecordingContext {
   textBaseline: CanvasTextBaseline = 'middle';
   globalAlpha = 1;
   filled: string[] = [];
+  translated: Array<[number, number]> = [];
+  transforms: number[][] = [];
+  images: unknown[][] = [];
   save(): void {}
   restore(): void {}
+  translate(x: number, y: number): void { this.translated.push([x, y]); }
+  transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
+    this.transforms.push([a, b, c, d, e, f]);
+  }
+  drawImage(...args: unknown[]): void { this.images.push(args.slice(-2)); }
   fillRect(): void {}
   fillText(text: string): void {
     this.filled.push(text);
@@ -210,5 +218,67 @@ describe('drawTitle animated text size (#539)', () => {
       15,
     );
     expect(noTrack.font).toContain('108px');
+  });
+});
+describe('drawTitle oversize raster (peak bake padding)', () => {
+  it('keeps logical font sizing and offsets the layered raster', () => {
+    const layerCtx = new RecordingContext();
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return layerCtx; }
+    });
+    try {
+      const ctx = new RecordingContext();
+      drawTitle(
+        ctx as unknown as CanvasRenderingContext2D,
+        clip({
+          titleFillMode: 'footage',
+          titleSizeRatio: 0.1,
+          motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+          motionScaleY: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+        }),
+        { width: 3840, height: 2160 },
+        30,
+        { offsetX: 960, offsetY: 540, logicalWidth: 1920, logicalHeight: 1080 },
+      );
+      // Font from the LOGICAL height (0.1*1080*2), not the padded raster.
+      expect(layerCtx.font).toContain('216px');
+      // Layer content drawn under the pad offset, so glyphs outside the
+      // logical frame land inside the padded raster instead of clipping.
+      expect(layerCtx.translated).toEqual([[960, 540]]);
+      // Composite back at -offset under the entry translate.
+      expect(ctx.images).toContainEqual([-960, -540]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('projects tilt on the logical canvas, not the padded raster', () => {
+    const layerCtx = new RecordingContext();
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return layerCtx; }
+    });
+    try {
+      const ctx = new RecordingContext();
+      const tilted = clip({ titleTiltYDeg: 45 });
+      drawTitle(
+        ctx as unknown as CanvasRenderingContext2D,
+        tilted,
+        { width: 3840, height: 2160 },
+        undefined,
+        { offsetX: 960, offsetY: 540, logicalWidth: 1920, logicalHeight: 1080 },
+      );
+      const logical = titleTiltCorners(
+        { minX: 0, minY: 0, maxX: 1920, maxY: 1080 },
+        { x: 400, y: 100 },
+        0,
+        45,
+        { width: 1920, height: 1080 },
+      );
+      const first = ctx.transforms[0]!;
+      expect(first[4]).toBeCloseTo(logical.topLeft.x, 6);
+      expect(first[5]).toBeCloseTo(logical.topLeft.y, 6);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

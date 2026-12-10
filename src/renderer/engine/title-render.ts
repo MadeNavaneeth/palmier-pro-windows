@@ -30,6 +30,21 @@ export interface TitleCanvasSize {
   height: number;
 }
 
+/**
+ * Raster/logical separation for the oversize peak bake: the target
+ * canvas is larger than the logical export canvas, whose origin sits at
+ * (offsetX, offsetY) inside it. Clip coordinates, font sizing and the
+ * tilt projection all stay in logical space (so padding cannot change
+ * placement or focal length); only rasterization bounds grow. Absent =
+ * raster and logical canvas coincide (preview and the static bake).
+ */
+export interface TitleRasterOptions {
+  offsetX?: number;
+  offsetY?: number;
+  logicalWidth?: number;
+  logicalHeight?: number;
+}
+
 function makeLayer(width: number, height: number): { canvas: OffscreenCanvas; ctx: Ctx2D } {
   const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
@@ -47,8 +62,11 @@ function drawLayerWithTilt(
   ctx: Ctx2D,
   layer: OffscreenCanvas,
   corners: ReturnType<typeof titleTiltCorners>,
+  logicalWidth: number,
+  logicalHeight: number,
+  offsetX = 0,
+  offsetY = 0,
 ): void {
-  const { width, height } = layer;
   type Pt = { x: number; y: number };
   const lerpPt = (a: Pt, b: Pt, t: number): Pt => ({
     x: a.x + (b.x - a.x) * t,
@@ -62,8 +80,8 @@ function drawLayerWithTilt(
       v,
     );
 
-  const slices = Math.min(180, Math.max(24, Math.round(height / 8)));
-  const sliceSrcH = height / slices;
+  const slices = Math.min(180, Math.max(24, Math.round(logicalHeight / 8)));
+  const sliceSrcH = logicalHeight / slices;
   for (let i = 0; i < slices; i++) {
     const v0 = i / slices;
     const v1 = (i + 1) / slices;
@@ -74,14 +92,17 @@ function drawLayerWithTilt(
     const topRightRow = P(1, v0);
     const bottomLeftRow = P(0, v1);
 
-    const ux = (topRightRow.x - topLeftRow.x) / width;
-    const uy = (topRightRow.y - topLeftRow.y) / width;
+    const ux = (topRightRow.x - topLeftRow.x) / logicalWidth;
+    const uy = (topRightRow.y - topLeftRow.y) / logicalWidth;
     const vx = (bottomLeftRow.x - topLeftRow.x) / sliceSrcH;
     const vy = (bottomLeftRow.y - topLeftRow.y) / sliceSrcH;
 
     ctx.save();
     ctx.transform(ux, uy, vx, vy, topLeftRow.x, topLeftRow.y);
-    ctx.drawImage(layer, 0, i * sliceSrcH, width, sliceSrcH, 0, 0, width, sliceSrcH);
+    // Source rect is offset into the padded raster; the destination
+    // transform already runs under drawTitle's offset translate, so
+    // strips land at logical+offset raster positions.
+    ctx.drawImage(layer, offsetX, i * sliceSrcH + offsetY, logicalWidth, sliceSrcH, 0, 0, logicalWidth, sliceSrcH);
     ctx.restore();
   }
 }
@@ -91,8 +112,24 @@ export function drawTitle(
   clip: Clip,
   settings: TitleCanvasSize,
   frame?: number,
+  raster?: TitleRasterOptions,
 ): void {
   if (!clip.text) return;
+  // Raster/logical separation (oversize peak bake): settings is the
+  // raster size, logical* is the coordinate space clip fields live in.
+  // Font sizing and tilt projection use logical dims so padding the
+  // raster cannot change placement or focal length; all drawing runs
+  // under a translate by the raster offset, so out-of-frame logical
+  // glyphs land inside the padded raster instead of clipping.
+  const offsetX = raster?.offsetX ?? 0;
+  const offsetY = raster?.offsetY ?? 0;
+  const logicalWidth = raster?.logicalWidth ?? settings.width;
+  const logicalHeight = raster?.logicalHeight ?? settings.height;
+  const offset = offsetX !== 0 || offsetY !== 0;
+  if (offset) {
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+  }
   // Animated text size (#539): when the caller supplies the frame being
   // rendered, the shared scale tracks scale the glyphs (upstream's
   // textScaleAt translation — see titleTextScaleAt). Callers with no
@@ -102,7 +139,7 @@ export function drawTitle(
   const sizeFactor = frame !== undefined ? titleTextScaleAt(clip, frame) : 1;
   const fontSize = Math.max(
     8,
-    Math.round((clip.titleSizeRatio ?? 0.09) * settings.height * sizeFactor),
+    Math.round((clip.titleSizeRatio ?? 0.09) * logicalHeight * sizeFactor),
   );
   const weight = clip.titleBold ? 'bold ' : '';
   const family = clip.titleFontFamily || 'system-ui, sans-serif';
@@ -185,11 +222,16 @@ export function drawTitle(
 
   if (!useLayer) {
     withBlur(() => drawSolid(ctx));
+    if (offset) ctx.restore();
     return;
   }
 
   // ── layer path: fill modes and/or tilt ────────────────────────────────────
   const { canvas: layer, ctx: lctx } = makeLayer(settings.width, settings.height);
+  // Layer content is drawn in logical coords under the same offset, so
+  // pixels outside the logical frame survive into the padded raster
+  // (the solid path gets this from the entry translate on ctx itself).
+  if (offset) lctx.translate(offsetX, offsetY);
   lctx.font = font;
   lctx.textBaseline = 'middle';
 
@@ -226,15 +268,19 @@ export function drawTitle(
     // Project through the same corner math upstream's TextTiltGeometry uses,
     // pivoting on the clip box center over a full-canvas raster.
     const corners = titleTiltCorners(
-      { minX: 0, minY: 0, maxX: settings.width, maxY: settings.height },
+      { minX: 0, minY: 0, maxX: logicalWidth, maxY: logicalHeight },
       { x: centerX, y: centerY },
       tiltX,
       tiltY,
-      settings,
+      { width: logicalWidth, height: logicalHeight },
     );
-    drawLayerWithTilt(ctx, layer, corners);
+    drawLayerWithTilt(ctx, layer, corners, logicalWidth, logicalHeight, offsetX, offsetY);
+    if (offset) ctx.restore();
     return;
   }
 
-  withBlur(() => ctx.drawImage(layer, 0, 0));
+  // Under the entry translate, drawing the padded layer at -offset puts
+  // logical coords back at raster logical+offset positions.
+  withBlur(() => ctx.drawImage(layer, -offsetX, -offsetY));
+  if (offset) ctx.restore();
 }

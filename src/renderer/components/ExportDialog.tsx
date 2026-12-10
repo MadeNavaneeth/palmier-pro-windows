@@ -230,7 +230,6 @@ export async function bakeExportLayers(
         bakePadLeft?: number;
         bakePadTop?: number;
       } : undefined;
-      let drawClip = clip;
       let targetCanvas: OffscreenCanvas = canvas;
       let targetCtx = ctx;
       if (peak) {
@@ -261,21 +260,19 @@ export async function bakeExportLayers(
           };
           targetCanvas = new OffscreenCanvas(bakeW, bakeH);
           targetCtx = targetCanvas.getContext('2d')!;
-          // drawTitle sizes glyphs off settings.height, so the size
-          // ratio compensates exactly and rasterized px are unchanged.
-          drawClip = {
-            ...clip,
-            titleSizeRatio: (clip.titleSizeRatio ?? 0.09) * (height / bakeH),
-          };
         }
       }
       targetCtx.clearRect(0, 0, bakeW, bakeH);
-      if (padLeft || padTop) {
-        targetCtx.save();
-        targetCtx.translate(padLeft, padTop);
-      }
-      drawTitle(targetCtx, drawClip, { width: bakeW, height: bakeH }, peak?.frame);
-      if (padLeft || padTop) targetCtx.restore();
+      // Raster/logical separation lives in drawTitle: glyphs at logical
+      // coords (including out-of-frame ones, on BOTH the solid and the
+      // layered paths) land at +pad in the oversize raster, while font
+      // sizing and tilt projection keep using the logical export size.
+      drawTitle(targetCtx, clip, { width: bakeW, height: bakeH }, peak?.frame, {
+        offsetX: padLeft,
+        offsetY: padTop,
+        logicalWidth: width,
+        logicalHeight: height,
+      });
       const blob = await targetCanvas.convertToBlob({ type: 'image/png' });
       files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
       fileBakeMeta.push(meta);
