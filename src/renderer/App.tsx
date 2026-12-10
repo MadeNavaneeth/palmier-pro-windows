@@ -613,7 +613,7 @@ function PanelRegion({
               className="flex min-h-0 flex-1 flex-col"
               style={activeMember === panel ? undefined : { display: 'none' }}
             >
-              <PanelBody panel={panel} onCloseExport={onCloseExport} />
+              <PanelBody panel={panel} active={activeMember === panel} onCloseExport={onCloseExport} />
             </div>
           ))}
       </div>
@@ -622,10 +622,21 @@ function PanelRegion({
 }
 
 /** Panel chrome inside a tab panel. The Agent is owned by AgentPanelRegion. */
-function PanelBody({ panel, onCloseExport }: { panel: PanelKey; onCloseExport: () => void }) {
+function PanelBody({ panel, active, onCloseExport }: {
+  panel: PanelKey;
+  /**
+   * Whether this panel is the active tab of its region. Tabbed panels stay
+   * mounted while hidden (display: none), so mount state alone cannot tell
+   * a hidden panel from a shown one; surfaces tied to panel visibility
+   * (the caption preview overlay) read this instead. Detached windows
+   * render through SyncedPanelBody without it and get the shown default.
+   */
+  active?: boolean;
+  onCloseExport: () => void;
+}) {
   switch (panel) {
     case 'media':
-      return <MediaBin />;
+      return <MediaBin panelVisible={active ?? true} />;
     case 'inspector':
       return <Inspector />;
     case 'export':

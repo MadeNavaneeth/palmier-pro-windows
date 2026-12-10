@@ -23,6 +23,11 @@ import {
 } from '../../shared/editor/shortcuts';
 import { asGuideKind, type GuideKind } from '../../shared/preview/guides';
 import {
+  CAPTION_PREVIEW_DEFAULT_CENTER,
+  snappedCaptionPreviewCenter,
+  type CaptionPreviewCenter,
+} from '../../shared/captions/preview';
+import {
   isDetachablePanel,
   type DetachablePanel,
 } from '../../shared/ui/detached-panels';
@@ -334,6 +339,20 @@ interface UiState {
    */
   expandedKeyframeTrackIds: ReadonlySet<string>;
 
+  /**
+   * Caption style preview over the timeline viewer (upstream PR #511).
+   *
+   * Session only, like the keyframe lane set: the Captions panel publishes
+   * an engaged preview while its tab is shown, the preview canvas draws the
+   * sample caption at this center, and nothing here is persisted, mutates
+   * the timeline, or can reach an export. Enabled defaults on (upstream's
+   * session flag), a successful generate turns it off, and leaving the
+   * Captions tab clears the engagement and restores the default center.
+   */
+  captionPreviewEngaged: boolean;
+  captionPreviewEnabled: boolean;
+  captionPreviewCenter: CaptionPreviewCenter;
+
   openShortcutHelp: () => void;  closeShortcutHelp: () => void;
   toggleShortcutHelp: () => void;
   openCommandPalette: () => void; closeCommandPalette: () => void;
@@ -360,6 +379,16 @@ interface UiState {
   setAppearance: (appearance: Appearance) => void;
   /** Open or close one track's keyframe lane stack (session only). */
   toggleKeyframeTrackLanes: (trackId: string) => void;
+  /** Publish the caption preview (Captions tab shown), session only. */
+  engageCaptionPreview: () => void;
+  /** Withdraw the caption preview (tab left): unengaged, default center. */
+  releaseCaptionPreview: () => void;
+  /** The panel Preview switch (upstream's persistent-in-session toggle). */
+  setCaptionPreviewEnabled: (enabled: boolean) => void;
+  /** Dismiss the preview: generate success, Escape, or the close button. */
+  dismissCaptionPreview: () => void;
+  /** Move the preview center (drag or arrow keys), snapped, session only. */
+  setCaptionPreviewCenter: (center: CaptionPreviewCenter) => void;
 }
 
 export const useUiStore = create<UiState>((set) => ({
@@ -374,6 +403,9 @@ export const useUiStore = create<UiState>((set) => ({
   shortcutPreset: loadShortcutPreset(),
   appearance: loadAppearance(),
   expandedKeyframeTrackIds: new Set(),
+  captionPreviewEngaged: false,
+  captionPreviewEnabled: true,
+  captionPreviewCenter: { ...CAPTION_PREVIEW_DEFAULT_CENTER },
 
   openShortcutHelp: () => set({ shortcutHelpOpen: true }),
   closeShortcutHelp: () => set({ shortcutHelpOpen: false }),
@@ -510,5 +542,34 @@ export const useUiStore = create<UiState>((set) => ({
       if (next.has(trackId)) next.delete(trackId);
       else next.add(trackId);
       return { expandedKeyframeTrackIds: next };
+    }),
+
+  engageCaptionPreview: () =>
+    set((state) => (state.captionPreviewEngaged ? {} : { captionPreviewEngaged: true })),
+
+  // Leaving the tab withdraws the published configuration and restores the
+  // default center as transient state, while the on/off choice survives the
+  // session like upstream's editor-level flag: returning to the tab shows
+  // the preview again only if it was left on.
+  releaseCaptionPreview: () =>
+    set(() => ({
+      captionPreviewEngaged: false,
+      captionPreviewCenter: { ...CAPTION_PREVIEW_DEFAULT_CENTER },
+    })),
+
+  setCaptionPreviewEnabled: (enabled) =>
+    set((state) =>
+      state.captionPreviewEnabled === enabled ? {} : { captionPreviewEnabled: enabled }),
+
+  dismissCaptionPreview: () =>
+    set((state) => (state.captionPreviewEnabled ? { captionPreviewEnabled: false } : {})),
+
+  setCaptionPreviewCenter: (center) =>
+    set((state) => {
+      const next = snappedCaptionPreviewCenter(center);
+      if (next.x === state.captionPreviewCenter.x && next.y === state.captionPreviewCenter.y) {
+        return {};
+      }
+      return { captionPreviewCenter: next };
     }),
 }));

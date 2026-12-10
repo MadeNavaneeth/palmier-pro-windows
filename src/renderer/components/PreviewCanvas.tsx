@@ -12,6 +12,7 @@
 import React, { useRef, useEffect, useCallback, useState } from 'react';
 import { GuideOverlay } from './preview/GuideOverlay';
 import { ShapeOverlay } from './preview/ShapeOverlay';
+import { CaptionPreviewOverlay } from './preview/CaptionPreviewOverlay';
 import { useUiStore } from '../store/ui';
 
 interface PreviewCanvasProps {
@@ -30,6 +31,12 @@ export function PreviewCanvas({ width, height, emptyMessage }: PreviewCanvasProp
   const pendingFrameRef = useRef<Uint8ClampedArray | null>(null);
   const [displayScale, setDisplayScale] = useState(1);
   const guides = useUiStore((s) => s.guides);
+  // Upstream PR #511: while the caption preview is published over the
+  // footage it takes the viewer's overlay slot (its transform overlay is
+  // not drawn at the same time), and nothing is rendered when it is off.
+  const captionPreviewActive = useUiStore(
+    (s) => s.captionPreviewEngaged && s.captionPreviewEnabled,
+  );
 
   // Compute display scale to fit container
   useEffect(() => {
@@ -130,12 +137,19 @@ export function PreviewCanvas({ width, height, emptyMessage }: PreviewCanvasProp
         displayWidth={displayWidth}
         displayHeight={displayHeight}
       />
-      <ShapeOverlay
-        width={width}
-        height={height}
-        displayWidth={displayWidth}
-        displayHeight={displayHeight}
-      />
+      {captionPreviewActive ? (
+        <CaptionPreviewOverlay
+          displayWidth={displayWidth}
+          displayHeight={displayHeight}
+        />
+      ) : (
+        <ShapeOverlay
+          width={width}
+          height={height}
+          displayWidth={displayWidth}
+          displayHeight={displayHeight}
+        />
+      )}
       {emptyMessage && (
         <div className="pointer-events-none absolute text-center text-xs text-text-muted">
           {emptyMessage}
