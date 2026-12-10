@@ -224,7 +224,9 @@ export class PreviewCompositor {
       return;
     }
 
-    const composited = await this.composeToBuffer(project, frameIndex, width, height, request, titles);
+    const composited = await this.composeToBuffer(
+      project, frameIndex, width, height, request, () => this.requests.isCurrent(request), titles,
+    );
     if (composited === null || !this.requests.isCurrent(request)) return;
 
     this.renderCache.set(cacheKey, composited, composited.length);
@@ -242,6 +244,7 @@ export class PreviewCompositor {
     width: number,
     height: number,
     request: RequestToken<number>,
+    isCurrent: () => boolean,
     titles: TitleRasterInput[] = [],
   ): Promise<Buffer | null> {
     // Compound clips expand to ordinary clips with composed transforms
@@ -485,6 +488,14 @@ export class PreviewCompositor {
       return Buffer.alloc(width * height * 4);
     }
 
+    // Superseded while decoding: skip the concat + native dispatch (the
+    // expensive copy and GPU queue) for a frame nobody will publish. The
+    // callers' post-composite freshness check still guards publishing
+    // itself; this one only avoids paying for obsolete work. Playback
+    // normally never reaches here stale (PlaybackEngine coalesces to one
+    // in flight) — this covers the other issuers (seeks, bursts).
+    if (!isCurrent()) return null;
+
     // Concatenate all layer buffers
     const concatenated = Buffer.concat(buffers);
 
@@ -583,7 +594,9 @@ export class PreviewCompositor {
     if (cached) return cached;
 
     const request = this.thumbnailRequests.begin(0);
-    const composited = await this.composeToBuffer(project, frameIndex, width, height, request, titles);
+    const composited = await this.composeToBuffer(
+      project, frameIndex, width, height, request, () => this.thumbnailRequests.isCurrent(request), titles,
+    );
     if (composited === null || !this.thumbnailRequests.isCurrent(request)) return null;
 
     const result = {

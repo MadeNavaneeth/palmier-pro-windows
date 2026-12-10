@@ -406,6 +406,35 @@ describe('native addon wiring into production preview compositors', () => {
   });
 
   /**
+   * A request superseded while it is still decoding must never reach the
+   * native dispatch: copying its input and queuing it behind the GPU's
+   * serialized composite is pure waste, and under sustained load those
+   * queued obsolete frames are what starve the newest request of a
+   * publishable completion. Playback normally coalesces before IPC
+   * (PlaybackEngine), so this guards the other issuers (seek bursts).
+   */
+  it('skips the native dispatch for a request superseded while decoding', async () => {
+    const addon = spyAddon();
+    loadNativeAddon.mockResolvedValue(addon);
+    const { getPreviewCompositorFor, disposePreviewCompositor } = await freshCompositors();
+
+    const compositor = getPreviewCompositorFor('superseded');
+    await settle();
+    const { win, send } = fakeWin(161);
+    compositor.setProject(projectWithVideoClip());
+
+    // Both begin before either reaches dispatch (decode yields first), so
+    // frame 0 is already superseded when its decode lands.
+    const first = compositor.compositeFrame(0, win);
+    const second = compositor.compositeFrame(1, win);
+    await Promise.all([first, second]);
+
+    expect(addon.calls, 'only the newest request may reach the addon').toHaveLength(1);
+    expectPixels(frames(send), 320 * 180 * 4, 7);
+    disposePreviewCompositor('superseded');
+  });
+
+  /**
    * The wait the other cases use must stay independent of machine load.
    *
    * `settle()` is a `setTimeout(..., 0)` macrotask, so it is only sound
