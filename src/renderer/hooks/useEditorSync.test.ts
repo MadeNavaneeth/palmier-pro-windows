@@ -1089,6 +1089,19 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     expect(controller().canRedo()).toBe(true);
     expect(window.pushes).toEqual([]);
 
+    // A later broadcast of the same transition carrying a changed snapshot
+    // (a playhead move in main's window) must not publish over that redo:
+    // the named entry is matched by id on redo and the project is adopted
+    // entry-free, so the redo survives.
+    window.apply(JSON.stringify({
+      ...before,
+      timeline: { ...before.timeline, playheadFrame: 42 },
+    }), { source: 'main', kind: 'edit', mainUndoneEntryId: 10 });
+    expect(controller().getProject().timeline.playheadFrame).toBe(42);
+    expect(controller().getHistorySnapshot()).toEqual([]);
+    expect(controller().getHistoryRedoSnapshot()).toEqual([{ kind: 'main', mainEntryId: 10 }]);
+    expect(controller().canRedo()).toBe(true);
+
     // The UI redo delegates the settled step back to main.
     useTimelineStore.getState().redo();
     await flushDelegation();

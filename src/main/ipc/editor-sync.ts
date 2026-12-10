@@ -193,6 +193,14 @@ interface SessionHistoryLedger {
    * synthetic identity is never stamped onto newer renderer work.
    */
   transferredSnapshotJson: string | null;
+  /**
+   * The synthetic entry id whose first announcement broadcast has not been
+   * sent yet. An undo of that entry in the interim is refused: undoing it
+   * inside the same debounce window would strand its redo with no survivor
+   * ever having received its identity. Cleared when the session push timer
+   * consumes the transfer guard (that send is the announcement).
+   */
+  pendingSyntheticEntryId: number | null;
 }
 
 const historyLedgers = new WeakMap<Session, SessionHistoryLedger>();
@@ -210,6 +218,7 @@ function ledgerFor(session: Session): SessionHistoryLedger {
       transferred: new Set(),
       forceUntaggedNextPush: false,
       transferredSnapshotJson: null,
+      pendingSyntheticEntryId: null,
     };
     historyLedgers.set(session, ledger);
   }
@@ -233,6 +242,7 @@ function currentLedger(session: Session): SessionHistoryLedger {
     ledger.transferred.clear();
     ledger.forceUntaggedNextPush = false;
     ledger.transferredSnapshotJson = null;
+    ledger.pendingSyntheticEntryId = null;
     ledger.mainEpoch = epoch;
   }
   return ledger;
@@ -532,6 +542,7 @@ export function transferClosedBranch(session: Session, windowId: number): boolea
   ledger.transferred.add(windowId);
   ledger.forceUntaggedNextPush = true;
   ledger.transferredSnapshotJson = JSON.stringify(session.controller.getProject());
+  ledger.pendingSyntheticEntryId = session.controller.getNextHistoryEntryId();
   session.controller.publishTransferredBranch(stash.beforeProject, label);
   return true;
 }
@@ -551,6 +562,16 @@ function installHistoryGuard(session: Session): void {
     // Nothing to order against: let the history report the empty stack itself.
     if (entryId === null) return null;
     const ledger = currentLedger(session);
+    // A synthetic transfer whose announcement broadcast has not fired yet
+    // may not be undone: publishing and undoing it inside the one debounce
+    // window would collapse into a single untagged broadcast, stranding
+    // the survivor with a local restore step and main's redo unreachable.
+    // The veto lifts at that send, after which the undo tags normally.
+    if (direction === 'undo' && ledger.pendingSyntheticEntryId !== null
+      && ledger.pendingSyntheticEntryId === entryId) {
+      return 'Cannot undo: a closed window branch was just transferred to the main '
+        + 'history and its announcement has not been sent yet. Try again in a moment.';
+    }
     // Vetoes always apply: a window branch above main's top makes ANY main
     // step unsafe, whatever else the session has seen. Only the override below
     // needs a clean ledger, because it is a proof.
@@ -636,6 +657,7 @@ function registerWindowHistory(
     ledger.transferred.clear();
     ledger.forceUntaggedNextPush = false;
     ledger.transferredSnapshotJson = null;
+    ledger.pendingSyntheticEntryId = null;
     ledger.mainEpoch = session.controller.getHistoryEpoch();
   }
   ledger.windows.set(windowId, registration);
@@ -1124,6 +1146,7 @@ export function attachSessionEditorPush(session: Session): void {
       let syntheticBroadcast = false;
       if (guardLedger.forceUntaggedNextPush) {
         guardLedger.forceUntaggedNextPush = false;
+        guardLedger.pendingSyntheticEntryId = null;
         forceUntagged = revisionDiff !== 1;
         syntheticBroadcast = revisionDiff === 1;
         const snapshotJson = guardLedger.transferredSnapshotJson;

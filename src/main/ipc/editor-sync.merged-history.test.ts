@@ -715,10 +715,16 @@ describe('closed branch transfer into main', () => {
     expect(session.controller.getNextHistoryEntryId()).toBe(nextId);
   }
 
-  it('1. materializes an eligible closed branch; undo walks synth, base; redo restores branch', () => {
+  /** Let the synthetic announcement broadcast fire (the 30ms push timer). */
+  async function announceTransfer(): Promise<void> {
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+  }
+
+  it('1. materializes an eligible closed branch; undo walks synth, base; redo restores branch', async () => {
     const { session, initialProject, baseId } = branchSetup();
     const nextId = session.controller.getNextHistoryEntryId();
     expect(transferClosedBranch(session, 2)).toBe(true);
+    await announceTransfer();
     session.windows.delete(2);
     const syntheticId = session.controller.getUndoEntryId()!;
     expect(syntheticId).toBe(nextId);
@@ -757,13 +763,14 @@ describe('closed branch transfer into main', () => {
     expect(session.controller.canRedo()).toBe(false);
   });
 
-  it('1b. materializes a sole-entry transfer on an empty main stack', () => {
+  it('1b. materializes a sole-entry transfer on an empty main stack', async () => {
     const session = setup([1, 2]);
     const initialProject = session.controller.getProject();
     sync(2, { ...initialProject, name: 'Branch' }, registration([
       { kind: 'local', id: 10, name: 'moveClip' },
     ], { instanceId: 'window-2' }));
     expect(transferClosedBranch(session, 2)).toBe(true);
+    await announceTransfer();
     session.windows.delete(2);
     const syntheticId = session.controller.getUndoEntryId()!;
     report(1, registration([{ kind: 'main', mainEntryId: syntheticId }]));
@@ -883,7 +890,7 @@ describe('closed branch transfer into main', () => {
     expect(session.controller.getProject().name).toBe('W2 branch again');
   });
 
-  it('3. an intervening playhead-only push stays eligible', () => {
+  it('3. an intervening playhead-only push stays eligible', async () => {
     const { session, baseId } = branchSetup();
     const played = {
       ...session.controller.getProject(),
@@ -891,6 +898,7 @@ describe('closed branch transfer into main', () => {
     };
     sync(1, played, registration([{ kind: 'main', mainEntryId: baseId }]));
     expect(transferClosedBranch(session, 2)).toBe(true);
+    await announceTransfer();
     session.windows.delete(2);
     const syntheticId = session.controller.getUndoEntryId()!;
     report(1, registration([
@@ -934,6 +942,7 @@ describe('closed branch transfer into main', () => {
   it('5a. tombstone accepts authored-equal late pushes and ignores late reports', async () => {
     const { session, baseId, branchReg } = branchSetup();
     expect(transferClosedBranch(session, 2)).toBe(true);
+    await announceTransfer();
     const syntheticId = session.controller.getUndoEntryId()!;
     session.windows.delete(2);
     const sentBefore = sentCount(session, 1);
@@ -957,6 +966,7 @@ describe('closed branch transfer into main', () => {
   it('5b. tombstone refuses authored-different late pushes', async () => {
     const { session, baseId, branchProject } = branchSetup();
     expect(transferClosedBranch(session, 2)).toBe(true);
+    await announceTransfer();
     const syntheticId = session.controller.getUndoEntryId()!;
     session.windows.delete(2);
     report(1, registration([
@@ -997,6 +1007,7 @@ describe('closed branch transfer into main', () => {
       { kind: 'local', id: 20, name: 'moveClip' },
     ], { instanceId: 'window-3', epoch: 1 }));
     expect(transferClosedBranch(session, 3)).toBe(true);
+    await announceTransfer();
     session.windows.delete(3);
     const syntheticId = session.controller.getUndoEntryId()!;
     report(1, registration([
@@ -1016,5 +1027,29 @@ describe('closed branch transfer into main', () => {
     expectIneligible(session, 2);
     expect(session.controller.canUndo()).toBe(false);
     expect(session.controller.getProject().name).toBe('Switched document');
+  });
+
+  it('7. refuses undo of the synthetic before its announcement fires, then allows it', async () => {
+    const { session, baseId } = branchSetup();
+    expect(transferClosedBranch(session, 2)).toBe(true);
+    session.windows.delete(2);
+    const syntheticId = session.controller.getUndoEntryId()!;
+    report(1, registration([
+      { kind: 'main', mainEntryId: baseId },
+      { kind: 'main', mainEntryId: syntheticId },
+    ]));
+
+    // Collapsing the publish and its undo into one debounce window would
+    // strand the survivor's redo, so the undo is refused until the
+    // announcement broadcast has fired.
+    expect(session.controller.undo()).toBe(false);
+    expect(session.controller.getUndoRefusal()).toBe('blocked');
+    expect(session.controller.undoRefusalMessage('undo')).toContain('announcement has not been sent');
+    expect(session.controller.getProject().name).toBe('Branch');
+    expect(session.controller.getUndoEntryId()).toBe(syntheticId);
+
+    await announceTransfer();
+    expect(session.controller.undo()).toBe(true);
+    expect(session.controller.getProject().name).toBe('Base');
   });
 });

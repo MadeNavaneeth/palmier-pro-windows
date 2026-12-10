@@ -1622,6 +1622,25 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           mirror.markConfirmed(incoming);
           return;
         }
+        // Already settled to redo (this window delegated the undo, or an
+        // earlier broadcast settled it) and a later broadcast of the same
+        // transition carries a changed snapshot - a playhead move in the
+        // same window does it. Adopt that project without publishing a
+        // entry over the redo step: entered by id, never by snapshot
+        // equality, so the redo survives for its own delegation.
+        const redoOrigin = controller.redoOrigin();
+        if (redoOrigin !== null && !redoOrigin.mainEntryIds
+          && redoOrigin.mainEntryId === metadata.mainUndoneEntryId) {
+          adopting = true;
+          try {
+            controller.setProjectAnnounced(project as never);
+          } finally {
+            adopting = false;
+          }
+          useTimelineStore.getState().syncFromController();
+          mirror.markConfirmed(incoming);
+          return;
+        }
       }
 
       // A tagged edit is not always a NEW main step: after an agent undo or
