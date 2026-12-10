@@ -43,6 +43,10 @@ import {
   titleTrackingOf,
   titleAnchorXPx,
   titleBoxOriginForAnchor,
+  isTitleTilted,
+  pointInTitleClip,
+  tiltCornersContainPoint,
+  titleClipTiltCorners,
   titleTextLeftPx,
   drawtextTitlePosition,
 } from './title';
@@ -762,3 +766,81 @@ describe('animated text size (#539: scale tracks reuse)', () => {
       .toEqual({ frame: 5, scale: 1 });
   });
 });
+
+describe('tilted title hit testing (#519)', () => {
+  // Upstream PreviewSelectionTests.tiltedTextUsesProjectedHitTarget shape:
+  // 320x180 canvas, centred 192x36 text box, 60 degree Y tilt.
+  const canvas = { width: 320, height: 180 };
+  const tilted = { x: 64, y: 72, width: 192, height: 36, titleTiltYDeg: 60 };
+
+  it('contains the centre and misses where the axis box would hit', () => {
+    expect(pointInTitleClip({ x: 160, y: 90 }, tilted, canvas)).toBe(true);
+    // Inside the unprojected box (64..256, 72..108) but left of the
+    // projected left edge, so the quad test misses where a box test hits.
+    expect(pointInTitleClip({ x: 90, y: 90 }, tilted, canvas)).toBe(false);
+  });
+
+  it('includes points exactly on the projected boundary', () => {
+    const corners = titleClipTiltCorners(tilted, canvas);
+    const onTopEdge = {
+      x: (corners.topLeft.x + corners.topRight.x) / 2,
+      y: (corners.topLeft.y + corners.topRight.y) / 2,
+    };
+    expect(pointInTitleClip(onTopEdge, tilted, canvas)).toBe(true);
+    expect(tiltCornersContainPoint(corners, corners.bottomLeft)).toBe(true);
+  });
+
+  it('keeps a near-axis boundary point inside despite projection noise', () => {
+    // 1 degree tilt: the projected top-edge midpoint is mathematically on
+    // the edge but its edge cross lands ~1e-15 outside without tolerance.
+    const barely = { x: 64, y: 72, width: 192, height: 36, titleTiltYDeg: 1 };
+    const corners = titleClipTiltCorners(barely, canvas);
+    const onTopEdge = {
+      x: (corners.topLeft.x + corners.topRight.x) / 2,
+      y: (corners.topLeft.y + corners.topRight.y) / 2,
+    };
+    expect(pointInTitleClip(onTopEdge, barely, canvas)).toBe(true);
+  });
+
+  it('samples the renderer bilinear patch, not a direct rect projection', () => {
+    // The renderer projects the full canvas and bilinearly interpolates;
+    // the box right edge midpoint lands at x=228.5, where a direct
+    // projection of the clip rect would put it at x=215.2.
+    const corners = titleClipTiltCorners(tilted, canvas);
+    const rightEdgeMidX = (corners.topRight.x + corners.bottomRight.x) / 2;
+    expect(rightEdgeMidX).toBeCloseTo(228.53, 1);
+    expect(pointInTitleClip({ x: 228, y: 90 }, tilted, canvas)).toBe(true);
+    expect(pointInTitleClip({ x: 232, y: 90 }, tilted, canvas)).toBe(false);
+  });
+
+  it('is plain inclusive box containment when untilted (regression)', () => {
+    const plain = { x: 64, y: 72, width: 192, height: 36 };
+    expect(isTitleTilted({ titleTiltXDeg: undefined, titleTiltYDeg: undefined })).toBe(false);
+    expect(isTitleTilted({ ...plain, titleTiltXDeg: 0, titleTiltYDeg: 0 })).toBe(false);
+    expect(pointInTitleClip({ x: 64, y: 72 }, plain, canvas)).toBe(true);
+    expect(pointInTitleClip({ x: 256, y: 108 }, plain, canvas)).toBe(true);
+    expect(pointInTitleClip({ x: 90, y: 90 }, plain, canvas)).toBe(true);
+    expect(pointInTitleClip({ x: 63, y: 90 }, plain, canvas)).toBe(false);
+    expect(pointInTitleClip({ x: 160, y: 109 }, plain, canvas)).toBe(false);
+  });
+
+  it('detects either tilt axis and refuses a degenerate tilted box', () => {
+    expect(isTitleTilted({ titleTiltXDeg: -1 })).toBe(true);
+    expect(isTitleTilted({ titleTiltYDeg: 89 })).toBe(true);
+    const degenerate = { x: 64, y: 72, width: 0, height: 36, titleTiltYDeg: 60 };
+    expect(pointInTitleClip({ x: 64, y: 90 }, degenerate, canvas)).toBe(false);
+  });
+
+  it('matches upstream TextTiltCorners.contains on a plain quad', () => {
+    const quad = {
+      topLeft: { x: 0, y: 0 }, topRight: { x: 10, y: 0 },
+      bottomRight: { x: 10, y: 10 }, bottomLeft: { x: 0, y: 10 },
+    };
+    expect(tiltCornersContainPoint(quad, { x: 5, y: 5 })).toBe(true);
+    expect(tiltCornersContainPoint(quad, { x: 0, y: 5 })).toBe(true);
+    expect(tiltCornersContainPoint(quad, { x: 10, y: 10 })).toBe(true);
+    expect(tiltCornersContainPoint(quad, { x: -1, y: 5 })).toBe(false);
+    expect(tiltCornersContainPoint(quad, { x: 5, y: 11 })).toBe(false);
+  });
+});
+

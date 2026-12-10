@@ -9,6 +9,7 @@
  */
 
 import type { Clip, Frame } from '../types/project';
+import { evaluateMotion } from '../media/motion';
 
 /**
  * The fade opacity multiplier (0–1) for a clip at a given TIMELINE frame.
@@ -47,4 +48,16 @@ export function fadeMultiplier(clip: Clip, timelineFrame: Frame): number {
  */
 export function effectiveOpacity(clip: Clip, timelineFrame: Frame): number {
   return clip.opacity * fadeMultiplier(clip, timelineFrame);
+}
+
+/**
+ * Effective opacity with the opacity motion track evaluated: a track is
+ * authoritative (clamped 0-1, then faded); otherwise the static
+ * opacity × fade path above, byte-for-byte. One rule for the preview
+ * compositor and renderer-side eligibility (hit testing, rasters).
+ */
+export function effectiveAnimatedOpacity(clip: Clip, timelineFrame: Frame): number {
+  const animated = evaluateMotion(clip.opacityTrack, timelineFrame);
+  if (animated === undefined) return effectiveOpacity(clip, timelineFrame);
+  return Math.min(1, Math.max(0, animated)) * fadeMultiplier(clip, timelineFrame);
 }

@@ -32,6 +32,9 @@
 import React, { useEffect, useRef } from 'react';
 import { scopeTimelineOf, useTimelineStore } from '../../store/timeline';
 import { hasShapeContent } from '../../../shared/editor/shape';
+import { isTitleTilted, titleClipTiltCorners } from '../../../shared/editor/title';
+import { effectiveAnimatedOpacity } from '../../../shared/editor/fade';
+import { slideOffsetFor } from '../../../shared/editor/transition';
 import type { Clip, Timeline } from '../../../shared/types/project';
 import {
   HANDLE_HIT_RADIUS_PX,
@@ -246,11 +249,16 @@ export function ShapeOverlay({
   // selected clip even when empty (so it stays grabbable). Topmost first —
   // the preview draws by ascending track order (stable within a track, later
   // clip on top), so reverse that order here.
+  // Solo eligibility (#519 review): when any track is soloed, the composited
+  // preview only draws soloed tracks (visible-clips / title-raster-cache
+  // rule), so hit bodies and outlines follow the same gate.
+  const anySoloed = tracks.some((track) => track.soloed);
   const bodyClips = project.timeline.clips
     .filter((clip) => {
       if (clip.type !== 'shape') return false;
       const track = tracks.find((candidate) => candidate.id === clip.trackId);
       if (!track || track.locked || track.visible === false) return false;
+      if (anySoloed && !track.soloed) return false;
       if (
         playhead < clip.startFrame ||
         playhead >= clip.startFrame + clip.durationFrames
@@ -269,6 +277,89 @@ export function ShapeOverlay({
     clipId: clip.id,
     box: effectiveBox(clip, playhead),
   }));
+
+  // Tilted title bodies (#519): upstream's preview click-to-select runs
+  // against the projected quad (PreviewHitTester.textHit), so a tilted
+  // title is clickable where its glyphs project. Titles join the hit list
+  // only while tilted — untilted titles keep today's behaviour exactly (no
+  // preview body) — and a press on one selects it without starting a shape
+  // gesture (title move/resize stays in the Inspector, as before). Shape
+  // bodies keep priority: they are checked first.
+  const titledTitleClips = project.timeline.clips
+    .filter((clip) => {
+      if (clip.type !== 'title' || !isTitleTilted(clip) || !clip.text) return false;
+      // Degenerate boxes project to a point quad whose every cross is 0,
+      // which containment would read as a hit everywhere (the guard
+      // pointInTitleClip already applies).
+      if (!(clip.width > 0 && clip.height > 0)) return false;
+      const track = tracks.find((candidate) => candidate.id === clip.trackId);
+      if (!track || track.locked || track.visible === false) return false;
+      if (anySoloed && !track.soloed) return false;
+      if (
+        playhead < clip.startFrame ||
+        playhead >= clip.startFrame + clip.durationFrames
+      ) {
+        return false;
+      }
+      // Displayed opacity in the GPU preview. Solid titles bake the static
+      // alpha in the raster (drawSolid) and the compositor applies the
+      // effective track/fade opacity once more, so eligibility follows
+      // the product — a static-0 solid title stays invisible (and
+      // unclickable) even with a unity opacity track. Footage fill
+      // bypasses drawSolid, so only the compositor application counts.
+      // Inverted fill is exempt: it difference-blends at full strength
+      // regardless of opacity.
+      if (clip.titleFillMode === 'inverted') return true;
+      const effective = effectiveAnimatedOpacity(clip, playhead);
+      return clip.titleFillMode === 'footage'
+        ? effective > 0.01
+        : clip.opacity * effective > 0.01;
+    })
+    .sort((a, b) => {
+      const orderA = tracks.find((track) => track.id === a.trackId)?.order ?? 0;
+      const orderB = tracks.find((track) => track.id === b.trackId)?.order ?? 0;
+      return orderA - orderB;
+    })
+    .reverse();
+  // Slide-in offset at the playhead (shared/editor/transition): the
+  // compositor translates the whole title layer by it, so the hit quad
+  // and the selection outline translate by the same vector.
+  const slideShiftedCorners = (clip: Clip) => {
+    const quad = titleClipTiltCorners(clip, { width, height });
+    const { dx, dy } = slideOffsetFor(clip, playhead);
+    if (dx === 0 && dy === 0) return quad;
+    const shift = (p: { x: number; y: number }) => ({ x: p.x + dx, y: p.y + dy });
+    return {
+      topLeft: shift(quad.topLeft),
+      topRight: shift(quad.topRight),
+      bottomRight: shift(quad.bottomRight),
+      bottomLeft: shift(quad.bottomLeft),
+    };
+  };
+  const titleBodies = titledTitleClips.map((clip) => ({
+    clipId: clip.id,
+    box: effectiveBox(clip, playhead),
+    quad: slideShiftedCorners(clip),
+  }));
+  const allBodies = [...bodies, ...titleBodies];
+
+  // Selection outline for a selected tilted title (#519): upstream's
+  // TransformOverlayView.tiltOverlay strokes the projected quad. Only the
+  // outline is ported here — corner resize and rotate gestures stay
+  // shape-only, matching this overlay's existing scope.
+  const titleOutline =
+    enabled &&
+    chromeClip &&
+    chromeClip.type === 'title' &&
+    isTitleTilted(chromeClip) &&
+    chromeTrack &&
+    !chromeTrack.locked &&
+    chromeTrack.visible !== false &&
+    (!anySoloed || chromeTrack.soloed) &&
+    playhead >= chromeClip.startFrame &&
+    playhead < chromeClip.startFrame + chromeClip.durationFrames
+      ? slideShiftedCorners(chromeClip)
+      : null;
 
   const screenScale = projectPerScreen(displayWidth, width);
   const chromeHit = chromeBox
@@ -305,7 +396,18 @@ export function ShapeOverlay({
   };
 
   const hitAt = (point: ProjectPoint): OverlayHit | null =>
-    hitTestOverlay(point, chromeHit, bodies);
+    hitTestOverlay(point, chromeHit, allBodies);
+
+  /** Hover cursor for a point: a tilted title body selects on press (no
+   * drag follows), so it reads as a pointer rather than the move cursor. */
+  const cursorForPoint = (point: ProjectPoint): string => {
+    const hit = hitAt(point);
+    if (hit?.kind === 'body') {
+      const hitClip = project.timeline.clips.find((clip) => clip.id === hit.clipId);
+      if (hitClip?.type === 'title') return 'pointer';
+    }
+    return cursorForHit(hit);
+  };
 
   const cancelGesture = () => {
     const gesture = gestureRef.current;
@@ -319,6 +421,19 @@ export function ShapeOverlay({
     if (!point) return;
     const hit = hitAt(point);
     if (!hit) return; // Empty frame press: ignored, nothing underneath needs it.
+
+    // A tilted title body selects only — no shape gesture starts (see the
+    // body list above), so no capture or focus is taken for it.
+    if (hit.kind === 'body') {
+      const hitClip = project.timeline.clips.find((clip) => clip.id === hit.clipId);
+      if (hitClip?.type === 'title') {
+        const state = useTimelineStore.getState();
+        if (!(state.selectedClipIds.size === 1 && state.selectedClipIds.has(hit.clipId))) {
+          state.selectClip(hit.clipId);
+        }
+        return;
+      }
+    }
 
     wrapRef.current?.focus({ preventScroll: true });
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -382,7 +497,7 @@ export function ShapeOverlay({
     // Hover: park the cursor on whatever handle or body sits under the pointer.
     if (!enabled || !wrapRef.current) return;
     const point = clientToWrapPoint(event.clientX, event.clientY);
-    wrapRef.current.style.cursor = point ? cursorForHit(hitAt(point)) : '';
+    wrapRef.current.style.cursor = point ? cursorForPoint(point) : '';
   };
 
   const endGesture = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -397,7 +512,7 @@ export function ShapeOverlay({
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     const point = clientToWrapPoint(event.clientX, event.clientY);
-    event.currentTarget.style.cursor = point ? cursorForHit(hitAt(point)) : '';
+    event.currentTarget.style.cursor = point ? cursorForPoint(point) : '';
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -444,6 +559,12 @@ export function ShapeOverlay({
   const rotatePoint = chromeBox
     ? rotateHandlePoint(chromeBox, ROTATE_OFFSET_SCREEN_PX * screenScale)
     : null;
+  const showShapeChrome = !!(chromeBox && corners && rotatePoint);
+  const titleOutlinePoints = titleOutline
+    ? [titleOutline.topLeft, titleOutline.topRight, titleOutline.bottomRight, titleOutline.bottomLeft]
+      .map((p) => p.x + ',' + p.y).join(' ')
+    : '';
+  const outlinePoints = corners ? boxPoints : titleOutlinePoints;
 
   return (
     <div
@@ -463,7 +584,7 @@ export function ShapeOverlay({
     >
       {/* Decorative chrome: handles are drawn here, but every hit test runs
           in JS against the same geometry, so the SVG stays pointer-transparent. */}
-      {chromeBox && corners && rotatePoint && (
+      {(showShapeChrome || titleOutline) && (
         <svg
           // Handles convey nothing a screen reader can use; the Inspector
           // exposes the same transforms as labelled fields.
@@ -480,7 +601,7 @@ export function ShapeOverlay({
             strokeWidth={3}
             vectorEffect="non-scaling-stroke"
           >
-            <polygon points={boxPoints} />
+            <polygon points={outlinePoints} />
           </g>
           <g
             fill="none"
@@ -488,8 +609,9 @@ export function ShapeOverlay({
             strokeWidth={1.5}
             vectorEffect="non-scaling-stroke"
           >
-            <polygon points={boxPoints} />
+            <polygon points={outlinePoints} />
           </g>
+          {showShapeChrome && corners && rotatePoint && (<>
           {(['nw', 'ne', 'sw', 'se'] as const).map((id) => (
             <rect
               key={id}
@@ -512,6 +634,7 @@ export function ShapeOverlay({
             strokeWidth={1}
             vectorEffect="non-scaling-stroke"
           />
+          </>)}
         </svg>
       )}
     </div>

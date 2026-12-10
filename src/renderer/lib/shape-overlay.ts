@@ -25,6 +25,7 @@
  */
 
 import { evaluateMotion, type MotionTrack } from '../../shared/media/motion';
+import { tiltCornersContainPoint, type TiltCorners } from '../../shared/editor/title';
 
 /** Clip fields the overlay reads. Structurally satisfied by `Clip`; narrowed
  * so tests can build literals without a whole project. */
@@ -222,7 +223,10 @@ export function hitTestOverlay(
     rotateRadius: number;
     rotateOffset: number;
   } | null,
-  bodies: ReadonlyArray<{ clipId: string; box: EffectiveBox }>,
+  // A body may carry a projected tilt quad (#519, tilted title clips):
+  // containment then runs against the quad, so the hit lands where the
+  // glyphs project rather than inside the axis-aligned box.
+  bodies: ReadonlyArray<{ clipId: string; box: EffectiveBox; quad?: TiltCorners }>,
 ): OverlayHit | null {
   if (chrome) {
     const handle = rotateHandlePoint(chrome.box, chrome.rotateOffset);
@@ -238,7 +242,10 @@ export function hitTestOverlay(
     }
   }
   for (const body of bodies) {
-    if (pointInBox(body.box, point)) return { kind: 'body', clipId: body.clipId };
+    const hit = body.quad
+      ? tiltCornersContainPoint(body.quad, point)
+      : pointInBox(body.box, point);
+    if (hit) return { kind: 'body', clipId: body.clipId };
   }
   return null;
 }

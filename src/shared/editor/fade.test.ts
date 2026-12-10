@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { fadeMultiplier, effectiveOpacity } from './fade';
+import { fadeMultiplier, effectiveOpacity, effectiveAnimatedOpacity } from './fade';
 import type { Clip } from '../types/project';
 
 function clip(overrides: Partial<Clip> = {}): Clip {
@@ -55,3 +55,31 @@ describe('fade math', () => {
     expect(effectiveOpacity(c, 50)).toBe(0.5);
   });
 });
+
+describe('effectiveAnimatedOpacity', () => {
+  it('falls back to static opacity times fades without a track', () => {
+    const c = clip({ opacity: 0.5, fadeInFrames: 10 });
+    expect(effectiveAnimatedOpacity(c, 5)).toBeCloseTo(0.25, 5);
+    expect(effectiveAnimatedOpacity(c, 50)).toBe(0.5);
+  });
+
+  it('lets the opacity track win, clamped and faded', () => {
+    const tracked = clip({
+      opacity: 1,
+      opacityTrack: [
+        { frame: 0, value: 0 },
+        { frame: 100, value: 1 },
+      ],
+    });
+    expect(effectiveAnimatedOpacity(tracked, 0)).toBe(0);
+    expect(effectiveAnimatedOpacity(tracked, 50)).toBeCloseTo(0.5, 5);
+    expect(effectiveAnimatedOpacity(tracked, 99)).toBeCloseTo(0.99, 5);
+    const faded = clip({
+      opacityTrack: [{ frame: 0, value: 1 }],
+      fadeInFrames: 10,
+    });
+    expect(effectiveAnimatedOpacity(faded, 0)).toBe(0);
+    expect(effectiveAnimatedOpacity(faded, 5)).toBeCloseTo(0.5, 5);
+  });
+});
+

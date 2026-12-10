@@ -13,7 +13,7 @@
 import { BrowserWindow, ipcMain } from 'electron';
 import { getFrameDecoder, type DecodeRequest } from './frame-decoder';
 import { blendModeToIndex } from '../../shared/types/blend-mode';
-import { effectiveOpacity, fadeMultiplier } from '../../shared/editor/fade';
+import { effectiveAnimatedOpacity } from '../../shared/editor/fade';
 import { wipeParamsFor, slideOffsetFor } from '../../shared/editor/transition';
 import type { Project, Clip, Frame } from '../../shared/types/project';
 import {
@@ -77,15 +77,6 @@ type NativeCompositeAddon = Pick<NativeCompositorAddon, 'compositeFrameGpu'>;
 
 //  Preview Compositor 
 
-/**
- * Resolve opacity at a timeline frame. A track is authoritative; otherwise
- * preserve the historical static-opacity × fade path byte-for-byte.
- */
-function effectiveAnimatedOpacity(clip: Clip, frame: Frame): number {
-  const animated = evaluateMotion(clip.opacityTrack, frame);
-  if (animated === undefined) return effectiveOpacity(clip, frame);
-  return Math.min(1, Math.max(0, animated)) * fadeMultiplier(clip, frame);
-}
 
 /**
  * The no-addon / native-failure degradation: the bottom visible layer alone,
