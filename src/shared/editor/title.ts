@@ -588,6 +588,49 @@ export function minTitleTextScale(clip: Clip): TitleTextScaleExtremum {
   return best;
 }
 
+/** Black matte a title adopts when it first ENTERS footage fill with no
+ * explicit matte color (upstream #530's defaultFootageMatteColor). */
+export const TITLE_FOOTAGE_MATTE_DEFAULT = '#000000';
+
+/**
+ * The stencil matte color for a footage title (upstream #530): the
+ * title's text color, purely derived — there is no separate stored
+ * matte field. The black default applies only when no text color is
+ * stored at all (the entry default applyTitleFillMode writes
+ * explicitly on transition).
+ *
+ * Migration for projects saved before this rule, per upstream #530:
+ * their footage matte came from titleBackgroundColor; it now renders
+ * from the stored text color instead. A clip with no stored text color
+ * keeps the black matte it had, a clip with a stored white/colored text
+ * color adopts that color (explicit white mattes stay representable),
+ * and no per-clip compatibility state is stored.
+ */
+export function titleFootageMatteColor(clip: { titleColor?: string }): string {
+  return clip.titleColor ?? TITLE_FOOTAGE_MATTE_DEFAULT;
+}
+
+/**
+ * Centralized fill-mode transition (upstream Clip.setTextFillMode):
+ * entering footage from any other mode stamps the matte into the text
+ * color — footageMatteColor when the caller supplies one (an
+ * add/update style color), else black — while a repeated footage
+ * update preserves the existing matte. Returning to solid (color)
+ * clears the mode and leaves the text color untouched. Mutates the
+ * draft inside the caller's one undoable operation; no extra history.
+ */
+export function applyTitleFillMode(
+  draft: Clip,
+  mode: 'color' | 'footage' | 'inverted',
+  footageMatteColor?: string,
+): void {
+  if (mode === 'footage' && draft.titleFillMode !== 'footage') {
+    draft.titleColor = footageMatteColor ?? TITLE_FOOTAGE_MATTE_DEFAULT;
+  }
+  if (mode === 'color') delete draft.titleFillMode;
+  else draft.titleFillMode = mode;
+}
+
 /**
  * True when the clip needs the bake pipeline instead of drawtext — the single
  * bake gate. It lives here, beside the fields it reads, because the renderer
