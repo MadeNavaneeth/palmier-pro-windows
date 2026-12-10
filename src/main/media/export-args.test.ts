@@ -282,10 +282,10 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(graph).toContain('fps=30,format=rgba,pad=1952:1112:16:16:color=black@0');
     expect(graph).toContain('(976.000000)');
     expect(graph).toContain('(556.000000)');
-    // Warp ratio is clamped rendered sizes: max(8, 97.2*factor) over
-    // the bake-time max(8, 97.2*2) = 194.4px.
-    expect(graph).toContain('max(8,97.2000*(');
-    expect(graph).toContain('/(194.4000)');
+    // Warp ratio is clamped RENDERED sizes, rounded like drawTitle:
+    // round(max(8, 97.2*factor)) over max(8, round(97.2*2)) = 194px.
+    expect(graph).toContain('round(max(8,97.2000*(');
+    expect(graph).toContain('/(194.0000)');
     expect(graph).toContain('sense=destination:interpolation=cubic:eval=frame');
     expect(graph).toContain('crop=1920:1080:16:16');
     expect(graph).toContain("[bk0]overlay=eof_action=pass:enable='between(t,0.0000,1.0000)'");
@@ -317,7 +317,7 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     // The animation is still transported (by upscaling the static
     // raster), which is exactly what the warning above names.
     expect(args.join(' ')).toContain('perspective=');
-    expect(args.join(' ')).toContain('/(97.2000)');
+    expect(args.join(' ')).toContain('/(97.0000)');
   });
 
   it('clamps a baked animated title before its first keyframe, on the perspective clock', () => {
@@ -389,8 +389,9 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
   });
 
   it('floors the baked warp ratio at the 8px rendered minimum', () => {
-    // 24px base shrinking to factor 0.1: preview/drawtext clamp at 8px,
-    // so the warp ratio must floor at 8/24, not shrink glyphs to ~2px.
+    // 24.4px base shrinking to factor 0.1: preview/drawtext clamp at 8px
+    // and drawTitle rounds the bake size (24px), so the warp ratio must
+    // floor at 8/24, not shrink glyphs to ~2px (or ~7.87px unrounded).
     const project = projectWithMedia(
       [],
       [{
@@ -400,7 +401,7 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
         startFrame: 0,
         durationFrames: 30,
         text: 'Tiny',
-        titleSizeRatio: 24 / 1080,
+        titleSizeRatio: 24.4 / 1080,
         titleFillMode: 'footage',
         motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 0.1 }],
       }],
@@ -410,7 +411,7 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
       bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png', bakeTextScale: 1 }],
     }, warnings).find((arg) => arg.includes('perspective='))!;
     expect(warnings).toEqual([]);
-    expect(graph).toContain('max(8,24.0000*(');
+    expect(graph).toContain('round(max(8,24.4000*(');
     expect(graph).toContain('/(24.0000)');
   });
 

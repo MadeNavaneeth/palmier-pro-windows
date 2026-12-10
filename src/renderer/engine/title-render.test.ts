@@ -126,13 +126,14 @@ class RecordingContext {
   translated: Array<[number, number]> = [];
   transforms: number[][] = [];
   images: unknown[][] = [];
+  imageCalls: unknown[][] = [];
   save(): void {}
   restore(): void {}
   translate(x: number, y: number): void { this.translated.push([x, y]); }
   transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
     this.transforms.push([a, b, c, d, e, f]);
   }
-  drawImage(...args: unknown[]): void { this.images.push(args.slice(-2)); }
+  drawImage(...args: unknown[]): void { this.images.push(args.slice(-2)); this.imageCalls.push(args); }
   fillRect(): void {}
   fillText(text: string): void {
     this.filled.push(text);
@@ -267,8 +268,10 @@ describe('drawTitle oversize raster (peak bake padding)', () => {
         undefined,
         { offsetX: 960, offsetY: 540, logicalWidth: 1920, logicalHeight: 1080 },
       );
+      // Projection rect extends past the logical frame by the padding
+      // (960x540 each side here), with focal length from logical dims.
       const logical = titleTiltCorners(
-        { minX: 0, minY: 0, maxX: 1920, maxY: 1080 },
+        { minX: -960, minY: -540, maxX: 2880, maxY: 1620 },
         { x: 400, y: 100 },
         0,
         45,
@@ -277,6 +280,9 @@ describe('drawTitle oversize raster (peak bake padding)', () => {
       const first = ctx.transforms[0]!;
       expect(first[4]).toBeCloseTo(logical.topLeft.x, 6);
       expect(first[5]).toBeCloseTo(logical.topLeft.y, 6);
+      // Strips sample the FULL padded raster (3840 wide), not just the
+      // logical window -- peak glyphs outside the logical frame survive.
+      expect(ctx.imageCalls[0]!.slice(1, 5)).toEqual([0, 0, 3840, 12]);
     } finally {
       vi.unstubAllGlobals();
     }

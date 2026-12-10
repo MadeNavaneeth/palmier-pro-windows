@@ -267,14 +267,25 @@ export function drawTitle(
   if (tilted) {
     // Project through the same corner math upstream's TextTiltGeometry uses,
     // pivoting on the clip box center over a full-canvas raster.
+    // Project the EXTENDED rect (logical bounds plus raster padding) so
+    // strips sample the full padded layer -- glyphs outside the logical
+    // frame at peak must survive the tilt to be warped back in during
+    // export. Focal length still derives from the logical canvas size,
+    // so padding cannot change the projection itself. At offset 0 the
+    // extended rect is the logical rect, byte-identical to before.
     const corners = titleTiltCorners(
-      { minX: 0, minY: 0, maxX: logicalWidth, maxY: logicalHeight },
+      {
+        minX: -offsetX,
+        minY: -offsetY,
+        maxX: logicalWidth + (settings.width - logicalWidth - offsetX),
+        maxY: logicalHeight + (settings.height - logicalHeight - offsetY),
+      },
       { x: centerX, y: centerY },
       tiltX,
       tiltY,
       { width: logicalWidth, height: logicalHeight },
     );
-    drawLayerWithTilt(ctx, layer, corners, logicalWidth, logicalHeight, offsetX, offsetY);
+    drawLayerWithTilt(ctx, layer, corners, settings.width, settings.height, 0, 0);
     if (offset) ctx.restore();
     return;
   }

@@ -471,6 +471,30 @@ describe('export bake sweep across compound nesting', () => {
     expect(drawnFonts.some((font) => font.includes('43px'))).toBe(true);
   });
 
+  it('bakes one shared raster for same-id instances with divergent spans', async () => {
+    const project = baseProject();
+    const keys = [{ frame: 0, value: 1 }, { frame: 30, value: 2 }];
+    project.timeline.clips.push(
+      advancedTitle('shared-title', 'Grow', { startFrame: 0, durationFrames: 30, motionScaleX: keys }),
+      advancedTitle('shared-title', 'Grow', { startFrame: 30, durationFrames: 15, motionScaleX: keys }),
+    );
+
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    // One entry per clip id: the merged peak/min (2/1) drives one
+    // oversize raster instead of two files racing to overwrite each
+    // other in main with different metadata.
+    expect(result!.bakedTitles).toHaveLength(1);
+    expect(result!.bakedTitles[0]).toMatchObject({
+      clipId: 'shared-title',
+      bakeTextScale: 2,
+      bakeWidth: 640,
+      bakeHeight: 480,
+      bakePadLeft: 160,
+      bakePadTop: 120,
+    });
+    expect(bakeCalls[0]!.clipIds).toEqual(['shared-title']);
+  });
+
   it('records no bake scale for a static advanced title (entries unchanged)', async () => {
     const project = baseProject();
     project.timeline.clips.push(advancedTitle('static-title', 'Still'));

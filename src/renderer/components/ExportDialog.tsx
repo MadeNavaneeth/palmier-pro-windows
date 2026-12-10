@@ -217,8 +217,37 @@ export async function bakeExportLayers(
       bakePadLeft?: number;
       bakePadTop?: number;
     } | undefined> = [];
+    // One resolved timeline can emit the same clip id more than once
+    // (a shared nested timeline under several compounds). Baking per
+    // occurrence would overwrite the same PNG in main and leave the
+    // graph reading the last occurrence's metadata for every instance --
+    // with animated size the instances can need different peak/pad
+    // rasters (a trimmed instance peaks lower). Bake ONE shared raster
+    // per clip id covering every instance: merged peak (max) and merged
+    // min (min) drive the pad, drawn from the max-peak instance. (Shared
+    // identity itself is the pre-existing contract -- see the bake-sweep
+    // shape test -- so geometry-divergent instances were already
+    // conflated before animated size; this keeps scale/pad consistent
+    // for the span-divergent case instead of racing overwrites.)
+    const titlesById = new Map<string, Clip[]>();
     for (const clip of titles) {
-      const peak = hasAnimatedTitleSize(clip) ? peakTitleTextScale(clip) : undefined;
+      const group = titlesById.get(clip.id);
+      if (group) group.push(clip);
+      else titlesById.set(clip.id, [clip]);
+    }
+    for (const [clipId, instances] of titlesById) {
+      const peaks = instances.map((c) => (hasAnimatedTitleSize(c) ? peakTitleTextScale(c) : undefined));
+      const floors = instances.map((c) => (hasAnimatedTitleSize(c) ? minTitleTextScale(c).scale : 1));
+      let representative = instances[0]!;
+      let peak = peaks[0];
+      for (let i = 1; i < instances.length; i++) {
+        if (peaks[i] && (!peak || peaks[i]!.scale > peak.scale)) {
+          peak = peaks[i];
+          representative = instances[i]!;
+        }
+      }
+      const clip = representative;
+      const floorScale = Math.min(...floors);
       let bakeW = width;
       let bakeH = height;
       let padLeft = 0;
@@ -240,8 +269,7 @@ export async function bakeExportLayers(
         // magnification any visible glyph undergoes), capped at 64MP
         // (the gated-pad precedent in export-args), and carry the raster
         // size/origin to the graph with the layer.
-        const floor = minTitleTextScale(clip);
-        const wanted = floor.scale > 0 ? peak.scale / floor.scale : 1;
+        const wanted = floorScale > 0 ? peak.scale / floorScale : 1;
         const capRatio = Math.sqrt((64 * 1024 * 1024) / Math.max(1, width * height));
         const ratio = Math.min(wanted, capRatio);
         if (ratio > 1) {
@@ -274,7 +302,7 @@ export async function bakeExportLayers(
         logicalHeight: height,
       });
       const blob = await targetCanvas.convertToBlob({ type: 'image/png' });
-      files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
+      files.push({ clipId, bytes: await blob.arrayBuffer() });
       fileBakeMeta.push(meta);
     }
     for (const clip of shapes) {

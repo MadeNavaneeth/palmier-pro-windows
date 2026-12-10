@@ -689,8 +689,11 @@ export function buildFfmpegArgs(
           // and drawtext clamp tiny sizes to 8px): a title shrinking
           // below 8px stays 8px instead of warping to ~2px, and the bake
           // denominator is the size actually rasterized at bakeScale.
-          const bakeRenderedPx = Math.max(8, baseFontPx * bakeScale);
-          const warp = `((${fontExpr})/(${bakeRenderedPx.toFixed(4)}))`;
+          // drawTitle rounds before clamping, so the denominator is the
+          // size actually rasterized; the numerator rounds the same way
+          // (round(max(8,x)) == max(8,round(x)) for this floor).
+          const bakeRenderedPx = Math.max(8, Math.round(baseFontPx * bakeScale));
+          const warp = `(round(${fontExpr})/(${bakeRenderedPx.toFixed(4)}))`;
           const pcx = paddedCenterX.toFixed(6);
           const pcy = paddedCenterY.toFixed(6);
           const cornerX0 = `(${pcx})-(${warp})*(${pcx})`;
