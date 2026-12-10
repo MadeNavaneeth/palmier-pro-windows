@@ -168,7 +168,13 @@ describe('Inspector title tracking and drop shadow rows (#330)', () => {
     expect(html).toContain('aria-label="Title shadow offset Y"');
     expect(html).toContain('aria-valuetext="4px"');
     expect(html).toContain('aria-label="Title shadow blur"');
-    expect(html).toContain('aria-valuetext="14px"');
+    // Each spoken value is asserted on its own input, so a slider
+    // showing another field's value (or its default) still fails:
+    // tracking is 14px here, the stored shadow blur is 12px.
+    const inputTag = (label: string) =>
+      html.match(new RegExp('<input[^>]*aria-label="' + label + '"[^>]*>'))?.[0] ?? '';
+    expect(inputTag('Title tracking')).toContain('aria-valuetext="14px"');
+    expect(inputTag('Title shadow blur')).toContain('aria-valuetext="12px"');
   });
 
   it('shows the upstream shadow defaults when enabled with nothing stored', () => {
