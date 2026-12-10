@@ -297,7 +297,14 @@ export class PreviewCompositor {
           // raster's glyphs per frame, so this layer stays identity.
           x: Math.round(raster.x + titleDx + slide.dx),
           y: Math.round(raster.y + titleDy + slide.dy),
-          opacity: effectiveAnimatedOpacity(clip, frameIndex),
+          // Inverted fill (#525) difference-blends at full strength:
+          // export's blend reads the silhouette RGB planes, so the
+          // baked alpha scaling (clip opacity, opacity track, fades)
+          // never weights the inversion — opacity 0 still inverts in
+          // delivery. Every other title keeps its effective opacity.
+          opacity: clip.titleFillMode === 'inverted'
+            ? 1
+            : effectiveAnimatedOpacity(clip, frameIndex),
           // Export's title paths (drawtext and the baked overlay) never
           // rotate, scale, or offset-anchor a title, so this layer keeps an
           // identity transform to match -- a rotated/scaled title in preview
@@ -308,7 +315,14 @@ export class PreviewCompositor {
           scale_y: 1,
           anchor_x: 0,
           anchor_y: 0,
-          blend_mode: blendModeToIndex(clip.blendMode),
+          // Inverted fill (#525) is a title-internal effect, not the
+          // clip's blend mode: its raster is a white silhouette that
+          // export difference-blends over everything below, so this
+          // layer selects difference regardless of clip.blendMode.
+          // Every other title keeps its clip blend mode unchanged.
+          blend_mode: clip.titleFillMode === 'inverted'
+            ? blendModeToIndex('difference')
+            : blendModeToIndex(clip.blendMode),
           wipe_mode: wipe.mode,
           wipe_progress: wipe.progress,
           wipe_softness: wipe.softness,
