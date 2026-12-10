@@ -343,8 +343,14 @@ export function tiltCornersContainPoint(
     const end = quad[(index + 1) % quad.length]!;
     const cross = (end.x - start.x) * (point.y - start.y)
       - (end.y - start.y) * (point.x - start.x);
-    hasPositive = hasPositive || cross > 0;
-    hasNegative = hasNegative || cross < 0;
+    // Scale-aware tolerance: a point mathematically on an edge can land a
+    // few ULPs outside it under projection (observed cross ~ -1.8e-15 for a
+    // 1 degree tilt), which must not flip the inclusive boundary to a miss.
+    const tolerance = 1e-9
+      * Math.hypot(end.x - start.x, end.y - start.y)
+      * Math.hypot(point.x - start.x, point.y - start.y);
+    hasPositive = hasPositive || cross > tolerance;
+    hasNegative = hasNegative || cross < -tolerance;
   }
   return !(hasPositive && hasNegative);
 }
@@ -358,28 +364,65 @@ export function isTitleTilted(clip: {
 }
 
 /**
- * The projected corners of a title clip's own box (#519): the clip rect
- * tilted about its centre through the same projection the renderer uses
- * (upstream PreviewHitTester.textHit / TransformOverlayView.tiltOverlay).
- * The renderer pivots on the box centre too, so the hit quad and the
- * drawn glyphs share one pivot; untilted, the corners are the box itself.
+ * The projected corners of a title clip's own box (#519), expressed
+ * through the renderer's own mapping so hit testing and the selection
+ * outline land where the glyphs actually draw: the renderer projects
+ * the FULL canvas about the box centre and strip-interpolates that quad
+ * bilinearly (title-render.ts), so the box corners here are the same
+ * bilinear patch sampled at the box's normalized canvas coordinates —
+ * not a direct projection of the clip rect (the two disagree measurably
+ * away from the pivot, e.g. a 60 degree Y tilt puts the test box's right
+ * edge at x=228.5 rendered vs x=215.2 directly projected). Upstream hit
+ * tests its fitted text rect directly because its renderer projects that
+ * rect; Windows' renderer is bilinear over the canvas, so this is the
+ * Windows-faithful equivalent. Untilted, the corners are the box itself.
  */
 export function titleClipTiltCorners(
   clip: Pick<Clip, 'x' | 'y' | 'width' | 'height' | 'titleTiltXDeg' | 'titleTiltYDeg'>,
   canvasSize: { width: number; height: number },
 ): TiltCorners {
-  return titleTiltCorners(
-    {
-      minX: clip.x,
-      minY: clip.y,
-      maxX: clip.x + clip.width,
-      maxY: clip.y + clip.height,
-    },
-    { x: clip.x + clip.width / 2, y: clip.y + clip.height / 2 },
-    clip.titleTiltXDeg ?? 0,
-    clip.titleTiltYDeg ?? 0,
+  const box = {
+    minX: clip.x,
+    minY: clip.y,
+    maxX: clip.x + clip.width,
+    maxY: clip.y + clip.height,
+  };
+  const pivot = { x: clip.x + clip.width / 2, y: clip.y + clip.height / 2 };
+  const tiltX = clip.titleTiltXDeg ?? 0;
+  const tiltY = clip.titleTiltYDeg ?? 0;
+  if (!isTitleTilted(clip)) {
+    return titleTiltCorners(box, pivot, tiltX, tiltY, canvasSize);
+  }
+  if (!(canvasSize.width > 0) || !(canvasSize.height > 0)) {
+    return titleTiltCorners(box, pivot, tiltX, tiltY, canvasSize);
+  }
+  const full = titleTiltCorners(
+    { minX: 0, minY: 0, maxX: canvasSize.width, maxY: canvasSize.height },
+    pivot,
+    tiltX,
+    tiltY,
     canvasSize,
   );
+  const at = (u: number, v: number): TiltCorner => {
+    const topX = full.topLeft.x + (full.topRight.x - full.topLeft.x) * u;
+    const topY = full.topLeft.y + (full.topRight.y - full.topLeft.y) * u;
+    const bottomX = full.bottomLeft.x + (full.bottomRight.x - full.bottomLeft.x) * u;
+    const bottomY = full.bottomLeft.y + (full.bottomRight.y - full.bottomLeft.y) * u;
+    return {
+      x: topX + (bottomX - topX) * v,
+      y: topY + (bottomY - topY) * v,
+    };
+  };
+  const u0 = clip.x / canvasSize.width;
+  const u1 = (clip.x + clip.width) / canvasSize.width;
+  const v0 = clip.y / canvasSize.height;
+  const v1 = (clip.y + clip.height) / canvasSize.height;
+  return {
+    topLeft: at(u0, v0),
+    topRight: at(u1, v0),
+    bottomRight: at(u1, v1),
+    bottomLeft: at(u0, v1),
+  };
 }
 
 /**

@@ -247,11 +247,16 @@ export function ShapeOverlay({
   // selected clip even when empty (so it stays grabbable). Topmost first —
   // the preview draws by ascending track order (stable within a track, later
   // clip on top), so reverse that order here.
+  // Solo eligibility (#519 review): when any track is soloed, the composited
+  // preview only draws soloed tracks (visible-clips / title-raster-cache
+  // rule), so hit bodies and outlines follow the same gate.
+  const anySoloed = tracks.some((track) => track.soloed);
   const bodyClips = project.timeline.clips
     .filter((clip) => {
       if (clip.type !== 'shape') return false;
       const track = tracks.find((candidate) => candidate.id === clip.trackId);
       if (!track || track.locked || track.visible === false) return false;
+      if (anySoloed && !track.soloed) return false;
       if (
         playhead < clip.startFrame ||
         playhead >= clip.startFrame + clip.durationFrames
@@ -281,8 +286,13 @@ export function ShapeOverlay({
   const titledTitleClips = project.timeline.clips
     .filter((clip) => {
       if (clip.type !== 'title' || !isTitleTilted(clip) || !clip.text) return false;
+      // Degenerate boxes project to a point quad whose every cross is 0,
+      // which containment would read as a hit everywhere (the guard
+      // pointInTitleClip already applies).
+      if (!(clip.width > 0 && clip.height > 0)) return false;
       const track = tracks.find((candidate) => candidate.id === clip.trackId);
       if (!track || track.locked || track.visible === false) return false;
+      if (anySoloed && !track.soloed) return false;
       if (
         playhead < clip.startFrame ||
         playhead >= clip.startFrame + clip.durationFrames
@@ -316,6 +326,7 @@ export function ShapeOverlay({
     chromeTrack &&
     !chromeTrack.locked &&
     chromeTrack.visible !== false &&
+    (!anySoloed || chromeTrack.soloed) &&
     playhead >= chromeClip.startFrame &&
     playhead < chromeClip.startFrame + chromeClip.durationFrames
       ? titleClipTiltCorners(chromeClip, { width, height })

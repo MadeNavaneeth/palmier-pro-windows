@@ -790,6 +790,29 @@ describe('tilted title hit testing (#519)', () => {
     expect(tiltCornersContainPoint(corners, corners.bottomLeft)).toBe(true);
   });
 
+  it('keeps a near-axis boundary point inside despite projection noise', () => {
+    // 1 degree tilt: the projected top-edge midpoint is mathematically on
+    // the edge but its edge cross lands ~1e-15 outside without tolerance.
+    const barely = { x: 64, y: 72, width: 192, height: 36, titleTiltYDeg: 1 };
+    const corners = titleClipTiltCorners(barely, canvas);
+    const onTopEdge = {
+      x: (corners.topLeft.x + corners.topRight.x) / 2,
+      y: (corners.topLeft.y + corners.topRight.y) / 2,
+    };
+    expect(pointInTitleClip(onTopEdge, barely, canvas)).toBe(true);
+  });
+
+  it('samples the renderer bilinear patch, not a direct rect projection', () => {
+    // The renderer projects the full canvas and bilinearly interpolates;
+    // the box right edge midpoint lands at x=228.5, where a direct
+    // projection of the clip rect would put it at x=215.2.
+    const corners = titleClipTiltCorners(tilted, canvas);
+    const rightEdgeMidX = (corners.topRight.x + corners.bottomRight.x) / 2;
+    expect(rightEdgeMidX).toBeCloseTo(228.53, 1);
+    expect(pointInTitleClip({ x: 228, y: 90 }, tilted, canvas)).toBe(true);
+    expect(pointInTitleClip({ x: 232, y: 90 }, tilted, canvas)).toBe(false);
+  });
+
   it('is plain inclusive box containment when untilted (regression)', () => {
     const plain = { x: 64, y: 72, width: 192, height: 36 };
     expect(isTitleTilted({ titleTiltXDeg: undefined, titleTiltYDeg: undefined })).toBe(false);
