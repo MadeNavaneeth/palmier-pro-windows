@@ -39,6 +39,7 @@ import {
   sanitizeTitleVariationWdth,
   sanitizeTitleVariationWght,
   titleFootageMatteColor,
+  titleShadowOf,
 } from '../../shared/editor/title';
 import {
   COLOR_GRADE_LIMITS,
@@ -105,8 +106,16 @@ import {
   TITLE_BLUR_RADIUS_MIN,
   TITLE_LINE_SPACING_MAX,
   TITLE_LINE_SPACING_MIN,
+  TITLE_SHADOW_BLUR_MAX,
+  TITLE_SHADOW_BLUR_MIN,
+  TITLE_SHADOW_OFFSET_MAX,
+  TITLE_SHADOW_OFFSET_MIN,
+  TITLE_SHADOW_OPACITY_MAX,
+  TITLE_SHADOW_OPACITY_MIN,
   TITLE_TILT_MAX_DEG,
   TITLE_TILT_MIN_DEG,
+  TITLE_TRACKING_MAX,
+  TITLE_TRACKING_MIN,
   titleAlignOf,
   titleFillChoiceOf,
   titleFontCaseOf,
@@ -115,7 +124,13 @@ import {
   writeTitleFillMode,
   writeTitleFontCase,
   writeTitleLineSpacing,
+  writeTitleShadowBlur,
+  writeTitleShadowColor,
+  writeTitleShadowEnabled,
+  writeTitleShadowOffset,
+  writeTitleShadowOpacity,
   writeTitleTilt,
+  writeTitleTracking,
   type TitleFillChoice,
 } from '../lib/title-text-controls';
 import { curveForEditing } from '../lib/curve-editor';
@@ -396,9 +411,9 @@ export function Inspector() {
             )}
 
              {/* Title text style (upstream #525/#529/#519/#330/#509): fill
-                 mode, blur, tilt, line spacing, font case, and alignment.
-                 Each row is one undoable write through
-                 lib/title-text-controls.ts. */}
+                 mode, blur, tilt, line spacing, tracking, font case,
+                 alignment, and the drop shadow group. Each row is one
+                 undoable write through lib/title-text-controls.ts. */}
             {clip.type === 'title' && (
               <TitleTextStyleControls clipId={clip.id} clip={clip} controller={controller} />
             )}
@@ -1803,8 +1818,11 @@ const TITLE_ALIGN_OPTIONS = [
 
 /**
  * Title text style (upstream #525/#529/#519/#330/#509): the fill-mode
- * selector, blur radius, perspective tilt, line spacing, font case, and
- * alignment rows. These fields already rendered through the shared
+ * selector, blur radius, perspective tilt, line spacing, tracking,
+ * font case, and alignment rows, plus the drop shadow group (enable
+ * toggle with color, opacity, offset, and blur sliders, shown only
+ * while enabled like the chroma key group). These fields already
+ * rendered through the shared
  * canvas/bake/drawtext paths and were Agent-writable; this section is
  * the Inspector surface for them.
  *
@@ -1830,6 +1848,13 @@ export function TitleTextStyleControls({
   const tiltX = Math.max(TITLE_TILT_MIN_DEG, Math.min(TITLE_TILT_MAX_DEG, clip.titleTiltXDeg ?? 0));
   const tiltY = Math.max(TITLE_TILT_MIN_DEG, Math.min(TITLE_TILT_MAX_DEG, clip.titleTiltYDeg ?? 0));
   const lineSpacing = Math.max(TITLE_LINE_SPACING_MIN, Math.min(TITLE_LINE_SPACING_MAX, clip.titleLineSpacing ?? 0));
+  const tracking = Math.max(TITLE_TRACKING_MIN, Math.min(TITLE_TRACKING_MAX, clip.titleTracking ?? 0));
+  // Shadow subfields resolve through the shared helper every renderer
+  // uses, so the sliders show the rendered shadow (stored defaults and
+  // invalid values degrade to the upstream defaults exactly as they do
+  // on canvas). Opacity is the resolved color alpha byte as a 0..1 value.
+  const shadow = titleShadowOf(clip);
+  const shadowOpacity = parseInt(shadow.color.slice(7, 9), 16) / 255;
   return (
     <div className="flex flex-col gap-2 border-t border-white/10 pt-1">
       <TitleSegmentedRow
@@ -1880,6 +1905,16 @@ export function TitleTextStyleControls({
         ariaLabel="Title line spacing"
         onChange={(value) => writeTitleLineSpacing(controller, clipId, value)}
       />
+      <GradeSlider
+        label="Tracking"
+        value={tracking}
+        min={TITLE_TRACKING_MIN}
+        max={TITLE_TRACKING_MAX}
+        step={1}
+        format={(value) => `${Math.round(value)}px`}
+        ariaLabel="Title tracking"
+        onChange={(value) => writeTitleTracking(controller, clipId, value)}
+      />
       <TitleSegmentedRow
         label="Font case"
         groupLabel="Title font case"
@@ -1896,6 +1931,72 @@ export function TitleTextStyleControls({
         onSelect={(align) => writeTitleAlign(controller, clipId, align)}
         dataAttribute="data-title-align"
       />
+      <div className="flex flex-col gap-2">
+        <label className="flex items-center gap-1.5 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={shadow.enabled}
+            onChange={(e) => writeTitleShadowEnabled(controller, clipId, e.target.checked)}
+            aria-label="Title drop shadow"
+            className="accent-[var(--color-accent)]"
+          />
+          <span className="text-2xs text-text-muted uppercase tracking-wide">Drop shadow</span>
+        </label>
+        {shadow.enabled && (
+          <div className="flex flex-col gap-2 pl-0.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-2xs text-text-muted uppercase tracking-wide">Shadow color</label>
+              <input
+                type="color"
+                value={shadow.color.slice(0, 7)}
+                onChange={(e) => writeTitleShadowColor(controller, clipId, e.target.value)}
+                aria-label="Title shadow color"
+                className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
+              />
+            </div>
+            <GradeSlider
+              label="Opacity"
+              value={shadowOpacity}
+              min={TITLE_SHADOW_OPACITY_MIN}
+              max={TITLE_SHADOW_OPACITY_MAX}
+              step={0.01}
+              format={(value) => `${Math.round(value * 100)}%`}
+              ariaLabel="Title shadow opacity"
+              onChange={(value) => writeTitleShadowOpacity(controller, clipId, value)}
+            />
+            <GradeSlider
+              label="Offset X"
+              value={Math.max(TITLE_SHADOW_OFFSET_MIN, Math.min(TITLE_SHADOW_OFFSET_MAX, shadow.offsetX))}
+              min={TITLE_SHADOW_OFFSET_MIN}
+              max={TITLE_SHADOW_OFFSET_MAX}
+              step={1}
+              format={(value) => `${Math.round(value)}px`}
+              ariaLabel="Title shadow offset X"
+              onChange={(value) => writeTitleShadowOffset(controller, clipId, 'x', value)}
+            />
+            <GradeSlider
+              label="Offset Y"
+              value={Math.max(TITLE_SHADOW_OFFSET_MIN, Math.min(TITLE_SHADOW_OFFSET_MAX, shadow.offsetY))}
+              min={TITLE_SHADOW_OFFSET_MIN}
+              max={TITLE_SHADOW_OFFSET_MAX}
+              step={1}
+              format={(value) => `${Math.round(value)}px`}
+              ariaLabel="Title shadow offset Y"
+              onChange={(value) => writeTitleShadowOffset(controller, clipId, 'y', value)}
+            />
+            <GradeSlider
+              label="Blur"
+              value={Math.max(TITLE_SHADOW_BLUR_MIN, Math.min(TITLE_SHADOW_BLUR_MAX, shadow.blur))}
+              min={TITLE_SHADOW_BLUR_MIN}
+              max={TITLE_SHADOW_BLUR_MAX}
+              step={1}
+              format={(value) => `${Math.round(value)}px`}
+              ariaLabel="Title shadow blur"
+              onChange={(value) => writeTitleShadowBlur(controller, clipId, value)}
+            />
+          </div>
+        )}
+      </div>
     </div>
   );
 }
