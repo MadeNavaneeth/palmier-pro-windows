@@ -29,9 +29,13 @@
  *    places through placeCaptionCue directly and keeps exact cue timing,
  *    as upstream's importer does. Upstream also extends word-cycle word
  *    timing on resize; generated Windows title clips carry no per-word
- *    timings, so that half has no analogue here. Overlapping placements
- *    keep today's exact ranges (upstream resolves overlaps in the same
- *    pass; that pre-#510 behavior is not part of this slice).
+ *    timings, so that half has no analogue here. Overlaps resolve before
+ *    any gap closes (upstream's adjustedCaptionTiming, the pass #476
+ *    created and #506 refined): wider overlaps truncate the previous
+ *    caption at the next start, a one-frame rounding collision goes to
+ *    the shorter original caption, and same-frame starts keep every
+ *    caption at one-frame offsets — no caption is dropped. The SRT/VTT
+ *    importer keeps exact authored timing through placeCaptionCue.
  *
  * The whole placement — the new track and every cue — is ONE assignment:
  * one project mutation and one undo step, never a per-clip add.
@@ -133,13 +137,68 @@ export interface CaptionGapAdjustmentOptions {
 }
 
 /**
- * Upstream #510's adjustedCaptionTiming, adapted to frame placements:
- * sort by start (stable), extend each caption across a following gap of
- * at most `floor(closeGapSec * fps)` frames (upstream rounds the budget
- * down to whole frames), then hold only the final caption by up to the
- * same budget, capped at `timelineEndFrame`. A zero budget, a non-positive
- * fps, or gaps above the budget return the placements with every range
- * byte-identical. Negative gaps (overlapping placements) are left exact.
+ * Shift a placement to a new start while preserving its end frame
+ * (upstream's shiftStartPreservingEnd). A shift that would erase the
+ * placement falls back to one frame, like upstream.
+ */
+function shiftPlacementPreservingEnd<T extends { startFrame: Frame; durationFrames: Frame }>(
+  placement: T,
+  startFrame: Frame,
+): void {
+  const originalEnd = placement.startFrame + placement.durationFrames;
+  const duration = originalEnd - startFrame;
+  placement.startFrame = startFrame;
+  placement.durationFrames = duration > 0 ? clampFrame(duration, 1) : 1;
+}
+
+/**
+ * Resolve one overlapping pair the way upstream's adjustedCaptionTiming
+ * does (#476's pass, refined by #506): wider overlaps end the previous
+ * caption at the next start; a one-frame rounding collision goes to the
+ * shorter ORIGINAL caption (the next caption shifts to the previous end,
+ * preserving its own end); same-frame starts keep both captions, the
+ * previous capped to one frame and the next shifted one frame later.
+ * No caption is dropped. Word-timing rebasing has no analogue here
+ * because generated placements carry no per-word timings.
+ */
+function resolvePlacementOverlap<T extends { startFrame: Frame; durationFrames: Frame }>(
+  previous: T,
+  next: T,
+  previousOriginalDuration: Frame,
+  nextOriginalDuration: Frame,
+): void {
+  const previousEnd = previous.startFrame + previous.durationFrames;
+  if (!(next.startFrame < previousEnd)) return;
+  if (next.startFrame <= previous.startFrame) {
+    // Preserve transcript order when starts quantize to the same frame.
+    previous.durationFrames = 1;
+    shiftPlacementPreservingEnd(next, previous.startFrame + 1);
+    return;
+  }
+  const overlap = previousEnd - next.startFrame;
+  if (overlap === 1 && previousOriginalDuration < nextOriginalDuration) {
+    // The shorter caption owns a one-frame rounding collision.
+    shiftPlacementPreservingEnd(next, previousEnd);
+    return;
+  }
+  // Wider overlaps (and one-frame ties, where the later caption wins)
+  // end at the next caption's authoritative start.
+  const duration = next.startFrame - previous.startFrame;
+  if (duration > 0) {
+    previous.durationFrames = clampFrame(duration, 1);
+  }
+}
+
+/**
+ * Upstream's adjustedCaptionTiming (#476, refined by #506 and #510),
+ * adapted to frame placements: sort by start (stable), resolve each
+ * overlap against its predecessor, extend each caption across a
+ * following gap of at most `floor(closeGapSec * fps)` frames
+ * (upstream rounds the budget down to whole frames), then hold only the
+ * final caption by up to the same budget, capped at
+ * `timelineEndFrame`. Overlap resolution runs even at a zero budget
+ * (upstream trims overlaps with gap closing disabled); with no overlap,
+ * an above-budget gap, and no hold room, every range is byte-identical.
  */
 export function adjustCaptionPlacements<T extends { startFrame: Frame; durationFrames: Frame }>(
   placements: readonly T[],
@@ -155,27 +214,33 @@ export function adjustCaptionPlacements<T extends { startFrame: Frame; durationF
   const maximumGapFrames = sec > 0 && Number.isFinite(fps) && fps > 0 && Number.isFinite(timelineEndFrame)
     ? Math.floor(sec * fps)
     : 0;
-  if (maximumGapFrames <= 0 || placements.length === 0) {
+  if (placements.length === 0) {
     return placements.map((placement) => ({ ...placement }));
   }
   const adjusted = [...placements]
     .sort((a, b) => a.startFrame - b.startFrame)
     .map((placement) => ({ ...placement }));
-  for (let i = 0; i + 1 < adjusted.length; i++) {
-    const current = adjusted[i]!;
-    const next = adjusted[i + 1]!;
-    const gap = next.startFrame - (current.startFrame + current.durationFrames);
-    if (gap > 0 && gap <= maximumGapFrames) {
-      current.durationFrames = clampFrame(next.startFrame - current.startFrame, 1);
+  // Upstream compares ORIGINAL durations when a one-frame collision is
+  // owned; a caption already resized as a predecessor keeps its original.
+  const originalDurations = adjusted.map((placement) => placement.durationFrames);
+  for (let i = 1; i < adjusted.length; i++) {
+    const previous = adjusted[i - 1]!;
+    const next = adjusted[i]!;
+    resolvePlacementOverlap(
+      previous,
+      next,
+      originalDurations[i - 1]!,
+      originalDurations[i]!,
+    );
+    if (maximumGapFrames > 0) {
+      const gap = next.startFrame - (previous.startFrame + previous.durationFrames);
+      if (gap > 0 && gap <= maximumGapFrames) {
+        previous.durationFrames = clampFrame(next.startFrame - previous.startFrame, 1);
+      }
     }
   }
-  const last = adjusted[adjusted.length - 1]!;
-  // The hold never applies to a final caption that overlaps an earlier
-  // one: overlapping placements keep exact ranges, gaps included. (The
-  // gap-close loop above already only touches positive gaps.)
-  const previousEnd = adjusted.slice(0, -1)
-    .reduce((end, p) => Math.max(end, p.startFrame + p.durationFrames), 0);
-  if (previousEnd <= last.startFrame) {
+  if (maximumGapFrames > 0) {
+    const last = adjusted[adjusted.length - 1]!;
     const lastEnd = last.startFrame + last.durationFrames;
     const hold = Math.min(maximumGapFrames, timelineEndFrame - lastEnd, MAX_FRAME - lastEnd);
     if (hold > 0) {
