@@ -1,31 +1,66 @@
 /**
- * MarkerIndexBrowser — review list for timeline markers (upstream PR #552's
- * MarkerBrowser).
+ * MarkerIndexBrowser - review list for timeline markers (upstream PR #552's
+ * MarkerBrowser, inside the timeline Index).
  *
  * Sorted by start frame, filterable by search text (name + comment) and by
  * review status. Clicking a row selects the marker and seeks the playhead to
- * its start, matching upstream's `select(seek: true)`; the row's Edit button
- * reopens the same popover the ruler uses so there is one editor path, not two.
+ * its start, matching upstream's `select(seek: true)` (which also dismisses
+ * clip and gap selection through `selectMarker`).
+ *
+ * Each row carries upstream's inline review controls, edited through the same
+ * single undoable marker update the ruler popover uses: color swatches, a
+ * status dot menu (open / review / resolved), scrub-free time and duration
+ * fields, an always-visible comment field, and delete. Name editing stays in
+ * the ruler popover upstream; here a double-click on the name renames inline
+ * so the browser remains a complete review surface without a second editor.
+ * Timing fields commit on blur or Enter (no live preview while typing, the
+ * same deliberate difference the popover documents).
  *
  * Rows show a composited thumbnail of the frame the marker sits on, fetched
  * from the preview compositor over IPC and cached per project revision in the
  * main process; the marker's color dot stands in until the pixels arrive.
+ *
+ * Keyboard: on the list, ArrowUp/ArrowDown/Home/End move between row jump
+ * buttons (the sister MediaGrid and command palette pattern), Enter seeks,
+ * and Escape clears the marker selection. Inside a field, Escape reverts the
+ * field. Deleting a row returns focus to the row that takes its place.
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Search, Flag } from 'lucide-react';
+import { Check, Flag, Search, Trash2 } from 'lucide-react';
 import type { MarkerStatus, TimelineMarker } from '../../../shared/editor/markers';
 import { useTimelineStore } from '../../store/timeline';
 import { frameToTimecode } from '../../../shared/utils/time';
 import { thumbnailSize } from '../../../shared/media/thumbnail';
 import { visibleTitleRasters } from '../../engine/title-raster-cache';
 import { visibleShapeRasters } from '../../engine/shape-raster-cache';
+import { parseMarkerDurationInput, parseMarkerFrameInput } from './marker-frame-input';
+import { MARKER_COLOR_SWATCHES } from './MarkerEditorPopover';
 
-function sortedMarkers(
-  markers: ReturnType<ReturnType<typeof useTimelineStore.getState>['controller']['getMarkers']>,
+type MarkerPatch = {
+  name?: string;
+  startFrame?: number;
+  durationFrames?: number;
+  color?: string;
+  comment?: string;
+  status?: MarkerStatus;
+};
+
+/** Status dot colors: upstream's pending yellow, warning orange, success green. */
+export const MARKER_STATUS_DOT_COLORS: Record<MarkerStatus, string> = {
+  open: '#eab308',
+  review: '#f97316',
+  resolved: '#22c55e',
+};
+
+export const MARKER_STATUSES: MarkerStatus[] = ['open', 'review', 'resolved'];
+
+/** The markers matching a search and status filter, in timeline order. */
+export function filterMarkerIndex(
+  markers: TimelineMarker[],
   query: string,
   status: MarkerStatus | null,
-): typeof markers {
+): TimelineMarker[] {
   const needle = query.trim().toLowerCase();
   return markers
     .filter((marker) => (status === null || marker.status === status)
@@ -36,6 +71,37 @@ function sortedMarkers(
     .sort((a, b) => a.startFrame - b.startFrame || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
+/** Select a marker and seek the playhead to its start (upstream rows). */
+export function jumpToMarker(
+  marker: TimelineMarker,
+  selectMarker: (markerId: string) => void,
+  setPlayhead: (frame: number) => void,
+): void {
+  selectMarker(marker.id);
+  setPlayhead(marker.startFrame);
+}
+
+/**
+ * Clamped row movement for ArrowUp/ArrowDown/Home/End, matching the command
+ * palette (no wrap-around). Returns the next row index, or the current one
+ * when the key is not a movement key.
+ */
+export function nextMarkerRowIndex(current: number, key: string, count: number): number {
+  if (count <= 0) return 0;
+  switch (key) {
+    case 'ArrowDown':
+      return Math.min(current + 1, count - 1);
+    case 'ArrowUp':
+      return Math.max(current - 1, 0);
+    case 'Home':
+      return 0;
+    case 'End':
+      return count - 1;
+    default:
+      return current;
+  }
+}
+
 export function MarkerIndexBrowser() {
   const markers = useTimelineStore((s) => s.controller.getMarkers());
   const fps = useTimelineStore((s) => s.getProjectFps());
@@ -43,43 +109,70 @@ export function MarkerIndexBrowser() {
   const selectMarker = useTimelineStore((s) => s.selectMarker);
   const setPlayhead = useTimelineStore((s) => s.setPlayhead);
   const deleteSelectedMarkers = useTimelineStore((s) => s.deleteSelectedMarkers);
+  const updateMarker = useTimelineStore((s) => s.updateMarker);
+  const clearMarkerSelection = useTimelineStore((s) => s.clearMarkerSelection);
   const selectedMarkerIds = useTimelineStore((s) => s.selectedMarkerIds);
 
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<MarkerStatus | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editName, setEditName] = useState('');
-  const [editComment, setEditComment] = useState('');
-  const [editStatus, setEditStatus] = useState<MarkerStatus>('open');
-  const updateMarker = useTimelineStore((s) => s.updateMarker);
+  const listRef = useRef<HTMLUListElement>(null);
 
-  const filtered = useMemo(() => sortedMarkers(markers, query, statusFilter), [markers, query, statusFilter]);
+  const filtered = useMemo(
+    () => filterMarkerIndex(markers, query, statusFilter),
+    [markers, query, statusFilter],
+  );
 
-  const jump = (marker: (typeof markers)[number]) => {
+  const jump = (marker: TimelineMarker) => jumpToMarker(marker, selectMarker, setPlayhead);
+
+  const focusJumpButton = (markerId: string) => {
+    listRef.current
+      ?.querySelector<HTMLButtonElement>(`[data-marker-jump="${CSS.escape(markerId)}"]`)
+      ?.focus();
+  };
+
+  const handleDelete = (marker: TimelineMarker) => {
+    // Focus lands on the row that takes this one's place (or the last row),
+    // so keyboard review after a delete does not drop to the page body.
+    const index = filtered.findIndex((entry) => entry.id === marker.id);
+    const successor = filtered[index + 1] ?? filtered[index - 1];
     selectMarker(marker.id);
-    setPlayhead(marker.startFrame);
+    deleteSelectedMarkers();
+    if (successor) {
+      requestAnimationFrame(() => focusJumpButton(successor.id));
+    } else {
+      requestAnimationFrame(() => listRef.current?.focus());
+    }
   };
 
-  const startEdit = (marker: (typeof markers)[number]) => {
-    setEditingId(marker.id);
-    setEditName(marker.name);
-    setEditComment(marker.comment);
-    setEditStatus(marker.status);
-  };
-
-  const commitEdit = () => {
-    if (!editingId) return;
-    const trimmed = editName.trim();
-    if (trimmed.length === 0) return;
-    updateMarker(editingId, { name: trimmed, comment: editComment, status: editStatus });
-    setEditingId(null);
+  // Arrow keys move between rows; they do nothing while typing in a field,
+  // whose own handler owns Enter/Escape. Escape on the list background
+  // clears the marker selection, as it does on the timeline.
+  const handleListKeyDown = (event: React.KeyboardEvent<HTMLUListElement>) => {
+    const target = event.target as HTMLElement;
+    if (target.closest('input, textarea, select')) return;
+    if (event.key === 'Escape') {
+      clearMarkerSelection();
+      return;
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') {
+      return;
+    }
+    const buttons = [...(listRef.current?.querySelectorAll<HTMLButtonElement>('[data-marker-jump]') ?? [])];
+    if (buttons.length === 0) return;
+    const activeIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const current = activeIndex < 0 ? 0 : activeIndex;
+    const next = nextMarkerRowIndex(current, event.key, buttons.length);
+    event.preventDefault();
+    buttons[next]?.focus();
+    buttons[next]?.scrollIntoView({ block: 'nearest' });
   };
 
   if (markers.length === 0) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
         <Flag size={18} className="text-text-muted" />
-        <p className="text-xs text-text-secondary">No markers yet — press M at the playhead to add one.</p>
+        <p className="text-xs font-medium text-text-secondary">No markers</p>
+        <p className="text-xs text-text-muted">Press M in the timeline to add a marker.</p>
       </div>
     );
   }
@@ -92,6 +185,12 @@ export function MarkerIndexBrowser() {
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && query.length > 0) {
+                event.stopPropagation();
+                setQuery('');
+              }
+            }}
             placeholder="Search markers"
             className="min-w-0 flex-1 bg-transparent text-xs text-text-primary outline-none placeholder:text-text-muted"
             aria-label="Search markers"
@@ -109,121 +208,394 @@ export function MarkerIndexBrowser() {
           <option value="resolved">Resolved</option>
         </select>
       </div>
+      <p aria-live="polite" className="sr-only">
+        {filtered.length} {filtered.length === 1 ? 'marker' : 'markers'} shown
+      </p>
 
       {filtered.length === 0 ? (
-        <p className="p-4 text-center text-xs text-text-muted">No markers match this filter.</p>
+        <p className="p-4 text-center text-xs text-text-muted">
+          {query.trim().length > 0 ? `No matches for "${query.trim()}".` : 'No markers match this filter.'}
+        </p>
       ) : (
-        <div className="flex-1 overflow-auto">
-          {filtered.map((marker) => {
-            const selected = selectedMarkerIds.has(marker.id);
-            const isEditing = editingId === marker.id;
-            const thumb = thumbnailSize(canvas.width, canvas.height, 36);
-            return (
-              <div
-                key={marker.id}
-                data-marker-row={marker.id}
-                data-selected={selected}
-                className={`flex items-center gap-2 border-b border-white/[0.06] px-2 py-1.5 transition ${selected ? 'bg-accent/15' : 'hover:bg-white/[0.04]'}`}
-              >
-                <MarkerThumb marker={marker} thumb={thumb} fps={fps} />
-                <button
-                  type="button"
-                  onClick={() => jump(marker)}
-                  className="min-w-0 flex-1 text-left"
-                  title={`${marker.name} — ${frameToTimecode(marker.startFrame, fps)}`}
-                >
-                  <span className="block truncate text-xs font-medium text-text-primary" style={{ color: marker.color }}>
-                    {marker.name}
-                  </span>
-                  <span className="block truncate font-mono text-[10px] text-text-muted">
-                    {frameToTimecode(marker.startFrame, fps)}
-                    {marker.durationFrames > 0 ? ` +${frameToTimecode(marker.durationFrames, fps)}` : ''}
-                    {marker.status !== 'open' ? ` · ${marker.status}` : ''}
-                    {marker.comment ? ` — ${marker.comment}` : ''}
-                  </span>
-                </button>
-
-                {isEditing ? (
-                  <div className="flex min-w-0 flex-1 flex-col gap-1">
-                    <div className="flex items-center gap-1">
-                      <input
-                        value={editName}
-                        onChange={(event) => setEditName(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter') commitEdit();
-                          if (event.key === 'Escape') setEditingId(null);
-                        }}
-                        placeholder="Marker name"
-                        autoFocus
-                        className="min-w-0 flex-1 rounded-sm border border-white/10 bg-surface-0 px-1.5 py-0.5 text-xs text-text-primary outline-none focus:border-accent/60"
-                        aria-label={`Name for ${marker.name}`}
-                      />
-                      <select
-                        value={editStatus}
-                        onChange={(event) => setEditStatus(event.target.value as MarkerStatus)}
-                        className="rounded-sm border border-white/10 bg-surface-0 px-1 py-0.5 text-xs text-text-primary outline-none"
-                        aria-label={`Status for ${marker.name}`}
-                      >
-                        <option value="open">Open</option>
-                        <option value="review">Review</option>
-                        <option value="resolved">Resolved</option>
-                      </select>
-                    </div>
-                    <textarea
-                      value={editComment}
-                      onChange={(event) => setEditComment(event.target.value)}
-                      placeholder="Notes"
-                      rows={2}
-                      className="w-full resize-none rounded-sm border border-white/10 bg-surface-0 px-1.5 py-1 text-xs text-text-primary outline-none focus:border-accent/60"
-                      aria-label={`Notes for ${marker.name}`}
-                    />
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={commitEdit}
-                        className="rounded bg-accent px-2 py-0.5 text-xs font-medium text-surface-0 hover:bg-accent-hover"
-                      >
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingId(null)}
-                        className="rounded px-1.5 py-0.5 text-xs text-text-muted hover:bg-white/10"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => startEdit(marker)}
-                      className="rounded px-1.5 py-0.5 text-xs text-text-muted hover:bg-white/10"
-                      title={`Change status for ${marker.name}`}
-                    >
-                      {marker.status}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        selectMarker(marker.id);
-                        deleteSelectedMarkers();
-                        if (editingId === marker.id) setEditingId(null);
-                      }}
-                      className="rounded px-1.5 py-0.5 text-xs text-red-400 hover:bg-red-500/10"
-                      title={`Delete ${marker.name}`}
-                    >
-                      Remove
-                    </button>
-                  </>
-                )}
-              </div>
-            );
-          })}
-        </div>
+        <ul
+          ref={listRef}
+          aria-label="Timeline markers"
+          tabIndex={-1}
+          onKeyDown={handleListKeyDown}
+          className="flex-1 overflow-auto outline-none"
+        >
+          {filtered.map((marker) => (
+            <MarkerIndexRow
+              key={marker.id}
+              marker={marker}
+              fps={fps}
+              thumb={thumbnailSize(canvas.width, canvas.height, 36)}
+              selected={selectedMarkerIds.has(marker.id)}
+              onJump={jump}
+              onSelect={selectMarker}
+              onDelete={handleDelete}
+              onUpdate={updateMarker}
+              onRestoreFocus={() => focusJumpButton(marker.id)}
+            />
+          ))}
+        </ul>
       )}
     </div>
+  );
+}
+
+interface MarkerIndexRowProps {
+  marker: TimelineMarker;
+  fps: number;
+  thumb: { width: number; height: number };
+  selected: boolean;
+  onJump: (marker: TimelineMarker) => void;
+  onSelect: (markerId: string) => void;
+  onDelete: (marker: TimelineMarker) => void;
+  onUpdate: (markerId: string, patch: MarkerPatch) => boolean;
+  onRestoreFocus: () => void;
+}
+
+function MarkerIndexRow({
+  marker,
+  fps,
+  thumb,
+  selected,
+  onJump,
+  onSelect,
+  onDelete,
+  onUpdate,
+  onRestoreFocus,
+}: MarkerIndexRowProps) {
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState(marker.name);
+  const nameCancelledRef = useRef(false);
+
+  const [timeDraft, setTimeDraft] = useState(() => frameToTimecode(marker.startFrame, fps));
+  const [timeFocused, setTimeFocused] = useState(false);
+  const [durationDraft, setDurationDraft] = useState(() =>
+    marker.durationFrames === 0 ? '' : (marker.durationFrames / fps).toFixed(1));
+  const [durationFocused, setDurationFocused] = useState(false);
+
+  const [commentDraft, setCommentDraft] = useState(marker.comment);
+  const [commentFocused, setCommentFocused] = useState(false);
+  const commentBaselineRef = useRef(marker.comment);
+
+  const [colorOpen, setColorOpen] = useState(false);
+  const [statusOpen, setStatusOpen] = useState(false);
+  const colorButtonRef = useRef<HTMLButtonElement>(null);
+  const statusButtonRef = useRef<HTMLButtonElement>(null);
+
+  // Keep unfocused fields in step with the stored marker (ripple moves,
+  // undo, Agent edits) without overwriting a draft being typed.
+  useEffect(() => {
+    if (!timeFocused) setTimeDraft(frameToTimecode(marker.startFrame, fps));
+  }, [marker.startFrame, fps, timeFocused]);
+  useEffect(() => {
+    if (!durationFocused) {
+      setDurationDraft(marker.durationFrames === 0 ? '' : (marker.durationFrames / fps).toFixed(1));
+    }
+  }, [marker.durationFrames, fps, durationFocused]);
+  useEffect(() => {
+    if (!commentFocused) {
+      setCommentDraft(marker.comment);
+      commentBaselineRef.current = marker.comment;
+    }
+  }, [marker.comment, commentFocused]);
+
+  const commitName = () => {
+    if (nameCancelledRef.current) {
+      nameCancelledRef.current = false;
+      setEditingName(false);
+      return;
+    }
+    const trimmed = nameDraft.trim();
+    setEditingName(false);
+    if (trimmed.length === 0 || trimmed === marker.name) {
+      setNameDraft(marker.name);
+    } else {
+      onUpdate(marker.id, { name: trimmed });
+    }
+    requestAnimationFrame(onRestoreFocus);
+  };
+
+  const commitTime = () => {
+    const parsed = parseMarkerFrameInput(timeDraft, fps);
+    if (parsed === null || parsed === marker.startFrame) {
+      setTimeDraft(frameToTimecode(marker.startFrame, fps));
+      return;
+    }
+    onUpdate(marker.id, { startFrame: parsed });
+  };
+
+  const commitDuration = () => {
+    const parsed = parseMarkerDurationInput(durationDraft, fps);
+    if (parsed === null || parsed === marker.durationFrames) {
+      setDurationDraft(marker.durationFrames === 0 ? '' : (marker.durationFrames / fps).toFixed(1));
+      return;
+    }
+    onUpdate(marker.id, { durationFrames: parsed });
+  };
+
+  const commitComment = () => {
+    if (commentDraft === marker.comment) return;
+    // The comment changed underneath this draft (another window or the
+    // Agent); keep the stored text rather than overwriting it blind.
+    if (marker.comment !== commentBaselineRef.current) {
+      setCommentDraft(marker.comment);
+      commentBaselineRef.current = marker.comment;
+      return;
+    }
+    onUpdate(marker.id, { comment: commentDraft });
+  };
+
+  const closeColor = (buttonRef: React.RefObject<HTMLButtonElement | null>) => {
+    setColorOpen(false);
+    requestAnimationFrame(() => buttonRef.current?.focus());
+  };
+  const closeStatus = () => {
+    setStatusOpen(false);
+    requestAnimationFrame(() => statusButtonRef.current?.focus());
+  };
+
+  return (
+    <li
+      data-marker-row={marker.id}
+      data-selected={selected}
+      onClick={(event) => {
+        // A click on the row background (not on a control) seeks, like
+        // upstream's row tap gesture.
+        if ((event.target as HTMLElement).closest('button, input, textarea, select')) return;
+        onJump(marker);
+      }}
+      onKeyDown={(event) => {
+        if ((event.target as HTMLElement).closest('input, textarea, select')) return;
+        if (event.key === 'Escape') {
+          if (colorOpen) {
+            event.stopPropagation();
+            closeColor(colorButtonRef);
+          } else if (statusOpen) {
+            event.stopPropagation();
+            closeStatus();
+          }
+        }
+      }}
+      className={`flex items-start gap-2 border-b border-white/[0.06] px-2 py-1.5 transition ${selected ? 'bg-accent/15' : 'hover:bg-white/[0.04]'}`}
+    >
+      <MarkerThumb marker={marker} thumb={thumb} fps={fps} />
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex items-center gap-1">
+          <button
+            ref={colorButtonRef}
+            type="button"
+            onClick={() => {
+              onSelect(marker.id);
+              setColorOpen((open) => !open);
+              setStatusOpen(false);
+            }}
+            className="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm hover:bg-white/10"
+            style={{ backgroundColor: marker.color }}
+            title={`Color for ${marker.name}`}
+            aria-label={`Color for ${marker.name}`}
+            aria-expanded={colorOpen}
+          />
+          {editingName ? (
+            <input
+              value={nameDraft}
+              autoFocus
+              onChange={(event) => setNameDraft(event.target.value)}
+              onBlur={commitName}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') commitName();
+                if (event.key === 'Escape') {
+                  event.stopPropagation();
+                  nameCancelledRef.current = true;
+                  setNameDraft(marker.name);
+                  setEditingName(false);
+                  requestAnimationFrame(onRestoreFocus);
+                }
+              }}
+              className="min-w-0 flex-1 rounded-sm border border-white/10 bg-surface-0 px-1 py-0.5 text-xs text-text-primary outline-none focus:border-accent/60"
+              aria-label={`Name for ${marker.name}`}
+            />
+          ) : (
+            <button
+              type="button"
+              data-marker-jump={marker.id}
+              onClick={() => onJump(marker)}
+              onDoubleClick={() => {
+                setNameDraft(marker.name);
+                nameCancelledRef.current = false;
+                setEditingName(true);
+              }}
+              className="min-w-0 flex-1 truncate text-left text-xs italic text-text-primary"
+              title={`${marker.name} - ${frameToTimecode(marker.startFrame, fps)} (double-click to rename)`}
+            >
+              {marker.name}
+            </button>
+          )}
+          <button
+            ref={statusButtonRef}
+            type="button"
+            onClick={() => {
+              onSelect(marker.id);
+              setStatusOpen((open) => !open);
+              setColorOpen(false);
+            }}
+            className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full hover:bg-white/10"
+            title={`Status: ${marker.status}`}
+            aria-label={`Status ${marker.status} for ${marker.name}. Change status`}
+            aria-expanded={statusOpen}
+          >
+            <span
+              className="h-2 w-2 rounded-full"
+              style={{ backgroundColor: MARKER_STATUS_DOT_COLORS[marker.status] }}
+            />
+          </button>
+          <button
+            type="button"
+            onClick={() => onDelete(marker)}
+            className="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm text-text-muted hover:bg-red-500/10 hover:text-red-400"
+            title="Delete marker"
+            aria-label={`Delete ${marker.name}`}
+          >
+            <Trash2 size={12} />
+          </button>
+        </div>
+
+        {colorOpen && (
+          <div
+            role="group"
+            aria-label={`Marker color for ${marker.name}`}
+            className="flex flex-wrap gap-1 rounded-sm border border-white/10 bg-surface-0 p-1"
+          >
+            {MARKER_COLOR_SWATCHES.map(({ color: swatch, label }) => (
+              <button
+                key={label}
+                type="button"
+                title={label}
+                aria-label={label}
+                aria-pressed={marker.color === swatch}
+                onClick={() => {
+                  if (marker.color !== swatch) onUpdate(marker.id, { color: swatch });
+                  closeColor(colorButtonRef);
+                }}
+                className={`flex h-5 w-5 items-center justify-center rounded-full border-2 transition ${marker.color === swatch ? 'scale-110 border-white' : 'border-transparent hover:border-white/40'}`}
+                style={{ backgroundColor: swatch }}
+              >
+                {marker.color === swatch && <Check size={11} className="text-white" />}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {statusOpen && (
+          <div
+            role="menu"
+            aria-label={`Status for ${marker.name}`}
+            className="flex items-center gap-1 rounded-sm border border-white/10 bg-surface-0 p-1"
+          >
+            {MARKER_STATUSES.map((status) => (
+              <button
+                key={status}
+                type="button"
+                role="menuitemradio"
+                aria-checked={marker.status === status}
+                onClick={() => {
+                  if (marker.status !== status) onUpdate(marker.id, { status });
+                  closeStatus();
+                }}
+                className={`flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[11px] capitalize transition ${marker.status === status ? 'bg-white/10 text-text-primary' : 'text-text-secondary hover:bg-white/[0.06]'}`}
+              >
+                <span
+                  className="h-2 w-2 rounded-full"
+                  style={{ backgroundColor: MARKER_STATUS_DOT_COLORS[status] }}
+                />
+                {status}
+                {marker.status === status && <Check size={11} />}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="flex items-center gap-1">
+          <input
+            value={timeDraft}
+            onChange={(event) => setTimeDraft(event.target.value)}
+            onFocus={() => setTimeFocused(true)}
+            onBlur={() => {
+              setTimeFocused(false);
+              commitTime();
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') commitTime();
+              if (event.key === 'Escape') {
+                event.stopPropagation();
+                setTimeDraft(frameToTimecode(marker.startFrame, fps));
+                (event.target as HTMLInputElement).blur();
+              }
+            }}
+            className="min-w-0 flex-1 rounded-sm border border-white/10 bg-surface-0 px-1.5 py-0.5 font-mono text-[11px] text-text-primary outline-none focus:border-accent/60"
+            aria-label={`Time for ${marker.name}`}
+            title="Start timecode or frames"
+          />
+          <input
+            value={durationDraft}
+            onChange={(event) => setDurationDraft(event.target.value)}
+            onFocus={() => setDurationFocused(true)}
+            onBlur={() => {
+              setDurationFocused(false);
+              commitDuration();
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') commitDuration();
+              if (event.key === 'Escape') {
+                event.stopPropagation();
+                setDurationDraft(
+                  marker.durationFrames === 0 ? '' : (marker.durationFrames / fps).toFixed(1),
+                );
+                (event.target as HTMLInputElement).blur();
+              }
+            }}
+            placeholder="-"
+            className="w-14 shrink-0 rounded-sm border border-white/10 bg-surface-0 px-1.5 py-0.5 font-mono text-[11px] text-text-primary outline-none placeholder:text-text-muted focus:border-accent/60"
+            aria-label={`Duration in seconds for ${marker.name}`}
+            title="Duration in seconds; empty is a point marker"
+          />
+        </div>
+
+        <textarea
+          value={commentDraft}
+          rows={2}
+          onChange={(event) => setCommentDraft(event.target.value)}
+          onFocus={() => {
+            commentBaselineRef.current = marker.comment;
+            setCommentDraft(marker.comment);
+            setCommentFocused(true);
+            onJump(marker);
+          }}
+          onBlur={() => {
+            setCommentFocused(false);
+            commitComment();
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+              commitComment();
+              (event.target as HTMLTextAreaElement).blur();
+            }
+            if (event.key === 'Escape') {
+              event.stopPropagation();
+              setCommentDraft(marker.comment);
+              commentBaselineRef.current = marker.comment;
+              (event.target as HTMLTextAreaElement).blur();
+            }
+          }}
+          placeholder="Add a comment"
+          className="w-full resize-none rounded-sm border border-white/10 bg-surface-0 px-1.5 py-1 text-xs text-text-primary outline-none placeholder:text-text-muted focus:border-accent/60"
+          aria-label={`Comments for ${marker.name}`}
+        />
+      </div>
+    </li>
   );
 }
 

@@ -8,6 +8,23 @@
  * mirror SMPTE: minutes and seconds below 60, frames below the project rate.
  */
 
+/**
+ * Parse a marker duration field: seconds (`1.5`), a timecode
+ * (`HH:MM:SS:FF`), or an empty field / `-` for a point marker (0 frames).
+ * This matches upstream's Index duration field, which shows seconds and a
+ * dash for point markers. Returns null for anything unusable.
+ */
+export function parseMarkerDurationInput(text: string, fps: number): number | null {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || trimmed === '-') return 0;
+  if (trimmed.includes(':')) return parseMarkerFrameInput(trimmed, fps);
+  if (fps <= 0) return null;
+  const seconds = Number(trimmed);
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  const frames = Math.round(seconds * fps);
+  return Number.isSafeInteger(frames) ? frames : null;
+}
+
 export function parseMarkerFrameInput(text: string, fps: number): number | null {
   const trimmed = text.trim();
   if (/^\d+$/.test(trimmed)) {

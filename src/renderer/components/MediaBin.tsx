@@ -5,7 +5,7 @@ import {
   Check,
   FileInput,
   Film,
-  Flag,
+  List,
   Folder,
   Grid2X2,
   Image as ImageIcon,
@@ -22,7 +22,7 @@ import {
 import { useProjectStore } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
 import { canExtractAudio, useMediaPanelStore } from '../store/media-panel';
-import { MarkerIndexBrowser } from './timeline/MarkerIndexBrowser';
+import { TimelineIndexBrowser } from './timeline/TimelineIndexBrowser';
 import { deriveTags } from '../../shared/media/tags';
 import {
   MEDIA_FOLDER_NAME_MAX_LENGTH,
@@ -61,11 +61,11 @@ function mediaOptionId(assetId: string): string {
   return `media-option-${assetId}`;
 }
 
-type PanelTab = 'media' | 'markers' | 'captions' | 'audio';
+type PanelTab = 'media' | 'index' | 'captions' | 'audio';
 
 const panelTabs = [
   { id: 'media' as const, label: 'Media', Icon: Folder },
-  { id: 'markers' as const, label: 'Markers', Icon: Flag },
+  { id: 'index' as const, label: 'Index', Icon: List },
   { id: 'captions' as const, label: 'Captions', Icon: Subtitles },
   { id: 'audio' as const, label: 'Audio', Icon: AudioLines },
 ];
@@ -439,8 +439,8 @@ export function MediaBin() {
             />
           )}
         </div>
-        ) : activeTab === 'markers' ? (
-        <MarkerIndexBrowser />
+        ) : activeTab === 'index' ? (
+        <TimelineIndexBrowser onOpenCaptions={() => setActiveTab('captions')} />
       ) : activeTab === 'captions' ? (
         <CaptionsPanel />
       ) : (
