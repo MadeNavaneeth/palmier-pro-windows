@@ -43,7 +43,20 @@ export interface CaptionPlanOptions {
   maxWordsPerCue?: number;
   /** Inter-word silence (sec) that forces a caption break. Default 0.6. */
   pauseBreakSec?: number;
+  /**
+   * Close-gaps budget (sec; upstream #510): a caption is extended across a
+   * following gap of at most this long, and the final generated caption is
+   * held for up to this long past its last word (capped at the timeline
+   * end). Default 0.5; 0 disables both. The option is carried here so every
+   * generation surface narrows it the same way; the frame-domain adjustment
+   * itself lives with placement in apply.ts, where fps and the pre-caption
+   * timeline end are known.
+   */
+  closeGapSec?: number;
 }
+
+/** Upstream CaptionGapSettings.default after PR #510 (was 0.25s). */
+export const CAPTION_CLOSE_GAP_DEFAULT_SEC = 0.5;
 
 const DEFAULTS = {
   maxCharsPerLine: 42,
@@ -62,6 +75,8 @@ export const CAPTION_PLAN_LIMITS = {
   maxLines: { min: 1, max: 4 },
   maxWordsPerCue: { min: 1, max: 20 },
   pauseBreakSec: { min: 0.1, max: 3 },
+  // Upstream CaptionGapSettings.maximumGapRange (0...2 seconds).
+  closeGapSec: { min: 0, max: 2 },
 } as const;
 
 export type CaptionPlanField = keyof typeof CAPTION_PLAN_LIMITS;
@@ -86,7 +101,7 @@ export function normalizeCaptionPlanOptions(
     if (value < min || value > max) continue;
     // Character/line/word budgets are counts; a fractional count would make
     // the packing math read "2.5 lines", so round to the nearest integer.
-    out[field] = field === 'pauseBreakSec' ? value : Math.round(value);
+    out[field] = field === 'pauseBreakSec' || field === 'closeGapSec' ? value : Math.round(value);
   }
   return out;
 }

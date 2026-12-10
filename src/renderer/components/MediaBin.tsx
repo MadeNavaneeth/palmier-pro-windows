@@ -1448,7 +1448,10 @@ function CaptionsPanel() {
         return;
       }
       if (outcome.status === 'cancelled') return;
-      const applied = applyCaptionCues(controller, outcome.cues, { assetId: activeAsset.id });
+      const applied = applyCaptionCues(controller, outcome.cues, {
+        assetId: activeAsset.id,
+        closeGapSec: normalizeCaptionPlanOptions(plan).closeGapSec,
+      });
       useProjectStore.getState().markDirty();
       setNotice({
         kind: 'ok',

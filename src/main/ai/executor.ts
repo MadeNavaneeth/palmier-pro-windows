@@ -3401,6 +3401,7 @@ export class ToolExecutor {
           ...(args.maxCharsPerLine !== undefined ? { maxCharsPerLine: args.maxCharsPerLine } : {}),
           ...(args.maxLines !== undefined ? { maxLines: args.maxLines } : {}),
           ...(args.pauseBreakSec !== undefined ? { pauseBreakSec: args.pauseBreakSec } : {}),
+          ...(args.closeGapSec !== undefined ? { closeGapSec: args.closeGapSec } : {}),
         });
         // Planning is the fast pure pass; the commit is the guarded step: it
         // revalidates the revision captured above, so a project edited during
@@ -3494,7 +3495,7 @@ export class ToolExecutor {
           if (preparedTl.status !== 'current') {
             return { success: false, error: staleError(preparedTl.status) };
           }
-          applied = applyCaptionPlacements(this.editor, placements);
+          applied = applyCaptionPlacements(this.editor, placements, { closeGapSec: planOptions.closeGapSec });
           previewText = placements[0]?.text ?? '';
           wordCount = [...timelineTranscriptions.values()].reduce((total, entry) => total + entry.words.length, 0);
           modelName = [...new Set([...timelineTranscriptions.values()].map((entry) => entry.model))].join(', ');
@@ -3509,7 +3510,7 @@ export class ToolExecutor {
           }
           // Anchored on the source asset, so cues land over the clip the speech
           // is in rather than at frame 0 (see shared/captions/apply.ts).
-          applied = applyCaptionCues(this.editor, prepared.cues, { assetId: asset!.id });
+          applied = applyCaptionCues(this.editor, prepared.cues, { assetId: asset!.id, closeGapSec: planOptions.closeGapSec });
           previewText = prepared.cues[0]?.text ?? '';
         }
 

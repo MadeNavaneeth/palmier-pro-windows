@@ -9,7 +9,7 @@ import { describe, it, expect } from 'vitest';
 import { EditorController } from '../editor/controller';
 import { MAX_FRAME } from '../utils/safe-number';
 import { TITLE_TEXT_MAX_LENGTH, sanitizeTitleText } from '../editor/title';
-import { applyCaptionCues } from './apply';
+import { adjustCaptionPlacements, applyCaptionCues } from './apply';
 
 /** A 30-minute podcast asset on track A1, the reported failure case. */
 function podcastAt(startFrame: number): { editor: EditorController; audioTrackId: string } {
@@ -75,12 +75,14 @@ describe('applyCaptionCues (#91/#39 wiring)', () => {
     ], { assetId: 'podcast' });
 
     // 30fps: 900 + [0s,2s) -> [900, 960); 900 + [600s,602s) -> [18900, 18960).
+    // The final cue then takes the upstream #510 trailing hold: +15 frames
+    // (0.5s at 30fps), with room to the 54900-frame timeline end.
     const clips = captionClips(editor, result.trackId);
     expect(clips.map((c) => c.startFrame)).toEqual([900, 18900]);
-    expect(clips.map((c) => c.durationFrames)).toEqual([60, 60]);
+    expect(clips.map((c) => c.durationFrames)).toEqual([60, 75]);
   });
 
-  it('places the same cues identically through the SRT importer', () => {
+  it('places the same cues through the SRT importer (exact timing, no #510 hold)', () => {
     const { editor } = podcastAt(900);
     const videoTrackId = editor.getTracks().find((t) => t.type === 'video')!.id;
     const srt = [
@@ -97,8 +99,12 @@ describe('applyCaptionCues (#91/#39 wiring)', () => {
     const frames = (ids: string[]) => ids
       .map((id) => editor.getClips().find((c) => c.id === id)!)
       .map((c) => [c.startFrame, c.durationFrames]);
+    // Generation timing (#510) is the one deliberate divergence: the final
+    // generated cue is held +15 frames while the importer keeps exact cue
+    // timing. Starts and every non-final range stay identical.
     expect(frames(captionClips(editor, transcriber.trackId).map((c) => c.id)))
-      .toEqual(frames(imported));
+      .toEqual([[900, 60], [18900, 75]]);
+    expect(frames(imported)).toEqual([[900, 60], [18900, 60]]);
   });
 
   it('keeps a source at frame 0 (and the playhead fallback) exactly as before', () => {
@@ -256,5 +262,95 @@ describe('applyCaptionCues (#91/#39 wiring)', () => {
     expect(editor.getClips()).toHaveLength(0);
     expect(editor.canUndo()).toBe(false);
     expect(notifications).toBe(0);
+  });
+});
+
+// ─── Generation timing (upstream PR #510) ─────────────────────────────────
+//
+// Upstream defaults the close-gaps budget to 0.5s (was 0.25s) and reuses it
+// as a trailing hold on the final generated caption, capped at the
+// pre-caption timeline end; 0 disables both. Budget frames floor like
+// upstream's maximumGapFrames. Windows generated title clips carry no
+// per-word timings, so upstream's word-cycle extension has no analogue.
+
+describe('generation timing (#510)', () => {
+  const at = (startFrame: number, durationFrames: number) => ({ startFrame, durationFrames });
+  const durations = (rows: Array<{ durationFrames: number }>) => rows.map((r) => r.durationFrames);
+
+  it.each([
+    // [gapFrames, closeGapSec, firstDuration, finalDuration] — upstream's
+    // closesOnlyGapsWithinTheFrameRoundedThreshold table at 30fps, with a
+    // timeline end far past the final cue so the hold is never capped.
+    [6, 0.25, 27, 28],
+    [7, 0.25, 28, 28],
+    [8, 0.25, 21, 28],
+    [6, 0, 21, 21],
+  ])('closes only gaps within the floored threshold (gap %i, %iss)', (gap, sec, first, last) => {
+    const rows = adjustCaptionPlacements(
+      [at(0, 21), at(21 + gap, 21)],
+      { closeGapSec: sec, fps: 30, timelineEndFrame: 1000 },
+    );
+    expect(durations(rows)).toEqual([first, last]);
+  });
+
+  it.each([
+    // [timelineEndFrame, closeGapSec, expectedDuration] — upstream's
+    // holdsTheFinalCaptionWithinTheTimeline table: full budget, capped at
+    // the timeline end, and disabled at zero.
+    [100, 0.5, 16],
+    [10, 0.5, 10],
+    [100, 0, 1],
+  ])('holds the final caption within the timeline (%i, %is)', (timelineEnd, sec, expected) => {
+    const rows = adjustCaptionPlacements(
+      [at(0, 1)],
+      { closeGapSec: sec, fps: 30, timelineEndFrame: timelineEnd },
+    );
+    expect(durations(rows)).toEqual([expected]);
+  });
+
+  it('is byte-identical when the rules do not trigger', () => {
+    const rows = [at(0, 21), at(100, 21)];
+    // Gap of 79 frames exceeds the 15-frame budget, and the final cue
+    // already ends at the timeline end, so nothing may move.
+    const adjusted = adjustCaptionPlacements(rows, {
+      closeGapSec: 0.5, fps: 30, timelineEndFrame: 121,
+    });
+    expect(adjusted).toEqual(rows);
+    expect(adjusted).not.toBe(rows);
+  });
+
+  it('falls back to the 0.5s upstream default for an unusable budget', () => {
+    const rows = adjustCaptionPlacements([at(0, 1)], {
+      closeGapSec: Number.NaN, fps: 30, timelineEndFrame: 100,
+    });
+    expect(durations(rows)).toEqual([16]);
+  });
+
+  it('leaves overlapping placements exact (negative gaps never close)', () => {
+    const rows = adjustCaptionPlacements(
+      [at(0, 30), at(20, 10)],
+      { closeGapSec: 0.5, fps: 30, timelineEndFrame: 30 },
+    );
+    expect(rows).toEqual([at(0, 30), at(20, 10)]);
+  });
+
+  it('applies gap closing on the generation path, capped by the timeline end', () => {
+    const editor = new EditorController();
+    const result = applyCaptionCues(editor, [
+      { startSec: 0, endSec: 0.7, text: 'one' },
+      { startSec: 0.9, endSec: 1.6, text: 'two' },
+    ]);
+    // Empty timeline: timeline end is 0, so only the 6-frame gap closes
+    // (21 -> 27 frames); the final hold is capped away entirely.
+    expect(captionClips(editor, result.trackId).map((c) => c.durationFrames)).toEqual([27, 21]);
+  });
+
+  it('keeps exact cue timing when closeGapSec is 0', () => {
+    const { editor } = podcastAt(900);
+    const result = applyCaptionCues(editor, [
+      { startSec: 0, endSec: 2, text: 'Welcome to episode one.' },
+      { startSec: 600, endSec: 602, text: 'Ten minutes in.' },
+    ], { assetId: 'podcast', closeGapSec: 0 });
+    expect(captionClips(editor, result.trackId).map((c) => c.durationFrames)).toEqual([60, 60]);
   });
 });
