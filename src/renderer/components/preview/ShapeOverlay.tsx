@@ -301,14 +301,19 @@ export function ShapeOverlay({
       ) {
         return false;
       }
-      // Displayed opacity in the GPU preview: the raster bakes the static
-      // alpha (drawSolid) and the compositor applies the effective
-      // track/fade opacity once more, so eligibility follows the product
-      // — a static-0 title stays invisible (and unclickable) even with a
-      // unity opacity track. Inverted fill is exempt: it difference-
-      // blends at full strength regardless of opacity.
-      return clip.titleFillMode === 'inverted'
-        || clip.opacity * effectiveAnimatedOpacity(clip, playhead) > 0.01;
+      // Displayed opacity in the GPU preview. Solid titles bake the static
+      // alpha in the raster (drawSolid) and the compositor applies the
+      // effective track/fade opacity once more, so eligibility follows
+      // the product — a static-0 solid title stays invisible (and
+      // unclickable) even with a unity opacity track. Footage fill
+      // bypasses drawSolid, so only the compositor application counts.
+      // Inverted fill is exempt: it difference-blends at full strength
+      // regardless of opacity.
+      if (clip.titleFillMode === 'inverted') return true;
+      const effective = effectiveAnimatedOpacity(clip, playhead);
+      return clip.titleFillMode === 'footage'
+        ? effective > 0.01
+        : clip.opacity * effective > 0.01;
     })
     .sort((a, b) => {
       const orderA = tracks.find((track) => track.id === a.trackId)?.order ?? 0;
