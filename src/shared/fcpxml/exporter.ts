@@ -620,11 +620,17 @@ function reportUnsupportedProperties(clip: Clip, unsupported: string[]): void {
   // Letter tracking + drop shadow (#330): upstream FCPXML transport carries
   // font/face/size/color/alignment/stroke only — neither field has an
   // FCPXML form upstream, so both are reported, never silently dropped.
-  // (drawtext export bakes these instead; see isAdvancedTitle.)
+  // (drawtext export bakes these instead; see isAdvancedTitle.) An authored
+  // text outline (agent nested style patch, also #330) is likewise not
+  // emitted by this exporter, so it is reported rather than dropped
+  // silently behind the generic Basic Title resource note.
   if (clip.type === 'title') {
     const lost: string[] = [];
     if (titleTrackingOf(clip) !== 0) lost.push('letter tracking');
     if (hasTitleShadow(clip)) lost.push('drop shadow');
+    if (clip.titleStrokeWidth && clip.titleStrokeWidth > 0 && clip.titleStrokeColor) {
+      lost.push('text outline');
+    }
     if (lost.length > 0) {
       unsupported.push(`Clip "${clip.id}" carries ${lost.join(' and ')}; FCPXML does not represent ${lost.length > 1 ? 'them' : 'it'}.`);
     }

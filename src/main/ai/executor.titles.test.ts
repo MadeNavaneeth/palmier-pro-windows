@@ -308,6 +308,179 @@ describe('set_title_text tool (R3)', () => {
     expect(updated.titleShadowColor).toBe('#00ff0040'); // subfields survive disabling
   });
 
+  it('applies a nested style patch on add_texts, mapped onto the flat stored fields (#330)', async () => {
+    const { editor, executor } = executorWithTracks();
+    const result = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Nested',
+        style: {
+          fontName: 'Georgia', fontSize: 72, bold: true, tracking: 12, lineSpacing: 10,
+          fontCase: 'uppercase', alignment: 'left', color: '#FC0', blur: 6,
+          outline: { enabled: true, width: 3, color: '#000' },
+          shadow: {
+            enabled: true, color: '#f00', opacity: 0.8,
+            offset: { x: 4, y: -6 }, blur: 18,
+          },
+          background: { enabled: true, color: '#112233', padding: { x: 24, y: 24 } },
+        },
+      }],
+    });
+    expect(result.success).toBe(true);
+    const clip = editor.getClips().find((c) => c.type === 'title')!;
+    expect(clip.titleFontFamily).toBe('Georgia');
+    expect(clip.titleSizeRatio).toBeCloseTo(72 / 1080, 4);
+    expect(clip.titleBold).toBe(true);
+    expect(clip.titleTracking).toBe(12);
+    expect(clip.titleLineSpacing).toBe(10);
+    // Upstream casing values map onto the Windows flat values.
+    expect(clip.titleFontCase).toBe('upper');
+    expect(clip.titleAlign).toBe('left');
+    // Three-digit hex expands and stores lowercase, like the flat forms.
+    expect(clip.titleColor).toBe('#ffcc00');
+    expect(clip.titleBlurRadius).toBe(6);
+    expect(clip.titleStrokeWidth).toBe(3);
+    expect(clip.titleStrokeColor).toBe('#000000');
+    expect(clip.titleShadowEnabled).toBe(true);
+    // Six-digit shadow color preserves the patched opacity (0.8 -> cc).
+    expect(clip.titleShadowColor).toBe('#ff0000cc');
+    expect(clip.titleShadowOffsetX).toBe(4);
+    expect(clip.titleShadowOffsetY).toBe(-6);
+    expect(clip.titleShadowBlur).toBe(18);
+    // Six-digit background color preserves the default box alpha (60% -> 99).
+    expect(clip.titleBackgroundColor).toBe('#11223399');
+    expect(clip.titleBackgroundPadding).toBe(24);
+  });
+
+  it('patches an existing title from the nested style, omitted fields keep current values (#330)', async () => {
+    const { editor, executor } = executorWithTracks();
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Patch me', startFrame: 0, durationFrames: 30 });
+    await executor.execute('set_title_text', {
+      clipId: id, tracking: 8, shadowEnabled: true, shadowOpacity: 0.25, fontCase: 'upper',
+    });
+    // Nested shadow color alone: six digits preserve the stored opacity,
+    // and tracking 0 clears - the same rules as the flat fields.
+    await executor.execute('set_title_text', {
+      clipId: id, style: { shadow: { color: '#00ff00' }, tracking: 0, fontCase: 'mixed' },
+    });
+    const patched = editor.getClips().find((c) => c.id === id)!;
+    expect(patched.titleShadowColor).toBe('#00ff0040');
+    expect(patched.titleShadowEnabled).toBe(true);
+    expect(patched.titleTracking).toBeUndefined();
+    expect(patched.titleFontCase).toBe('original');
+    // Alignment through the nested patch preserves the anchor point (#509).
+    await executor.execute('set_title_text', { clipId: id, x: 0.25 });
+    await executor.execute('set_title_text', { clipId: id, style: { alignment: 'left' } });
+    const anchored = editor.getClips().find((c) => c.id === id)!;
+    expect(anchored.titleAlign).toBe('left');
+    expect(anchored.x).toBeCloseTo(480);
+  });
+
+  it('lets nested style values win over flat fields on conflict (#330)', async () => {
+    const { editor, executor } = executorWithTracks();
+    await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Conflict',
+        color: '#111111', tracking: 5,
+        style: { color: '#222222', tracking: 9 },
+      }],
+    });
+    const clip = editor.getClips().find((c) => c.type === 'title')!;
+    expect(clip.titleColor).toBe('#222222');
+    expect(clip.titleTracking).toBe(9);
+  });
+
+  it('converts nested background and outline enabled flags onto flat presence (#330)', async () => {
+    const { editor, executor } = executorWithTracks();
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Box and stroke', startFrame: 0, durationFrames: 30 });
+    // Enabled alone stamps the upstream default box (black at 60%).
+    await executor.execute('set_title_text', { clipId: id, style: { background: { enabled: true } } });
+    expect(editor.getClips().find((c) => c.id === id)!.titleBackgroundColor).toBe('#00000099');
+    // Opacity wins over the color alpha, as upstream.
+    await executor.execute('set_title_text', {
+      clipId: id, style: { background: { color: '#ff0000', opacity: 0.5 } },
+    });
+    expect(editor.getClips().find((c) => c.id === id)!.titleBackgroundColor).toBe('#ff000080');
+    // A later six-digit color preserves the stored box opacity.
+    await executor.execute('set_title_text', { clipId: id, style: { background: { color: '#445566' } } });
+    expect(editor.getClips().find((c) => c.id === id)!.titleBackgroundColor).toBe('#44556680');
+    // Enabled false removes the box (Windows stores no separate flag).
+    await executor.execute('set_title_text', { clipId: id, style: { background: { enabled: false } } });
+    expect(editor.getClips().find((c) => c.id === id)!.titleBackgroundColor).toBeUndefined();
+
+    // Outline: enabled stamps the upstream defaults (width 4, black).
+    await executor.execute('set_title_text', { clipId: id, style: { outline: { enabled: true } } });
+    let clip = editor.getClips().find((c) => c.id === id)!;
+    expect(clip.titleStrokeWidth).toBe(4);
+    expect(clip.titleStrokeColor).toBe('#000000');
+    // Width 0 and enabled false both remove the width; the color survives.
+    await executor.execute('set_title_text', { clipId: id, style: { outline: { width: 0 } } });
+    expect(editor.getClips().find((c) => c.id === id)!.titleStrokeWidth).toBeUndefined();
+    // An explicit width 0 wins over the enabled default (never restored to 4).
+    await executor.execute('set_title_text', { clipId: id, style: { outline: { enabled: true, width: 0 } } });
+    expect(editor.getClips().find((c) => c.id === id)!.titleStrokeWidth).toBeUndefined();
+    await executor.execute('set_title_text', { clipId: id, style: { outline: { width: 7 } } });
+    await executor.execute('set_title_text', { clipId: id, style: { outline: { enabled: false } } });
+    clip = editor.getClips().find((c) => c.id === id)!;
+    expect(clip.titleStrokeWidth).toBeUndefined();
+    expect(clip.titleStrokeColor).toBe('#000000');
+  });
+
+  it('sources the footage matte from a nested style color (#330/#530)', async () => {
+    const { editor, executor } = executorWithTracks();
+    await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Matte',
+        fillMode: 'footage', style: { color: '#00ff00' },
+      }],
+    });
+    const clip = editor.getClips().find((c) => c.type === 'title')!;
+    expect(clip.titleFillMode).toBe('footage');
+    expect(clip.titleColor).toBe('#00ff00');
+  });
+
+  it('rejects unsupported or invalid nested style fields before any mutation (#330)', async () => {
+    const { editor, executor } = executorWithTracks();
+    // Upstream-only fields have no Windows stored field; the strict
+    // schema rejects them instead of silently dropping them.
+    const add = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Bad scale',
+        style: { widthScale: 1.5 },
+      }],
+    });
+    expect(add.success).toBe(false);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(0);
+
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Keep', startFrame: 0, durationFrames: 30 });
+    const before = { ...editor.getClips().find((c) => c.id === id)! };
+    // Asymmetric padding cannot be stored in the one symmetric field.
+    expect((await executor.execute('set_title_text', {
+      clipId: id, style: { background: { padding: { x: 20, y: 10 } } },
+    })).success).toBe(false);
+    // Out-of-range nested values fail at the same boundary as flat ones.
+    expect((await executor.execute('set_title_text', {
+      clipId: id, style: { shadow: { offset: { x: 201 } } },
+    })).success).toBe(false);
+    // Nested fontCase takes upstream values, not the flat spellings.
+    expect((await executor.execute('set_title_text', {
+      clipId: id, style: { fontCase: 'upper' },
+    })).success).toBe(false);
+    // Fractional outline widths would vanish in drawtext export (borderw
+    // rounds to 0), so the nested width is whole pixels only.
+    expect((await executor.execute('set_title_text', {
+      clipId: id, style: { outline: { width: 0.4 } },
+    })).success).toBe(false);
+    expect(editor.getClips().find((c) => c.id === id)).toMatchObject(before);
+  });
+
+  it('treats an empty nested style as the existing no-op update (#330)', async () => {
+    const { editor, executor } = executorWithTracks();
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Untouched', startFrame: 0, durationFrames: 30 });
+    const result = await executor.execute('set_title_text', { clipId: id, style: {} });
+    expect(result.success).toBe(true);
+    expect(result.data).toEqual({ updated: id, changed: false });
+    expect(editor.getClips().find((c) => c.id === id)!.text).toBe('Untouched');
+  });
   it('rejects out-of-range tracking and shadow values before any mutation (#330)', async () => {
     const { editor, executor } = executorWithTracks();
     const add = await executor.execute('add_texts', {
