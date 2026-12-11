@@ -68,7 +68,11 @@ describe('Agent chat stacking (upstream PR #558)', () => {
 
     // The list scrolls in its own box between the header and the composer:
     // a sibling in the column flex, never an absolutely positioned layer.
-    expect(html).toContain('min-h-0 flex-1 space-y-3 overflow-y-auto p-3');
+    // The scroll box itself opens after the header and before the first
+    // message, so the header cannot drift inside the scrolling area.
+    const scrollBox = html.indexOf('min-h-0 flex-1 space-y-3 overflow-y-auto p-3');
+    expect(scrollBox).toBeGreaterThan(header);
+    expect(scrollBox).toBeLessThan(firstMessage);
     expect(html.indexOf('second message')).toBeLessThan(html.indexOf('Ask Palmier Agent'));
     expect(html).not.toContain('absolute');
   });
