@@ -3,6 +3,7 @@ import {
   Bot,
   ChevronDown,
   Columns3,
+  Languages,
   PanelLeft,
   PanelRight,
   PanelsTopLeft,
@@ -34,6 +35,12 @@ import {
   appearanceInfo,
   type Appearance,
 } from '../lib/appearance';
+import { useTranslation } from '../lib/localization';
+import {
+  SUPPORTED_LOCALES,
+  localeDisplayName,
+  type LocalePreference,
+} from '../../shared/localization/localization';
 
 interface TitleBarProps {
   mediaVisible?: boolean;
@@ -119,6 +126,7 @@ export function TitleBar({
         )}
         <LayoutSwitcher />
         <ThemeSwitcher />
+        <LanguageSwitcher />
         <PanelArrangementMenu />
         {onToggleExport && (
           <button
@@ -205,6 +213,45 @@ function ThemeSwitcher() {
         {APPEARANCE_INFO.map((entry) => (
           <option key={entry.id} value={entry.id} className="bg-surface-2 text-text-primary">
             {entry.label}
+          </option>
+        ))}
+      </select>
+    </span>
+  );
+}
+
+/**
+ * Language switcher (upstream PR #431's General > Language row): follow
+ * the system languages or pick a supported locale explicitly. The row
+ * label and system entry localize through the catalogs; each language
+ * names itself (endonym), as upstream's displayName does. Unlike upstream
+ * the change applies immediately instead of after a restart, because the
+ * catalogs are bundled strings and the store re-renders subscribers.
+ */
+function LanguageSwitcher() {
+  const preference = useUiStore((s) => s.languagePreference);
+  const setLanguagePreference = useUiStore((s) => s.setLanguagePreference);
+  const t = useTranslation();
+
+  return (
+    <span
+      className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-text-secondary hover:bg-white/[0.08] hover:text-text-primary"
+      data-language-switcher
+    >
+      <Languages size={14} strokeWidth={1.7} aria-hidden="true" />
+      <select
+        value={preference}
+        onChange={(event) => setLanguagePreference(event.target.value as LocalePreference)}
+        aria-label={t('Language')}
+        title={t('Language for the editor UI')}
+        className="cursor-pointer bg-transparent text-[11px] text-inherit outline-none"
+      >
+        <option value="system" className="bg-surface-2 text-text-primary">
+          {t('System Language')}
+        </option>
+        {SUPPORTED_LOCALES.map((locale) => (
+          <option key={locale} value={locale} className="bg-surface-2 text-text-primary">
+            {localeDisplayName(locale)}
           </option>
         ))}
       </select>
