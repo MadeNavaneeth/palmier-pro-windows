@@ -9,7 +9,7 @@ import { describe, it, expect } from 'vitest';
 import { EditorController } from '../editor/controller';
 import { MAX_FRAME } from '../utils/safe-number';
 import { TITLE_TEXT_MAX_LENGTH, sanitizeTitleText } from '../editor/title';
-import { adjustCaptionPlacements, applyCaptionCues } from './apply';
+import { adjustCaptionPlacements, applyCaptionCues, resolveImportedCaptionPlacements } from './apply';
 
 /** A 30-minute podcast asset on track A1, the reported failure case. */
 function podcastAt(startFrame: number): { editor: EditorController; audioTrackId: string } {
@@ -101,7 +101,8 @@ describe('applyCaptionCues (#91/#39 wiring)', () => {
       .map((c) => [c.startFrame, c.durationFrames]);
     // Generation timing (#510) is the one deliberate divergence: the final
     // generated cue is held +15 frames while the importer keeps exact cue
-    // timing. Starts and every non-final range stay identical.
+    // timing for non-overlapping cues (its #518 pass resolves overlaps
+    // only). Starts and every non-final range stay identical here.
     expect(frames(captionClips(editor, transcriber.trackId).map((c) => c.id)))
       .toEqual([[900, 60], [18900, 75]]);
     expect(frames(imported)).toEqual([[900, 60], [18900, 60]]);
@@ -431,5 +432,31 @@ describe('generation timing (#510)', () => {
       { startSec: 600, endSec: 602, text: 'Ten minutes in.' },
     ], { assetId: 'podcast', closeGapSec: 0 });
     expect(captionClips(editor, result.trackId).map((c) => c.durationFrames)).toEqual([60, 60]);
+  });
+});
+
+// Import timing (upstream #518): same overlap pass as generation with the
+// budget at zero — no gap closing, no trailing hold — plus the Windows
+// ceiling re-clamp so a same-frame shift at MAX_FRAME - 1 cannot write a
+// start past the representable range.
+describe('resolveImportedCaptionPlacements (#518)', () => {
+  const at = (startFrame: number, durationFrames: number) => ({ startFrame, durationFrames });
+
+  it('does not close gaps or hold the final cue', () => {
+    // A 6-frame gap and a lone final cue both stay exact at a zero budget.
+    expect(resolveImportedCaptionPlacements([at(0, 21), at(27, 21)], 30))
+      .toEqual([at(0, 21), at(27, 21)]);
+    expect(resolveImportedCaptionPlacements([at(0, 1)], 30)).toEqual([at(0, 1)]);
+  });
+
+  it('re-clamps same-frame shifts at the frame ceiling', () => {
+    const rows = resolveImportedCaptionPlacements(
+      [at(MAX_FRAME - 1, 1), at(MAX_FRAME - 1, 1)],
+      30,
+    );
+    expect(rows).toEqual([at(MAX_FRAME - 1, 1), at(MAX_FRAME - 1, 1)]);
+    for (const row of rows) {
+      expect(row.startFrame + row.durationFrames).toBeLessThanOrEqual(MAX_FRAME);
+    }
   });
 });
