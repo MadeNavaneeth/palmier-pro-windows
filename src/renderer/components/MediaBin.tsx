@@ -49,12 +49,16 @@ import {
 } from '../../shared/captions/planner';
 import { WHISPER_LANGUAGES } from '../../shared/stt/languages';
 import {
+  DEFAULT_AUDIO_TRACK_VALUE,
   audioTrackSelectOptions,
   narrowAudioTracks,
   selectedAudioTrackIndex,
   trackSelectionStillValid,
   type AudioTrackChoice,
 } from '../lib/audio-track-picker';
+import { useTranslation, type TranslateFn } from '../lib/localization';
+import { translate } from '../../shared/localization/localization';
+import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 
 /** Minimum tile width in the media grid; must match the grid template below. */
 const MEDIA_TILE_MIN_WIDTH = 112;
@@ -68,10 +72,10 @@ function mediaOptionId(assetId: string): string {
 type PanelTab = 'media' | 'index' | 'captions' | 'audio';
 
 const panelTabs = [
-  { id: 'media' as const, label: 'Media', Icon: Folder },
-  { id: 'index' as const, label: 'Index', Icon: List },
-  { id: 'captions' as const, label: 'Captions', Icon: Subtitles },
-  { id: 'audio' as const, label: 'Audio', Icon: AudioLines },
+  { id: 'media' as const, label: 'Media' as MessageKey, Icon: Folder },
+  { id: 'index' as const, label: 'Index' as MessageKey, Icon: List },
+  { id: 'captions' as const, label: 'Captions' as MessageKey, Icon: Subtitles },
+  { id: 'audio' as const, label: 'Audio' as MessageKey, Icon: AudioLines },
 ];
 
 /**
@@ -93,8 +97,13 @@ export interface ImportResultState {
 const NO_IMPORT_RESULT: ImportResultState = { error: '', summary: '', notes: [] };
 
 /** "1 clip", "0 titles" — a count that reads as English. */
-function countOf(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? '' : 's'}`;
+function countOf(
+  count: number,
+  singularKey: MessageKey,
+  pluralKey: MessageKey,
+  t: TranslateFn,
+): string {
+  return t(count === 1 ? singularKey : pluralKey, { count });
 }
 
 /**
@@ -102,19 +111,26 @@ function countOf(count: number, noun: string): string {
  * document referenced that the panel could not resolve. Every counted noun takes
  * a singular form so one clip does not read "1 clips"; `offline` stays the
  * label it has always been ("2 offline", "1 offline") rather than a pluralised
- * noun, and stays out of the sentence entirely when it is zero.
+ * noun, and stays out of the sentence entirely when it is zero. The optional
+ * translator defaults to English so pure callers and tests keep the exact
+ * pre-localization wording; the panel passes its bound t().
  */
-export function formatImportSummary(result: ApplyFcpxmlResult, offline: number): string {
+export function formatImportSummary(
+  result: ApplyFcpxmlResult,
+  offline: number,
+  t: TranslateFn = (key, params) => translate(MESSAGES, 'en', key, params),
+): string {
   const parts = [
-    countOf(result.placedClips, 'clip'),
-    countOf(result.titles, 'title'),
-    countOf(result.tracksCreated, 'track'),
+    countOf(result.placedClips, '{count} clip', '{count} clips', t),
+    countOf(result.titles, '{count} title', '{count} titles', t),
+    countOf(result.tracksCreated, '{count} track', '{count} tracks', t),
   ];
-  if (offline > 0) parts.push(`${offline} offline`);
-  return `Imported: ${parts.join(', ')}.`;
+  if (offline > 0) parts.push(t('{count} offline', { count: offline }));
+  return t('Imported: {parts}.', { parts: parts.join(', ') });
 }
 
 export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {}) {
+  const t = useTranslation();
   const project = useTimelineStore((state) => state.project);
   const controller = useTimelineStore((state) => state.controller);
   const offlinePaths = useTimelineStore((state) => state.offlinePaths);
@@ -142,14 +158,14 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
       }
       const matched = Object.keys(byId).length;
       if (matched === 0) {
-        useMediaPanelStore.getState().setNotice('No matching files found in that folder.');
+        useMediaPanelStore.getState().setNotice(t('No matching files found in that folder.'));
         return;
       }
       controller.relinkAssetsBatch(byId);
       await refreshOfflineStatus();
       useMediaPanelStore
         .getState()
-        .setNotice(`Relinked ${matched} of ${offlineAssets.length} offline items.`);
+        .setNotice(t('Relinked {matched} of {total} offline items.', { matched, total: offlineAssets.length }));
     } finally {
       setScanning(false);
     }
@@ -191,7 +207,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
     // line and omission notes do not outlive it.
     setImportResult({
       ...NO_IMPORT_RESULT,
-      error: formatImportErrors(result.errors) || (result.success ? '' : 'No supported media files found.'),
+      error: formatImportErrors(result.errors) || (result.success ? '' : t('No supported media files found.')),
     });
   }
 
@@ -215,7 +231,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
     };
     if (!res.success || !res.plan) {
       if (!res.canceled) {
-        setImportResult({ ...NO_IMPORT_RESULT, error: res.error || 'Could not import the XML file.' });
+        setImportResult({ ...NO_IMPORT_RESULT, error: res.error || t('Could not import the XML file.') });
       }
       return;
     }
@@ -250,10 +266,10 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
     // to the same list.
     setImportResult({
       error: '',
-      summary: formatImportSummary(result, skipped),
+      summary: formatImportSummary(result, skipped, t),
       notes: res.plan.unsupported,
     });
-  }, []);
+  }, [t]);
 
   async function handleFileDrop(event: React.DragEvent<HTMLDivElement>) {
     if (!event.dataTransfer.types.includes('Files')) return;
@@ -267,7 +283,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
     if (paths.length === 0) {
       setImportResult({
         ...NO_IMPORT_RESULT,
-        error: 'Windows did not provide a readable path for the dropped file.',
+        error: t('Windows did not provide a readable path for the dropped file.'),
       });
       return;
     }
@@ -284,8 +300,8 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
             className="icon-button relative"
             data-active={activeTab === id}
             onClick={() => setActiveTab(id)}
-            title={label}
-            aria-label={label}
+            title={t(label)}
+            aria-label={t(label)}
           >
             {activeTab === id && <span className="absolute left-0 h-4 w-0.5 rounded-r bg-white/60" />}
             <Icon size={15} strokeWidth={1.7} />
@@ -321,13 +337,13 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
               className="flex h-7 items-center gap-1 rounded-md border border-white/15 px-2 text-[11px] font-medium text-text-secondary hover:bg-white/[0.08] hover:text-text-primary"
             >
               <Plus size={13} strokeWidth={1.8} />
-              Import
+              {t('Import')}
             </button>
             <button
               onClick={() => setGenerateOpen(true)}
               className="icon-button"
-              title="AI Generate media"
-              aria-label="AI Generate media"
+              title={t('AI Generate media')}
+              aria-label={t('AI Generate media')}
               data-generate-open
             >
               <Sparkles size={14} strokeWidth={1.7} />
@@ -335,13 +351,13 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
             <button
               onClick={handleImportXml}
               className="icon-button"
-              title="Import Final Cut XML"
-              aria-label="Import Final Cut XML"
+              title={t('Import Final Cut XML')}
+              aria-label={t('Import Final Cut XML')}
               data-import-xml
             >
               <FileInput size={14} strokeWidth={1.7} />
             </button>
-            <button className="icon-button" title="More media actions" aria-label="More media actions">
+            <button className="icon-button" title={t('More media actions')} aria-label={t('More media actions')}>
               <MoreHorizontal size={15} />
             </button>
           </div>
@@ -352,23 +368,23 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search"
+                placeholder={t('Search')}
                 className="min-w-0 flex-1 bg-transparent text-[11px] text-text-primary outline-none placeholder:text-text-muted"
               />
             </label>
-            <button className="icon-button" title="Grid view" aria-label="Grid view">
+            <button className="icon-button" title={t('Grid view')} aria-label={t('Grid view')}>
               <Grid2X2 size={14} />
             </button>
-            <button className="icon-button" title="Sort media" aria-label="Sort media">
+            <button className="icon-button" title={t('Sort media')} aria-label={t('Sort media')}>
               <ArrowDownUp size={14} />
             </button>
-            <button className="icon-button" title="Filter media" aria-label="Filter media">
+            <button className="icon-button" title={t('Filter media')} aria-label={t('Filter media')}>
               <ListFilter size={14} />
             </button>
           </div>
 
           <div className="flex h-6 shrink-0 items-center border-b border-white/10 px-2 text-[10px]">
-            <span className="font-semibold text-text-primary">Library</span>
+            <span className="font-semibold text-text-primary">{t('Library')}</span>
             <MediaLibraryCount visibleCount={mediaItems.length} />
             <ProxyModeToggle />
           </div>
@@ -384,7 +400,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
             {offlineAssets.length > 0 && (
             <div className="mb-2 flex items-center gap-2 border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-200">
               <span className="min-w-0 flex-1 truncate">
-                {offlineAssets.length} media offline
+                {t('{count} media offline', { count: offlineAssets.length })}
               </span>
               <button
                 type="button"
@@ -392,7 +408,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
                 disabled={scanning}
                 className="shrink-0 rounded border border-amber-400/50 px-1.5 py-0.5 text-[9px] font-medium hover:bg-amber-400/10 disabled:opacity-60"
               >
-                {scanning ? 'Scanning…' : 'Scan folder to relink'}
+                {scanning ? t('Scanning…') : t('Scan folder to relink')}
               </button>
             </div>
           )}
@@ -406,14 +422,14 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
                 </div>
                 <p className="text-[11px] font-medium text-text-secondary">
                   {query
-                    ? 'No matching media'
+                    ? t('No matching media')
                     : activeFolderId === null
-                      ? 'Import media to begin'
-                      : 'No media in this folder'}
+                      ? t('Import media to begin')
+                      : t('No media in this folder')}
                 </p>
                 {!query && activeFolderId === null && (
                   <p className="mt-1 max-w-48 text-[10px] leading-4 text-text-muted">
-                    Drop video, audio, or images here
+                    {t('Drop video, audio, or images here')}
                   </p>
                 )}
               </div>
@@ -426,8 +442,8 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
             <div className="pointer-events-none absolute inset-2 z-10 flex items-center justify-center rounded-md border border-dashed border-white/60 bg-surface-1/95 text-center shadow-2xl">
               <div>
                 <Upload size={22} className="mx-auto mb-2 text-accent" />
-                <p className="text-[12px] font-medium text-text-primary">Drop media to import</p>
-                <p className="mt-1 text-[10px] text-text-muted">Video, audio, and image files</p>
+                <p className="text-[12px] font-medium text-text-primary">{t('Drop media to import')}</p>
+                <p className="mt-1 text-[10px] text-text-muted">{t('Video, audio, and image files')}</p>
               </div>
             </div>
           )}
@@ -456,11 +472,16 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
 
 /** Item count plus the selection size, so bulk actions are legible (#409). */
 function MediaLibraryCount({ visibleCount }: { visibleCount: number }) {
+  const t = useTranslation();
   const selectedCount = useMediaPanelStore((state) => state.selection.selectedIds.length);
   return (
     <span className="ml-auto text-text-muted">
-      {selectedCount > 1 && <span className="text-text-secondary">{selectedCount} selected · </span>}
-      {visibleCount} {visibleCount === 1 ? 'item' : 'items'}
+      {selectedCount > 1 && (
+        <span className="text-text-secondary">
+          {t('{count} selected ·', { count: selectedCount })}{' '}
+        </span>
+      )}
+      {t(visibleCount === 1 ? '{count} item' : '{count} items', { count: visibleCount })}
     </span>
   );
 }
@@ -482,6 +503,7 @@ function FolderLayer({
   activeFolderId: string | null;
   onSelect: (folderId: string | null) => void;
 }) {
+  const t = useTranslation();
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
   const folders = project.mediaFolders ?? [];
@@ -552,7 +574,12 @@ function FolderLayer({
       if (result.movedAssetIds.length > 0) {
         const count = result.movedAssetIds.length;
         notice(
-          `Folder deleted — ${count} item${count === 1 ? '' : 's'} moved to the library root.`,
+          t(
+            count === 1
+              ? 'Folder deleted — {count} item moved to the library root.'
+              : 'Folder deleted — {count} items moved to the library root.',
+            { count },
+          ),
         );
       }
     } catch (err) {
@@ -577,9 +604,9 @@ function FolderLayer({
         onClick={() => onSelect(null)}
         aria-pressed={activeFolderId === null}
         className={chipCls(activeFolderId === null)}
-        title={`Library root — ${rootCount} item${rootCount === 1 ? '' : 's'} not in a folder`}
+        title={t(rootCount === 1 ? 'Library root — {count} item not in a folder' : 'Library root — {count} items not in a folder', { count: rootCount })}
       >
-        Unfiled
+        {t('Unfiled')}
         <span className="tabular-nums text-text-muted">{rootCount}</span>
       </button>
 
@@ -599,7 +626,7 @@ function FolderLayer({
                   if (event.key === 'Escape') setRenamingId(null);
                 }}
                 maxLength={MEDIA_FOLDER_NAME_MAX_LENGTH}
-                aria-label={`Rename folder ${folder.name}`}
+                aria-label={t('Rename folder {name}', { name: folder.name })}
                 className="h-5 w-32 rounded-md border border-accent/60 bg-surface-0 px-1.5 text-[10px] text-text-primary outline-none"
               />
             ) : (
@@ -613,7 +640,7 @@ function FolderLayer({
                 }}
                 aria-pressed={activeFolderId === folder.id}
                 className={chipCls(activeFolderId === folder.id)}
-                title={`${folder.name} — ${count} item${count === 1 ? '' : 's'} · double-click to rename`}
+                title={t(count === 1 ? '{name} — {count} item · double-click to rename' : '{name} — {count} items · double-click to rename', { name: folder.name, count })}
               >
                 <Folder size={11} strokeWidth={1.7} className="shrink-0" />
                 <span className="max-w-28 truncate">{folder.name}</span>
@@ -636,7 +663,7 @@ function FolderLayer({
                     }}
                     className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
                   >
-                    Rename
+                    {t('Rename')}
                   </button>
                   <button
                     role="menuitem"
@@ -646,7 +673,7 @@ function FolderLayer({
                     }}
                     className="block w-full px-2 py-1 text-left text-[10px] text-red-300 hover:bg-red-500/10"
                   >
-                    Delete
+                    {t('Delete')}
                   </button>
                 </div>
               </>
@@ -666,8 +693,8 @@ function FolderLayer({
             if (event.key === 'Escape') setCreating(false);
           }}
           maxLength={MEDIA_FOLDER_NAME_MAX_LENGTH}
-          placeholder="Folder name"
-          aria-label="New folder name"
+          placeholder={t('Folder name')}
+          aria-label={t('New folder name')}
           className="h-5 w-32 rounded-md border border-accent/60 bg-surface-0 px-1.5 text-[10px] text-text-primary outline-none placeholder:text-text-muted"
         />
       ) : (
@@ -675,8 +702,8 @@ function FolderLayer({
           type="button"
           onClick={startCreate}
           className={chipCls(false) + ' w-8 justify-center'}
-          title="New folder"
-          aria-label="New folder"
+          title={t('New folder')}
+          aria-label={t('New folder')}
         >
           <Plus size={11} strokeWidth={1.8} />
         </button>
@@ -695,13 +722,18 @@ function FolderLayer({
           >
             <div className="border-b border-white/10 px-4 py-3">
               <h2 id="folder-delete-title" className="text-sm font-medium text-text-primary">
-                Delete “{pendingDelete.name}”?
+                {t('Delete “{name}”?', { name: pendingDelete.name })}
               </h2>
             </div>
             <div className="px-4 py-3 text-[11px] leading-5 text-text-secondary">
               {pendingDeleteCount > 0
-                ? `${pendingDeleteCount} item${pendingDeleteCount === 1 ? '' : 's'} move to the library root — media in the library is never deleted.`
-                : 'This folder is empty.'}
+                ? t(
+                    pendingDeleteCount === 1
+                      ? '{count} item move to the library root — media in the library is never deleted.'
+                      : '{count} items move to the library root — media in the library is never deleted.',
+                    { count: pendingDeleteCount },
+                  )
+                : t('This folder is empty.')}
             </div>
             <div className="flex items-center justify-end gap-2 border-t border-white/10 px-4 py-3">
               <button
@@ -710,14 +742,14 @@ function FolderLayer({
                 onClick={() => setPendingDelete(null)}
                 className="rounded px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-3"
               >
-                Cancel
+                {t('Cancel')}
               </button>
               <button
                 type="button"
                 onClick={confirmDelete}
                 className="rounded border border-red-500/50 px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10"
               >
-                Delete folder
+                {t('Delete folder')}
               </button>
             </div>
           </div>
@@ -735,6 +767,7 @@ function FolderLayer({
  * selection instead of leaving stale ids behind.
  */
 function MediaGrid({ items, fps }: { items: MediaAsset[]; fps: number }) {
+  const t = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const publishVisibleItems = useMediaPanelStore((state) => state.publishVisibleItems);
   const moveSelection = useMediaPanelStore((state) => state.moveSelection);
@@ -835,7 +868,7 @@ function MediaGrid({ items, fps }: { items: MediaAsset[]; fps: number }) {
       ref={containerRef}
       id="media-library-listbox"
       role="listbox"
-      aria-label="Media library"
+      aria-label={t('Media library')}
       aria-multiselectable
       aria-activedescendant={anchorId ? mediaOptionId(anchorId) : undefined}
       tabIndex={0}
@@ -860,6 +893,7 @@ function MediaGrid({ items, fps }: { items: MediaAsset[]; fps: number }) {
  * playhead is the default landing frame.
  */
 function SourcePlaceStrip() {
+  const t = useTranslation();
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
   const selectedIds = useMediaPanelStore((s) => s.selection.selectedIds);
@@ -921,7 +955,7 @@ function SourcePlaceStrip() {
       useTimelineStore.setState({ selectedClipIds: new Set(placed.clipIds) });
       useMediaPanelStore.getState().setNotice(null);
     } else {
-      useMediaPanelStore.getState().setNotice('Cannot place on that track (locked or incompatible).');
+      useMediaPanelStore.getState().setNotice(t('Cannot place on that track (locked or incompatible).'));
     }
   }
 
@@ -947,31 +981,31 @@ function SourcePlaceStrip() {
               type="button"
               onClick={setInFromVideo}
               className="rounded border border-white/15 px-2 py-0.5 text-[9px] text-text-secondary hover:bg-white/10"
-              title="Set source In at the video's current position"
+              title={t("Set source In at the video's current position")}
             >
-              Set In here
+              {t('Set In here')}
             </button>
             <button
               type="button"
               onClick={setOutFromVideo}
               className="rounded border border-white/15 px-2 py-0.5 text-[9px] text-text-secondary hover:bg-white/10"
-              title="Set source Out at the video's current position"
+              title={t("Set source Out at the video's current position")}
             >
-              Set Out here
+              {t('Set Out here')}
             </button>
           </div>
         </div>
       )}
       <div className="flex flex-wrap items-center gap-1.5">
       <span className="text-[9px] font-semibold uppercase tracking-wide text-text-muted">
-        Source
+        {t('Source')}
       </span>
       <label className="flex items-center gap-1 text-[9px] text-text-secondary">
-        In
+        {t('In')}
         <input value={inSec} onChange={(e) => setInSec(e.target.value)} className={inputCls} inputMode="decimal" />
       </label>
       <label className="flex items-center gap-1 text-[9px] text-text-secondary">
-        Out
+        {t('Out')}
         <input
           value={outSec}
           onChange={(e) => setOutSec(e.target.value)}
@@ -984,17 +1018,17 @@ function SourcePlaceStrip() {
         value={mode}
         onChange={(e) => setMode(e.target.value as typeof mode)}
         className="rounded border border-white/15 bg-surface-0 px-1 py-0.5 text-[9px] text-text-primary outline-none"
-        aria-label="Placement mode"
+        aria-label={t('Placement mode')}
       >
-        <option value="overwrite">Overwrite</option>
-        <option value="insert">Insert</option>
-        <option value="append">Append</option>
+        <option value="overwrite">{t('Overwrite')}</option>
+        <option value="insert">{t('Insert')}</option>
+        <option value="append">{t('Append')}</option>
       </select>
       <select
         value={activeTrackId}
         onChange={(e) => setTrackId(e.target.value)}
         className="max-w-28 rounded border border-white/15 bg-surface-0 px-1 py-0.5 text-[9px] text-text-primary outline-none"
-        aria-label="Target track"
+        aria-label={t('Target track')}
       >
         {compatibleTracks.map((t) => (
           <option key={t.id} value={t.id}>{t.name}</option>
@@ -1005,7 +1039,7 @@ function SourcePlaceStrip() {
         onClick={handlePlace}
         className="ml-auto rounded border border-accent/50 px-2 py-0.5 text-[9px] font-medium text-text-primary hover:bg-accent/10"
       >
-        Place at playhead
+        {t('Place at playhead')}
       </button>
       </div>
     </div>
@@ -1017,6 +1051,7 @@ function SourcePlaceStrip() {
  * decoding, off forces originals. Persisted in the main process.
  */
 function ProxyModeToggle() {
+  const t = useTranslation();
   const [mode, setMode] = useState<'auto' | 'off'>('auto');
 
   useEffect(() => {
@@ -1035,24 +1070,25 @@ function ProxyModeToggle() {
         void window.palmier.media.setProxyMode(next);
       }}
       className="ml-auto rounded border border-white/15 bg-surface-0 px-1 py-0.5 text-[9px] text-text-secondary outline-none"
-      aria-label="Proxy decoding"
-      title="Proxy decoding: auto uses generated proxies for smoother scrubbing; off always decodes originals"
+      aria-label={t('Proxy decoding')}
+      title={t('Proxy decoding: auto uses generated proxies for smoother scrubbing; off always decodes originals')}
     >
-      <option value="auto">Proxy: auto</option>
-      <option value="off">Proxy: off</option>
+      <option value="auto">{t('Proxy: auto')}</option>
+      <option value="off">{t('Proxy: off')}</option>
     </select>
   );
 }
 
 /** One-line status for panel actions; click to dismiss. */
 function PanelNotice() {  const notice = useMediaPanelStore((state) => state.notice);
+  const t = useTranslation();
   const setNotice = useMediaPanelStore((state) => state.setNotice);
   if (!notice) return null;
   return (
     <button
       type="button"
       onClick={() => setNotice(null)}
-      title="Click to dismiss"
+      title={t('Click to dismiss')}
       className="mb-2 block w-full border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] text-amber-200"
     >
       {notice}
@@ -1112,13 +1148,14 @@ export function ImportOutcome({ result }: { result: ImportResultState }) {
  * dropped to make room.
  */
 export function FcpxmlImportNotes({ notes }: { notes: readonly string[] }) {
+  const t = useTranslation();
   if (notes.length === 0) return null;
   return (
     <div
       data-import-xml-notes
       className="mb-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-relaxed text-amber-300"
     >
-      <p>{`Not imported (${notes.length}):`}</p>
+      <p>{t('Not imported ({count}):', { count: notes.length })}</p>
       <ul className="mt-1 max-h-28 space-y-0.5 overflow-y-auto break-words pr-0.5">
         {notes.map((note, index) => (
           <li key={index}>{note}</li>
@@ -1190,19 +1227,22 @@ export function CaptionAudioTrackField({
   onChange: (value: string) => void;
   disabled: boolean;
 }) {
+  const t = useTranslation();
   if (tracks.length <= 1) return null;
   return (
-    <Field label="Audio track">
+    <Field label={t('Audio track')}>
       <select
         value={value}
         onChange={(event) => onChange(event.target.value)}
         disabled={disabled}
         data-caption-track
-        aria-label="Audio track"
+        aria-label={t('Audio track')}
         className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-[11px] text-text-primary focus:border-accent focus:outline-none"
       >
         {audioTrackSelectOptions(tracks).map((option) => (
-          <option key={option.value} value={option.value} className="bg-surface-2">{option.label}</option>
+          <option key={option.value} value={option.value} className="bg-surface-2">
+            {option.value === DEFAULT_AUDIO_TRACK_VALUE ? t('Default') : option.label}
+          </option>
         ))}
       </select>
     </Field>
@@ -1223,8 +1263,10 @@ export function resolveCaptionCloseGapSec(value: number | undefined): number {
     ?? CAPTION_CLOSE_GAP_DEFAULT_SEC;
 }
 
-function captionCloseGapAriaText(sec: number): string {
-  return sec === 0 ? '0 seconds, off. Gaps stay exact' : `${sec} seconds`;
+function captionCloseGapAriaText(sec: number, t: TranslateFn): string {
+  return sec === 0
+    ? t('0 seconds, off. Gaps stay exact')
+    : t('{seconds} seconds', { seconds: sec });
 }
 
 /**
@@ -1240,9 +1282,10 @@ export function CaptionCloseGapField({
   onChange: (value: number) => void;
   disabled: boolean;
 }) {
+  const t = useTranslation();
   const sec = resolveCaptionCloseGapSec(value);
   return (
-    <Field label="Close gaps">
+    <Field label={t('Close gaps')}>
       <div className="flex items-center gap-2">
         <input
           type="range"
@@ -1253,18 +1296,18 @@ export function CaptionCloseGapField({
           onChange={(event) => onChange(Number(event.target.value))}
           disabled={disabled}
           data-caption-close-gap
-          aria-label="Close gaps in seconds"
-          aria-valuetext={captionCloseGapAriaText(sec)}
+          aria-label={t('Close gaps in seconds')}
+          aria-valuetext={captionCloseGapAriaText(sec, t)}
           className="min-w-0 flex-1 accent-accent"
         />
         <span className="w-10 shrink-0 text-right text-[11px] tabular-nums text-text-primary">
-          {`${sec} s`}
+          {t('{sec} s', { sec })}
         </span>
       </div>
       <p className="mt-1 text-[10px] text-text-muted">
         {sec === 0
-          ? 'Off. Gaps stay exact.'
-          : 'Stretch captions across gaps up to this long. Set 0 to keep gaps exact.'}
+          ? t('Off. Gaps stay exact.')
+          : t('Stretch captions across gaps up to this long. Set 0 to keep gaps exact.')}
       </p>
     </Field>
   );
@@ -1285,12 +1328,13 @@ export function CaptionPreviewToggle({
   onChange: (value: boolean) => void;
   disabled: boolean;
 }) {
+  const t = useTranslation();
   return (
     <div className="flex items-center gap-2" data-caption-preview-toggle>
       {value
         ? <Eye size={13} aria-hidden="true" className="shrink-0 text-text-secondary" />
         : <EyeOff size={13} aria-hidden="true" className="shrink-0 text-text-secondary" />}
-      <span className="text-[11px] font-medium text-text-primary">Preview</span>
+      <span className="text-[11px] font-medium text-text-primary">{t('Preview')}</span>
       <span className="min-w-0 flex-1" />
       <input
         type="checkbox"
@@ -1298,8 +1342,8 @@ export function CaptionPreviewToggle({
         onChange={(event) => onChange(event.target.checked)}
         disabled={disabled}
         data-caption-preview-switch
-        aria-label="Preview captions over the timeline footage"
-        title="Preview captions over the timeline footage"
+        aria-label={t('Preview captions over the timeline footage')}
+        title={t('Preview captions over the timeline footage')}
         className="accent-[var(--color-accent)]"
       />
     </div>
@@ -1307,6 +1351,7 @@ export function CaptionPreviewToggle({
 }
 
 function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
+  const t = useTranslation();
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
   const candidates = project.media.filter(
@@ -1438,14 +1483,14 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
       const res = await window.palmier.media.downloadLocalModel(modelId) as {
         success: boolean; error?: string;
       };
-      if (!res.success) setNotice({ kind: 'error', message: res.error ?? 'Model download failed.' });
+      if (!res.success) setNotice({ kind: 'error', message: res.error ?? t('Model download failed.') });
     } catch (err) {
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       setDownloading(null);
       void refreshLocalStatus();
     }
-  }, [refreshLocalStatus]);
+  }, [refreshLocalStatus, t]);
 
   const downloadBinary = useCallback(async () => {
     setDownloading({ kind: 'binary', receivedBytes: 0, totalBytes: null, ratio: null });
@@ -1454,14 +1499,14 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
       const res = await window.palmier.media.downloadLocalBinary() as {
         success: boolean; error?: string;
       };
-      if (!res.success) setNotice({ kind: 'error', message: res.error ?? 'Binary download failed.' });
+      if (!res.success) setNotice({ kind: 'error', message: res.error ?? t('Binary download failed.') });
     } catch (err) {
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       setDownloading(null);
       void refreshLocalStatus();
     }
-  }, [refreshLocalStatus]);
+  }, [refreshLocalStatus, t]);
 
   const removeModel = useCallback(async (modelId: string) => {
     try {
@@ -1529,7 +1574,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
         if (!trackSelectionStillValid(audioTracks, fresh, trackIndex)) {
           setAudioTracks(fresh);
           setAudioTrack('');
-          setNotice({ kind: 'error', message: 'Audio tracks changed for this file - reselect the track.' });
+          setNotice({ kind: 'error', message: t('Audio tracks changed for this file - reselect the track.') });
           return;
         }
       }
@@ -1559,11 +1604,11 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
         // Supersession is reported as a cancellation; it is not an error the
         // user needs to see from the request that lost.
         if (res.cancelled) return;
-        setNotice({ kind: 'error', message: res.error ?? 'Transcription failed.' });
+        setNotice({ kind: 'error', message: res.error ?? t('Transcription failed.') });
         return;
       }
       if (!res.cues || res.cues.length === 0) {
-        setNotice({ kind: 'error', message: 'No speech detected in that asset.' });
+        setNotice({ kind: 'error', message: t('No speech detected in that asset.') });
         return;
       }
       // The revision captured at the start of the run is revalidated here,
@@ -1571,7 +1616,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
       // transcription ran discards the stale plan instead of overwriting it.
       const outcome = prep.commit(() => res.cues!);
       if (outcome.status === 'stale') {
-        setNotice({ kind: 'error', message: 'The timeline changed while transcribing; captions were not placed.' });
+        setNotice({ kind: 'error', message: t('The timeline changed while transcribing; captions were not placed.') });
         return;
       }
       if (outcome.status === 'cancelled') return;
@@ -1588,7 +1633,10 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
       }
       setNotice({
         kind: 'ok',
-        message: `Placed ${applied.count} caption clips on a new track${res.engine === 'local' ? ' (offline)' : ''}.`,
+        message:
+          res.engine === 'local'
+            ? t('Placed {count} caption clips on a new track (offline).', { count: applied.count })
+            : t('Placed {count} caption clips on a new track.', { count: applied.count }),
       });
     } catch (err) {
       if (!queue.isCurrent(prep)) return;
@@ -1601,7 +1649,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
         setRunProgress(null);
       }
     }
-  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer, audioTrack, audioTracks]);
+  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer, audioTrack, audioTracks, t]);
 
   const cancelRun = useCallback(() => {
     prepQueueRef.current?.cancel();
@@ -1611,7 +1659,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
   return (
     <div className="flex min-w-0 flex-1 flex-col">
       <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
-        Captions
+        {t('Captions')}
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-3" data-captions-panel>
         <CaptionPreviewToggle
@@ -1621,11 +1669,11 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
         />
         {candidates.length === 0 ? (
           <p className="text-[11px] text-text-muted">
-            Add an audio or video asset to the library first.
+            {t('Add an audio or video asset to the library first.')}
           </p>
         ) : (
           <>
-            <Field label="Asset">
+            <Field label={t('Asset')}>
               <select
                 value={activeId}
                 onChange={(event) => setAssetId(event.target.value)}
@@ -1643,7 +1691,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
               onChange={setAudioTrack}
               disabled={busy}
             />
-            <Field label="Engine">
+            <Field label={t('Engine')}>
               <select
                 value={engine}
                 onChange={(event) => persistEngine(event.target.value as SttEngineChoice)}
@@ -1651,15 +1699,15 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                 data-stt-engine
                 className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-[11px] text-text-primary focus:border-accent focus:outline-none"
               >
-                <option value="auto" className="bg-surface-2">Auto (local when ready)</option>
-                <option value="local" className="bg-surface-2">Local — offline</option>
-                <option value="custom" className="bg-surface-2">Custom server</option>
-                <option value="cloud" className="bg-surface-2">Cloud (BYOK)</option>
+                <option value="auto" className="bg-surface-2">{t('Auto (local when ready)')}</option>
+                <option value="local" className="bg-surface-2">{t('Local — offline')}</option>
+                <option value="custom" className="bg-surface-2">{t('Custom server')}</option>
+                <option value="cloud" className="bg-surface-2">{t('Cloud (BYOK)')}</option>
               </select>
             </Field>
             {showLocal && (
               <>
-                <Field label="Local model">
+                <Field label={t('Local model')}>
                   <select
                     value={localModel}
                     onChange={(event) => persistLocalModel(event.target.value)}
@@ -1669,19 +1717,21 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                   >
                     {(sttStatus?.models ?? [{ id: 'base', sizeLabel: '142 MB', downloaded: false }]).map((m) => (
                       <option key={m.id} value={m.id} className="bg-surface-2">
-                        {`${m.id} — ${m.sizeLabel}${m.downloaded ? ' (downloaded)' : ''}`}
+                        {m.downloaded
+                          ? t('{model} — {size} (downloaded)', { model: m.id, size: m.sizeLabel })
+                          : t('{model} — {size}', { model: m.id, size: m.sizeLabel })}
                       </option>
                     ))}
                   </select>
                 </Field>
                 <div className="flex items-center gap-2 text-[10px] text-text-muted" data-stt-local-state>
                   <span className="min-w-0 flex-1 truncate">
-                    {sttStatus == null && 'Checking local engine…'}
-                    {sttStatus != null && !sttStatus.binary.present && 'Local binary missing.'}
+                    {sttStatus == null && t('Checking local engine…')}
+                    {sttStatus != null && !sttStatus.binary.present && t('Local binary missing.')}
                     {sttStatus != null && sttStatus.binary.present && !(activeModelStatus?.downloaded ?? false)
-                      && `Binary ready — model "${localModel}" not downloaded.`}
+                      && t('Binary ready — model "{model}" not downloaded.', { model: localModel })}
                     {sttStatus != null && sttStatus.binary.present && (activeModelStatus?.downloaded ?? false)
-                      && `Ready offline (${localModel}).`}
+                      && t('Ready offline ({model}).', { model: localModel })}
                   </span>
                   {sttStatus != null && !sttStatus.binary.present && sttStatus.binary.download && (
                     <button
@@ -1691,7 +1741,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                       data-stt-download-binary
                       className="shrink-0 rounded border border-surface-3 px-1.5 py-0.5 font-medium text-text-secondary hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40"
                     >
-                      {downloading?.kind === 'binary' ? 'Downloading…' : `Download binary (${sttStatus.binary.download.sizeLabel})`}
+                      {downloading?.kind === 'binary' ? t('Downloading…') : t('Download binary ({size})', { size: sttStatus.binary.download.sizeLabel })}
                     </button>
                   )}
                   {sttStatus != null && sttStatus.binary.present && !(activeModelStatus?.downloaded ?? false) && (
@@ -1702,7 +1752,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                       data-stt-download-model
                       className="shrink-0 rounded border border-surface-3 px-1.5 py-0.5 font-medium text-text-secondary hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40"
                     >
-                      {downloading?.kind === 'model' ? 'Downloading…' : `Download (${activeModelStatus?.sizeLabel ?? ''})`}
+                      {downloading?.kind === 'model' ? t('Downloading…') : t('Download ({size})', { size: activeModelStatus?.sizeLabel ?? '' })}
                     </button>
                   )}
                   {sttStatus != null && (activeModelStatus?.downloaded ?? false) && (
@@ -1712,7 +1762,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                       disabled={busy || downloading !== null}
                       className="shrink-0 rounded border border-surface-3 px-1.5 py-0.5 font-medium text-text-secondary hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40"
                     >
-                      Remove
+                      {t('Remove')}
                     </button>
                   )}
                 </div>
@@ -1729,12 +1779,12 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                       onClick={() => void window.palmier.media.cancelLocalDownload().catch(() => {})}
                       className="shrink-0 rounded border border-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-text-secondary hover:bg-surface-2"
                     >
-                      Cancel
+                      {t('Cancel')}
                     </button>
                   </div>
                 )}
                 {sttStatus != null && !sttStatus.binary.present && !sttStatus.binary.download && (
-                  <Field label="Custom binary path (no prebuilt binary for this CPU)">
+                  <Field label={t('Custom binary path (no prebuilt binary for this CPU)')}>
                     <input
                       value={localBinaryPath}
                       onChange={(event) => setLocalBinaryPath(event.target.value)}
@@ -1751,14 +1801,14 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                 )}
               </>
             )}
-            <Field label="Language">
+            <Field label={t('Language')}>
               <select
                 value={language}
                 onChange={(event) => setLanguage(event.target.value)}
                 disabled={busy}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-[11px] text-text-primary focus:border-accent focus:outline-none"
               >
-                <option value="" className="bg-surface-2">Auto-detect</option>
+                <option value="" className="bg-surface-2">{t('Auto-detect')}</option>
                 {WHISPER_LANGUAGES.map((l) => (
                   <option key={l.code} value={l.code} className="bg-surface-2">{`${l.name} (${l.code})`}</option>
                 ))}
@@ -1766,7 +1816,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
             </Field>
             {showServer && (
               <>
-                <Field label="Custom server (optional, #287)">
+                <Field label={t('Custom server (optional, #287)')}>
                   <input
                     value={serverUrl}
                     onChange={(event) => setServerUrl(event.target.value)}
@@ -1777,12 +1827,12 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                     className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 font-mono text-[11px] text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
                   />
                 </Field>
-                <Field label="Server API key (optional)">
+                <Field label={t('Server API key (optional)')}>
                   <input
                     type="password"
                     value={serverKey}
                     onChange={(event) => setServerKey(event.target.value)}
-                    placeholder="Paste key if the server needs one"
+                    placeholder={t('Paste key if the server needs one')}
                     disabled={busy}
                     data-stt-server-key
                     className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 font-mono text-[11px] text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
@@ -1790,7 +1840,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                 </Field>
               </>
             )}
-            <Field label="Model (optional)">
+            <Field label={t('Model (optional)')}>
               <input
                 value={model}
                 onChange={(event) => setModel(event.target.value)}
@@ -1802,7 +1852,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
             </Field>
             <div className="flex items-end gap-2" data-caption-plan>
               <div className="flex-1">
-                <Field label="Words / caption">
+                <Field label={t('Words / caption')}>
                   <input
                     type="number"
                     min={CAPTION_PLAN_LIMITS.maxWordsPerCue.min}
@@ -1819,7 +1869,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                 </Field>
               </div>
               <div className="flex-1">
-                <Field label="Chars / line">
+                <Field label={t('Chars / line')}>
                   <input
                     type="number"
                     min={CAPTION_PLAN_LIMITS.maxCharsPerLine.min}
@@ -1836,7 +1886,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                 </Field>
               </div>
               <div className="flex-1">
-                <Field label="Lines">
+                <Field label={t('Lines')}>
                   <input
                     type="number"
                     min={CAPTION_PLAN_LIMITS.maxLines.min}
@@ -1879,7 +1929,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                 className="flex flex-1 items-center justify-center gap-1.5 rounded bg-accent px-3 py-1.5 text-xs font-medium text-surface-0 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {busy && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
-                {busy ? 'Transcribing…' : 'Generate captions'}
+                {busy ? t('Transcribing…') : t('Generate captions')}
               </button>
               {busy && (
                 <button
@@ -1888,7 +1938,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
                   data-transcribe-cancel
                   className="shrink-0 rounded border border-surface-3 px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-2"
                 >
-                  Cancel
+                  {t('Cancel')}
                 </button>
               )}
             </div>
@@ -1911,8 +1961,9 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
   );
 }
 
-function PanelPlaceholder({ tab }: { tab: Exclude<PanelTab, 'media'> }) {  const Icon = tab === 'captions' ? Subtitles : AudioLines;
-  const title = tab === 'captions' ? 'Captions' : 'Audio';
+function PanelPlaceholder({ tab }: { tab: Exclude<PanelTab, 'media'> }) {  const t = useTranslation();
+  const Icon = tab === 'captions' ? Subtitles : AudioLines;
+  const title = t(tab === 'captions' ? 'Captions' : 'Audio');
   return (
     <div className="flex min-w-0 flex-1 flex-col">
       <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
@@ -1934,6 +1985,7 @@ function PanelPlaceholder({ tab }: { tab: Exclude<PanelTab, 'media'> }) {  const
 function ArmedSwapBanner() {
   const armedSwap = useMediaPanelStore((state) => state.armedSwap);
   const cancelMediaSwap = useMediaPanelStore((state) => state.cancelMediaSwap);
+  const t = useTranslation();
   const project = useTimelineStore((s) => s.project);
   if (!armedSwap) return null;
   const clip = project.timeline.clips.find((candidate) => candidate.id === armedSwap.clipId);
@@ -1943,22 +1995,23 @@ function ArmedSwapBanner() {
       data-armed-swap-banner
     >
       <span className="min-w-0 flex-1 truncate">
-        Picking a replacement for{' '}
-        <span className="font-semibold">{clip?.label || clip?.assetId || 'clip'}</span> — click
-        media to swap, Esc to cancel
+        {t('Picking a replacement for')}{' '}
+        <span className="font-semibold">{clip?.label || clip?.assetId || t('clip')}</span>{' '}
+        {t('— click media to swap, Esc to cancel')}
       </span>
       <button
         type="button"
         onClick={cancelMediaSwap}
         className="shrink-0 rounded border border-accent/60 px-1.5 py-0.5 text-[9px] font-medium hover:bg-accent/20"
       >
-        Cancel
+        {t('Cancel')}
       </button>
     </div>
   );
 }
 
 function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
+  const t = useTranslation();
   const TypeIcon = item.type === 'video' ? Film : item.type === 'audio' ? Music2 : ImageIcon;
   const selectItem = useMediaPanelStore((state) => state.selectItem);
   const deleteSelection = useMediaPanelStore((state) => state.deleteSelection);
@@ -1995,7 +2048,7 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
         ...(typeof item.height === 'number' ? { assetHeight: item.height } : {}),
       }) as { success: boolean; description?: string; provider?: string; model?: string; error?: string };
       if (!res.success || typeof res.description !== 'string') {
-        setDescribeError(res.error ?? 'Description failed.');
+        setDescribeError(res.error ?? t('Description failed.'));
         return;
       }
       controller.setAssetDescription(item.id, res.description);
@@ -2003,8 +2056,8 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
       setMenuOpen(false);
       useMediaPanelStore.getState().setNotice(
         res.provider && res.model
-          ? `Described with ${res.provider} / ${res.model} — billed to your key.`
-          : 'Description saved.',
+          ? t('Described with {provider} / {model} — billed to your key.', { provider: res.provider, model: res.model })
+          : t('Description saved.'),
       );
     } catch (err) {
       setDescribeError(err instanceof Error ? err.message : String(err));
@@ -2026,7 +2079,9 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
 
   const selectedCount = useMediaPanelStore((state) => state.selection.selectedIds.length);
   const deleteLabel =
-    isSelected && selectedCount > 1 ? `Delete ${selectedCount} items` : 'Delete';
+    isSelected && selectedCount > 1
+      ? t('Delete {count} items', { count: selectedCount })
+      : t('Delete');
 
   // ─── Move to folder (#156) ───────────────────────────────────────────────
   // One menu action = one controller call: moveAssetsToFolder owns the undo
@@ -2052,12 +2107,19 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
       useProjectStore.getState().markDirty();
       const destination =
         folderId === null
-          ? 'the library root'
-          : `“${folders.find((folder) => folder.id === folderId)?.name ?? ''}”`;
+          ? t('the library root')
+          : t('“{name}”', { name: folders.find((folder) => folder.id === folderId)?.name ?? '' });
       const count = result.movedAssetIds.length;
       useMediaPanelStore
         .getState()
-        .setNotice(`Moved ${count} item${count === 1 ? '' : 's'} to ${destination}.`);
+        .setNotice(
+          t(
+            count === 1
+              ? 'Moved {count} item to {destination}.'
+              : 'Moved {count} items to {destination}.',
+            { count, destination },
+          ),
+        );
     } catch (err) {
       useMediaPanelStore.getState().setNotice(err instanceof Error ? err.message : String(err));
     }
@@ -2072,12 +2134,11 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
       .filter((asset): asset is MediaAsset => Boolean(asset))
       .filter(canExtractAudio);
   }, [isSelected, selectedCount, selectedIds, item.id, project.media]);
-  const extractLabel =
-    extracting
-      ? 'Extracting audio…'
-      : extractTargets.length > 1
-        ? `Extract audio from ${extractTargets.length} items`
-        : 'Extract audio';
+  const extractLabel = extracting
+    ? t('Extracting audio…')
+    : extractTargets.length > 1
+      ? t('Extract audio from {count} items', { count: extractTargets.length })
+      : t('Extract audio');
 
   async function handleExtractAudio() {
     setMenuOpen(false);
@@ -2097,7 +2158,7 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
     setMenuOpen(false);
     void window.palmier.media.generateProxy(item.id).then((res) => {
       if (res.success && (res as { started?: boolean }).started) {
-        useMediaPanelStore.getState().setNotice('Proxy generation started — the badge appears when it is ready.');
+        useMediaPanelStore.getState().setNotice(t('Proxy generation started — the badge appears when it is ready.'));
       } else if (!res.success && res.error) {
         useMediaPanelStore.getState().setNotice(res.error);
       }
@@ -2145,9 +2206,9 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
       title={
         swapVerdict
           ? swapVerdict.ok
-            ? `Click to swap this media in — ${item.filename}`
-            : `Not eligible: ${swapVerdict.reason}`
-          : `Drag onto the timeline to add - ${item.filename}`
+            ? t('Click to swap this media in — {filename}', { filename: item.filename })
+            : t('Not eligible: {reason}', { reason: swapVerdict.reason })
+          : t('Drag onto the timeline to add - {filename}', { filename: item.filename })
             + (item.startTimecode ? ` · TC ${item.startTimecode}` : '')
             + (item.aiDescription ? ` · ${item.aiDescription}` : '')
       }
@@ -2179,7 +2240,7 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
         {item.proxyPath && (
           <span
             className="absolute top-1 left-1 rounded-sm bg-sky-500/80 px-1 py-0.5 text-[8px] font-semibold uppercase text-white"
-            title="Proxy attached — exports use the original"
+            title={t('Proxy attached — exports use the original')}
             data-proxy-badge
           >
             PX
@@ -2216,13 +2277,13 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
                 onClick={() => setMoveMode(true)}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Move to folder
+                {t('Move to folder')}
               </button>
             )}
             {moveMode && (
               <>
                 <p className="px-2 py-1 text-[9px] font-semibold uppercase tracking-wide text-text-muted">
-                  Move {moveTargetIds.length > 1 ? `${moveTargetIds.length} items` : 'item'} to
+                  {moveTargetIds.length > 1 ? t('Move {count} items to', { count: moveTargetIds.length }) : t('Move item to')}
                 </p>
                 <button
                   role="menuitem"
@@ -2230,7 +2291,7 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
                   onClick={() => handleMove(null)}
                   className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10 disabled:cursor-default disabled:text-text-muted disabled:hover:bg-transparent"
                 >
-                  Library root
+                  {t('Library root')}
                 </button>
                 {folders.map((folder) => (
                   <button
@@ -2261,7 +2322,7 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
                 onClick={handleGenerateProxy}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Generate proxy
+                {t('Generate proxy')}
               </button>
             )}
             {isVideo && hasProxy && (
@@ -2270,7 +2331,7 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
                 onClick={handleRemoveProxy}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Remove proxy (use original)
+                {t('Remove proxy (use original)')}
               </button>
             )}
             {item.type !== 'audio' && (
@@ -2280,18 +2341,18 @@ function MediaCard({ item, fps }: { item: MediaAsset; fps: number }) {
                 onClick={() => void handleDescribe()}
                 title={
                   visionLabel
-                    ? `Describe with ${visionLabel} — billed to your key (one vision request)`
-                    : 'Describe with your AI provider — billed to your key (one vision request)'
+                    ? t('Describe with {provider} — billed to your key (one vision request)', { provider: visionLabel })
+                    : t('Describe with your AI provider — billed to your key (one vision request)')
                 }
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10 disabled:text-text-muted"
               >
                 {describing
-                  ? 'Describing…'
+                  ? t('Describing…')
                   : describeError
-                    ? 'Retry description'
+                    ? t('Retry description')
                     : item.aiDescription
-                      ? 'Refresh description'
-                      : 'Describe (AI)'}
+                      ? t('Refresh description')
+                      : t('Describe (AI)')}
               </button>
             )}
             {describeError && (
