@@ -55,6 +55,12 @@ import {
   trackSelectionStillValid,
   type AudioTrackChoice,
 } from '../lib/audio-track-picker';
+import {
+  beginTranscription,
+  endTranscription,
+  isTranscriptionRunning,
+  useTranscriptionRunning,
+} from '../lib/transcription-busy';
 
 /** Minimum tile width in the media grid; must match the grid template below. */
 const MEDIA_TILE_MIN_WIDTH = 112;
@@ -1318,6 +1324,10 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
   const [serverUrl, setServerUrl] = useState('');
   const [serverKey, setServerKey] = useState('');
   const [busy, setBusy] = useState(false);
+  // A transcription started elsewhere (the Index Transcript mode's
+  // Transcribe) also disables Generate here; this panel's own runs
+  // publish to the same flag in run() below.
+  const sharedTranscriptionRunning = useTranscriptionRunning();
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
   // Caption preview overlay (#511): session-only UI state. While this tab
   // is shown, the media panel itself is shown (upstream publishes only
@@ -1510,6 +1520,11 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
 
   const run = useCallback(async () => {
     if (!activeAsset) return;
+    // One transcription at a time across tabs: refuse to start over a
+    // run the Index tab started, then publish this run to the shared
+    // flag so its Transcribe button disables too. Settled in finally.
+    if (isTranscriptionRunning()) return;
+    beginTranscription();
     const queue = prepQueueRef.current!;
     const prep = queue.begin({ revision: useTimelineStore.getState().project.updatedAt });
     setBusy(true);
@@ -1594,6 +1609,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
       if (!queue.isCurrent(prep)) return;
       setNotice({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
+      endTranscription();
       // Only the newest run owns the busy/progress state; a superseded run
       // must not clear the spinner of the run that replaced it.
       if (queue.isCurrent(prep)) {
@@ -1874,7 +1890,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
             <div className="flex items-center gap-2">
               <button
                 onClick={() => void run()}
-                disabled={busy || !activeId}
+                disabled={busy || sharedTranscriptionRunning || !activeId}
                 data-transcribe-run
                 className="flex flex-1 items-center justify-center gap-1.5 rounded bg-accent px-3 py-1.5 text-xs font-medium text-surface-0 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
               >

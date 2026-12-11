@@ -40,9 +40,19 @@
  *
  * Rows show the row number, the start timecode, the "1.5s" duration label
  * and the cue text: upstream's shape plus the number, with the end of the
- * range in the row title. With no title clips on the timeline there is
- * nothing to browse, so the mode keeps the honest empty state from #149
- * and routes to the Captions tab.
+ * range in the row title. With no document at all there is nothing to
+ * browse, so the mode keeps the empty state from #149 and, since
+ * upstream PR #557, offers Transcribe there: the automatic speech track
+ * (earliest automatic transcription target on an audio track, the same
+ * resolvers #147/#154 use) runs the executor's transcript-only timeline
+ * transcribe, which remembers the session without placing captions, and
+ * the existing dominant-document load then browses it. Upstream reuses
+ * the Caption panel's Source controls for this; Windows adds no picker
+ * here, so choosing a library asset stays a Captions-tab action. The
+ * Captions tab remains reachable from the empty state for placed
+ * captions. The executor reads main's own timeline scope (the renderer
+ * does not sync its open nested timeline), so the action is offered on
+ * the main timeline only, matching the document adoption stamps below.
  *
  * Keyboard mirrors the Markers mode: ArrowUp/ArrowDown/Home/End move
  * between row buttons, Enter (the native button activation) seeks, Escape
@@ -51,10 +61,17 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Crosshair, Search, Subtitles } from 'lucide-react';
-import type { Clip, Timeline } from '../../../shared/types/project';
+import { Crosshair, Loader2, Search, Subtitles } from 'lucide-react';
+import type { Clip, MediaAsset, Timeline } from '../../../shared/types/project';
 import { useTimelineStore } from '../../store/timeline';
 import { frameToTimecode } from '../../../shared/utils/time';
+import { resolveAutomaticTranscriptionTargets } from '../../../shared/captions/transcript-session';
+import {
+  beginTranscription,
+  endTranscription,
+  useTranscriptionRunRevision,
+  useTranscriptionRunning,
+} from '../../lib/transcription-busy';
 
 /** One browsable caption row: a caption clip's text and timeline range. */
 export interface TranscriptIndexRow {
@@ -263,6 +280,114 @@ export function jumpToTranscriptRow(
 }
 
 /**
+ * The timeline track index the Index Transcribe action transcribes, or
+ * null when this timeline offers no such track. Upstream #557 detects
+ * the dominant speech track and reuses the Caption panel's Source
+ * controls; the Windows dominant document is the remembered session's
+ * scope track (#154), so the automatic choice reuses the resolvers that
+ * scope is built from: automatic transcription targets (#147), earliest
+ * first, restricted to audio tracks because the transcript-only
+ * timeline transcribe scopes to one audio track (a video clip with
+ * linked audio is already excluded by the automatic resolver in favour
+ * of its linked audio side). Speech that lives only on a video track
+ * returns null here: the Captions tab transcribes that asset instead,
+ * with placement, rather than this mode inventing a video-track scope.
+ */
+export function pickIndexTranscribeTrackIndex(
+  timeline: Pick<Timeline, 'tracks' | 'clips'>,
+  media: readonly MediaAsset[],
+): number | null {
+  const targets = resolveAutomaticTranscriptionTargets(timeline.clips, media);
+  for (const target of targets) {
+    const trackIndex = timeline.tracks.findIndex((track) => track.id === target.clip.trackId);
+    if (trackIndex >= 0 && timeline.tracks[trackIndex]!.type === 'audio') {
+      return trackIndex;
+    }
+  }
+  return null;
+}
+
+/** Outcome of one Index Transcribe run (see runIndexTranscribe). */
+export type IndexTranscribeResult =
+  | { ok: true; words: number }
+  | { ok: false; reason: 'busy' | 'no-track' | 'failed'; message: string };
+
+/**
+ * Run the default Index Transcribe over the editor executor seam: the
+ * same editor:execute channel the in-app agent uses, so the remembered
+ * TranscriptSession lands on the very executor that serves
+ * editor:get-transcript-document. transcriptOnly places no captions.
+ */
+export function executeIndexTranscribe(trackIndex: number): Promise<unknown> {
+  const execute = typeof window !== 'undefined' ? window.palmier?.editor?.execute : undefined;
+  if (typeof execute !== 'function') {
+    return Promise.reject(new Error('Transcription is not available here.'));
+  }
+  return execute('transcribe_audio', {
+    timelineTrackIndex: trackIndex,
+    transcriptOnly: true,
+  }) as Promise<unknown>;
+}
+
+/**
+ * One Index Transcribe run, narrowed for the panel: a run already in
+ * flight (this panel's or the Captions tab's, via the shared busy flag)
+ * and a timeline with no automatic audio track are refusals here, never
+ * a second engine run; the executor's own refusal or failure surfaces
+ * verbatim, as the Captions tab shows engine errors. A successful run
+ * reports its mapped word count so the panel can say when no speech was
+ * found on the timeline: the receipt's transcriptWords rows are the
+ * words mapped through the clips, while its words total counts whole
+ * source assets (a clip trimmed past its only speech reports source
+ * words but maps none).
+ */
+export async function runIndexTranscribe(args: {
+  trackIndex: number | null;
+  running: boolean;
+  transcribe: (trackIndex: number) => Promise<unknown>;
+}): Promise<IndexTranscribeResult> {
+  if (args.running) {
+    return { ok: false, reason: 'busy', message: 'A transcription is already running.' };
+  }
+  if (args.trackIndex === null) {
+    return {
+      ok: false,
+      reason: 'no-track',
+      message: 'No speech on an audio track to transcribe here.',
+    };
+  }
+  let result: unknown;
+  try {
+    result = await args.transcribe(args.trackIndex);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      reason: 'failed',
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+  const record = (typeof result === 'object' && result !== null ? result : {}) as {
+    success?: unknown;
+    error?: unknown;
+    data?: { words?: unknown; transcriptWords?: unknown };
+  };
+  if (record.success !== true) {
+    return {
+      ok: false,
+      reason: 'failed',
+      message: typeof record.error === 'string' && record.error.length > 0
+        ? record.error
+        : 'Transcription failed.',
+    };
+  }
+  if (Array.isArray(record.data?.transcriptWords)) {
+    return { ok: true, words: record.data.transcriptWords.length };
+  }
+  const words = record.data?.words;
+  return { ok: true, words: typeof words === 'number' && Number.isFinite(words) ? words : 0 };
+}
+
+/**
  * Clamped row movement for ArrowUp/ArrowDown/Home/End, the same no-wrap
  * rule as the Markers mode and the command palette.
  */
@@ -285,9 +410,16 @@ export function nextTranscriptRowIndex(current: number, key: string, count: numb
 export function TranscriptIndexBrowser({
   onOpenCaptions,
   dominantDocument: dominantDocumentProp,
+  transcribeTrack: transcribeTrackProp,
 }: {
   /** Switch the panel to the Captions tab (generation lives there). */
   onOpenCaptions?: () => void;
+  /**
+   * Run the transcript-only timeline transcribe for the Index empty
+   * state, by timeline track index. Defaults to the editor executor
+   * seam (executeIndexTranscribe); tests inject a fake.
+   */
+  transcribeTrack?: (trackIndex: number) => Promise<unknown>;
   /**
    * The dominant-speech document to browse first (upstream precedence).
    * When omitted the panel fetches it through the read-only
@@ -304,11 +436,39 @@ export function TranscriptIndexBrowser({
   const deselectAll = useTimelineStore((s) => s.deselectAll);
   const setPlayhead = useTimelineStore((s) => s.setPlayhead);
   const selectedClipIds = useTimelineStore((s) => s.selectedClipIds);
+  const media = useTimelineStore((s) => s.project.media) ?? [];
 
   const [query, setQuery] = useState('');
   const [sourceKey, setSourceKey] = useState<string | null>(null);
   const [fetchedDominant, setFetchedDominant] = useState<TranscriptIndexDocument | null>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  // In-Index Transcribe (#557): this panel's own run state plus the
+  // window-wide flag the Captions tab also publishes, so either tab's
+  // run disables this button. Settling any run advances the shared
+  // completion revision below, which reloads the dominant document (a
+  // transcript-only transcribe places no clips, so projectUpdatedAt
+  // does not move on its own).
+  const [transcribeRunning, setTranscribeRunning] = useState(false);
+  const [transcribeNotice, setTranscribeNotice] = useState<string | null>(null);
+  const sharedTranscribeRunning = useTranscriptionRunning();
+  // Completion revision of the shared busy flag: a transcript-only run
+  // moves no project stamp, so this panel reloads its document when a
+  // run settles - including one started before this instance mounted
+  // (the Index mode was switched away and back mid-run).
+  const runRevision = useTranscriptionRunRevision();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    // Setup restores the flag: development StrictMode replays effects
+    // (cleanup, then setup) without remounting.
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const transcribeTrackIndex = useMemo(
+    () => pickIndexTranscribeTrackIndex(timeline, media),
+    [timeline, media],
+  );
 
   // Refetch the dominant document on mount and whenever the project
   // or the active timeline changes under it (a placing transcribe lands
@@ -320,6 +480,12 @@ export function TranscriptIndexBrowser({
   // not know this window's active timeline.
   const projectUpdatedAt = useTimelineStore((s) => s.project.updatedAt);
   const activeTimelineId = useTimelineStore((s) => s.activeTimelineId);
+  // Main's executor reads its own timeline scope; the renderer's open
+  // nested timeline is never synced there, so a nested track index
+  // could resolve against the main timeline instead. Offer the action
+  // on the main timeline only (the dominant-document adoption stamps
+  // already reject a main-timeline session in a nested view).
+  const indexTranscribeTrackIndex = activeTimelineId === null ? transcribeTrackIndex : null;
   useEffect(() => {
     if (dominantDocumentProp !== undefined) return;
     setFetchedDominant(null);
@@ -340,7 +506,7 @@ export function TranscriptIndexBrowser({
     return () => {
       cancelled = true;
     };
-  }, [dominantDocumentProp, projectUpdatedAt, activeTimelineId]);
+  }, [dominantDocumentProp, projectUpdatedAt, activeTimelineId, runRevision]);
 
   const dominantDocument = dominantDocumentProp !== undefined ? dominantDocumentProp : fetchedDominant;
   const documents = useMemo(
@@ -413,19 +579,83 @@ export function TranscriptIndexBrowser({
     buttons[next]?.scrollIntoView({ block: 'nearest' });
   };
 
+  // In-Index Transcribe (#557): transcript-only, so no clips are placed
+  // and nothing in the project changes; the executor remembers the
+  // session (gated on the revision and document epoch it captured, so a
+  // timeline or document switch mid-run refuses instead of serving
+  // foreign rows) and the refresh below reloads its document. The run
+  // publishes to the shared busy flag, so the Captions tab's Generate
+  // button disables while it runs, and its runs disable this button.
+  // The executor path emits no
+  // progress events today, so the busy label and spinner are the whole
+  // progress signal, as on the Captions tab's cloud runs.
+  const runTranscribeForIndex = async () => {
+    if (transcribeRunning || sharedTranscribeRunning) return;
+    setTranscribeRunning(true);
+    setTranscribeNotice(null);
+    beginTranscription();
+    try {
+      const outcome = await runIndexTranscribe({
+        trackIndex: indexTranscribeTrackIndex,
+        running: false,
+        transcribe: transcribeTrackProp ?? executeIndexTranscribe,
+      });
+      if (!mountedRef.current) return;
+      if (outcome.ok) {
+        if (outcome.words === 0) {
+          setTranscribeNotice('Transcription finished, but no speech was detected on that track.');
+        }
+        // No refresh call here: the finally below settles the shared
+        // run, whose completion revision reloads the document.
+      } else {
+        setTranscribeNotice(outcome.message);
+      }
+    } finally {
+      endTranscription();
+      if (mountedRef.current) setTranscribeRunning(false);
+    }
+  };
+
   if (!sourceDocument) {
+    const transcribeDisabled = indexTranscribeTrackIndex === null
+      || transcribeRunning
+      || sharedTranscribeRunning;
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
         <Subtitles size={18} className="text-text-muted" />
         <p className="text-xs font-medium text-text-secondary">No transcript to browse yet</p>
         <p className="max-w-56 text-xs text-text-muted">
-          Generate captions in the Captions tab, then browse them here.
+          {activeTimelineId !== null
+            ? 'Open the main timeline to transcribe its speech here.'
+            : indexTranscribeTrackIndex !== null
+              ? 'Transcribe the speech on this timeline to browse it here. No captions will be added.'
+              : 'There is no speech on an audio track to transcribe here. Generate captions in the Captions tab, then browse them here.'}
         </p>
+        <button
+          type="button"
+          onClick={() => void runTranscribeForIndex()}
+          disabled={transcribeDisabled}
+          data-index-transcribe
+          className="mt-1 flex items-center gap-1.5 rounded bg-accent px-2.5 py-1 text-xs font-medium text-surface-0 hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {(transcribeRunning || sharedTranscribeRunning) && (
+            <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+          )}
+          {transcribeRunning ? 'Transcribing…' : 'Transcribe'}
+        </button>
+        {transcribeNotice && (
+          <p
+            role="status"
+            className="max-w-56 rounded border border-red-500/30 bg-red-500/10 px-2 py-1.5 text-left text-[10px] text-red-400"
+          >
+            {transcribeNotice}
+          </p>
+        )}
         {onOpenCaptions && (
           <button
             type="button"
             onClick={onOpenCaptions}
-            className="mt-1 rounded bg-accent px-2.5 py-1 text-xs font-medium text-surface-0 hover:bg-accent-hover"
+            className="text-xs font-medium text-text-secondary hover:text-text-primary"
           >
             Open Captions
           </button>
