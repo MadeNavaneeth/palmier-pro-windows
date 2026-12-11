@@ -205,3 +205,42 @@ describe('theme token contrast', () => {
     expect(contrastRatio(light['color-text-secondary'], light['color-surface-2'])).toBeGreaterThanOrEqual(4.5);
   });
 });
+
+describe('dark surface ladder (upstream PR #558)', () => {
+  // Upstream lifted each dark elevation step by 4 RGB points so editor
+  // panels read brighter while hover and active plates stayed a step above
+  // the new surface. This port's ladder is neutral grey rather than
+  // upstream's blue-grey, so the same +4 lift applies at every step and the
+  // gaps between steps are unchanged.
+  const DARK_LADDER = ['#0e0e0e', '#1a1a1a', '#222222', '#303030', '#3d3d3d'];
+  const LIGHT_LADDER = ['#ffffff', '#f6f5f3', '#ebe9e6', '#dbd9d5', '#c9c7c2'];
+  const SURFACES = [
+    'color-surface-0',
+    'color-surface-1',
+    'color-surface-2',
+    'color-surface-3',
+    'color-surface-4',
+  ];
+
+  function channel(token: string): number {
+    const { rgb } = parseColor(token);
+    expect(rgb[0]).toBe(rgb[1]);
+    expect(rgb[1]).toBe(rgb[2]);
+    return Math.round(rgb[0] * 255);
+  }
+
+  it('lifts every dark surface by the same step, keeping the ladder gaps', () => {
+    const { dark } = themeTokens();
+    expect(SURFACES.map((surface) => dark[surface])).toEqual(DARK_LADDER);
+
+    const steps = DARK_LADDER.map(channel);
+    const gaps = steps.slice(1).map((value, index) => value - steps[index]!);
+    // The pre-lift gaps (12, 8, 14, 13) survive the lift untouched.
+    expect(gaps).toEqual([12, 8, 14, 13]);
+  });
+
+  it('leaves the light surface values exactly as they were', () => {
+    const { light } = themeTokens();
+    expect(SURFACES.map((surface) => light[surface])).toEqual(LIGHT_LADDER);
+  });
+});

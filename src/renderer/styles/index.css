@@ -14,11 +14,15 @@
  */
 
 @theme {
-  --color-surface-0: #0a0a0a;
-  --color-surface-1: #161616;
-  --color-surface-2: #1e1e1e;
-  --color-surface-3: #2c2c2c;
-  --color-surface-4: #393939;
+  /* Dark surface ladder, lifted by 4 RGB points at every step (upstream
+     PR #558): panels read a little brighter while the gaps between steps —
+     and the hover/active plates that sit a step above them — stay put. The
+     light theme below keeps its own values; upstream left light mode alone. */
+  --color-surface-0: #0e0e0e;
+  --color-surface-1: #1a1a1a;
+  --color-surface-2: #222222;
+  --color-surface-3: #303030;
+  --color-surface-4: #3d3d3d;
   --color-accent: #f5efe4;
   --color-accent-hover: #ffffff;
   --color-accent-muted: #bdb7ae;
