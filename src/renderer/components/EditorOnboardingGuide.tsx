@@ -126,19 +126,22 @@ export function shouldShowEditorGuide(args: {
 }
 
 /**
- * Where a step's spotlight ring is anchored in the live editor. Panels are
- * the workspace regions App already tags; the elements inside panels carry
- * a tour anchor attribute. Detached or tab-hidden panels simply have no
- * usable frame, which the ring placement below handles as upstream does.
+ * Where a step's spotlight ring is anchored in the live editor. Each panel
+ * carries a tour anchor on its own content wrapper (tagged in App's panel
+ * regions), so a panel spotlights itself wherever it is docked: grouping
+ * Media under Inspector puts Media's wrapper inside the Inspector region,
+ * and the region frame would cover the wrong panel. Detached or
+ * tab-hidden panels simply have no usable frame, which the ring placement
+ * below handles as upstream does.
  */
 export function guideAnchorSelector(target: EditorGuideTarget): string {
   switch (target) {
-    case 'media': return '[data-panel-region="media"]';
+    case 'media': return '[data-tour-anchor="media"]';
     case 'import': return '[data-tour-anchor="import"]';
     case 'preview': return '[data-tour-anchor="preview"]';
     case 'timeline': return '[data-tour-anchor="timeline"]';
-    case 'inspector': return '[data-panel-region="inspector"]';
-    case 'agent': return '[data-panel-region="agent"]';
+    case 'inspector': return '[data-tour-anchor="inspector"]';
+    case 'agent': return '[data-tour-anchor="agent"]';
   }
 }
 
@@ -280,6 +283,8 @@ function sameRect(a: GuideRect | null, b: GuideRect | null): boolean {
 export function EditorOnboardingGuide() {
   const isLoaded = useProjectStore((s) => s.isLoaded);
   const panels = useUiStore((s) => s.panels);
+  const detached = useUiStore((s) => s.detached);
+  const groups = useUiStore((s) => s.groups);
   const [index, setIndex] = useState(0);
   // Read once at mount: the guide is mounted when the workspace opens a
   // project, so the storage facts at that moment decide. Dismissal writes
@@ -340,10 +345,11 @@ export function EditorOnboardingGuide() {
     }
   }, [visible, index, step]);
 
-  // Track the current target's frame: measure on step change, panel change,
-  // window resize and scroll, and whenever the anchor itself lays out —
-  // the analogue of upstream's anchorRevision recompute. The overlay is
-  // fixed-position, so measuring never feeds back into the layout.
+  // Track the current target's frame: measure on step change, panel
+  // visibility, grouping or detach change, window resize and scroll, and
+  // whenever the anchor itself lays out — the analogue of upstream's
+  // anchorRevision recompute. The overlay is fixed-position, so measuring
+  // never feeds back into the layout.
   useEffect(() => {
     if (!visible || !isLoaded || !step) return;
     const selector = guideAnchorSelector(step.target);
@@ -384,7 +390,7 @@ export function EditorOnboardingGuide() {
       window.removeEventListener('scroll', measure, true);
       observer?.disconnect();
     };
-  }, [visible, isLoaded, index, step, panels]);
+  }, [visible, isLoaded, index, step, panels, detached, groups]);
 
   if (!visible || !isLoaded || !step) return null;
 

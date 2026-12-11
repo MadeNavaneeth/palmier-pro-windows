@@ -23,6 +23,7 @@ const projectState = vi.hoisted(() => ({ isLoaded: true }));
 const uiState = vi.hoisted(() => ({
   panels: { media: true, inspector: true, agent: true, export: false },
   detached: [] as string[],
+  groups: [] as string[][],
   togglePanel: vi.fn(),
 }));
 
@@ -152,10 +153,12 @@ describe('EditorOnboardingGuide rendering', () => {
 });
 
 describe('guide anchors and host panels', () => {
-  it('anchors panels to their workspace regions and elements to their tour tags', () => {
-    expect(guideAnchorSelector('media')).toBe('[data-panel-region="media"]');
-    expect(guideAnchorSelector('inspector')).toBe('[data-panel-region="inspector"]');
-    expect(guideAnchorSelector('agent')).toBe('[data-panel-region="agent"]');
+  it('anchors each panel to its own content wrapper, wherever it is grouped', () => {
+    // Panel wrappers carry data-tour-anchor in App's regions, so a panel
+    // grouped under another region still spotlights only itself.
+    expect(guideAnchorSelector('media')).toBe('[data-tour-anchor="media"]');
+    expect(guideAnchorSelector('inspector')).toBe('[data-tour-anchor="inspector"]');
+    expect(guideAnchorSelector('agent')).toBe('[data-tour-anchor="agent"]');
     expect(guideAnchorSelector('import')).toBe('[data-tour-anchor="import"]');
     expect(guideAnchorSelector('preview')).toBe('[data-tour-anchor="preview"]');
     expect(guideAnchorSelector('timeline')).toBe('[data-tour-anchor="timeline"]');
