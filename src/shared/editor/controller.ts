@@ -72,6 +72,7 @@ import {
   DEFAULT_TITLE_STYLE,
   narrowTitleVariationClip,
   narrowTitleTrackingShadowClip,
+  narrowTitleTextAnimationClip,
   sanitizeTitleText,
 } from './title';
 import {
@@ -614,13 +615,14 @@ function withNarrowedTitleVariations(project: Project): Project {
 }
 
 /**
- * Narrow every title clip's tracking + shadow fields on load (#330).
- * Hostile or hand-edited values degrade to absent; the load never throws.
+ * Narrow every title clip's tracking + shadow fields on load (#330) and
+ * text-animation fields (upstream TextAnimation). Hostile or
+ * hand-edited values degrade to absent; the load never throws.
  */
 function withNarrowedTitleTrackingShadow(project: Project): Project {
   let changed = false;
   const clips = project.timeline.clips.map((clip) => {
-    const narrowed = narrowTitleTrackingShadowClip(clip);
+    const narrowed = narrowTitleTextAnimationClip(narrowTitleTrackingShadowClip(clip));
     if (narrowed !== clip) changed = true;
     return narrowed;
   });

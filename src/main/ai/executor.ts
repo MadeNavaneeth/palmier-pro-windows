@@ -70,6 +70,7 @@ import { mergeChromaKey } from '../../shared/editor/chroma-key';
 import {
   applyTitleFillMode,
   applyTitleShadowPatch,
+  applyTitleTextAnimationPatch,
   sanitizeTitleTracking,
   sanitizeTitleText,
   titleAlignOf,
@@ -1195,6 +1196,7 @@ export class ToolExecutor {
                 entry.tiltY !== undefined,
                 entry.variationWght !== undefined, entry.variationWdth !== undefined,
                 entry.variationSlnt !== undefined, entry.variationItal !== undefined,
+                entry.animation !== undefined && entry.animation !== 'off',
               ];
               if (styleFields.some(Boolean)) {
                 this.editor.applyClipProperties([newClipId], 'Style title', (draft) => {
@@ -1290,6 +1292,14 @@ export class ToolExecutor {
                     if (clean === undefined) delete draft.titleVariationItal;
                     else draft.titleVariationItal = clean;
                   }
+                  // Text animation preset (upstream parseTextAnimation):
+                  // on add, highlightColor only applies with a preset.
+                  if (entry.animation !== undefined) {
+                    applyTitleTextAnimationPatch(draft, {
+                      animation: entry.animation,
+                      highlightColor: entry.animation === 'off' ? undefined : entry.highlightColor,
+                    });
+                  }
                   return true;
                 });
               }
@@ -1381,7 +1391,7 @@ export class ToolExecutor {
           // the tool boundary only: nested wins per field, flat-only
           // calls merge to themselves unchanged.
           const style = mergeTitleStylePatch(args, args.style);
-          const styleFields = [style.fontSize, style.color, style.bold, style.fontFamily, style.align, args.x, args.y, args.backgroundColor, style.backgroundPadding, style.lineSpacing, style.fontCase, style.tracking, style.shadowEnabled, style.shadowColor, style.shadowOpacity, style.shadowOffsetX, style.shadowOffsetY, style.shadowBlur, hasTitleStylePatchFields(args.style), args.fillMode, style.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal];
+          const styleFields = [style.fontSize, style.color, style.bold, style.fontFamily, style.align, args.x, args.y, args.backgroundColor, style.backgroundPadding, style.lineSpacing, style.fontCase, style.tracking, style.shadowEnabled, style.shadowColor, style.shadowOpacity, style.shadowOffsetX, style.shadowOffsetY, style.shadowBlur, hasTitleStylePatchFields(args.style), args.fillMode, style.blurRadius, args.tiltX, args.tiltY, args.variationWght, args.variationWdth, args.variationSlnt, args.variationItal, args.animation, args.highlightColor];
           // Capture the pre-edit anchor (#509): content/style changes refit
           // the measured text (renderers fit every frame), and an align
           // change without x must keep this anchor point, exactly as
@@ -1484,6 +1494,16 @@ export class ToolExecutor {
                 const clean = sanitizeTitleVariationItal(args.variationItal);
                 if (clean === undefined) delete draft.titleVariationItal;
                 else draft.titleVariationItal = clean;
+              }
+              // Text animation preset (upstream update_text semantics):
+              // 'off' clears, a preset preserves perWordFrames/highlight
+              // unless highlightColor is given, highlightColor alone
+              // updates only the highlight.
+              if (args.animation !== undefined || args.highlightColor !== undefined) {
+                applyTitleTextAnimationPatch(draft, {
+                  animation: args.animation,
+                  highlightColor: args.highlightColor,
+                });
               }
               return true;
             });

@@ -27,6 +27,15 @@ import {
   titleVariationSettings,
   titleTrackingOf,
   titleShadowOf,
+  titleTextAnimationOf,
+  textAnimationClipEntry,
+  titleTextAnimationWordState,
+  evenTitleWordTimings,
+  titleWordTokens,
+  parseTitleTextAnimationColor,
+  titleTextAnimationRgbaCss,
+  titleTypewriterVisibleText,
+  type TitleTextAnimationWordState,
 } from '../../shared/editor/title';
 
 type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -203,6 +212,34 @@ export function drawTitle(
     }
   };
 
+  // Text animation presets (upstream TextAnimator): evaluated only when
+  // the caller supplies the frame being rendered, so preview and the
+  // bake-init raster (ExportDialog samples drawTitle at a frame) share
+  // the same per-frame state. Callers with no frame render the legacy
+  // static title byte-identically, as if no preset were stored.
+  const textAnimation = titleTextAnimationOf(clip);
+  const relFrame = frame !== undefined ? frame - clip.startFrame : undefined;
+  const entranceState = relFrame !== undefined
+    && (textAnimation.preset === 'popIn' || textAnimation.preset === 'slideUp')
+    ? textAnimationClipEntry(textAnimation.preset, textAnimation.perWordFrames, relFrame)
+    : null;
+  const entranceActive = entranceState !== null
+    && (entranceState.opacity < 1 || entranceState.scale !== 1 || entranceState.dy !== 0);
+  const perWordActive = relFrame !== undefined
+    && (textAnimation.preset === 'wordReveal' || textAnimation.preset === 'wordSlide'
+      || textAnimation.preset === 'highlightPop' || textAnimation.preset === 'highlightBlock');
+  const typewriterActive = relFrame !== undefined && textAnimation.preset === 'typewriter';
+  // Upstream applyEntrance: scale about the clip box centre, then the
+  // dy offset (a fraction of render height, positive = down) outside
+  // that scale. Opacity multiplies in at the draw sites.
+  const applyEntrance = (g: Ctx2D): void => {
+    if (!entranceActive || entranceState === null) return;
+    g.translate(0, entranceState.dy * logicalHeight);
+    g.translate(boxCenterX, centerY);
+    g.scale(entranceState.scale, entranceState.scale);
+    g.translate(-boxCenterX, -centerY);
+  };
+
   const tiltX = clip.titleTiltXDeg ?? 0;
   const tiltY = clip.titleTiltYDeg ?? 0;
   const tilted = tiltX !== 0 || tiltY !== 0;
@@ -212,7 +249,8 @@ export function drawTitle(
   // the canvas or onto a layer that tilt/blur will then compose.
   const drawSolid = (g: Ctx2D): void => {
     g.save();
-    g.globalAlpha = clip.opacity;
+    g.globalAlpha = clip.opacity * (entranceActive && entranceState !== null ? entranceState.opacity : 1);
+    applyEntrance(g);
     g.font = font;
     applyTracking(g);
     // Variable-font axes (#50): any loaded variable font responds; a
@@ -253,22 +291,134 @@ export function drawTitle(
       g.shadowBlur = shadow.blur * shadowScale;
     }
     g.fillStyle = clip.titleColor ?? '#ffffff';
-    g.textAlign = align;
     g.textBaseline = 'middle';
 
-    if (clip.titleStrokeWidth && clip.titleStrokeWidth > 0 && clip.titleStrokeColor) {
-      g.strokeStyle = clip.titleStrokeColor;
-      g.lineWidth = clip.titleStrokeWidth * 2; // canvas strokes centered
-      g.lineJoin = 'round';
+    // Per-word presets (upstream renderPerWord): draw each token at its
+    // pen position in three passes — highlight blocks, stroke undercoat,
+    // fill — so no later word's outline paints over an earlier fill.
+    // Pen x is the line's measured left plus the measured prefix, the
+    // canvas analogue of upstream's CTLine offsets; token timings are
+    // upstream's even-split fallback (no stored word timings yet).
+    if (perWordActive && relFrame !== undefined) {
+      const fullText = textLines.join('\n');
+      const tokens = titleWordTokens(fullText);
+      const timings = evenTitleWordTimings(fullText, clip.durationFrames);
+      const baseColor = parseTitleTextAnimationColor(g.fillStyle as string)
+        ?? { r: 1, g: 1, b: 1, a: 1 };
+      interface Placement {
+        text: string; penX: number; y: number; width: number;
+        state: TitleTextAnimationWordState;
+      }
+      const placements: Placement[] = [];
+      let lineStart = 0;
+      for (const [lineIndex, line] of textLines.entries()) {
+        const y = centerY + (lineIndex - (textLines.length - 1) / 2) * lineH;
+        const lineLeft = titleTextLeftPx(anchorX, align, g.measureText(line).width);
+        for (const [tokenIndex, token] of tokens.entries()) {
+          if (token.start < lineStart || token.start >= lineStart + line.length) continue;
+          const state = titleTextAnimationWordState(
+            textAnimation, timings[tokenIndex]!, timings[tokenIndex + 1] ?? null, relFrame, baseColor,
+          );
+          if (state.opacity <= 0) continue;
+          const penX = lineLeft
+            + g.measureText(line.slice(0, token.start - lineStart)).width;
+          placements.push({
+            text: token.text, penX, y, state,
+            width: g.measureText(token.text).width,
+          });
+        }
+        lineStart += line.length + 1;
+      }
+      const withToken = (placement: Placement, draw: () => void): void => {
+        g.save();
+        g.globalAlpha = clip.opacity * placement.state.opacity;
+        if (placement.state.dy !== 0) g.translate(0, placement.state.dy * fontSize);
+        if (placement.state.scale !== 1) {
+          const cx = placement.penX + placement.width / 2;
+          const cy = placement.y + fontSize * 0.35;
+          g.translate(cx, cy);
+          g.scale(placement.state.scale, placement.state.scale);
+          g.translate(-cx, -cy);
+        }
+        draw();
+        g.restore();
+      };
+      g.textAlign = 'left';
+      for (const placement of placements) {
+        const bg = placement.state.bgColor;
+        if (bg === null || bg.a <= 0.001) continue;
+        withToken(placement, () => {
+          const padX = fontSize * 0.18;
+          const padY = fontSize * 0.1;
+          const rectH = fontSize * 1.2 + padY * 2;
+          g.fillStyle = titleTextAnimationRgbaCss(bg);
+          const roundRect = (g as Ctx2D & { roundRect?: unknown }).roundRect;
+          if (typeof roundRect === 'function') {
+            g.beginPath();
+            (g as Ctx2D & { roundRect: (x: number, y: number, w: number, h: number, r: number) => void })
+              .roundRect(placement.penX - padX, placement.y - rectH / 2, placement.width + padX * 2, rectH, fontSize * 0.12);
+            g.fill();
+          } else {
+            g.fillRect(placement.penX - padX, placement.y - rectH / 2, placement.width + padX * 2, rectH);
+          }
+        });
+      }
+      if (clip.titleStrokeWidth && clip.titleStrokeWidth > 0 && clip.titleStrokeColor) {
+        g.strokeStyle = clip.titleStrokeColor;
+        g.lineWidth = clip.titleStrokeWidth * 2; // canvas strokes centered
+        g.lineJoin = 'round';
+        for (const placement of placements) {
+          withToken(placement, () => g.strokeText(placement.text, placement.penX, placement.y));
+        }
+      }
+      for (const placement of placements) {
+        withToken(placement, () => {
+          g.fillStyle = titleTextAnimationRgbaCss(placement.state.color);
+          g.fillText(placement.text, placement.penX, placement.y);
+        });
+      }
+    } else if (typewriterActive && relFrame !== undefined) {
+      // Typewriter (upstream renderTypewriter): draw only the visible
+      // substring (plus caret), left-anchored at the box left edge
+      // (inset by the background padding when a box is drawn, like
+      // upstream's text box), keeping the full text's line slots so
+      // the block does not recenter as glyphs appear.
+      const visible = titleTypewriterVisibleText(
+        textLines.join('\n'), clip.durationFrames, relFrame,
+      );
+      const visibleLines = visible.split('\n');
+      const startX = clip.x + (clip.titleBackgroundColor
+        ? Math.round(clip.titleBackgroundPadding ?? TITLE_BACKGROUND_PADDING_DEFAULT)
+        : 0);
+      g.textAlign = 'left';
+      if (clip.titleStrokeWidth && clip.titleStrokeWidth > 0 && clip.titleStrokeColor) {
+        g.strokeStyle = clip.titleStrokeColor;
+        g.lineWidth = clip.titleStrokeWidth * 2; // canvas strokes centered
+        g.lineJoin = 'round';
+        for (const [i, line] of visibleLines.entries()) {
+          const y = centerY + (i - (textLines.length - 1) / 2) * lineH;
+          g.strokeText(line, startX, y);
+        }
+      }
+      for (const [i, line] of visibleLines.entries()) {
+        const y = centerY + (i - (textLines.length - 1) / 2) * lineH;
+        g.fillText(line, startX, y);
+      }
+    } else {
+      g.textAlign = align;
+      if (clip.titleStrokeWidth && clip.titleStrokeWidth > 0 && clip.titleStrokeColor) {
+        g.strokeStyle = clip.titleStrokeColor;
+        g.lineWidth = clip.titleStrokeWidth * 2; // canvas strokes centered
+        g.lineJoin = 'round';
+        for (const [i, line] of textLines.entries()) {
+          const y = centerY + (i - (textLines.length - 1) / 2) * lineH;
+          g.strokeText(line, anchorX, y);
+        }
+      }
       for (const [i, line] of textLines.entries()) {
         const y = centerY + (i - (textLines.length - 1) / 2) * lineH;
-        g.strokeText(line, anchorX, y);
+        g.fillText(line, anchorX, y);
       }
-    }
-
-    for (const [i, line] of textLines.entries()) {
-      const y = centerY + (i - (textLines.length - 1) / 2) * lineH;
-      g.fillText(line, anchorX, y);
     }
     g.restore();
   };
@@ -300,7 +450,15 @@ export function drawTitle(
   // ignores shadow entirely.
   applyTracking(lctx);
 
+  // Entrance presets compose with the layer modes below (the whole
+  // raster transforms, upstream-style); per-word and typewriter states
+  // do not — erase/silhouette glyphs stay whole-line.
   if (clip.titleFillMode === 'footage') {
+    lctx.save();
+    if (entranceActive && entranceState !== null) {
+      lctx.globalAlpha = entranceState.opacity;
+      applyEntrance(lctx);
+    }
     // Matte band in the TEXT color (upstream #530: the text color is the
     // matte, black only as the entry default applyTitleFillMode stamps
     // when entering footage with no explicit color), then erase the
@@ -323,14 +481,21 @@ export function drawTitle(
     for (const [i, line] of textLines.entries()) {
       lctx.fillText(line, anchorX, centerY + (i - (textLines.length - 1) / 2) * lineH);
     }
+    lctx.restore();
   } else if (clip.titleFillMode === 'inverted') {
     // Inverted: opaque white silhouette; the export graph difference-blends
     // it, and preview mirrors that with the same composite operation below.
+    lctx.save();
+    if (entranceActive && entranceState !== null) {
+      lctx.globalAlpha = entranceState.opacity;
+      applyEntrance(lctx);
+    }
     lctx.fillStyle = '#ffffff';
     lctx.textAlign = align;
     for (const [i, line] of textLines.entries()) {
       lctx.fillText(line, anchorX, centerY + (i - (textLines.length - 1) / 2) * lineH);
     }
+    lctx.restore();
   } else {
     drawSolid(lctx);
   }

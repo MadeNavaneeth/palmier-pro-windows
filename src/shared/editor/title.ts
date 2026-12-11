@@ -12,7 +12,9 @@
  *   expansion sequences, and '\\' starts escapes.
  */
 
-import type { Clip } from '../types/project';
+import type { Clip, TitleTextAnimationPreset } from '../types/project';
+
+export type { TitleTextAnimationPreset };
 import { evaluateMotion, motionExpression } from '../media/motion';
 
 export const TITLE_TEXT_MAX_LENGTH = 300;
@@ -802,6 +804,446 @@ export function narrowTitleTrackingShadowClip<T extends TitleTrackingShadowLike 
   }
   return (next ?? clip) as T;
 }
+
+/**
+ * Text animation presets (upstream TextAnimation at 2a5a3f7, PR #524):
+ * whole-clip entrances popIn/slideUp, typewriter, and per-word
+ * wordReveal/wordSlide/highlightPop/highlightBlock, evaluated per frame
+ * by TextAnimator/TextFrameRenderer and stored as
+ * TextAnimation{preset, perWordFrames = 6, highlight} plus per-clip
+ * wordTimings. Windows stores the flattened clip fields
+ * textAnimationPreset / textAnimationPerWordFrames /
+ * textAnimationHighlightColor (absent = off, so legacy titles render
+ * byte-identically) and evaluates the same pure state functions in the
+ * shared drawTitle for preview and bake-init. Word timings are not
+ * stored yet, so token timings use upstream's even-split fallback
+ * (tokenTimings with no words); planner timings are a later slice.
+ * Export routes deliberately do NOT bake presets (see isAdvancedTitle):
+ * a bake is one static raster and cannot play a per-frame animation,
+ * so FFmpeg/FCPXML export report the preset as unsupported instead of
+ * silently flattening it.
+ */
+export const TITLE_TEXT_ANIMATION_PRESETS = [
+  'popIn', 'slideUp', 'typewriter',
+  'wordReveal', 'wordSlide', 'highlightPop', 'highlightBlock',
+] as const satisfies readonly TitleTextAnimationPreset[];
+
+/** Upstream TextAnimation.perWordFrames default. */
+export const TITLE_TEXT_ANIMATION_PER_WORD_FRAMES_DEFAULT = 6;
+/** Upstream TextAnimation.defaultHighlight (1, 0.85, 0, 1) as #rrggbbaa. */
+export const TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT = '#ffd900ff';
+
+export function sanitizeTitleTextAnimationPreset(raw: unknown): TitleTextAnimationPreset | undefined {
+  if (typeof raw !== 'string') return undefined;
+  return (TITLE_TEXT_ANIMATION_PRESETS as readonly string[]).includes(raw)
+    ? raw as TitleTextAnimationPreset
+    : undefined;
+}
+
+/** Per-word frames: a positive integer; the upstream default 6 is never stored. */
+export function sanitizeTitleTextAnimationPerWordFrames(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 1) {
+    return undefined;
+  }
+  return raw === TITLE_TEXT_ANIMATION_PER_WORD_FRAMES_DEFAULT ? undefined : raw;
+}
+
+/**
+ * Highlight color: accepts #rgb/#rrggbb/#rrggbbaa and canonicalizes to
+ * lowercase #rrggbbaa (alpha ff when omitted, upstream RGBA(hex:)
+ * semantics). Unlike the shadow color, the upstream default highlight
+ * is NOT dropped: an explicitly stored highlight tints wordReveal /
+ * wordSlide active words, while absent means no tint there, so the two
+ * differ and both round-trip.
+ */
+export function sanitizeTitleTextAnimationHighlightColor(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const match = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.exec(raw.trim());
+  if (!match) return undefined;
+  const digits = match[1]!;
+  if (digits.length === 3) {
+    return '#' + [...digits].map((d) => d + d).join('').toLowerCase() + 'ff';
+  }
+  return '#' + digits.toLowerCase() + (digits.length === 6 ? 'ff' : '');
+}
+
+export interface TitleTextAnimationLike {
+  textAnimationPreset?: unknown;
+  textAnimationPerWordFrames?: unknown;
+  textAnimationHighlightColor?: unknown;
+}
+
+export interface TitleTextAnimation {
+  preset: TitleTextAnimationPreset | null;
+  perWordFrames: number;
+  highlightColor: string | undefined;
+}
+
+/** The clip's resolved text animation over the upstream defaults. */
+export function titleTextAnimationOf(clip: TitleTextAnimationLike): TitleTextAnimation {
+  return {
+    preset: sanitizeTitleTextAnimationPreset(clip.textAnimationPreset) ?? null,
+    perWordFrames: sanitizeTitleTextAnimationPerWordFrames(clip.textAnimationPerWordFrames)
+      ?? TITLE_TEXT_ANIMATION_PER_WORD_FRAMES_DEFAULT,
+    highlightColor: sanitizeTitleTextAnimationHighlightColor(clip.textAnimationHighlightColor),
+  };
+}
+
+/** True when the clip carries an active text animation preset. */
+export function hasTitleTextAnimation(clip: TitleTextAnimationLike): boolean {
+  return sanitizeTitleTextAnimationPreset(clip.textAnimationPreset) !== undefined;
+}
+
+/** Mutable clip text-animation fields, as written by the agent patch below. */
+export interface TitleTextAnimationFields {
+  textAnimationPreset?: TitleTextAnimationPreset;
+  textAnimationPerWordFrames?: number;
+  textAnimationHighlightColor?: string;
+}
+
+/**
+ * Apply the upstream agent animation patch (ToolExecutor+Texts
+ * parseTextAnimation / update_text semantics): animation 'off' clears
+ * the whole animation, a preset replaces only the preset (highlight and
+ * perWordFrames are preserved unless highlightColor is given), and a
+ * highlightColor on its own sets the highlight on the existing (or a
+ * not-yet-active) animation without touching the preset.
+ */
+export function applyTitleTextAnimationPatch(
+  draft: TitleTextAnimationFields,
+  patch: { animation?: 'off' | TitleTextAnimationPreset; highlightColor?: string },
+): void {
+  if (patch.animation !== undefined) {
+    if (patch.animation === 'off') {
+      delete draft.textAnimationPreset;
+      delete draft.textAnimationPerWordFrames;
+      delete draft.textAnimationHighlightColor;
+      return;
+    }
+    draft.textAnimationPreset = patch.animation;
+  }
+  if (patch.highlightColor !== undefined) {
+    const clean = sanitizeTitleTextAnimationHighlightColor(patch.highlightColor);
+    if (clean === undefined) delete draft.textAnimationHighlightColor;
+    else draft.textAnimationHighlightColor = clean;
+  }
+}
+
+/**
+ * Narrow a stored clip's text-animation fields on read: unknown presets,
+ * non-positive/non-integer frame counts, malformed highlight colors,
+ * and the default frame count degrade to absent. A highlight stored
+ * without a preset is kept (upstream stores TextAnimation(preset:
+ * .none, highlight:) the same way). Non-title clips pass through.
+ */
+export function narrowTitleTextAnimationClip<T extends TitleTextAnimationLike & { type?: unknown }>(clip: T): T {
+  if (clip.type !== 'title') return clip;
+  let next: (TitleTextAnimationLike & { type?: unknown }) | null = null;
+  const drop = (key: keyof TitleTextAnimationLike): void => {
+    if (!next) next = { ...clip };
+    delete next[key];
+  };
+  if (clip.textAnimationPreset !== undefined
+    && sanitizeTitleTextAnimationPreset(clip.textAnimationPreset) === undefined) {
+    drop('textAnimationPreset');
+  }
+  if (clip.textAnimationPerWordFrames !== undefined
+    && sanitizeTitleTextAnimationPerWordFrames(clip.textAnimationPerWordFrames) === undefined) {
+    drop('textAnimationPerWordFrames');
+  }
+  if (clip.textAnimationHighlightColor !== undefined
+    && sanitizeTitleTextAnimationHighlightColor(clip.textAnimationHighlightColor) === undefined) {
+    drop('textAnimationHighlightColor');
+  }
+  return (next ?? clip) as T;
+}
+
+// --- Text animation evaluator (upstream TextAnimator, pure) ---
+
+export interface TitleTextAnimationRgba { r: number; g: number; b: number; a: number }
+
+/** Upstream TextAnimation.defaultHighlight as an RGBA value. */
+export const TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT_RGBA: TitleTextAnimationRgba = { r: 1, g: 0.85, b: 0, a: 1 };
+
+export function parseTitleTextAnimationColor(raw: string | undefined): TitleTextAnimationRgba | undefined {
+  if (raw === undefined) return undefined;
+  const canonical = sanitizeTitleTextAnimationHighlightColor(raw);
+  if (canonical === undefined) return undefined;
+  const byte = (start: number): number => Number.parseInt(canonical.slice(start, start + 2), 16) / 255;
+  return { r: byte(1), g: byte(3), b: byte(5), a: byte(7) };
+}
+
+export function titleTextAnimationRgbaCss(color: TitleTextAnimationRgba): string {
+  const channel = (v: number): number => Math.round(Math.min(1, Math.max(0, v)) * 255);
+  const alpha = Math.min(1, Math.max(0, color.a));
+  return 'rgba(' + channel(color.r) + ',' + channel(color.g) + ',' + channel(color.b) + ',' + Number(alpha.toFixed(4)) + ')';
+}
+
+function titleAnimationSmoothstep(t: number): number {
+  return t * t * (3 - 2 * t);
+}
+
+function titleAnimationLinear(rel: number, start: number, dur: number): number {
+  if (rel <= start) return 0;
+  if (rel >= start + dur) return 1;
+  return (rel - start) / dur;
+}
+
+function titleAnimationProgress(rel: number, start: number, dur: number): number {
+  return titleAnimationSmoothstep(titleAnimationLinear(rel, start, dur));
+}
+
+export interface TitleTextAnimationClipState {
+  opacity: number;
+  scale: number;
+  /** Vertical offset as a fraction of render height (positive = down). */
+  dy: number;
+}
+
+/**
+ * Whole-clip entrance state (upstream TextAnimator.clipEntry).
+ * Non-entrance presets return identity; at/after the ramp the state is
+ * exactly identity, so settled titles render as before.
+ */
+export function textAnimationClipEntry(
+  preset: TitleTextAnimationPreset | null,
+  perWordFrames: number,
+  rel: number,
+): TitleTextAnimationClipState {
+  const dur = Math.max(1, Math.trunc(perWordFrames) || 1);
+  const t = titleAnimationProgress(rel, 0, dur);
+  switch (preset) {
+    case 'popIn':
+      return { opacity: t, scale: 0.6 + 0.4 * t, dy: 0 };
+    case 'slideUp':
+      return { opacity: t, scale: 1, dy: 0.05 * (1 - t) };
+    default:
+      return { opacity: 1, scale: 1, dy: 0 };
+  }
+}
+
+export interface TitleWordTiming { text: string; startFrame: number; endFrame: number }
+
+export interface TitleWordToken { text: string; start: number; end: number }
+
+/**
+ * Whitespace tokens with JS (UTF-16) offsets, upstream words(in:)
+ * semantics: runs of non-whitespace, punctuation stays attached.
+ */
+export function titleWordTokens(text: string): TitleWordToken[] {
+  const tokens: TitleWordToken[] = [];
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i]!)) i += 1;
+    if (i >= text.length) break;
+    const start = i;
+    while (i < text.length && !/\s/.test(text[i]!)) i += 1;
+    tokens.push({ text: text.slice(start, i), start, end: i });
+  }
+  return tokens;
+}
+
+/**
+ * Upstream evenTokenTimings: the clip duration split evenly (integer
+ * division) across tokens — the fallback tokenTimings uses when no
+ * word timings are stored.
+ */
+export function evenTitleWordTimings(text: string, durationFrames: number): TitleWordTiming[] {
+  const tokens = titleWordTokens(text);
+  const duration = Math.max(0, Math.trunc(durationFrames) || 0);
+  const n = Math.max(1, tokens.length);
+  return tokens.map((token, index) => ({
+    text: token.text,
+    startFrame: Math.trunc(duration * index / n),
+    endFrame: Math.trunc(duration * (index + 1) / n),
+  }));
+}
+
+function titleAnimationRampDuration(word: TitleWordTiming, maximum: number): number | null {
+  const span = word.endFrame - word.startFrame;
+  if (!(span > 1)) return null;
+  return Math.min(Math.max(1, maximum), Math.max(1, Math.trunc(span / 2)));
+}
+
+function titleAnimationActiveRamp(rel: number, word: TitleWordTiming, ramp: number): number {
+  if (rel < word.startFrame || rel >= word.endFrame) return 0;
+  const r = titleAnimationRampDuration(word, ramp);
+  if (r === null) return 1;
+  const rampIn = titleAnimationSmoothstep(Math.min(1, (rel - word.startFrame) / r));
+  const rampOut = titleAnimationSmoothstep(Math.min(1, (word.endFrame - rel) / r));
+  return Math.min(rampIn, rampOut);
+}
+
+function titleAnimationHeldHighlight(
+  rel: number,
+  word: TitleWordTiming,
+  nextWord: TitleWordTiming | null,
+  ramp: number,
+): number {
+  if (rel < word.startFrame) return 0;
+  const inDuration = titleAnimationRampDuration(word, ramp);
+  const rampIn = inDuration === null
+    ? 1
+    : titleAnimationSmoothstep(Math.min(1, (rel - word.startFrame) / inDuration));
+  if (nextWord === null || rel < nextWord.startFrame) return rampIn;
+  const outDuration = titleAnimationRampDuration(nextWord, ramp);
+  if (outDuration === null) return 0;
+  const rampOut = titleAnimationSmoothstep(1 - Math.min(1, (rel - nextWord.startFrame) / outDuration));
+  return Math.min(rampIn, rampOut);
+}
+
+function titleAnimationLerp(
+  a: TitleTextAnimationRgba,
+  b: TitleTextAnimationRgba,
+  t: number,
+): TitleTextAnimationRgba {
+  const clamped = Math.min(1, Math.max(0, t));
+  return {
+    r: a.r + (b.r - a.r) * clamped,
+    g: a.g + (b.g - a.g) * clamped,
+    b: a.b + (b.b - a.b) * clamped,
+    a: a.a + (b.a - a.a) * clamped,
+  };
+}
+
+export interface TitleTextAnimationWordState {
+  opacity: number;
+  scale: number;
+  /** Vertical offset as a fraction of font size (positive = down). */
+  dy: number;
+  color: TitleTextAnimationRgba;
+  bgColor: TitleTextAnimationRgba | null;
+}
+
+/** Per-word state (upstream TextAnimator.wordState); base is the static text color. */
+export function titleTextAnimationWordState(
+  anim: TitleTextAnimation,
+  word: TitleWordTiming,
+  nextWord: TitleWordTiming | null,
+  rel: number,
+  base: TitleTextAnimationRgba,
+): TitleTextAnimationWordState {
+  const storedHighlight = parseTitleTextAnimationColor(anim.highlightColor);
+  const highlight = storedHighlight ?? TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT_RGBA;
+  const hand = Math.max(1, Math.trunc(anim.perWordFrames) || 1);
+  const identity: TitleTextAnimationWordState = { opacity: 1, scale: 1, dy: 0, color: base, bgColor: null };
+  const activeOn = storedHighlight === undefined
+    ? 0
+    : titleAnimationActiveRamp(rel, word, hand);
+  switch (anim.preset) {
+    case 'wordReveal': {
+      const t = titleAnimationProgress(rel, word.startFrame, hand);
+      return { ...identity, opacity: t, color: titleAnimationLerp(base, storedHighlight ?? base, activeOn) };
+    }
+    case 'wordSlide': {
+      const t = titleAnimationProgress(rel, word.startFrame, hand);
+      return {
+        ...identity, opacity: t, dy: 0.5 * (1 - t),
+        color: titleAnimationLerp(base, storedHighlight ?? base, activeOn),
+      };
+    }
+    case 'highlightPop': {
+      const on = titleAnimationHeldHighlight(rel, word, nextWord, Math.min(hand, 4));
+      return { ...identity, color: titleAnimationLerp(base, highlight, on) };
+    }
+    case 'highlightBlock': {
+      const on = titleAnimationHeldHighlight(rel, word, nextWord, Math.min(hand, 4));
+      return { ...identity, bgColor: { ...highlight, a: highlight.a * on } };
+    }
+    default:
+      return identity;
+  }
+}
+
+/**
+ * Typewriter visible substring plus blinking caret (upstream
+ * renderTypewriter over even token timings): each token types across
+ * its span, the last token's span is shortened so the complete text
+ * holds, and the caret shows on alternate 15-frame phases until
+ * 18 frames after the last token ends.
+ */
+export function titleTypewriterVisibleText(text: string, durationFrames: number, rel: number): string {
+  const holdFrames = 18;
+  const tokens = titleWordTokens(text);
+  const timings = evenTitleWordTimings(text, durationFrames);
+  const duration = Math.max(0, Math.trunc(durationFrames) || 0);
+  let visLen = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    const t = timings[i]!;
+    let revealEnd = t.endFrame;
+    if (i === tokens.length - 1 && t.endFrame > t.startFrame) {
+      const desiredHold = Math.min(holdFrames, Math.max(1, Math.trunc(duration / 3)));
+      const existingHold = Math.max(1, duration - t.endFrame + 1);
+      const timingSpan = t.endFrame - t.startFrame;
+      const minimumRevealFrames = Math.min(timingSpan - 1, tok.end - tok.start) + 1;
+      const availableHoldFrames = timingSpan - minimumRevealFrames;
+      const extraHold = Math.min(Math.max(0, desiredHold - existingHold), availableHoldFrames);
+      revealEnd = Math.max(t.startFrame + 1, t.endFrame - extraHold);
+    }
+    if (rel >= revealEnd) {
+      visLen = tok.end;
+    } else if (rel >= t.startFrame) {
+      const span = revealEnd - t.startFrame;
+      const p = span === 1 ? 1 : (rel - t.startFrame) / (span - 1);
+      visLen = tok.start + Math.floor((tok.end - tok.start) * p);
+      break;
+    } else {
+      break;
+    }
+  }
+  let visible = text.slice(0, Math.min(visLen, text.length));
+  const doneAt = timings.length > 0 ? timings[timings.length - 1]!.endFrame : duration;
+  if (rel <= doneAt + holdFrames && Math.trunc(rel / 15) % 2 === 0) {
+    visible += '|';
+  }
+  return visible;
+}
+
+/**
+ * Raster-cache signature for the evaluated preset state at a frame
+ * (upstream caches per-word output by its states and typewriter output
+ * by the visible substring): frames whose states coincide share one
+ * raster, and clips without a preset (or callers without a frame)
+ * return '' so the legacy key is untouched.
+ */
+export function titleTextAnimationStateKey(clip: Clip, frame: number | undefined): string {
+  if (frame === undefined) return '';
+  const anim = titleTextAnimationOf(clip);
+  if (anim.preset === null || !clip.text) return '';
+  const rel = frame - clip.startFrame;
+  const round = (v: number): string => v.toFixed(4);
+  switch (anim.preset) {
+    case 'popIn':
+    case 'slideUp': {
+      const st = textAnimationClipEntry(anim.preset, anim.perWordFrames, rel);
+      return '|ta=' + anim.preset + ':' + round(st.opacity) + ',' + round(st.scale) + ',' + round(st.dy);
+    }
+    case 'typewriter':
+      return '|ta=typewriter:' + titleTypewriterVisibleText(
+        applyTitleFontCase(clip.text, clip.titleFontCase), clip.durationFrames, rel,
+      );
+    default: {
+      const base = parseTitleTextAnimationColor(clip.titleColor ?? '#ffffff')
+        ?? { r: 1, g: 1, b: 1, a: 1 };
+      const timings = evenTitleWordTimings(clip.text, clip.durationFrames);
+      const states = timings.map((word, index) => {
+        const st = titleTextAnimationWordState(
+          anim, word, timings[index + 1] ?? null, rel, base,
+        );
+        const c = st.color;
+        const bg = st.bgColor
+          ? round(st.bgColor.r) + ',' + round(st.bgColor.g) + ',' + round(st.bgColor.b) + ',' + round(st.bgColor.a)
+          : '';
+        return round(st.opacity) + '/' + round(st.dy) + '/'
+          + round(c.r) + ',' + round(c.g) + ',' + round(c.b) + ',' + round(c.a) + '/'
+          + bg;
+      });
+      return '|ta=' + anim.preset + ':' + states.join(';');
+    }
+  }
+}
+
 /**
  * Animated text size (upstream PR #539): text clips reuse the ordinary
  * scale motion tracks, exactly as upstream reuses its visual scaleTrack —
@@ -1090,6 +1532,13 @@ export function applyTitleFillMode(
  * a title that one side bakes and the other renders as drawtext silently
  * loses its styling, so the two used to hold separate copies of this
  * predicate and drift.
+ *
+ * Text animation presets are deliberately NOT advanced here: the bake
+ * is one static raster, so routing a preset through it would silently
+ * flatten a per-frame animation to whichever frame the bake sampled.
+ * Preset titles keep their drawtext/baked route and export reports the
+ * preset as unsupported (export-args warnings, FCPXML loss report)
+ * until a per-frame export path exists.
  */
 export function isAdvancedTitle(clip: Clip): boolean {
   return clip.type === 'title'

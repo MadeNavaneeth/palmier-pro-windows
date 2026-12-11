@@ -977,3 +977,95 @@ describe('generate_media tool (PR #406 registry wiring)', () => {
     expect(editor.getMedia()).toHaveLength(0);
   });
 });
+
+describe('text animation presets on add_texts/set_title_text', () => {
+  it('add_texts stores the preset and canonical highlight color', async () => {
+    const { editor, executor } = executorWithTracks();
+    const result = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 60, text: 'Animated',
+        animation: 'highlightPop', highlightColor: '#FF0000',
+      }],
+    });
+    expect(result.success).toBe(true);
+    const clip = editor.getClips().find((c) => c.type === 'title')!;
+    expect(clip.textAnimationPreset).toBe('highlightPop');
+    expect(clip.textAnimationHighlightColor).toBe('#ff0000ff');
+    expect(clip.textAnimationPerWordFrames).toBeUndefined();
+  });
+
+  it('add_texts highlightColor without a preset is discarded (upstream add semantics)', async () => {
+    const { editor, executor } = executorWithTracks();
+    const result = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 60, text: 'Plain',
+        highlightColor: '#FF0000',
+      }],
+    });
+    expect(result.success).toBe(true);
+    const clip = editor.getClips().find((c) => c.type === 'title')!;
+    expect(clip.textAnimationPreset).toBeUndefined();
+    expect(clip.textAnimationHighlightColor).toBeUndefined();
+  });
+
+  it('add_texts rejects an unknown animation value before creating anything', async () => {
+    const { editor, executor } = executorWithTracks();
+    const result = await executor.execute('add_texts', {
+      entries: [{
+        trackId: 'v1', startFrame: 0, durationFrames: 60, text: 'Bad',
+        animation: 'bogus',
+      }],
+    });
+    expect(result.success).toBe(false);
+    expect(editor.getClips().filter((c) => c.type === 'title')).toHaveLength(0);
+  });
+
+  it('set_title_text animation preserves perWordFrames/highlight; off clears all', async () => {
+    const { editor, executor } = executorWithTracks();
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Title', startFrame: 0, durationFrames: 60 });
+    editor.applyClipProperties([id], 'Preset fields', (draft) => {
+      draft.textAnimationPreset = 'wordReveal';
+      draft.textAnimationPerWordFrames = 12;
+      draft.textAnimationHighlightColor = '#ff0000ff';
+      return true;
+    });
+    const swapped = await executor.execute('set_title_text', { clipId: id, animation: 'wordSlide' });
+    expect(swapped.success).toBe(true);
+    let clip = editor.getClips().find((c) => c.id === id)!;
+    expect(clip.textAnimationPreset).toBe('wordSlide');
+    expect(clip.textAnimationPerWordFrames).toBe(12);
+    expect(clip.textAnimationHighlightColor).toBe('#ff0000ff');
+
+    const tinted = await executor.execute('set_title_text', { clipId: id, highlightColor: '#0000FF' });
+    expect(tinted.success).toBe(true);
+    clip = editor.getClips().find((c) => c.id === id)!;
+    expect(clip.textAnimationPreset).toBe('wordSlide');
+    expect(clip.textAnimationHighlightColor).toBe('#0000ffff');
+
+    const cleared = await executor.execute('set_title_text', { clipId: id, animation: 'off' });
+    expect(cleared.success).toBe(true);
+    clip = editor.getClips().find((c) => c.id === id)!;
+    expect(clip.textAnimationPreset).toBeUndefined();
+    expect(clip.textAnimationPerWordFrames).toBeUndefined();
+    expect(clip.textAnimationHighlightColor).toBeUndefined();
+  });
+
+  it('set_title_text rejects an unknown animation value without mutating', async () => {
+    const { editor, executor } = executorWithTracks();
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Keep', startFrame: 0, durationFrames: 30 });
+    const before = { ...editor.getClips().find((c) => c.id === id)! };
+    const result = await executor.execute('set_title_text', { clipId: id, animation: 'bogus' });
+    expect(result.success).toBe(false);
+    expect(editor.getClips().find((c) => c.id === id)).toMatchObject(before);
+  });
+
+  it('get_timeline reads the stored preset back', async () => {
+    const { editor, executor } = executorWithTracks();
+    const id = editor.addTitleClip({ trackId: 'v1', text: 'Title', startFrame: 0, durationFrames: 30 });
+    expect((await executor.execute('set_title_text', { clipId: id, animation: 'typewriter' })).success).toBe(true);
+    const timeline = await executor.execute('get_timeline', {});
+    expect(timeline.success).toBe(true);
+    const clips = (timeline.data as { clips: Array<Record<string, unknown>> }).clips;
+    expect(clips.find((c) => c.id === id)!.textAnimationPreset).toBe('typewriter');
+  });
+});
