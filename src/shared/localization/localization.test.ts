@@ -190,7 +190,7 @@ describe('message catalogs', () => {
     }
   });
 
-  it('imports the language-row and shared chrome keys in every locale', () => {
+  it('imports the language-row, shared chrome, and settings-panel keys in every locale', () => {
     const imported: MessageKey[] = [
       'Language',
       'Language for the editor UI',
@@ -200,6 +200,10 @@ describe('message catalogs', () => {
       'Done',
       'New Project',
       'Open Project',
+      'Model',
+      'Save',
+      'Cancel',
+      'Copied',
     ];
     for (const locale of SUPPORTED_LOCALES) {
       for (const key of imported) {
