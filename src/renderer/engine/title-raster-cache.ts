@@ -49,6 +49,7 @@
 
 import type { Clip, Project } from '../../shared/types/project';
 import { TITLE_BACKGROUND_PADDING_DEFAULT, hasAnimatedTitleSize, isAdvancedTitle, titleAlignOf, titleTextScaleAt } from '../../shared/editor/title';
+import { nestedFramesAtRenderFrame } from '../../shared/editor/compound';
 import { drawTitle } from './title-render';
 
 export interface RasterizedTitle {
@@ -256,12 +257,16 @@ export type TitleRasterForIpc = {
  * and image clips do on the main-process side, and this must agree or
  * soloing a track would hide its video but leave its titles behind.
  *
- * Nested timelines contribute their visible-track titles without the frame
- * filter: mapping a nested clip to root frames needs the full resolution
- * chain the main-process compositor owns, while this side only hands over
- * box-content bitmaps keyed by clip id — the compositor picks the ones its
- * resolved visible set actually needs. Content caching keeps the over-scan
- * cheap.
+ * Nested timelines contribute their visible-track titles keyed by clip id —
+ * the compositor picks the ones its resolved visible set actually needs.
+ * Static nested titles rasterize frame-less (their pixels do not depend on
+ * the frame, and content caching keeps the over-scan cheap). Animated-size
+ * nested titles (#539) are the exception: the size factor is sampled inside
+ * the raster, so they rasterize at the nested-local frame the shared
+ * resolver maps this root frame to (`nestedFramesAtRenderFrame`, the inverse
+ * of the forward rebase export evaluates) and are skipped when no compound
+ * reaches them at this frame — exactly the resolved visibility the
+ * compositor applies.
  *
  * Shared by the playback engine's preview requests and the marker-index
  * thumbnails, so both surfaces composite a title the same way.
@@ -269,18 +274,38 @@ export type TitleRasterForIpc = {
 export function visibleTitleRasters(project: Project, frame: number): TitleRasterForIpc[] {
   const { width, height } = project.settings;
   const results: TitleRasterForIpc[] = [];
-  collectTitleRasters(project.timeline.tracks, project.timeline.clips, frame, width, height, results);
+  collectTitleRasters(
+    project.timeline.tracks,
+    project.timeline.clips,
+    (clip) => (frame >= clip.startFrame && frame < clip.startFrame + clip.durationFrames ? frame : undefined),
+    width,
+    height,
+    results,
+  );
+  // Lazily built on the first animated nested title that passes the track
+  // checks: one shared-resolver expansion per call, and only when a nested
+  // title's pixels actually depend on the frame (see doc above).
+  let nestedFrames: Map<string, number> | null = null;
+  const nestedFrameFor = (clip: Clip): number | null | undefined => {
+    if (!hasAnimatedTitleSize(clip)) return null;
+    nestedFrames ??= nestedFramesAtRenderFrame(project, frame);
+    return nestedFrames.get(clip.id);
+  };
   for (const nested of Object.values(project.timelines ?? {})) {
-    collectTitleRasters(nested.tracks, nested.clips, null, width, height, results);
+    collectTitleRasters(nested.tracks, nested.clips, nestedFrameFor, width, height, results);
   }
   return results;
 }
 
-/** Titles on visible tracks; `frame: null` rasterizes regardless of position (nested timelines). */
+/**
+ * Titles on visible tracks. `frameFor` decides per clip: a number rasterizes
+ * sampled at that frame, `null` rasterizes frame-less (static content),
+ * `undefined` skips the clip at this frame altogether.
+ */
 function collectTitleRasters(
   tracks: Project['timeline']['tracks'],
   clips: Project['timeline']['clips'],
-  frame: number | null,
+  frameFor: (clip: Clip) => number | null | undefined,
   width: number,
   height: number,
   results: TitleRasterForIpc[],
@@ -292,8 +317,9 @@ function collectTitleRasters(
     const track = trackById.get(clip.trackId);
     if (!track || track.visible === false) continue;
     if (anySoloed && !track.soloed) continue;
-    if (frame !== null && (frame < clip.startFrame || frame >= clip.startFrame + clip.durationFrames)) continue;
-    const rasterized = rasterizeTitle(clip as Clip, width, height, frame ?? undefined);
+    const clipFrame = frameFor(clip);
+    if (clipFrame === undefined) continue;
+    const rasterized = rasterizeTitle(clip as Clip, width, height, clipFrame ?? undefined);
     if (!rasterized) continue;
     results.push({
       clipId: clip.id,

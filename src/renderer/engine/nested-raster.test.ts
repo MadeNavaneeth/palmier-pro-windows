@@ -10,8 +10,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Clip, Project } from '../../shared/types/project';
 import { createEmptyProject } from '../../shared/types/project';
-import { visibleTitleRasters, clearTitleRasterCache } from './title-raster-cache';
+import { visibleTitleRasters, rasterizeTitle, clearTitleRasterCache } from './title-raster-cache';
 import { visibleShapeRasters, clearShapeRasterCache } from './shape-raster-cache';
+import { resolveRenderTimeline } from '../../shared/editor/compound';
+import { titleTextScaleAt } from '../../shared/editor/title';
 
 class FakeContext {
   font = '';
@@ -158,9 +160,93 @@ describe('nested raster coverage', () => {
 
   it('keeps the main-timeline frame filter exact', () => {
     const project = projectWithNest();
-    // Frame 200: the main title's window [0, 90) excludes it; the nested
-    // title has no root-frame mapping, so it still rasterizes for the
-    // compositor's resolved lookup.
+    // Frame 200: the main title's window [0, 90) excludes it; the static
+    // nested title rasterizes frame-less regardless of position, so it still
+    // hands over for the compositor's resolved lookup.
     expect(visibleTitleRasters(project, 200).map((raster) => raster.clipId)).toEqual(['nested-title']);
+  });
+
+  // Animated text size (#539) is sampled INSIDE the raster, so a nested
+  // title's raster is a function of the nested-LOCAL frame, not the root
+  // frame and not "no frame" (which froze the factor at 1 in GPU preview
+  // while export animated). The compound below sits at root [50, 140) with
+  // inPoint 0, so local frame === root frame - 50 throughout.
+  function projectWithAnimatedNest(): { project: Project; nestedTitle: Clip } {
+    const project = createEmptyProject();
+    const nestedTitle = clip({
+      id: 'nested-title', assetId: '__title__', type: 'title', text: 'Nested',
+      startFrame: 0, durationFrames: 90, titleSizeRatio: 0.1,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 90, value: 2 }],
+      motionScaleY: [{ frame: 0, value: 1 }, { frame: 90, value: 2 }],
+    });
+    project.timeline.clips = [
+      clip({
+        id: 'nest', assetId: '__compound__', type: 'compound', compoundTimelineId: 'n1',
+        startFrame: 50, durationFrames: 90, inPoint: 0, outPoint: 90, label: 'Nest',
+      }),
+    ];
+    project.timelines = {
+      n1: { tracks: project.timeline.tracks, playheadFrame: 0, name: 'Nest', clips: [nestedTitle] },
+    };
+    return { project, nestedTitle };
+  }
+
+  it('samples an animated nested title at its nested-local frame, not the root frame', () => {
+    const { project, nestedTitle } = projectWithAnimatedNest();
+    const { width, height } = project.settings;
+
+    // Root 50 == local 0: factor 1, the plain box crop.
+    const atStart = visibleTitleRasters(project, 50).find((raster) => raster.clipId === 'nested-title');
+    expect(atStart?.width).toBe(100);
+    expect(atStart?.height).toBe(60);
+
+    // Root 95 == local 45: factor 1.5, so the grown glyphs keep the
+    // full-canvas raster; and the handed-over buffer IS the cache entry for
+    // sampling the stored clip at local frame 45 (identity), which a
+    // root-frame sample (95, factor 2) or a frame-less sample (factor 1)
+    // would not produce. Identity is compared through booleans, never
+    // directly on the rasters: a failed toBe diff would serialize MBs of
+    // RGBA (the title-raster-cache byte-budget test's rule).
+    const grown = visibleTitleRasters(project, 95).find((raster) => raster.clipId === 'nested-title');
+    expect(grown?.width).toBe(width);
+    expect(grown?.height).toBe(height);
+    expect(grown?.rgba === rasterizeTitle(nestedTitle, width, height, 45)?.data).toBe(true);
+    expect(grown?.rgba === rasterizeTitle(nestedTitle, width, height, 95)?.data).toBe(false);
+    expect(grown?.rgba === rasterizeTitle(nestedTitle, width, height)?.data).toBe(false);
+  });
+
+  it('matches the resolved (export) animated factor at nested times', () => {
+    const { project, nestedTitle } = projectWithAnimatedNest();
+    const { width, height } = project.settings;
+    const resolved = resolveRenderTimeline(project).clips.find(
+      (candidate) => candidate.id === 'nested-title',
+    );
+    expect(resolved).toBeDefined();
+
+    // Export evaluates the REBASED scale track at the root frame; the GPU
+    // raster samples the STORED track at the local frame. Parity means the
+    // factors agree at every nested time, and the raster handed over is the
+    // stored clip sampled at exactly that local frame.
+    for (const rootFrame of [50, 72, 95, 139]) {
+      const localFrame = rootFrame - 50;
+      expect(titleTextScaleAt(nestedTitle, localFrame))
+        .toBeCloseTo(titleTextScaleAt(resolved!, rootFrame));
+      const raster = visibleTitleRasters(project, rootFrame)
+        .find((candidate) => candidate.clipId === 'nested-title');
+      expect(raster).toBeDefined();
+      // Boolean identity, per the rule in the sampling test above.
+      expect(raster!.rgba === rasterizeTitle(nestedTitle, width, height, localFrame)?.data).toBe(true);
+    }
+  });
+
+  it('skips an animated nested title outside its compound window', () => {
+    const { project } = projectWithAnimatedNest();
+    // The compound spans root [50, 140): before and after it, the resolved
+    // timeline does not contain the nested title, so no raster is handed
+    // over (the static over-scan above does not apply — this raster would
+    // be sampled at a frame that is not being shown).
+    expect(visibleTitleRasters(project, 49).map((raster) => raster.clipId)).toEqual([]);
+    expect(visibleTitleRasters(project, 140).map((raster) => raster.clipId)).toEqual([]);
+    expect(visibleTitleRasters(project, 139).map((raster) => raster.clipId)).toEqual(['nested-title']);
   });
 });
