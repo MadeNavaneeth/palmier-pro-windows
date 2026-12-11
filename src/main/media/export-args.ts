@@ -34,6 +34,8 @@ import {
   titleAnchorXPx,
   applyTitleFontCase,
   isAdvancedTitle,
+  hasTitleTextAnimation,
+  titleTextAnimationOf,
   peakTitleTextScale,
   titleFontSizeExpression,
 } from '../../shared/editor/title';
@@ -59,6 +61,24 @@ import { eqOf, eqFilterChain } from '../../shared/audio/eq';
 import { compressorOf, buildCompressorFilter } from '../../shared/audio/compressor';
 import { noiseReductionOf, buildDenoiseFilter } from '../../shared/audio/denoise';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
+
+/**
+ * Text animation presets cannot play in either export route: drawtext
+ * carries one static text and the bake is one static raster sampled at
+ * a single frame, so a preset title exports as one static frame.
+ * Report the loss instead of silently flattening it (per-frame title
+ * export is a follow-up; presets deliberately stay out of
+ * isAdvancedTitle so the bake gate never implies they animate).
+ */
+function pushTextAnimationWarning(warnings: string[] | undefined, clip: Clip): void {
+  if (!hasTitleTextAnimation(clip)) return;
+  const preset = titleTextAnimationOf(clip).preset;
+  warnings?.push(
+    `Title clip "${clip.label ?? clip.id}" carries the "${preset}" text animation preset; `
+    + 'this export renders the title as one static frame, so the animation does not play. '
+    + 'Per-frame animated title export is not supported yet.',
+  );
+}
 
 export interface ExportArgOptions {
   outputPath: string;
@@ -611,6 +631,7 @@ export function buildFfmpegArgs(
       // difference-blends a white silhouette. Fades ride alpha on the bake.
       const bakedEntry = bakedByClipId.get(clip.id);
       if (bakedEntry) {
+        pushTextAnimationWarning(warnings, clip);
         const bakedPath = bakedEntry.path;
         const inputIdx = inputIndexByPath.get(bakedPath)!;
         // Animated text size on a baked title (#539 remainder): the bake
@@ -747,6 +768,7 @@ export function buildFfmpegArgs(
           + 'did not have. Export it from the delivery panel to keep the styling.',
         );
       }
+      pushTextAnimationWarning(warnings, clip);
       // Animated text size (#539): drawtext's fontsize is a per-frame
       // string expression, so the plain-title path carries the same
       // min-ratio scale factor preview samples (shared

@@ -137,6 +137,13 @@ class RecordingContext {
   drawnText: Array<{ text: string; x: number; y: number }> = [];
   translated: Array<[number, number]> = [];
   transforms: number[][] = [];
+  scales: number[][] = [];
+  alphasAtFill: number[] = [];
+  fillStylesAtFill: string[] = [];
+  events: string[] = [];
+  roundRects: Array<{ x: number; y: number; w: number; h: number; r: number }> = [];
+  filledPaths: Array<{ style: string; rect: { x: number; y: number; w: number; h: number; r: number } | null }> = [];
+  private lastRect: { x: number; y: number; w: number; h: number; r: number } | null = null;
   images: unknown[][] = [];
   imageCalls: unknown[][] = [];
   save(): void {}
@@ -144,6 +151,17 @@ class RecordingContext {
   translate(x: number, y: number): void { this.translated.push([x, y]); }
   transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
     this.transforms.push([a, b, c, d, e, f]);
+  }
+  scale(a: number, b: number): void {
+    this.scales.push([a, b]);
+  }
+  beginPath(): void {}
+  roundRect(x: number, y: number, w: number, h: number, r: number): void {
+    this.lastRect = { x, y, w, h, r };
+    this.roundRects.push(this.lastRect);
+  }
+  fill(): void {
+    this.filledPaths.push({ style: this.fillStyle, rect: this.lastRect });
   }
   drawImage(...args: unknown[]): void {
     this.images.push(args.slice(-2));
@@ -158,12 +176,17 @@ class RecordingContext {
   fillText(text: string, x = 0, y = 0): void {
     this.filled.push(text);
     this.drawnText.push({ text, x, y });
+    this.alphasAtFill.push(this.globalAlpha);
+    this.fillStylesAtFill.push(this.fillStyle);
+    this.events.push('fill:' + text);
     this.shadowsAtFill.push({
       color: this.shadowColor, offsetX: this.shadowOffsetX,
       offsetY: this.shadowOffsetY, blur: this.shadowBlur,
     });
   }
-  strokeText(): void {}
+  strokeText(text = ''): void {
+    this.events.push('stroke:' + text);
+  }
   measureText(text = '') {
     const spacing = Number.parseFloat(this.letterSpacing) || 0;
     return { width: 40 + spacing * text.length };
@@ -294,6 +317,124 @@ describe('drawTitle tracking + drop shadow (#330)', () => {
     expect(ctx.shadowsAtFill).toEqual([
       { color: '#ff000080', offsetX: 4, offsetY: 3, blur: 12 },
     ]);
+  });
+});
+describe('drawTitle text animation presets', () => {
+  const size = { width: 800, height: 1080 };
+  // clip() defaults: x 0, y 0, width 800, height 200, duration 30 unless overridden.
+
+  it('absent preset is byte-identical legacy: whole-line fill, no transforms, any frame', () => {
+    const withFrame = new RecordingContext();
+    drawTitle(withFrame as unknown as CanvasRenderingContext2D, clip({ text: 'Hello World' }), size, 3);
+    const noFrame = new RecordingContext();
+    drawTitle(noFrame as unknown as CanvasRenderingContext2D, clip({ text: 'Hello World' }), size);
+    expect(withFrame.filled).toEqual(['Hello World']);
+    expect(withFrame.filled).toEqual(noFrame.filled);
+    expect(withFrame.drawnText).toEqual(noFrame.drawnText);
+    expect(withFrame.scales).toEqual([]);
+    expect(withFrame.translated).toEqual([]);
+    expect(withFrame.alphasAtFill).toEqual([1]);
+  });
+
+  it('popIn scales about the box centre with smoothstep opacity (midpoint 0.8 / 0.5)', () => {
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, clip({ textAnimationPreset: 'popIn' }), size, 3);
+    expect(ctx.scales).toEqual([[0.8, 0.8]]);
+    expect(ctx.alphasAtFill).toEqual([0.5]);
+    expect(ctx.filled).toEqual(['Hello']);
+  });
+
+  it('popIn settled state draws exactly like a legacy title', () => {
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, clip({ textAnimationPreset: 'popIn' }), size, 20);
+    expect(ctx.scales).toEqual([]);
+    expect(ctx.translated).toEqual([]);
+    expect(ctx.alphasAtFill).toEqual([1]);
+    expect(ctx.filled).toEqual(['Hello']);
+  });
+
+  it('slideUp offsets by dy fraction of render height at midpoint', () => {
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, clip({ textAnimationPreset: 'slideUp' }), size, 3);
+    expect(ctx.translated).toContainEqual([0, 27]); // 0.025 * 1080
+    expect(ctx.alphasAtFill).toEqual([0.5]);
+  });
+
+  it('typewriter draws only the visible substring plus caret, left-anchored', () => {
+    const c = clip({ text: 'Aa Bb Cc', durationFrames: 54, textAnimationPreset: 'typewriter' });
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, c, size, 36);
+    expect(ctx.filled).toEqual(['Aa Bb |']);
+    expect(ctx.drawnText[0]!.x).toBe(c.x);
+    const done = new RecordingContext();
+    drawTitle(done as unknown as CanvasRenderingContext2D, c, size, 53);
+    expect(done.filled).toEqual(['Aa Bb Cc']);
+  });
+
+  it('wordReveal fills tokens separately and skips unrevealed tokens', () => {
+    const c = clip({ text: 'ONE TWO THREE', durationFrames: 90, textAnimationPreset: 'wordReveal' });
+    const early = new RecordingContext();
+    drawTitle(early as unknown as CanvasRenderingContext2D, c, size, 0);
+    expect(early.filled).toEqual([]);
+    const mid = new RecordingContext();
+    drawTitle(mid as unknown as CanvasRenderingContext2D, c, size, 33);
+    expect(mid.filled).toEqual(['ONE', 'TWO']);
+    expect(mid.alphasAtFill).toEqual([1, 0.5]);
+    expect(mid.fillStylesAtFill).toEqual(['rgba(255,255,255,1)', 'rgba(255,255,255,1)']);
+  });
+
+  it('wordSlide translates the active token down by dy * fontSize', () => {
+    const c = clip({ text: 'ONE TWO THREE', durationFrames: 90, textAnimationPreset: 'wordSlide' });
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, c, size, 33);
+    expect(ctx.filled).toEqual(['ONE', 'TWO']);
+    const fontSize = Math.round(0.09 * 1080);
+    const dyCall = ctx.translated.find(([x, y]) => x === 0 && Math.abs(y - 0.25 * fontSize) < 0.001);
+    expect(dyCall).toBeDefined();
+  });
+
+  it('highlightPop tints only the held active token', () => {
+    const c = clip({
+      text: 'ONE TWO THREE', durationFrames: 90,
+      textAnimationPreset: 'highlightPop', textAnimationHighlightColor: '#ff0000ff',
+    });
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, c, size, 45);
+    expect(ctx.filled).toEqual(['ONE', 'TWO', 'THREE']);
+    expect(ctx.fillStylesAtFill).toEqual([
+      'rgba(255,255,255,1)', 'rgba(255,0,0,1)', 'rgba(255,255,255,1)',
+    ]);
+  });
+
+  it('highlightBlock paints a rounded block behind the active token only', () => {
+    const c = clip({
+      text: 'ONE TWO THREE', durationFrames: 90,
+      textAnimationPreset: 'highlightBlock', textAnimationHighlightColor: '#00ff00ff',
+    });
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, c, size, 45);
+    expect(ctx.filled).toEqual(['ONE', 'TWO', 'THREE']);
+    expect(ctx.fillStylesAtFill).toEqual([
+      'rgba(255,255,255,1)', 'rgba(255,255,255,1)', 'rgba(255,255,255,1)',
+    ]);
+    expect(ctx.filledPaths).toHaveLength(1);
+    expect(ctx.filledPaths[0]!.style).toBe('rgba(0,255,0,1)');
+  });
+
+  it('per-word stroke pass completes before any fill (upstream ordering)', () => {
+    const c = clip({
+      text: 'ONE TWO', durationFrames: 60, textAnimationPreset: 'wordReveal',
+      titleStrokeWidth: 3, titleStrokeColor: '#000000',
+    });
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, c, size, 40);
+    expect(ctx.events).toEqual(['stroke:ONE', 'stroke:TWO', 'fill:ONE', 'fill:TWO']);
+  });
+
+  it('a preset without a frame (static bake callers) renders the legacy title', () => {
+    const ctx = new RecordingContext();
+    drawTitle(ctx as unknown as CanvasRenderingContext2D, clip({ text: 'ONE TWO', textAnimationPreset: 'wordReveal' }), size);
+    expect(ctx.filled).toEqual(['ONE TWO']);
   });
 });
 describe('drawTitle alignment anchors (#509)', () => {

@@ -204,6 +204,21 @@ describe('exportFcpxml (#154)', () => {
     expect(report.xml).not.toContain('shadow');
   });
 
+  it('reports a text animation preset as unrepresented in FCPXML', () => {
+    const p = baseProject();
+    p.timeline.clips.push({
+      id: 't1', assetId: '__title__', type: 'title', trackId: 'v1',
+      label: 'Title', text: 'Animated',
+      textAnimationPreset: 'typewriter',
+      startFrame: 0, durationFrames: 60, inPoint: 0, outPoint: 60,
+      x: 0, y: 0, width: 800, height: 200, rotation: 0, scaleX: 1, scaleY: 1,
+      opacity: 1, anchorX: 0, anchorY: 0, volume: 1, muted: false,
+    } as Project['timeline']['clips'][number]);
+
+    const report = exportFcpxmlWithReport(p);
+    expect(report.unsupported.some((note) => /text animation preset/.test(note))).toBe(true);
+    expect(report.xml).not.toContain('typewriter');
+  });
   it('reports an authored text outline as unrepresented in FCPXML (#330)', () => {
     const p = baseProject();
     p.timeline.clips.push({

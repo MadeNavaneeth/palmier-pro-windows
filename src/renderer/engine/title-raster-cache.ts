@@ -48,7 +48,7 @@
  */
 
 import type { Clip, Project } from '../../shared/types/project';
-import { TITLE_BACKGROUND_PADDING_DEFAULT, hasAnimatedTitleSize, isAdvancedTitle, titleAlignOf, titleTextScaleAt } from '../../shared/editor/title';
+import { TITLE_BACKGROUND_PADDING_DEFAULT, hasAnimatedTitleSize, hasTitleTextAnimation, isAdvancedTitle, titleAlignOf, titleTextAnimationStateKey, titleTextScaleAt } from '../../shared/editor/title';
 import { drawTitle } from './title-render';
 
 export interface RasterizedTitle {
@@ -111,6 +111,9 @@ function styleKey(clip: Clip): string {
     clip.titleVariationWdth,
     clip.titleVariationSlnt,
     clip.titleVariationItal,
+    clip.textAnimationPreset,
+    clip.textAnimationPerWordFrames,
+    clip.textAnimationHighlightColor,
     clip.opacity,
     clip.x,
     clip.y,
@@ -128,7 +131,12 @@ function cacheKey(clip: Clip, canvasWidth: number, canvasHeight: number, frame?:
   const sizeSuffix = frame !== undefined && hasAnimatedTitleSize(clip)
     ? `|ts=${titleTextScaleAt(clip, frame).toFixed(6)}`
     : '';
-  return `${clip.id}|${canvasWidth}x${canvasHeight}|${styleKey(clip)}${sizeSuffix}`;
+  // Text animation presets: the raster is a function of the evaluated
+  // preset state at the frame (upstream caches by word states / visible
+  // substring), so suffix the state signature — settled frames share
+  // one raster, animating frames each get their own.
+  const animationSuffix = titleTextAnimationStateKey(clip, frame);
+  return `${clip.id}|${canvasWidth}x${canvasHeight}|${styleKey(clip)}${sizeSuffix}${animationSuffix}`;
 }
 
 /**
@@ -196,8 +204,13 @@ export function rasterizeTitle(
   const grownByAnimation = frame !== undefined
     && hasAnimatedTitleSize(clip)
     && titleTextScaleAt(clip, frame) > 1;
+  // Text animation presets also stay full-canvas (entrance offsets and
+  // per-word motion can carry glyphs past the clip box, like upstream's
+  // expanded raster bounds) — a preview-raster decision only; presets
+  // deliberately do not join isAdvancedTitle's export bake gate.
+  const animatedByPreset = hasTitleTextAnimation(clip);
   let result: RasterizedTitle;
-  if (isAdvancedTitle(clip) || grownByAnimation) {
+  if (isAdvancedTitle(clip) || grownByAnimation || animatedByPreset) {
     // Matches the export bake path exactly: full canvas, placed at the origin.
     const imageData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
     result = { width: canvasWidth, height: canvasHeight, x: 0, y: 0, data: imageData.data };

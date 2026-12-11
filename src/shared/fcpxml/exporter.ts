@@ -56,7 +56,7 @@ import { colorGradeOf } from '../editor/color-grade';
 import { hasEffects } from '../editor/effects';
 import { hasEdgeEffects } from '../editor/edge-effects';
 import { evaluateMotion, normalizeEasing, type MotionPoint, type MotionTrack } from '../media/motion';
-import { hasAnimatedTitleSize, hasTitleShadow, titleTextScaleAt, titleTrackingOf } from '../editor/title';
+import { hasAnimatedTitleSize, hasTitleShadow, hasTitleTextAnimation, titleTextScaleAt, titleTrackingOf } from '../editor/title';
 import { aspectFit } from './geometry';
 
 const SEC_PRECISION = 6;
@@ -628,6 +628,10 @@ function reportUnsupportedProperties(clip: Clip, unsupported: string[]): void {
     const lost: string[] = [];
     if (titleTrackingOf(clip) !== 0) lost.push('letter tracking');
     if (hasTitleShadow(clip)) lost.push('drop shadow');
+    // Text animation presets evaluate per frame upstream; this exporter
+    // emits one static title, so the preset is reported, never dropped
+    // silently (FFmpeg export warns the same way).
+    if (hasTitleTextAnimation(clip)) lost.push('text animation preset');
     if (clip.titleStrokeWidth && clip.titleStrokeWidth > 0 && clip.titleStrokeColor) {
       lost.push('text outline');
     }
