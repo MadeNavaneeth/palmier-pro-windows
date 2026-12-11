@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { useUiStore } from '../store/ui';
 
 const dispatchShortcut = vi.hoisted(() => vi.fn());
 
@@ -12,6 +15,25 @@ vi.mock('../store/project', () => ({
 }));
 
 const { TitleBar } = await import('./TitleBar');
+
+// The switcher's 'system' entry resolves through the host
+// navigator.languages; pin it to English so the default render does not
+// inherit a French host locale.
+const originalNavigator = (globalThis as unknown as { navigator?: unknown }).navigator;
+
+beforeEach(() => {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { languages: ['en-US'], language: 'en-US' },
+    configurable: true,
+  });
+});
+
+afterEach(() => {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: originalNavigator,
+    configurable: true,
+  });
+});
 
 type ElementNode = {
   props?: Record<string, unknown>;
@@ -41,4 +63,21 @@ describe('TitleBar save action', () => {
 
     expect(dispatchShortcut).toHaveBeenCalledWith('saveProject');
   });
+});
+
+describe('TitleBar language switcher', () => {
+  it('renders the system entry and endonym options in English by default', () => {
+    useUiStore.setState({ languagePreference: 'system' });
+    const html = renderToStaticMarkup(React.createElement(TitleBar, {}));
+    expect(html).toContain('data-language-switcher');
+    expect(html).toContain('aria-label="Language"');
+    expect(html).toContain('System Language');
+    expect(html).toContain('Deutsch');
+    expect(html).toContain('lang="de"');
+    expect(html).toContain('value="pt-BR"');
+  });
+
+  // Explicit-locale rendering is covered in lib/localization.test.ts, where
+  // a fresh module load can seed the stored preference before the store
+  // exists (zustand's server snapshot is the state at creation).
 });
