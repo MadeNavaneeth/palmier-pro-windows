@@ -33,6 +33,7 @@ import {
   validateBinaryPathShape,
   validateProviderConfig,
 } from '../../../shared/ai/provider-config';
+import { useTranslation } from '../../lib/localization';
 
 interface ProviderInfo {
   id: string;
@@ -81,6 +82,7 @@ function generationProviderLogo(id: string): React.ReactNode {
 }
 
 export function SettingsPanel() {
+  const t = useTranslation();
   const showSettings = useAiStore((state) => state.showSettings);
   const providerId = useAiStore((state) => state.providerId);
 
@@ -119,7 +121,7 @@ export function SettingsPanel() {
         setSave({ status: 'idle' });
       } catch (err) {
         if (!cancelled) {
-          setSave({ status: 'error', message: 'Could not read the saved AI settings.' });
+          setSave({ status: 'error', message: t('Could not read the saved AI settings.') });
           console.error('Failed to load AI providers:', err);
         }
       }
@@ -198,7 +200,7 @@ export function SettingsPanel() {
         binaryPath: validated.config.binaryPath,
       });
       if (configResult && configResult.success === false) {
-        setSave({ status: 'error', message: configResult.error || 'Could not save the endpoint.' });
+        setSave({ status: 'error', message: configResult.error || t('Could not save the endpoint.') });
         return;
       }
 
@@ -207,7 +209,7 @@ export function SettingsPanel() {
       if (apiKey.trim()) {
         const keyResult = await window.palmier.ai.setApiKey(selectedId, apiKey.trim());
         if (keyResult && keyResult.success === false) {
-          setSave({ status: 'error', message: keyResult.error || 'Could not save the API key.' });
+          setSave({ status: 'error', message: keyResult.error || t('Could not save the API key.') });
           return;
         }
         setStoredKeySuffix(apiKey.trim().slice(-4));
@@ -226,10 +228,10 @@ export function SettingsPanel() {
     } catch (err) {
       setSave({
         status: 'error',
-        message: err instanceof Error ? err.message : 'Could not save AI settings.',
+        message: err instanceof Error ? err.message : t('Could not save AI settings.'),
       });
     }
-  }, [preset, selectedId, baseUrl, model, apiKey, binaryPath, probeCodex]);
+  }, [preset, selectedId, baseUrl, model, apiKey, binaryPath, probeCodex, t]);
 
   if (!showSettings) return null;
 
@@ -245,11 +247,11 @@ export function SettingsPanel() {
           id="ai-settings-title"
           className="shrink-0 border-b border-white/10 px-5 py-3.5 text-sm font-medium text-text-primary"
         >
-          AI Settings
+          {t('AI Settings')}
         </h2>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          <Field label="Provider" htmlFor="ai-provider">
+          <Field label={t('Provider')} htmlFor="ai-provider">
             <div className="flex items-center gap-2">
               <span className="flex h-7 w-7 items-center justify-center rounded border border-surface-3 bg-surface-2">
                 {providerLogo(selectedId)}
@@ -272,7 +274,7 @@ export function SettingsPanel() {
 
           {!isCodex && (
           <Field
-            label={preset?.kind === 'anthropic' ? 'API base URL (optional)' : 'API base URL'}
+            label={preset?.kind === 'anthropic' ? t('API base URL (optional)') : t('API base URL')}
             htmlFor="ai-base-url"
           >
             <input
@@ -284,7 +286,7 @@ export function SettingsPanel() {
               onChange={(event) => setBaseUrl(event.target.value)}
               placeholder={
                 preset?.kind === 'anthropic'
-                  ? 'Leave blank for the default Anthropic API'
+                  ? t('Leave blank for the default Anthropic API')
                   : 'https://host/v1'
               }
               aria-invalid={Boolean(urlError)}
@@ -300,22 +302,22 @@ export function SettingsPanel() {
             ) : (
               <Hint>
                 {isLoopback
-                  ? 'Local endpoint. Requests stay on this machine.'
-                  : 'Requests include your prompt and the project timeline structure.'}
+                  ? t('Local endpoint. Requests stay on this machine.')
+                  : t('Requests include your prompt and the project timeline structure.')}
               </Hint>
             )}
           </Field>
           )}
 
           {isCodex && (
-          <Field label="Codex binary path (optional)" htmlFor="ai-binary-path">
+          <Field label={t('Codex binary path (optional)')} htmlFor="ai-binary-path">
             <input
               id="ai-binary-path"
               type="text"
               spellCheck={false}
               value={binaryPath}
               onChange={(event) => setBinaryPath(event.target.value)}
-              placeholder="Leave blank to use PATH"
+              placeholder={t('Leave blank to use PATH')}
               aria-invalid={Boolean(binaryError)}
               aria-describedby={binaryError ? 'ai-binary-path-error' : undefined}
               className={`w-full rounded border bg-surface-2 px-3 py-1.5 font-mono text-xs text-text-primary placeholder:text-text-muted focus:outline-none ${
@@ -327,10 +329,12 @@ export function SettingsPanel() {
                 {binaryError}
               </p>
             ) : codexStatus === null ? (
-              <Hint>Checking for the Codex CLI…</Hint>
+              <Hint>{t('Checking for the Codex CLI…')}</Hint>
             ) : codexStatus.available ? (
               <Hint>
-                Found{codexStatus.version ? ` (${codexStatus.version})` : ''}. Runs read-only inside your project and media folders.
+                {codexStatus.version
+                  ? t('Found ({version}). Runs read-only inside your project and media folders.', { version: codexStatus.version })
+                  : t('Found. Runs read-only inside your project and media folders.')}
               </Hint>
             ) : (
               <p role="status" className="mt-1 text-[10px] text-red-400">
@@ -340,7 +344,7 @@ export function SettingsPanel() {
           </Field>
           )}
 
-          <Field label={isCodex ? 'Model (optional)' : 'Model'} htmlFor="ai-model">
+          <Field label={isCodex ? t('Model (optional)') : t('Model')} htmlFor="ai-model">
             <input
               id="ai-model"
               type="text"
@@ -352,14 +356,14 @@ export function SettingsPanel() {
             />
             <Hint>
               {isCodex
-                ? 'Blank uses the model from your Codex config.'
-                : 'Any model id the endpoint accepts.'}
+                ? t('Blank uses the model from your Codex config.')
+                : t('Any model id the endpoint accepts.')}
             </Hint>
           </Field>
 
           {!isCodex && (
           <Field
-            label={preset?.requiresApiKey ? 'API key' : 'API key (optional)'}
+            label={preset?.requiresApiKey ? t('API key') : t('API key (optional)')}
             htmlFor="ai-api-key"
           >
             {storedKeySuffix && !replacingKey ? (
@@ -372,7 +376,7 @@ export function SettingsPanel() {
                   onClick={() => setReplacingKey(true)}
                   className="text-[10px] text-accent hover:text-accent-hover"
                 >
-                  Change
+                  {t('Change')}
                 </button>
               </div>
             ) : (
@@ -388,8 +392,8 @@ export function SettingsPanel() {
             )}
             <Hint>
               {preset?.requiresApiKey
-                ? 'Encrypted at rest via Windows DPAPI. Sent only to the endpoint above.'
-                : 'Local runtimes usually ignore this. Leave it blank unless yours needs one.'}
+                ? t('Encrypted at rest via Windows DPAPI. Sent only to the endpoint above.')
+                : t('Local runtimes usually ignore this. Leave it blank unless yours needs one.')}
             </Hint>
           </Field>
           )}
@@ -398,8 +402,7 @@ export function SettingsPanel() {
             <div className="flex gap-2 rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[10px] text-amber-300">
               <AlertTriangle size={13} className="mt-px shrink-0" aria-hidden="true" />
               <span>
-                This endpoint is on the internet. Your prompts and the project&apos;s timeline
-                structure are sent to it when you use the assistant.
+                {t("This endpoint is on the internet. Your prompts and the project's timeline structure are sent to it when you use the assistant.")}
               </span>
             </div>
           )}
@@ -418,7 +421,7 @@ export function SettingsPanel() {
           {save.status === 'saved' && (
             <p className="flex items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[10px] text-emerald-400">
               <Check size={12} aria-hidden="true" />
-              Settings saved.
+              {t('Settings saved.')}
             </p>
           )}
         </div>
@@ -428,7 +431,7 @@ export function SettingsPanel() {
             onClick={() => useAiStore.setState({ showSettings: false })}
             className="rounded px-3 py-1.5 text-xs text-text-secondary transition hover:bg-surface-3"
           >
-            {useAiStore.getState().isConfigured ? 'Done' : 'Cancel'}
+            {useAiStore.getState().isConfigured ? t('Done') : t('Cancel')}
           </button>
           <button
             onClick={() => void handleSave()}
@@ -444,7 +447,7 @@ export function SettingsPanel() {
             {save.status === 'saving' && (
               <Loader2 size={12} className="animate-spin" aria-hidden="true" />
             )}
-            {save.status === 'saving' ? 'Saving...' : 'Save'}
+            {save.status === 'saving' ? t('Saving...') : t('Save')}
           </button>
         </div>
       </div>
@@ -495,6 +498,7 @@ interface McpStatus {
  * process's stdin, so stdio cannot work here). Off until the user enables it.
  */
 function McpClientSection() {
+  const t = useTranslation();
   const [status, setStatus] = useState<McpStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -512,16 +516,16 @@ function McpClientSection() {
           error?: string;
         };
       if (!res?.success || !res.status) {
-        setError(res?.error || 'Could not update the MCP endpoint.');
+        setError(res?.error || t('Could not update the MCP endpoint.'));
         return;
       }
       setStatus(res.status);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update the MCP endpoint.');
+      setError(err instanceof Error ? err.message : t('Could not update the MCP endpoint.'));
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     void apply();
@@ -542,7 +546,7 @@ function McpClientSection() {
   return (
     <div className="border-t border-white/10 pt-3">
       <label className="mb-1.5 block text-[10px] uppercase tracking-wide text-text-secondary">
-        External agents (MCP)
+        {t('External agents (MCP)')}
       </label>
       <label className="flex cursor-pointer items-center gap-1.5">
         <input
@@ -553,20 +557,20 @@ function McpClientSection() {
           data-mcp-enabled
           className="accent-[var(--color-accent)]"
         />
-        <span className="text-[11px] text-text-secondary">Allow external MCP clients</span>
+        <span className="text-[11px] text-text-secondary">{t('Allow external MCP clients')}</span>
       </label>
       {status?.running ? (
         <div className="mt-1.5">
           <Hint>
-            Listening on <span className="font-mono">{status.url}</span> — paste this
-            into Cursor, Claude Code, or any Streamable-HTTP MCP client.
+            {t('Listening on')} <span className="font-mono">{status.url}</span>{' '}
+            {t('— paste this into Cursor, Claude Code, or any Streamable-HTTP MCP client.')}
           </Hint>
           <textarea
             readOnly
             value={config ?? ''}
             rows={6}
             data-mcp-config
-            aria-label="MCP client configuration"
+            aria-label={t('MCP client configuration')}
             className="mt-1 w-full resize-none rounded border border-surface-3 bg-surface-1 px-2 py-1 font-mono text-[10px] text-text-primary focus:outline-none"
           />
           <button
@@ -575,14 +579,14 @@ function McpClientSection() {
             data-mcp-copy
             className="mt-1 rounded border border-surface-4 px-2 py-1 text-[10px] text-text-secondary transition hover:bg-surface-3 hover:text-text-primary"
           >
-            {copied ? 'Copied' : 'Copy config'}
+            {copied ? t('Copied') : t('Copy config')}
           </button>
         </div>
       ) : (
         <Hint>
           {error || (status?.enabled
-            ? 'Starting…'
-            : 'Off. The endpoint listens on 127.0.0.1 with a generated bearer token.')}
+            ? t('Starting…')
+            : t('Off. The endpoint listens on 127.0.0.1 with a generated bearer token.'))}
         </Hint>
       )}
     </div>
@@ -599,6 +603,7 @@ interface GenerationProviderInfo {
 }
 
 function GenerationProvidersSection() {
+  const t = useTranslation();
   const [providers, setProviders] = useState<GenerationProviderInfo[] | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [savedId, setSavedId] = useState<string | null>(null);
@@ -627,29 +632,28 @@ function GenerationProvidersSection() {
     try {
       const res = await window.palmier.generation.setKey(id, key) as { success: boolean; error?: string };
       if (!res.success) {
-        setError(res.error || 'Could not save the key.');
+        setError(res.error || t('Could not save the key.'));
         return;
       }
       setDrafts((current) => ({ ...current, [id]: '' }));
       setSavedId(id);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save the key.');
+      setError(err instanceof Error ? err.message : t('Could not save the key.'));
     }
-  }, [drafts, load]);
+  }, [drafts, load, t]);
 
   return (
     <div className="border-t border-white/10 pt-3">
       <label className="mb-1.5 block text-[10px] uppercase tracking-wide text-text-secondary">
-        Media generation
+        {t('Media generation')}
       </label>
       <Hint>
-        Keys for generate_media — the assistant can create images, videos, and audio
-        into your library. Encrypted at rest via Windows DPAPI.
+        {t('Keys for generate_media — the assistant can create images, videos, and audio into your library. Encrypted at rest via Windows DPAPI.')}
       </Hint>
 
       {providers === null ? (
-        <p className="mt-2 text-[10px] text-text-muted">Loading providers…</p>
+        <p className="mt-2 text-[10px] text-text-muted">{t('Loading providers…')}</p>
       ) : (
         <div className="mt-1.5 space-y-1.5">
           {providers.map((provider) => (
@@ -661,7 +665,7 @@ function GenerationProvidersSection() {
                 </span>
                 <span
                   className={`flex items-center gap-1 text-[9px] ${provider.configured ? 'text-emerald-400' : 'text-text-muted'}`}
-                  title={provider.configured ? 'API key saved' : 'No API key'}
+                  title={provider.configured ? t('API key saved') : t('No API key')}
                 >
                   {provider.configured && <Check size={11} aria-hidden="true" />}
                   {provider.supportedTypes.join(' · ')}
@@ -675,9 +679,9 @@ function GenerationProvidersSection() {
                   onChange={(event) =>
                     setDrafts((current) => ({ ...current, [provider.id]: event.target.value }))}
                   placeholder={
-                    provider.configured ? 'Replace API key' : `Paste ${provider.name} key`
+                    provider.configured ? t('Replace API key') : t('Paste {name} key', { name: provider.name })
                   }
-                  aria-label={`${provider.name} API key`}
+                  aria-label={t('{name} API key', { name: provider.name })}
                   className="min-w-0 flex-1 rounded border border-surface-3 bg-surface-1 px-2 py-1 font-mono text-[10px] text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
                 />
                 <button
@@ -686,7 +690,7 @@ function GenerationProvidersSection() {
                   data-generation-save={provider.id}
                   className="shrink-0 rounded border border-surface-4 px-2 py-1 text-[10px] text-text-secondary transition hover:bg-surface-3 hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  {savedId === provider.id ? 'Saved' : 'Save'}
+                  {savedId === provider.id ? t('Saved') : t('Save')}
                 </button>
               </div>
             </div>
@@ -718,6 +722,7 @@ interface SkillInfo {
  * to the agent — it leaves both the prompt index and the `load_skill` tool.
  */
 function SkillsSection() {
+  const t = useTranslation();
   const [skills, setSkills] = useState<SkillInfo[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -737,9 +742,9 @@ function SkillsSection() {
         )));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load skills.');
+      setError(err instanceof Error ? err.message : t('Could not load skills.'));
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     void load();
@@ -754,34 +759,32 @@ function SkillsSection() {
         error?: string;
       };
       if (!res?.success) {
-        setError(res?.error || 'Could not update the skill.');
+        setError(res?.error || t('Could not update the skill.'));
       } else {
         setSkills((current) => (
           current?.map((skill) => (skill.name === name ? { ...skill, enabled } : skill)) ?? current
         ));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update the skill.');
+      setError(err instanceof Error ? err.message : t('Could not update the skill.'));
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [t]);
 
   return (
     <div className="border-t border-white/10 pt-3">
       <label className="mb-1.5 block text-[10px] uppercase tracking-wide text-text-secondary">
-        Agent skills
+        {t('Agent skills')}
       </label>
       <Hint>
-        Reusable editor workflows. The assistant sees only names and summaries;
-        a full workflow loads only when it asks for it, and skill files are
-        read as untrusted text that never runs on its own.
+        {t('Reusable editor workflows. The assistant sees only names and summaries; a full workflow loads only when it asks for it, and skill files are read as untrusted text that never runs on its own.')}
       </Hint>
 
       {skills === null ? (
-        <p className="mt-2 text-[10px] text-text-muted">Loading skills…</p>
+        <p className="mt-2 text-[10px] text-text-muted">{t('Loading skills…')}</p>
       ) : skills.length === 0 ? (
-        <Hint>No skills found.</Hint>
+        <Hint>{t('No skills found.')}</Hint>
       ) : (
         <div className="mt-1.5 space-y-1.5">
           {skills.map((skill) => (
@@ -795,7 +798,7 @@ function SkillsSection() {
                 disabled={busy}
                 onChange={(event) => void toggle(skill.name, event.target.checked)}
                 data-skill-enabled={skill.name}
-                aria-label={`${skill.name} skill enabled`}
+                aria-label={t('{name} skill enabled', { name: skill.name })}
                 className="mt-0.5 accent-[var(--color-accent)]"
               />
               <span className="min-w-0">
