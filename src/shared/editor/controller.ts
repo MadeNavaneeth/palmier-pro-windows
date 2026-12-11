@@ -88,7 +88,7 @@ import {
 } from './shape';
 import { parseSrt } from './srt';
 import { parseVtt } from './vtt-parse';
-import { placeCaptionCue } from '../captions/apply';
+import { placeCaptionCue, resolveImportedCaptionPlacements } from '../captions/apply';
 import { colorGradeOf, gradeCurvesEqual, gradeWheelsEqual, hueCurvesEqual, sanitizeGradeCurve, sanitizeGradeWheels, sanitizeHueCurves } from './color-grade';
 import { normalizeEasing, sanitizeMotion, type MotionTrack } from '../media/motion';
 import { narrowProjectGradePresetLinks } from './grade-preset-store';
@@ -3903,7 +3903,9 @@ export class EditorController {  private project: Project;
    *
    * Placement goes through the shared caption contract (`placeCaptionCue`),
    * the same one the transcriber path uses, so both surfaces anchor, clamp,
-   * and sanitize identically.
+   * and sanitize identically. Overlapping cues resolve through the same
+   * pass generated captions use, with gap closing disabled (upstream
+   * #518): gaps stay exact and the final cue is never held.
    */
   importSrt(trackId: string, srtContent: string, startFrame?: Frame): string[] {
     return this.importSubtitleContent(trackId, parseSrt(srtContent), startFrame);
@@ -3924,13 +3926,21 @@ export class EditorController {  private project: Project;
 
     const base = Math.max(0, Math.round(startFrame ?? this.getPlayhead()));
     const fps = this.project.settings.fps;
-    const newIds: string[] = [];
-    const created: Clip[] = [];
 
+    // Sanitize and place every cue BEFORE resolving overlaps, so a cue
+    // that will not land cannot truncate its neighbours (upstream #518
+    // resolves overlaps over the imported specs; a refused cue has no spec).
+    const placements: Array<{ text: string; startFrame: Frame; durationFrames: Frame }> = [];
     for (const cue of cues) {
       const text = sanitizeTitleText(cue.text);
       if (!text) continue;
-      const { startFrame: start, durationFrames: duration } = placeCaptionCue(base, cue, fps);
+      placements.push({ text, ...placeCaptionCue(base, cue, fps) });
+    }
+    if (placements.length === 0) return [];
+
+    const newIds: string[] = [];
+    const created: Clip[] = [];
+    for (const { text, startFrame: start, durationFrames: duration } of resolveImportedCaptionPlacements(placements, fps)) {
       const id = nanoid();
       newIds.push(id);
       created.push({
@@ -3948,7 +3958,6 @@ export class EditorController {  private project: Project;
         titleColor: '#ffffff',
       });
     }
-    if (created.length === 0) return [];
 
     this.execute(new ReplaceClipsCommand(
       [...this.scopedTimeline().clips, ...created],
