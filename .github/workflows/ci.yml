@@ -30,7 +30,26 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install FFmpeg
-        uses: FedericoCarboni/setup-ffmpeg@v3
+        shell: pwsh
+        run: |
+          # Pin the full x64 build used by the last successful Windows job.
+          # SHA-256 matches the Gyan.FFmpeg 9.1 WinGet installer manifest.
+          $version = '9.1'
+          $build = "ffmpeg-$version-full_build"
+          $archive = Join-Path $env:RUNNER_TEMP "$build.zip"
+          $url = "https://github.com/GyanD/codexffmpeg/releases/download/$version/$build.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 2
+          $expected = 'F9A83BE8F97B8989A223A15E4AF234ACCD0842BACF7C126AF5A3AAE759785E48'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw "Checksum mismatch for $build.zip"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          $bin = Join-Path $env:RUNNER_TEMP "$build/bin"
+          foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
+            & (Join-Path $bin $tool) -version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $bin >> $env:GITHUB_PATH
 
       - name: Install dependencies
         run: npm ci
