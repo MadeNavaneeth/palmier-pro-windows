@@ -14,6 +14,9 @@ import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleText
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
+import { useTranslation, type TranslateFn } from '../lib/localization';
+import { translate } from '../../shared/localization/localization';
+import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 
 interface ExportPreset {
   id: string;
@@ -33,12 +36,21 @@ type Quality = 'draft' | 'normal' | 'high';
 type HwEncoder = 'x264' | 'nvenc' | 'qsv' | 'amf';
 type HdrProfile = 'sdr' | 'hlg' | 'pq';
 
-const HW_LABELS: Record<HwEncoder, string> = {
-  x264: 'Software (x264)',
+/** Encoder names other than the software fallback are proper names. */
+const HW_LABELS: Record<Exclude<HwEncoder, 'x264'>, string> = {
   nvenc: 'NVIDIA NVENC',
   qsv: 'Intel QSV',
   amf: 'AMD AMF',
 };
+
+const QUALITY_LABEL_KEYS: Record<Quality, MessageKey> = {
+  draft: 'Draft',
+  normal: 'Normal',
+  high: 'High',
+};
+
+/** English-bound translator for the pure helpers' default wording. */
+const englishTranslate: TranslateFn = (key, params) => translate(MESSAGES, 'en', key, params);
 
 interface ExportProgress {
   percent: number;
@@ -84,10 +96,13 @@ const RESOLUTIONS = [
  * successful one. Only an explicit `success: false` counts as a failure: the
  * handler answers success for a non-path without calling the shell at all.
  */
-export function revealFailureMessage(result: unknown): string | null {
+export function revealFailureMessage(
+  result: unknown,
+  t: TranslateFn = englishTranslate,
+): string | null {
   const res = result as { success?: boolean; error?: string } | null;
   if (res?.success) return null;
-  return res?.error ?? 'Could not reveal the file in Explorer.';
+  return res?.error ?? t('Could not reveal the file in Explorer.');
 }
 
 /**
@@ -105,8 +120,10 @@ export function resolveNewExportPresetName(
   format: Format,
   quality: Quality,
   existingNames: readonly string[],
+  t: TranslateFn = englishTranslate,
 ): string | null {
-  const name = typedName.trim() || `My ${format.toUpperCase()} ${quality}`;
+  const name = typedName.trim()
+    || t('My {format} {quality}', { format: format.toUpperCase(), quality });
   const taken = existingNames.some(
     (existing) => existing.trim().toLowerCase() === name.toLowerCase(),
   );
@@ -354,6 +371,7 @@ export async function bakeExportLayers(
 }
 
 export function ExportPanel({ onClose }: ExportPanelProps) {
+  const t = useTranslation();
   const projectWidth = useTimelineStore((s) => s.project.settings.width);
   const projectHeight = useTimelineStore((s) => s.project.settings.height);
   const projectFps = useTimelineStore((s) => s.getProjectFps());
@@ -498,7 +516,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
 
   const selectedPreset = presets.find((p) => p.id === selectedPresetId) ?? null;
   const newPresetName = resolveNewExportPresetName(
-    presetName, format, quality, presets.map((p) => p.name),
+    presetName, format, quality, presets.map((p) => p.name), t,
   );
   // Covers a typed duplicate and the blank-box generated name colliding
   // with a preset saved earlier (Save then waits for a distinct typed name).
@@ -577,9 +595,9 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
   // channel, which the completion view renders too.
   const handleReveal = useCallback(async (target: string) => {
     setError(null);
-    const failure = revealFailureMessage(await window.palmier.export.reveal(target));
+    const failure = revealFailureMessage(await window.palmier.export.reveal(target), t);
     if (failure) setError(failure);
-  }, []);
+  }, [t]);
 
   // ─── Interchange XML (#154) ──────────────────────────────────────────────
   const [xmlNote, setXmlNote] = useState('');
@@ -596,24 +614,24 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
         unsupported: report.unsupported,
       }) as FcpxmlWriteResult;
       if (res.success && res.path) {
-        setXmlNote(`Written to ${res.path}`);
+        setXmlNote(t('Written to {path}', { path: res.path }));
         // Main narrows and echoes the notes back, so the round trip is still
         // the exporter's report; fall back to it if a response omits them.
         setXmlOmissions(summarizeXmlOmissions(res.unsupported ?? report.unsupported));
-      } else if (!res.canceled) setError(res.error ?? 'Could not write the XML file.');
+      } else if (!res.canceled) setError(res.error ?? t('Could not write the XML file.'));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not write the XML file.');
+      setError(err instanceof Error ? err.message : t('Could not write the XML file.'));
     }
-  }, []);
+  }, [t]);
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
       <div className="panel-header flex h-9 shrink-0 items-center justify-between border-b border-white/10 px-2 text-[10px] font-medium text-text-primary">
-        <span>Export</span>
+        <span>{t('Export')}</span>
         <button
           onClick={onClose}
-          title="Hide export panel"
-          aria-label="Hide export panel"
+          title={t('Hide export panel')}
+          aria-label={t('Hide export panel')}
           className="rounded p-0.5 text-text-muted hover:bg-white/10 hover:text-text-primary"
         >
           ✕
@@ -637,7 +655,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 the first preset. Button/input styling is the panel's own
                 secondary-button and select classes above. */}
             <div className="mb-4">
-              <label className="block text-xs text-text-secondary mb-1.5">Presets</label>
+              <label className="block text-xs text-text-secondary mb-1.5">{t('Presets')}</label>
               <select
                 value={selectedPresetId}
                 onChange={(e) => {
@@ -647,7 +665,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 }}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
               >
-                <option value="">Choose a preset…</option>
+                <option value="">{t('Choose a preset…')}</option>
                 {presets.map((p) => (
                   <option key={p.id} value={p.id}>{p.name}</option>
                 ))}
@@ -661,8 +679,8 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                     // also commit the preset.
                     if (e.key === 'Enter' && !e.nativeEvent.isComposing && newPresetName) savePreset();
                   }}
-                  placeholder="Preset name"
-                  aria-label="Preset name"
+                  placeholder={t('Preset name')}
+                  aria-label={t('Preset name')}
                   className="min-w-0 flex-1 rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
                 />
                 <button
@@ -670,22 +688,22 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                   disabled={!presetsLoaded || !newPresetName}
                   className="rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-xs text-text-secondary transition hover:border-surface-4 hover:text-text-primary disabled:opacity-40"
                 >
-                  Save preset
+                  {t('Save preset')}
                 </button>
                 <button
                   onClick={() => {
                     if (selectedPreset) deletePreset(selectedPreset.id);
                   }}
                   disabled={!selectedPreset}
-                  title={selectedPreset ? `Delete “${selectedPreset.name}”` : undefined}
+                  title={selectedPreset ? t('Delete “{name}”', { name: selectedPreset.name }) : undefined}
                   className="rounded border border-red-500/50 px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 transition disabled:opacity-40"
                 >
-                  Delete preset
+                  {t('Delete preset')}
                 </button>
               </div>
               {presetNameTaken && (
                 <p className="mt-1 text-[9px] text-red-400">
-                  A preset with that name already exists.
+                  {t('A preset with that name already exists.')}
                 </p>
               )}
             </div>
@@ -698,19 +716,19 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 data-export-xml
                 className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-xs text-text-secondary transition hover:border-surface-4 hover:text-text-primary disabled:opacity-40"
               >
-                Export project XML (Final Cut)…
+                {t('Export project XML (Final Cut)…')}
               </button>
-              {xmlNote && <XmlExportReport note={xmlNote} summary={xmlOmissions} />}
+              {xmlNote && <XmlExportReport note={xmlNote} summary={xmlOmissions} t={t} />}
             </div>
 
             {/* Format */}
             <div className="mb-4">
-              <label className="block text-xs text-text-secondary mb-1.5">Format</label>
+              <label className="block text-xs text-text-secondary mb-1.5">{t('Format')}</label>
               <div className="flex gap-2">
                 {(['mp4', 'mov', 'webm', 'audio'] as Format[]).map((f) => (
                   <OptionButton
                     key={f}
-                    label={f === 'audio' ? 'AUDIO' : f.toUpperCase()}
+                    label={f === 'audio' ? t('Audio').toUpperCase() : f.toUpperCase()}
                     selected={format === f}
                     onClick={() => {
                       setFormat(f);
@@ -725,12 +743,12 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
 
             {/* Quality */}
             <div className="mb-2">
-              <label className="block text-xs text-text-secondary mb-1.5">Quality</label>
+              <label className="block text-xs text-text-secondary mb-1.5">{t('Quality')}</label>
               <div className="flex gap-2">
                 {(['draft', 'normal', 'high'] as Quality[]).map((q) => (
                   <OptionButton
                     key={q}
-                    label={q.charAt(0).toUpperCase() + q.slice(1)}
+                    label={t(QUALITY_LABEL_KEYS[q])}
                     selected={quality === q}
                     onClick={() => setQuality(q)}
                   />
@@ -738,17 +756,17 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
               </div>
               <p className="mt-1 text-[9px] text-text-muted">
                 {quality === 'draft'
-                  ? 'CRF 28 · fastest render, largest file'
+                  ? t('CRF 28 · fastest render, largest file')
                   : quality === 'normal'
-                    ? 'CRF 20 · balanced quality and speed'
-                    : 'CRF 16 · best quality, slowest render'}
+                    ? t('CRF 20 · balanced quality and speed')
+                    : t('CRF 16 · best quality, slowest render')}
               </p>
             </div>
 
             {/* Encoder (MP4 only, SDR only — HDR selects the software HEVC path) */}
             {format === 'mp4' && hdr === 'sdr' && hwAvailable.length > 1 && (
               <div className="mb-4">
-                <label className="block text-xs text-text-secondary mb-1.5">Encoder</label>
+                <label className="block text-xs text-text-secondary mb-1.5">{t('Encoder')}</label>
                 <select
                   value={hwAvailable.includes(hw) ? hw : 'x264'}
                   onChange={(e) => setHw(e.target.value as HwEncoder)}
@@ -756,7 +774,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 >
                   {hwAvailable.map((enc) => (
                     <option key={enc} value={enc}>
-                      {HW_LABELS[enc] ?? enc}
+                      {enc === 'x264' ? t('Software (x264)') : HW_LABELS[enc] ?? enc}
                     </option>
                   ))}
                 </select>
@@ -768,7 +786,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 the timeline preview, the conversion runs at encode time. */}
             {(format === 'mp4' || format === 'mov') && (
               <div className="mb-4">
-                <label className="block text-xs text-text-secondary mb-1.5">HDR</label>
+                <label className="block text-xs text-text-secondary mb-1.5">{t('HDR')}</label>
                 <select
                   value={hdr}
                   onChange={(e) => {
@@ -780,16 +798,16 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                   }}
                   className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
                 >
-                  <option value="sdr">Off (SDR · Rec.709 · 8-bit)</option>
-                  <option value="hlg">HLG (BT.2020 · 10-bit)</option>
-                  <option value="pq">PQ / HDR10 (BT.2020 · 10-bit)</option>
+                  <option value="sdr">{t('Off (SDR · Rec.709 · 8-bit)')}</option>
+                  <option value="hlg">{t('HLG (BT.2020 · 10-bit)')}</option>
+                  <option value="pq">{t('PQ / HDR10 (BT.2020 · 10-bit)')}</option>
                 </select>
               </div>
             )}
 
             {/* Resolution */}
             <div className="mb-6">
-              <label className="block text-xs text-text-secondary mb-1.5">Resolution</label>
+              <label className="block text-xs text-text-secondary mb-1.5">{t('Resolution')}</label>
               <select
                 value={resIdx}
                 onChange={(e) => setResIdx(parseInt(e.target.value))}
@@ -798,7 +816,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 {RESOLUTIONS.map((r, i) => (
                   <option key={i} value={i}>
                     {r.label === 'Project size'
-                      ? `Project size (${projectWidth}×${projectHeight})`
+                      ? t('Project size ({width}×{height})', { width: projectWidth, height: projectHeight })
                       : r.label}
                   </option>
                 ))}
@@ -815,7 +833,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                     onChange={(e) => setUseRange(e.target.checked)}
                     className="accent-[var(--color-accent)]"
                   />
-                  Export In/Out range only ({rangeStart}–{rangeEnd})
+                  {t('Export In/Out range only ({start}–{end})', { start: rangeStart, end: rangeEnd })}
                 </label>
               </div>
             )}
@@ -830,7 +848,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                     onChange={(e) => setExportCaptions(e.target.checked)}
                     className="accent-[var(--color-accent)]"
                   />
-                  Export captions (.vtt sidecar)
+                  {t('Export captions (.vtt sidecar)')}
                 </label>
               </div>
             )}
@@ -838,17 +856,17 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             {/* Duration & estimated size */}
             <div className="mb-4 rounded border border-surface-3 bg-surface-2 px-3 py-2 text-xs text-text-secondary">
               <div className="flex justify-between">
-                <span>Duration</span>
+                <span>{t('Duration')}</span>
                 <span className="font-mono">{Math.floor(durationSec / 60)}:{String(Math.round(durationSec % 60)).padStart(2, '0')}</span>
               </div>
               {format !== 'audio' && (
                 <div className="flex justify-between">
-                  <span>Resolution</span>
+                  <span>{t('Resolution')}</span>
                   <span className="font-mono">{width}×{height}</span>
                 </div>
               )}
               <div className="flex justify-between">
-                <span>Est. size</span>
+                <span>{t('Est. size')}</span>
                 <span className="font-mono">
                   {estimatedSizeMb > 1024
                     ? `${(estimatedSizeMb / 1024).toFixed(1)} GB`
@@ -863,13 +881,13 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 onClick={onClose}
                 className="rounded px-4 py-2 text-sm text-text-secondary hover:bg-surface-3 transition"
               >
-                Cancel
+                {t('Cancel')}
               </button>
               <button
                 onClick={handleExport}
                 className="rounded bg-accent px-4 py-2 text-sm font-medium text-surface-0 hover:bg-accent-hover transition"
               >
-                Export
+                {t('Export')}
               </button>
             </div>
           </>
@@ -878,7 +896,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
           <div>
             <div className="mb-3">
               <div className="flex justify-between text-xs text-text-secondary mb-1">
-                <span>Exporting...</span>
+                <span>{t('Exporting...')}</span>
                 <span>{progress?.percent || 0}%</span>
               </div>
               <div className="h-2 rounded-full bg-surface-3 overflow-hidden">
@@ -889,16 +907,16 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
               </div>
             </div>
             <div className="flex justify-between text-2xs text-text-muted mb-4">
-              <span>Frame {progress?.frame || 0} / {progress?.totalFrames || '?'}</span>
-              <span>{progress?.fps ? `${progress.fps.toFixed(1)} fps` : ''}</span>
-              <span>{progress?.eta ? `ETA: ${progress.eta}` : ''}</span>
+              <span>{t('Frame {frame} / {total}', { frame: progress?.frame || 0, total: progress?.totalFrames || '?' })}</span>
+              <span>{progress?.fps ? t('{fps} fps', { fps: progress.fps.toFixed(1) }) : ''}</span>
+              <span>{progress?.eta ? t('ETA: {eta}', { eta: progress.eta }) : ''}</span>
             </div>
             <div className="flex justify-end">
               <button
                 onClick={handleCancel}
                 className="rounded border border-red-500/50 px-4 py-2 text-sm text-red-400 hover:bg-red-500/10 transition"
               >
-                Cancel Export
+                {t('Cancel Export')}
               </button>
             </div>
           </div>
@@ -910,7 +928,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 <span className="text-xl">✓</span>
               </div>
               <div>
-                <p className="text-sm text-text-primary">Export complete</p>
+                <p className="text-sm text-text-primary">{t('Export complete')}</p>
                 <p className="text-2xs text-text-muted truncate max-w-[280px]">{outputPath}</p>
                 {outputBytes !== null && (
                   <p className="text-2xs text-text-secondary">
@@ -923,13 +941,13 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             </div>
             {recentExports.length > 1 && (
               <div className="mb-4">
-                <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-text-muted">Recent deliveries</p>
+                <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-text-muted">{t('Recent deliveries')}</p>
                 {recentExports.slice(0, 5).map((r, i) => (
                   <div key={i} className="flex items-center gap-2 rounded px-1 py-0.5 text-[9px] text-text-muted hover:bg-white/[0.04]">
                     <button
                       onClick={() => void handleReveal(r.outputPath)}
                       className="min-w-0 flex-1 truncate text-left hover:text-text-secondary"
-                      title={`Reveal ${r.outputPath}`}
+                      title={t('Reveal {path}', { path: r.outputPath })}
                     >
                       {r.projectName} · {r.format.toUpperCase()} · {r.quality} · {new Date(r.completedAt).toLocaleDateString()}
                     </button>
@@ -940,9 +958,9 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                           setIsExporting(true);
                         }}
                         className="shrink-0 rounded border border-white/15 px-1.5 py-0.5 text-[8px] text-text-secondary hover:bg-white/[0.06] hover:text-text-primary"
-                        title="Re-run with the same settings"
+                        title={t('Re-run with the same settings')}
                       >
-                        Re-run
+                        {t('Re-run')}
                       </button>
                     )}
                   </div>
@@ -956,13 +974,13 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 }}
                 className="rounded border border-surface-3 px-4 py-2 text-sm text-text-secondary hover:bg-surface-3 transition"
               >
-                Reveal in Explorer
+                {t('Reveal in Explorer')}
               </button>
               <button
                 onClick={onClose}
                   className="rounded bg-accent px-4 py-2 text-sm font-medium text-surface-0 hover:bg-accent-hover transition"
               >
-                Done
+                {t('Done')}
               </button>
             </div>
           </div>
@@ -1112,9 +1130,12 @@ function lowerFirst(value: string): string {
 export function XmlExportReport({
   note,
   summary,
+  t = englishTranslate,
 }: {
   note: string;
   summary: XmlOmissionSummary | null;
+  /** Translator for the panel-owned sentences; defaults to English. */
+  t?: TranslateFn;
 }) {
   const total = summary?.total ?? 0;
   const subjects = summary?.subjectCount ?? 0;
@@ -1130,8 +1151,11 @@ export function XmlExportReport({
           className="mt-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-relaxed text-amber-300"
         >
           <p>
-            {`Final Cut XML cannot represent ${total} of these across ${subjects} `
-              + `${subjects === 1 ? 'item' : 'items'}. The file was written without them.`}
+            {t('Final Cut XML cannot represent {total} of these across {subjects} {items}. The file was written without them.', {
+              total,
+              subjects,
+              items: subjects === 1 ? 'item' : 'items',
+            })}
           </p>
           <ul className="mt-1 space-y-0.5">
             {groups.slice(0, MAX_OMISSION_ROWS).map((group) => (
@@ -1142,14 +1166,14 @@ export function XmlExportReport({
                   <>
                     {' · '}
                     {group.subjects.join(', ')}
-                    {group.moreSubjects > 0 && ` +${group.moreSubjects} more`}
+                    {group.moreSubjects > 0 && ` ${t('+{count} more', { count: group.moreSubjects })}`}
                   </>
                 )}
               </li>
             ))}
           </ul>
           {groups.length > MAX_OMISSION_ROWS && (
-            <p>{`+${groups.length - MAX_OMISSION_ROWS} more kinds`}</p>
+            <p>{t('+{count} more kinds', { count: groups.length - MAX_OMISSION_ROWS })}</p>
           )}
         </div>
       )}
