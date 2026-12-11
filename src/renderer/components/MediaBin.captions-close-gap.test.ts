@@ -6,7 +6,7 @@
  * and a chosen value must survive the same narrowing the transcribe and
  * placement paths apply to the plan the panel sends.
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { CaptionCloseGapField, resolveCaptionCloseGapSec } from './MediaBin';
@@ -15,6 +15,22 @@ import {
   normalizeCaptionPlanOptions,
   type CaptionPlanOptions,
 } from '../../shared/captions/planner';
+
+const originalNavigator = (globalThis as unknown as { navigator?: unknown }).navigator;
+
+beforeEach(() => {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { languages: ['en-US'], language: 'en-US' },
+    configurable: true,
+  });
+});
+
+afterEach(() => {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: originalNavigator,
+    configurable: true,
+  });
+});
 
 function render(value: number | undefined, disabled = false): string {
   return renderToStaticMarkup(React.createElement(CaptionCloseGapField, {
