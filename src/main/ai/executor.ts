@@ -181,6 +181,13 @@ import {
 } from '../../shared/captions/transcript-document';
 import type { TranscriptionResult } from './transcribe';
 import {
+  defaultTranscriptCacheDir,
+  listTranscriptCacheEntries,
+  statAssetIdentity,
+  storeTranscriptCacheEntry,
+  type TranscriptCacheEntry,
+} from './transcript-cache';
+import {
   DEFAULT_LOCAL_MODEL,
   isKnownLocalModel,
   normalizeSttEngine,
@@ -458,6 +465,13 @@ export interface ToolExecutorDeps {
    * Defaults to Electron userData in the main process.
    */
   getLocalSttDir?: () => Promise<string | null> | string | null;
+  /**
+   * Directory of the per-asset transcript cache (upstream
+   * TranscriptCache disk store, #504/#557). Null = cache disabled
+   * (tests, non-Electron hosts). Defaults to Electron
+   * userData/transcripts in the main process.
+   */
+  getTranscriptCacheDir?: () => string | null;
   /**
    * Local transcription runner. Defaults to the real whisper.cpp runner;
    * tests inject a stub so `transcribe_audio` is covered without a binary.
@@ -4029,6 +4043,30 @@ export class ToolExecutor {
       if (byAssetId.has(targetAsset.id)) continue;
       byAssetId.set(targetAsset.id, await transcribeTarget(targetAsset));
     }
+    // Write-through transcript cache (upstream TranscriptCache): persist
+    // each asset's FULL source words under its file identity + this run's
+    // provider/model/language, so a later Index read can serve the
+    // document without re-transcribing. Never for a selected-stream
+    // extraction: those words belong to that stream, not the asset file.
+    // Best-effort: a cache failure must not fail a transcription that
+    // already succeeded (upstream's store swallows errors too).
+    if (!selectedTrack) {
+      const cacheDir = this.deps.getTranscriptCacheDir?.() ?? defaultTranscriptCacheDir();
+      if (cacheDir) {
+        const assetsById = new Map(assets.map((asset) => [asset.id, asset]));
+        const language = typeof opts.language === 'string' ? opts.language : undefined;
+        await Promise.allSettled([...byAssetId].map(([assetId, result]) => {
+          const asset = assetsById.get(assetId)!;
+          return storeTranscriptCacheEntry(cacheDir, {
+            assetPath: asset.path,
+            provider: resolution.kind,
+            model: resolvedModel,
+            language,
+            words: result.words.map((w) => ({ word: w.word, startSec: w.startSec, endSec: w.endSec })),
+          });
+        }));
+      }
+    }
     return { byAssetId, provider: resolution.kind, model: resolvedModel };
   }
 
@@ -4094,6 +4132,15 @@ export class ToolExecutor {
     const projectUpdatedAt = project.updatedAt;
     const session = this.lastTranscriptSession;
     if (!session) {
+      // Cache-backed document (upstream cachedTimelineTranscript, #557):
+      // with no live session in THIS executor, serve from the per-asset
+      // transcript cache when it fully covers the automatic targets.
+      // Keyed to asset files, not to a document or epoch, so it also
+      // serves after a document switch; the live-session epoch rules
+      // are unchanged. A live session (even a stale one) always wins
+      // and keeps its named reason.
+      const cached = this.transcriptDocumentFromCache(fps, projectUpdatedAt);
+      if (cached) return cached;
       return { rows: [], fps, trackId: null, reason: 'no-session', timelineId: null, projectUpdatedAt };
     }
     const trackId = session.scope.kind === 'track' ? session.scope.trackId : null;
@@ -4127,6 +4174,92 @@ export class ToolExecutor {
     };
   }
 
+  /**
+   * Cache-backed Index document (upstream `cachedTimelineTranscript`,
+   * #504/#557): mirror upstream's provider-by-provider coverage scan
+   * over the automatic targets �?" providers in upstream order (cloud
+   * first), each requiring a cache entry matching the asset's CURRENT
+   * file identity (path + size + mtime) for EVERY distinct target
+   * asset; the first complete provider wins. Within a provider the
+   * most recently stored variant (model/language) is the entry. The
+   * dominant track is upstream's rule over the cached words mapped
+   * through the CURRENT clips: most spoken words, strictly greater
+   * than zero; ties go to the earliest track in timeline order
+   * (upstream's dictionary max has no tie rule, so this port makes it
+   * deterministic). Source words are re-mapped through current clip
+   * geometry every read, so a remove_words cut or a clip move is
+   * reflected here: upstream's cache is keyed to the source file and
+   * cuts never mutate it. Returns null when no provider covers every
+   * asset, so the caller answers the honest no-session.
+   */
+  private transcriptDocumentFromCache(
+    fps: number,
+    projectUpdatedAt: string,
+  ): TranscriptDocumentResult | null {
+    const dir = this.deps.getTranscriptCacheDir?.() ?? defaultTranscriptCacheDir();
+    if (!dir) return null;
+    const targets = resolveAutomaticTranscriptionTargets(this.editor.getClips(), this.editor.getMedia());
+    if (targets.length === 0) return null;
+    const entries = listTranscriptCacheEntries(dir);
+    if (entries.length === 0) return null;
+    const assetPathById = new Map<string, string>();
+    for (const target of targets) assetPathById.set(target.asset.id, target.asset.path);
+    const identityByAssetId = new Map<string, { size: number; mtimeMs: number }>();
+    for (const [assetId, assetPath] of assetPathById) {
+      const identity = statAssetIdentity(assetPath);
+      if (identity) identityByAssetId.set(assetId, identity);
+    }
+    const trackOrder = new Map(this.editor.getTracks().map((track, index) => [track.id, index]));
+    const timelineId = this.editor.getActiveTimelineId();
+    for (const provider of ['cloud', 'custom', 'local'] as const) {
+      const sourceWordsByAssetId = new Map<string, SourceWord[]>();
+      let complete = true;
+      for (const [assetId, assetPath] of assetPathById) {
+        const identity = identityByAssetId.get(assetId);
+        if (!identity) { complete = false; break; }
+        const candidates = entries.filter((entry: TranscriptCacheEntry) =>
+          entry.provider === provider
+          && entry.assetPath === assetPath
+          && entry.size === identity.size
+          && entry.mtimeMs === identity.mtimeMs);
+        if (candidates.length === 0) { complete = false; break; }
+        candidates.sort((a, b) =>
+          (b.storedAtMs - a.storedAtMs)
+          || String(b.model ?? '').localeCompare(String(a.model ?? ''))
+          || String(b.language ?? '').localeCompare(String(a.language ?? '')));
+        sourceWordsByAssetId.set(assetId, candidates[0]!.words);
+      }
+      if (!complete) continue;
+      const words = buildSessionWords(targets, sourceWordsByAssetId, fps);
+      const wordsByTrack = new Map<string, number>();
+      for (const word of words) {
+        wordsByTrack.set(word.trackId, (wordsByTrack.get(word.trackId) ?? 0) + 1);
+      }
+      let winner: string | null = null;
+      let winnerCount = 0;
+      const ranked = [...wordsByTrack.entries()].sort((a, b) => {
+        const orderA = trackOrder.get(a[0]) ?? Number.MAX_SAFE_INTEGER;
+        const orderB = trackOrder.get(b[0]) ?? Number.MAX_SAFE_INTEGER;
+        return (orderA - orderB) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+      });
+      for (const [trackId, count] of ranked) {
+        if (count > winnerCount) { winner = trackId; winnerCount = count; }
+      }
+      if (!winner) {
+        return { rows: [], fps, trackId: null, reason: 'empty', timelineId, projectUpdatedAt };
+      }
+      const rows = groupSessionWordsIntoPhrases(words.filter((w) => w.trackId === winner), fps);
+      return {
+        rows,
+        fps,
+        trackId: winner,
+        reason: rows.length === 0 ? 'empty' : null,
+        timelineId,
+        projectUpdatedAt,
+      };
+    }
+    return null;
+  }
   /**
    * The transcriptWords receipt rows for a remembered session. Upstream
    * caps a transcript response at 10000 words; the session keeps every
