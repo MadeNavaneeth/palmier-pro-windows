@@ -19,6 +19,7 @@ import type { Clip, MediaAsset, Timeline, Track } from '../../../shared/types/pr
 
 const mockState = vi.hoisted(() => ({
   timeline: { tracks: [], clips: [], playheadFrame: 0 } as unknown as Timeline,
+  activeTimelineId: null as string | null,
   media: [] as Array<Record<string, unknown>>,
   selectedClipIds: new Set<string>(),
   selected: [] as string[],
@@ -30,7 +31,7 @@ vi.mock('../../store/timeline', () => ({
   useTimelineStore: Object.assign(
     (selector: (state: Record<string, unknown>) => unknown) => selector({
       project: { updatedAt: 1, media: mockState.media },
-      activeTimelineId: null,
+      activeTimelineId: mockState.activeTimelineId,
       getScopeTimeline: () => mockState.timeline,
       getProjectFps: () => 30,
       selectClip: (clipId: string) => { mockState.selected.push(clipId); },
@@ -381,6 +382,24 @@ describe('runIndexTranscribe / executeIndexTranscribe (#557 contract)', () => {
     expect(transcribe).toHaveBeenCalledWith(2);
   });
 
+  it('reports mapped words, not whole-source words, when both are present', async () => {
+    // A clip trimmed past its only speech: the source asset has words,
+    // the timeline mapping has none, so the panel must say no speech.
+    await expect(runIndexTranscribe({
+      trackIndex: 0,
+      running: false,
+      transcribe: async () => ({ success: true, data: { words: 7, transcriptWords: [] } }),
+    })).resolves.toEqual({ ok: true, words: 0 });
+    await expect(runIndexTranscribe({
+      trackIndex: 0,
+      running: false,
+      transcribe: async () => ({
+        success: true,
+        data: { words: 7, transcriptWords: [{ index: 0 }, { index: 1 }] },
+      }),
+    })).resolves.toEqual({ ok: true, words: 2 });
+  });
+
   it('surfaces executor refusals and throws as failures', async () => {
     await expect(runIndexTranscribe({
       trackIndex: 0,
@@ -529,6 +548,26 @@ describe('TranscriptIndexBrowser static markup', () => {
       expect(html).toContain('disabled=""');
     } finally {
       endTranscription();
+    }
+  });
+
+  it('disables Transcribe inside a nested timeline and points at the main timeline', () => {
+    mockState.media = [{ id: 'speechA', type: 'audio', path: 'a.wav' }];
+    mockState.activeTimelineId = 'seq-1';
+    mockState.timeline = {
+      tracks: [audioTrack('a-1', 'Audio 1')],
+      playheadFrame: 0,
+      clips: [clip({ id: 's', assetId: 'speechA', trackId: 'a-1', type: 'audio', text: '' })],
+    } as unknown as Timeline;
+    try {
+      const html = renderToStaticMarkup(
+        React.createElement(TranscriptIndexBrowser, { onOpenCaptions: () => {} }),
+      );
+      expect(html).toContain('Open the main timeline to transcribe its speech here.');
+      expect(html).toContain('data-index-transcribe');
+      expect(html).toContain('disabled=""');
+    } finally {
+      mockState.activeTimelineId = null;
     }
   });
 

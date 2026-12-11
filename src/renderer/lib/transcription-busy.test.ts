@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   beginTranscription,
   endTranscription,
+  getTranscriptionRunRevision,
   isTranscriptionRunning,
 } from './transcription-busy';
 
@@ -25,6 +26,17 @@ describe('transcription-busy (shared Captions/Index run flag)', () => {
     expect(isTranscriptionRunning()).toBe(true);
     endTranscription();
     expect(isTranscriptionRunning()).toBe(false);
+  });
+
+  it('advances the completion revision only when a run settles', () => {
+    const before = getTranscriptionRunRevision();
+    beginTranscription();
+    expect(getTranscriptionRunRevision()).toBe(before);
+    endTranscription();
+    expect(getTranscriptionRunRevision()).toBe(before + 1);
+    // An unbalanced end settles nothing and advances nothing.
+    endTranscription();
+    expect(getTranscriptionRunRevision()).toBe(before + 1);
   });
 
   it('treats an extra end as a no-op instead of going negative', () => {

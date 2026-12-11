@@ -13,12 +13,17 @@
  * executor path reports no renderer busy state today).
  *
  * Balanced begin/end pairs, refcounted so overlapping runs keep the
- * flag up until the last one settles; an extra end is a no-op.
+ * flag up until the last one settles; an extra end is a no-op. Settling
+ * a run also advances a completion revision: a transcript-only run
+ * changes nothing in the project, so a panel that mounted mid-run (the
+ * Index mode was switched away and back) learns the transcript now
+ * exists only from that revision, not from a project change.
  */
 
 import { useSyncExternalStore } from 'react';
 
 let runningCount = 0;
+let runRevision = 0;
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -35,7 +40,13 @@ export function beginTranscription(): void {
 export function endTranscription(): void {
   if (runningCount === 0) return;
   runningCount -= 1;
+  runRevision += 1;
   emit();
+}
+
+/** How many runs have settled; advances once per endTranscription(). */
+export function getTranscriptionRunRevision(): number {
+  return runRevision;
 }
 
 /** Whether any renderer-started transcription is currently running. */
@@ -57,4 +68,9 @@ function subscribe(listener: () => void): () => void {
  */
 export function useTranscriptionRunning(): boolean {
   return useSyncExternalStore(subscribe, isTranscriptionRunning, isTranscriptionRunning);
+}
+
+/** React subscription to getTranscriptionRunRevision (live snapshot, as above). */
+export function useTranscriptionRunRevision(): number {
+  return useSyncExternalStore(subscribe, getTranscriptionRunRevision, getTranscriptionRunRevision);
 }
