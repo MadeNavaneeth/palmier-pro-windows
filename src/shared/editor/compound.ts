@@ -17,7 +17,7 @@
  *   therefore apply verbatim, and nested fps-vs-project-fps mapping is a
  *   non-issue by construction.
  * - Absolute-frame keyframe tracks (`motionX/Y/Rot/ScaleX/ScaleY`,
- *   `volumeDb`) are rebased on nest (−minStart) and flatten (+offset) because
+ *   `opacityTrack`, `volumeDb`) are rebased on nest (−minStart) and flatten (+offset) because
  *   they move across timelines; the render resolution shifts them back to
  *   absolute main-timeline frames so preview and export evaluate them with
  *   zero downstream changes.
@@ -345,6 +345,7 @@ type KeyframedClip = Clip & {
   motionRot?: KeyframePoint[];
   motionScaleX?: KeyframePoint[];
   motionScaleY?: KeyframePoint[];
+  opacityTrack?: KeyframePoint[];
   volumeDb?: KeyframePoint[];
 };
 
@@ -365,7 +366,8 @@ function rebaseKeyframeTracks(clip: Clip, delta: number, scale = 1): Clip {
   const keyframed = clip as KeyframedClip;
   if (
     !keyframed.motionX && !keyframed.motionY && !keyframed.motionRot
-    && !keyframed.motionScaleX && !keyframed.motionScaleY && !keyframed.volumeDb
+    && !keyframed.motionScaleX && !keyframed.motionScaleY
+    && !keyframed.opacityTrack && !keyframed.volumeDb
   ) {
     return clip;
   }
@@ -376,6 +378,7 @@ function rebaseKeyframeTracks(clip: Clip, delta: number, scale = 1): Clip {
     ...(keyframed.motionRot ? { motionRot: shiftTrackPoints(keyframed.motionRot, delta, scale) } : {}),
     ...(keyframed.motionScaleX ? { motionScaleX: shiftTrackPoints(keyframed.motionScaleX, delta, scale) } : {}),
     ...(keyframed.motionScaleY ? { motionScaleY: shiftTrackPoints(keyframed.motionScaleY, delta, scale) } : {}),
+    ...(keyframed.opacityTrack ? { opacityTrack: shiftTrackPoints(keyframed.opacityTrack, delta, scale) } : {}),
     ...(keyframed.volumeDb ? { volumeDb: shiftTrackPoints(keyframed.volumeDb, delta, scale) } : {}),
   };
 }
