@@ -21,6 +21,7 @@ import {
   messagePlaceholders,
   narrowLocalePreference,
   resolveLocale,
+  resolveMessageLocale,
   translate,
 } from './localization';
 import { MESSAGES, MESSAGE_KEYS, type MessageKey } from './messages';
@@ -51,6 +52,15 @@ describe('canonicalizeLocale', () => {
     expect(canonicalizeLocale('zh-TW')).toBe('zh-Hant');
     expect(canonicalizeLocale('zh-HK')).toBe('zh-Hant');
     expect(canonicalizeLocale('zh-Hant-HK')).toBe('zh-Hant');
+    expect(canonicalizeLocale('zh-TW-fonipa')).toBe('zh-Hant');
+    expect(canonicalizeLocale('zh-Hans-fonipa')).toBe('zh-Hans');
+  });
+
+  it('accepts valid extension and private-use subtags, rejecting incomplete ones', () => {
+    expect(canonicalizeLocale('de-DE-u-co-phonebk')).toBe('de');
+    expect(canonicalizeLocale('de-DE-x-test')).toBe('de');
+    expect(canonicalizeLocale('en-US-u-ca-buddhist')).toBe('en');
+    expect(canonicalizeLocale('de-DE-u')).toBeNull();
   });
 
   it('defaults a bare pt tag to pt-PT and honors an explicit BR', () => {
@@ -141,6 +151,15 @@ describe('translate', () => {
 
   it('substitutes params on the fallback template', () => {
     expect(translate(MESSAGES, 'fr', 'Step {current} of {total}', { current: 2, total: 3 })).toBe('Step 2 of 3');
+  });
+});
+
+describe('resolveMessageLocale', () => {
+  it('reports the active locale only when its catalog carries the key', () => {
+    expect(resolveMessageLocale(MESSAGES, 'fr', 'Next')).toBe('fr');
+    expect(resolveMessageLocale(MESSAGES, 'fr', 'Welcome screen')).toBe('en');
+    expect(resolveMessageLocale(MESSAGES, 'de', 'No such key')).toBe('en');
+    expect(resolveMessageLocale(MESSAGES, 'en', 'Language')).toBe('en');
   });
 });
 

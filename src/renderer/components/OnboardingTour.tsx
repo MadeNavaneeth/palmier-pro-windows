@@ -9,8 +9,9 @@
  */
 
 import React, { useState } from 'react';
-import { useTranslation } from '../lib/localization';
-import type { MessageKey } from '../../shared/localization/messages';
+import { useActiveLocale, useTranslation } from '../lib/localization';
+import { resolveMessageLocale } from '../../shared/localization/localization';
+import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 
 export const WELCOME_TOUR_STORAGE_KEY = 'palmier.onboarding.dismissed';
 // Step copy is catalog keys (the English source strings), resolved through
@@ -40,6 +41,10 @@ function dismiss(): void {
 
 export function OnboardingTour() {
   const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  // lang metadata follows the catalog that actually supplied each string,
+  // so English fallback copy is not announced as the active locale.
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const [index, setIndex] = useState(0);
   const [visible, setVisible] = useState(() => !isWelcomeTourDismissed());
   if (!visible) return null;
@@ -55,16 +60,17 @@ export function OnboardingTour() {
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}>
       <div role="dialog" aria-modal="true" aria-label={t('Onboarding tour')} className="w-[420px] rounded-lg border border-surface-3 bg-surface-1 p-5 shadow-2xl">
-        <p className="text-[10px] uppercase tracking-wide text-text-muted">{t('Step {current} of {total}', { current: index + 1, total: STEPS.length })}</p>
-        <h2 className="mt-1 text-sm font-medium text-text-primary">{t(step.title)}</h2>
-        <p className="mt-2 text-xs leading-5 text-text-secondary">{t(step.body)}</p>
+        <p lang={messageLang('Step {current} of {total}')} className="text-[10px] uppercase tracking-wide text-text-muted">{t('Step {current} of {total}', { current: index + 1, total: STEPS.length })}</p>
+        <h2 lang={messageLang(step.title)} className="mt-1 text-sm font-medium text-text-primary">{t(step.title)}</h2>
+        <p lang={messageLang(step.body)} className="mt-2 text-xs leading-5 text-text-secondary">{t(step.body)}</p>
         <div className="mt-4 flex items-center justify-between">
-          <button onClick={close} className="text-[11px] text-text-muted hover:text-text-secondary">{t('Skip tour')}</button>
+          <button onClick={close} lang={messageLang('Skip tour')} className="text-[11px] text-text-muted hover:text-text-secondary">{t('Skip tour')}</button>
           <div className="flex items-center gap-2">
             {index > 0 && (
-              <button onClick={() => setIndex((i) => i - 1)} className="rounded border border-surface-3 px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-2">{t('Back')}</button>
+              <button onClick={() => setIndex((i) => i - 1)} lang={messageLang('Back')} className="rounded border border-surface-3 px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-2">{t('Back')}</button>
             )}
             <button
+              lang={messageLang(last ? 'Done' : 'Next')}
               onClick={() => {
                 if (last) close();
                 else setIndex((i) => i + 1);

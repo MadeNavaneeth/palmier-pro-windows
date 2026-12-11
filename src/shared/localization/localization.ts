@@ -81,15 +81,31 @@ const BY_LOWERCASE: ReadonlyMap<string, SupportedLocale> = new Map(
 export function canonicalizeLocale(value: unknown): SupportedLocale | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim().replace(/_/g, '-');
-  if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(trimmed)) return null;
-  const direct = BY_LOWERCASE.get(trimmed.toLowerCase());
+  if (!/^[A-Za-z0-9-]+$/.test(trimmed)) return null;
+  // Intl validates full BCP-47 structure, including extension and
+  // private-use singleton sequences (de-DE-u-co-phonebk, de-DE-x-test)
+  // that a hand-rolled subtag regex rejects; it throws on malformed tags
+  // such as a trailing incomplete extension (de-DE-u).
+  let canonical: string;
+  try {
+    canonical = Intl.getCanonicalLocales(trimmed)[0] ?? trimmed;
+  } catch {
+    return null;
+  }
+  const direct = BY_LOWERCASE.get(canonical.toLowerCase());
   if (direct) return direct;
-  const parts = trimmed.split('-');
+  const parts = canonical.split('-');
   const language = parts[0].toLowerCase();
   if (language === 'zh') {
     const script = parts.find((part) => /^(hans|hant)$/i.test(part));
     if (script) return script.toLowerCase() === 'hans' ? 'zh-Hans' : 'zh-Hant';
-    const region = parts[parts.length - 1].toLowerCase();
+    // The region sits right after the language (and optional script),
+    // before any variants: zh-TW-fonipa is Hant, not Hans-by-last-subtag.
+    let index = 1;
+    if (parts[index] && /^[A-Za-z]{4}$/.test(parts[index])) index += 1;
+    const region = /^[A-Za-z]{2}$|^[0-9]{3}$/.test(parts[index] ?? '')
+      ? parts[index].toLowerCase()
+      : '';
     return region === 'tw' || region === 'hk' || region === 'mo' ? 'zh-Hant' : 'zh-Hans';
   }
   if (language === 'pt') {
@@ -178,6 +194,20 @@ export function translate(
 ): string {
   const template = catalogs[locale]?.[key] ?? catalogs.en?.[key] ?? key;
   return formatMessage(template, params);
+}
+
+/**
+ * The locale a rendered string is actually in: the active locale when its
+ * catalog carries the key, else English (the fallback template, or the
+ * English key itself). For lang metadata on translated text, so screen
+ * readers do not read a French label with English metadata or vice versa.
+ */
+export function resolveMessageLocale(
+  catalogs: MessageCatalogs,
+  locale: SupportedLocale,
+  key: string,
+): SupportedLocale {
+  return catalogs[locale]?.[key] !== undefined ? locale : DEFAULT_LOCALE;
 }
 
 /**

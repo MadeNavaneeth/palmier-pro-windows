@@ -35,12 +35,14 @@ import {
   appearanceInfo,
   type Appearance,
 } from '../lib/appearance';
-import { useTranslation } from '../lib/localization';
+import { useActiveLocale, useTranslation } from '../lib/localization';
 import {
   SUPPORTED_LOCALES,
   localeDisplayName,
+  resolveMessageLocale,
   type LocalePreference,
 } from '../../shared/localization/localization';
+import { MESSAGES } from '../../shared/localization/messages';
 
 interface TitleBarProps {
   mediaVisible?: boolean;
@@ -232,6 +234,7 @@ function LanguageSwitcher() {
   const preference = useUiStore((s) => s.languagePreference);
   const setLanguagePreference = useUiStore((s) => s.setLanguagePreference);
   const t = useTranslation();
+  const activeLocale = useActiveLocale();
 
   return (
     <span
@@ -240,17 +243,18 @@ function LanguageSwitcher() {
     >
       <Languages size={14} strokeWidth={1.7} aria-hidden="true" />
       <select
+        lang={resolveMessageLocale(MESSAGES, activeLocale, 'Language')}
         value={preference}
         onChange={(event) => setLanguagePreference(event.target.value as LocalePreference)}
         aria-label={t('Language')}
         title={t('Language for the editor UI')}
         className="cursor-pointer bg-transparent text-[11px] text-inherit outline-none"
       >
-        <option value="system" className="bg-surface-2 text-text-primary">
+        <option value="system" lang={resolveMessageLocale(MESSAGES, activeLocale, 'System Language')} className="bg-surface-2 text-text-primary">
           {t('System Language')}
         </option>
         {SUPPORTED_LOCALES.map((locale) => (
-          <option key={locale} value={locale} className="bg-surface-2 text-text-primary">
+          <option key={locale} value={locale} lang={locale} className="bg-surface-2 text-text-primary">
             {localeDisplayName(locale)}
           </option>
         ))}

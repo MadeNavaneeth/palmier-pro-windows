@@ -110,6 +110,8 @@ describe('language preference persistence', () => {
       return OnboardingTour;
     });
     expect(html).toContain(MESSAGES.fr['Next']);
+    expect(html).toContain('lang="fr"');
+    expect(html).toContain('lang="en"');
     expect(MESSAGES.fr['Welcome screen']).toBeUndefined();
     expect(html).toContain('Welcome screen');
     expect(html).toContain('Step 1 of 3');

@@ -36,14 +36,34 @@ function removeWindow(): void {
   delete (globalThis as unknown as { window?: unknown }).window;
 }
 
+// The tour resolves 'system' through the host navigator.languages; pin it
+// to English so the golden render does not inherit a French host locale.
+const originalNavigator = (globalThis as unknown as { navigator?: unknown }).navigator;
+
+function stubNavigatorEnglish(): void {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { languages: ['en-US'], language: 'en-US' },
+    configurable: true,
+  });
+}
+
+function restoreNavigator(): void {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: originalNavigator,
+    configurable: true,
+  });
+}
+
 beforeEach(() => {
   backing = new Map();
   installWindow();
+  stubNavigatorEnglish();
   useUiStore.setState({ languagePreference: 'system' });
 });
 
 afterEach(() => {
   useUiStore.setState({ languagePreference: 'system' });
+  restoreNavigator();
   removeWindow();
 });
 
@@ -62,6 +82,7 @@ describe('OnboardingTour in English', () => {
     );
     expect(html).toContain('Skip tour');
     expect(html).toContain('Next');
+    expect(html).toContain('lang="en"');
     expect(html).not.toContain('>Back<');
   });
 
