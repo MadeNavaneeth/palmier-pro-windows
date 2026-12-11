@@ -204,7 +204,7 @@ describe('rasterizeTitle geometry contract', () => {
     expect(grown).toMatchObject({ width: 1920, height: 1080, x: 0, y: 0 });
     // Same factor again is the cached raster, not a redraw.
     expect(rasterizeTitle(clip, 1920, 1080, 90)).toBe(grown);
-    // No frame (nested-timeline rasterization) keeps today's static crop.
+    // No frame (static nested-timeline rasterization) keeps the static crop.
     expect(rasterizeTitle(clip, 1920, 1080)).toMatchObject({ width: 400, height: 120 });
   });
 

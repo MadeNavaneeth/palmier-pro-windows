@@ -900,6 +900,20 @@ function renderFrameOf(ctx: NestContext, frame: number): number {
 }
 
 /**
+ * One nested leaf's placement in render space, with the affine that put it
+ * there: nested-timeline frame `n` renders at `round(frameScale * n +
+ * frameOffset)` (see `renderFrameOf`). Collected only when a caller asks
+ * (`nestedFramesAtRenderFrame`), so the ordinary resolve path pays nothing.
+ */
+interface RenderedLeafFrame {
+  clipId: string;
+  renderStart: number;
+  renderEnd: number;
+  frameScale: number;
+  frameOffset: number;
+}
+
+/**
  * Expand one timeline into render clips/tracks. Cyclic, over-deep, dangling,
  * or window-invalid compounds expand to nothing — render never throws.
  */
@@ -912,10 +926,11 @@ function expandTimeline(
   seen: ReadonlySet<string>,
   outClips: Clip[],
   outTracks: Map<string, Track>,
+  outLeaves?: RenderedLeafFrame[],
 ): void {
   for (const clip of timeline.clips) {
     if (clip.type !== 'compound') {
-      emitLeaf(clip, ctx, outClips, outTracks);
+      emitLeaf(clip, ctx, outClips, outTracks, outLeaves);
       continue;
     }
     const ref = sanitizeCompoundTimelineId(clip.compoundTimelineId);
@@ -1018,7 +1033,7 @@ function expandTimeline(
     };
     const childSeen = new Set(seen);
     childSeen.add(ref as string);
-    expandTimeline(project, nested, innerTracksById, child, depth + 1, childSeen, outClips, outTracks);
+    expandTimeline(project, nested, innerTracksById, child, depth + 1, childSeen, outClips, outTracks, outLeaves);
   }
 }
 
@@ -1031,6 +1046,7 @@ function emitLeaf(
   ctx: NestContext,
   outClips: Clip[],
   outTracks: Map<string, Track>,
+  outLeaves?: RenderedLeafFrame[],
 ): void {
   const atRoot = ctx.namespace === '';
   const overlapStart = Math.max(clip.startFrame, ctx.windowStart);
@@ -1138,6 +1154,15 @@ function emitLeaf(
     // The compound's own grade/effects/transition do not compose onto nested
     // content in this slice (documented above); inner clips keep their own.
   }
+  if (!atRoot) {
+    outLeaves?.push({
+      clipId: clip.id,
+      renderStart,
+      renderEnd,
+      frameScale: ctx.frameScale,
+      frameOffset: ctx.frameOffset,
+    });
+  }
   outClips.push(emitted);
 }
 
@@ -1159,13 +1184,11 @@ export function findNestedClip(project: Project, clipId: string): Clip | undefin
 }
 
 /**
- * Flatten a project for rendering: every valid compound expands to ordinary
- * clips (composed transforms, rebased keyframes, namespaced tracks) spliced
- * in place. Preview (`visibleClipsAtFrame`), export eligibility, and the
- * FFmpeg graph builder all consume this one shape, so they cannot disagree.
- * Fast path: projects without compounds return the timeline untouched.
+ * The expansion behind `resolveRenderTimeline`, optionally collecting each
+ * nested leaf's render placement so a caller can invert the nest map for one
+ * render frame (see `nestedFramesAtRenderFrame`).
  */
-export function resolveRenderTimeline(project: Project): Timeline {
+function expandRenderTimeline(project: Project, outLeaves?: RenderedLeafFrame[]): Timeline {
   const nested = nestedTimelinesOf(project);
   const hasCompound = project.timeline.clips.some((clip) => clip.type === 'compound');
   if (!hasCompound && Object.keys(nested).length === 0) return project.timeline;
@@ -1182,6 +1205,55 @@ export function resolveRenderTimeline(project: Project): Timeline {
     new Set(),
     outClips,
     outTracks,
+    outLeaves,
   );
   return { ...project.timeline, tracks: [...outTracks.values()], clips: outClips };
+}
+
+/**
+ * Flatten a project for rendering: every valid compound expands to ordinary
+ * clips (composed transforms, rebased keyframes, namespaced tracks) spliced
+ * in place. Preview (`visibleClipsAtFrame`), export eligibility, and the
+ * FFmpeg graph builder all consume this one shape, so they cannot disagree.
+ * Fast path: projects without compounds return the timeline untouched.
+ */
+export function resolveRenderTimeline(project: Project): Timeline {
+  return expandRenderTimeline(project);
+}
+
+/**
+ * The nested-timeline frame each nested clip occupies at one RENDER (root)
+ * frame: the exact inverse of the map `resolveRenderTimeline` applies in
+ * `emitLeaf` (`renderFrameOf`), restricted to leaves whose emitted slice
+ * contains `renderFrame`. Main-timeline clips are absent (their frame IS the
+ * render frame), as are nested clips no compound reaches at that frame
+ * (outside the compound window, trimmed away, or orphaned).
+ *
+ * This is the mapping a renderer-side rasterizer needs to draw a nested
+ * clip at the moment the outer playhead is actually showing it:
+ * `resolveRenderTimeline` rebases keyframes FORWARD for evaluation on the
+ * resolved clip (preview compositing, export), but the GPU title raster is
+ * drawn from the STORED clip in the renderer process, so its per-frame
+ * sampling (animated text size, #539) must run the map backward. Exact
+ * wherever the composed scale is 1 (every speed-1 nest, at any depth);
+ * under a sped compound the inverse rounding can land one frame off the
+ * forward map, the same rounding class the rebased keyframes export already
+ * carries.
+ *
+ * One entry per clip id: when a shared nested timeline is placed under
+ * several compounds, the first occurrence whose slice contains the frame
+ * wins — rasters are keyed by clip id and shared between occurrences, the
+ * pre-existing contract the export bake follows too.
+ */
+export function nestedFramesAtRenderFrame(project: Project, renderFrame: number): Map<string, Frame> {
+  const leaves: RenderedLeafFrame[] = [];
+  expandRenderTimeline(project, leaves);
+  const frames = new Map<string, Frame>();
+  for (const leaf of leaves) {
+    if (frames.has(leaf.clipId)) continue;
+    if (renderFrame < leaf.renderStart || renderFrame >= leaf.renderEnd) continue;
+    if (leaf.frameScale === 0 || !Number.isFinite(leaf.frameScale)) continue;
+    frames.set(leaf.clipId, Math.round((renderFrame - leaf.frameOffset) / leaf.frameScale));
+  }
+  return frames;
 }
