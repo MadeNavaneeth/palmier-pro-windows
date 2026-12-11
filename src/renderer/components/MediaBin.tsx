@@ -318,6 +318,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
           <div className="flex h-9 shrink-0 items-center gap-1.5 px-2">
             <button
               onClick={handleImport}
+              data-tour-anchor="import"
               className="flex h-7 items-center gap-1 rounded-md border border-white/15 px-2 text-[11px] font-medium text-text-secondary hover:bg-white/[0.08] hover:text-text-primary"
             >
               <Plus size={13} strokeWidth={1.8} />

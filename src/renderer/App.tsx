@@ -598,6 +598,7 @@ function PanelRegion({
         {anchor === 'agent' && !detached.includes('agent') && (
           <div
             {...tabPanelProps('agent')}
+            data-tour-anchor="agent"
             className="flex min-h-0 flex-1 flex-col"
             style={activeMember === 'agent' ? undefined : { display: 'none' }}
           >
@@ -610,6 +611,7 @@ function PanelRegion({
             <div
               key={panel}
               {...tabPanelProps(panel)}
+              data-tour-anchor={panel}
               className="flex min-h-0 flex-1 flex-col"
               style={activeMember === panel ? undefined : { display: 'none' }}
             >
