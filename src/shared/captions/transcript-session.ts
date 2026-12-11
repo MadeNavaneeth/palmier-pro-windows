@@ -14,8 +14,9 @@
  * timeline-clip mapping).
  *
  * Word timings are stored with the session even though upstream re-derives
- * them (its per-URL transcript cache makes that cheap; this port has no
- * transcript cache, and the stored timings are what make the receipt's
+ * them (its per-URL transcript cache makes that cheap; this port now
+ * persists the same per-asset source words to its own transcript cache
+ * for the Index, but the stored timings are what make the receipt's
  * indices — `transcriptWords` — refer to exactly what a later index-based
  * removal cuts). Text-match recompute re-maps the stored per-asset source
  * words through the CURRENT clip windows; an asset the session never

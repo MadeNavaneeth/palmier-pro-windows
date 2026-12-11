@@ -17,11 +17,12 @@
  * main from the live TranscriptSession words (#146/#147), and upstream
  * precedence applies — the dominant-speech document is the automatic
  * source, caption documents are the fallback the switcher selects.
- * Windows has no transcript cache and the session retains no provider
+ * The session retains no provider
  * segments, so the grouping applies upstream's own word-derived
  * segmentRows rules instead (shared/captions/transcript-document.ts);
- * the document is empty until a timeline-scoped transcribe has run in
- * this app session, and empty again when the session's sources drift.
+ * the document is served from the live session or, with no live
+ * session, from the per-asset transcript cache (main/ai/transcript-cache.ts),
+ * and is empty again when the session's sources drift.
  * What the renderer already
  * owns is the placed captions themselves: every caption surface here lands
  * title clips (the planner output via applyCaptionCues, SRT/VTT import),
