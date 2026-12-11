@@ -4,19 +4,22 @@
  * The pure helpers carry the behavior a static render cannot click
  * through: grouping title clips by track, search filtering, the
  * half-open current-row lookup with its overlap fallback, select-and-seek,
- * and clamped arrow-key row movement. The static markup pins the row
+ * clamped arrow-key row movement, and the in-Index Transcribe choice
+ * (#557): which track index it picks, the busy/no-track refusals, and
+ * the exact executor call it makes. The static markup pins the row
  * shape (number, start timecode, duration label, text), the playhead
- * highlight, the sr-only count, and the no-captions empty state that
- * routes to the Captions tab.
+ * highlight, the sr-only count, and the empty state (Transcribe plus
+ * the Captions route, disabled while a transcription runs anywhere).
  */
 
 import { describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { Clip, Timeline, Track } from '../../../shared/types/project';
+import type { Clip, MediaAsset, Timeline, Track } from '../../../shared/types/project';
 
 const mockState = vi.hoisted(() => ({
   timeline: { tracks: [], clips: [], playheadFrame: 0 } as unknown as Timeline,
+  media: [] as Array<Record<string, unknown>>,
   selectedClipIds: new Set<string>(),
   selected: [] as string[],
   seeks: [] as number[],
@@ -26,7 +29,7 @@ const mockState = vi.hoisted(() => ({
 vi.mock('../../store/timeline', () => ({
   useTimelineStore: Object.assign(
     (selector: (state: Record<string, unknown>) => unknown) => selector({
-      project: { updatedAt: 1 },
+      project: { updatedAt: 1, media: mockState.media },
       activeTimelineId: null,
       getScopeTimeline: () => mockState.timeline,
       getProjectFps: () => 30,
@@ -51,11 +54,19 @@ const {
   pickTranscriptSourceDocument,
   transcriptDurationLabel,
   transcriptIndexDocumentFromResult,
+  pickIndexTranscribeTrackIndex,
+  runIndexTranscribe,
+  executeIndexTranscribe,
   DOMINANT_TRANSCRIPT_SOURCE_KEY,
 } = await import('./TranscriptIndexBrowser');
+const { beginTranscription, endTranscription } = await import('../../lib/transcription-busy');
 
 function track(id: string, name: string, visible = true): Track {
   return { id, name, type: 'video', locked: false, visible, order: 0 };
+}
+
+function audioTrack(id: string, name: string): Track {
+  return { id, name, type: 'audio', locked: false, visible: true, order: 0 };
 }
 
 function clip(overrides: Partial<Clip>): Clip {
@@ -296,6 +307,114 @@ describe('loadDominantTranscriptDocument (snapshot-bound adoption)', () => {
   });
 });
 
+describe('pickIndexTranscribeTrackIndex (in-Index Transcribe, #557)', () => {
+  const speech = (id: string) => ({ id, type: 'audio', path: id + '.wav' }) as unknown as MediaAsset;
+  const talkie = (id: string) => ({
+    id, type: 'video', path: id + '.mov', audioCodec: 'aac',
+  }) as unknown as MediaAsset;
+
+  it('picks the audio track carrying automatic speech', () => {
+    const timeline = {
+      tracks: [track('t-1', 'Video 1'), audioTrack('a-1', 'Audio 1')],
+      clips: [clip({ id: 's', assetId: 'speechA', trackId: 'a-1', type: 'audio', text: '' })],
+    };
+    expect(pickIndexTranscribeTrackIndex(timeline, [speech('speechA')])).toBe(1);
+  });
+
+  it('picks the linked audio side over its video partner', () => {
+    const timeline = {
+      tracks: [track('t-1', 'Video 1'), audioTrack('a-1', 'Audio 1')],
+      clips: [
+        clip({ id: 'v', assetId: 'talkieA', trackId: 't-1', type: 'video', linkGroupId: 'g-1' }),
+        clip({ id: 's', assetId: 'speechA', trackId: 'a-1', type: 'audio', text: '', linkGroupId: 'g-1' }),
+      ],
+    };
+    expect(pickIndexTranscribeTrackIndex(timeline, [talkie('talkieA'), speech('speechA')])).toBe(1);
+  });
+
+  it('picks the track of the earliest automatic speech', () => {
+    const timeline = {
+      tracks: [audioTrack('a-1', 'Audio 1'), audioTrack('a-2', 'Audio 2')],
+      clips: [
+        clip({ id: 'late', assetId: 'speechA', trackId: 'a-1', type: 'audio', startFrame: 900, text: '' }),
+        clip({ id: 'early', assetId: 'speechA', trackId: 'a-2', type: 'audio', startFrame: 0, text: '' }),
+      ],
+    };
+    expect(pickIndexTranscribeTrackIndex(timeline, [speech('speechA')])).toBe(1);
+  });
+
+  it('returns null when speech lives only on a video track or nowhere', () => {
+    const videoOnly = {
+      tracks: [track('t-1', 'Video 1'), audioTrack('a-1', 'Audio 1')],
+      clips: [clip({ id: 'v', assetId: 'talkieA', trackId: 't-1', type: 'video', linkGroupId: undefined })],
+    };
+    expect(pickIndexTranscribeTrackIndex(videoOnly, [talkie('talkieA')])).toBeNull();
+    expect(pickIndexTranscribeTrackIndex({ tracks: [audioTrack('a-1', 'Audio 1')], clips: [] }, [])).toBeNull();
+    const missing = {
+      tracks: [audioTrack('a-1', 'Audio 1')],
+      clips: [clip({ id: 's', assetId: 'gone', trackId: 'a-1', type: 'audio', text: '' })],
+    };
+    expect(pickIndexTranscribeTrackIndex(missing, [])).toBeNull();
+  });
+});
+
+describe('runIndexTranscribe / executeIndexTranscribe (#557 contract)', () => {
+  it('refuses while a transcription is running, without starting another', async () => {
+    const transcribe = vi.fn(async () => ({ success: true, data: { words: 3 } }));
+    await expect(runIndexTranscribe({ trackIndex: 1, running: true, transcribe }))
+      .resolves.toEqual({ ok: false, reason: 'busy', message: 'A transcription is already running.' });
+    expect(transcribe).not.toHaveBeenCalled();
+  });
+
+  it('refuses when no automatic audio track exists', async () => {
+    const transcribe = vi.fn(async () => ({ success: true, data: { words: 3 } }));
+    const outcome = await runIndexTranscribe({ trackIndex: null, running: false, transcribe });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.reason).toBe('no-track');
+    expect(transcribe).not.toHaveBeenCalled();
+  });
+
+  it('runs the transcript-only timeline transcribe and reports the word count', async () => {
+    const transcribe = vi.fn(async () => ({ success: true, data: { words: 12 } }));
+    await expect(runIndexTranscribe({ trackIndex: 2, running: false, transcribe }))
+      .resolves.toEqual({ ok: true, words: 12 });
+    expect(transcribe).toHaveBeenCalledWith(2);
+  });
+
+  it('surfaces executor refusals and throws as failures', async () => {
+    await expect(runIndexTranscribe({
+      trackIndex: 0,
+      running: false,
+      transcribe: async () => ({ success: false, error: 'The timeline changed while transcribing.' }),
+    })).resolves.toEqual({
+      ok: false, reason: 'failed', message: 'The timeline changed while transcribing.',
+    });
+    await expect(runIndexTranscribe({
+      trackIndex: 0,
+      running: false,
+      transcribe: async () => { throw new Error('ipc down'); },
+    })).resolves.toEqual({ ok: false, reason: 'failed', message: 'ipc down' });
+  });
+
+  it('sends the exact editor:execute contract by default', async () => {
+    const execute = vi.fn(async () => ({ success: true, data: { words: 1 } }));
+    vi.stubGlobal('window', { palmier: { editor: { execute } } });
+    try {
+      await executeIndexTranscribe(2);
+      expect(execute).toHaveBeenCalledWith('transcribe_audio', {
+        timelineTrackIndex: 2,
+        transcriptOnly: true,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('rejects when the editor seam is unavailable', async () => {
+    await expect(executeIndexTranscribe(0)).rejects.toThrow('Transcription is not available here.');
+  });
+});
+
 describe('nextTranscriptRowIndex', () => {
   it('moves by arrow keys and clamps at both ends, Home/End jump', () => {
     expect(nextTranscriptRowIndex(0, 'ArrowDown', 3)).toBe(1);
@@ -357,7 +476,8 @@ describe('TranscriptIndexBrowser static markup', () => {
     expect(html).toContain('>One<');
   });
 
-  it('shows the Captions routing empty state when no captions exist', () => {
+  it('shows the empty state with Transcribe disabled when no audio track carries speech', () => {
+    mockState.media = [];
     mockState.timeline = {
       tracks: [track('t-1', 'Video 1')],
       playheadFrame: 0,
@@ -367,9 +487,49 @@ describe('TranscriptIndexBrowser static markup', () => {
       React.createElement(TranscriptIndexBrowser, { onOpenCaptions: () => {} }),
     );
     expect(html).toContain('No transcript to browse yet');
-    expect(html).toContain('Generate captions in the Captions tab');
+    expect(html).toContain('no speech on an audio track to transcribe here');
+    expect(html).toContain('data-index-transcribe');
+    expect(html).toContain('disabled=""');
     expect(html).toContain('Open Captions');
     expect(html).not.toContain('Search transcript');
+  });
+
+  it('offers Transcribe in the empty state when an audio track carries speech', () => {
+    mockState.media = [{ id: 'speechA', type: 'audio', path: 'a.wav' }];
+    mockState.timeline = {
+      tracks: [track('t-1', 'Video 1'), audioTrack('a-1', 'Audio 1')],
+      playheadFrame: 0,
+      clips: [clip({ id: 's', assetId: 'speechA', trackId: 'a-1', type: 'audio', text: '' })],
+    } as unknown as Timeline;
+    const html = renderToStaticMarkup(
+      React.createElement(TranscriptIndexBrowser, { onOpenCaptions: () => {} }),
+    );
+    expect(html).toContain('No transcript to browse yet');
+    expect(html).toContain('Transcribe the speech on this timeline to browse it here. No captions will be added.');
+    expect(html).toContain('data-index-transcribe');
+    expect(html).toContain('>Transcribe<');
+    expect(html).not.toContain('disabled=""');
+    expect(html).toContain('Open Captions');
+    expect(html).not.toContain('Search transcript');
+  });
+
+  it('disables Transcribe while a transcription runs in the Captions tab', () => {
+    mockState.media = [{ id: 'speechA', type: 'audio', path: 'a.wav' }];
+    mockState.timeline = {
+      tracks: [audioTrack('a-1', 'Audio 1')],
+      playheadFrame: 0,
+      clips: [clip({ id: 's', assetId: 'speechA', trackId: 'a-1', type: 'audio', text: '' })],
+    } as unknown as Timeline;
+    beginTranscription();
+    try {
+      const html = renderToStaticMarkup(
+        React.createElement(TranscriptIndexBrowser, { onOpenCaptions: () => {} }),
+      );
+      expect(html).toContain('data-index-transcribe');
+      expect(html).toContain('disabled=""');
+    } finally {
+      endTranscription();
+    }
   });
 
   it('browses dominant-speech rows when the timeline has no caption clips', () => {
