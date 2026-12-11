@@ -141,6 +141,8 @@ import { ColorWheels } from './ColorWheels';
 import { hueCurvesForEditing } from '../lib/hue-curves';
 import { HueCurveEditor } from './HueCurveEditor';
 import { useGradePresetsStore } from '../store/grade-presets';
+import { useTranslation } from '../lib/localization';
+import type { MessageKey } from '../../shared/localization/messages';
 import {
   COMPRESSOR_LIMITS,
   DEFAULT_COMPRESSOR,
@@ -171,6 +173,7 @@ import {
 } from '../../shared/project/aspect-ratio';
 
 export function Inspector() {
+  const t = useTranslation();
   // Region-limited: re-render when the selected clips change, not on every
   // project edit. The region is compared shallowly, so a change to an
   // unrelated clip leaves its clip objects untouched and this panel alone.
@@ -241,11 +244,11 @@ export function Inspector() {
   const handleRemoveSilence = useCallback(async () => {
     if (!clip) return;
     setWorking(true);
-    setSilenceStatus('Analyzing audio…');
+    setSilenceStatus(t('Analyzing audio…'));
     const result = await removeSilenceForClip(clip.id);
     setWorking(false);
     setSilenceStatus(silenceRemovalStatus(result));
-  }, [clip, removeSilenceForClip]);
+  }, [clip, removeSilenceForClip, t]);
 
 
   if (!clip) {
@@ -257,12 +260,12 @@ export function Inspector() {
     return (
       <div className="flex flex-1 flex-col overflow-y-auto">
         <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
-          Inspector
+          {t('Inspector')}
         </div>
-        <InspectorSection title="Project">
-          <InspectorValue label="Name" value={projectName} />
+        <InspectorSection title={t('Project')}>
+          <InspectorValue label={t('Name')} value={projectName} />
           <InspectorValue
-            label="Duration"
+            label={t('Duration')}
             value={`${(projectDurationFrames / fps).toFixed(1)} s`}
           />
         </InspectorSection>
@@ -279,7 +282,7 @@ export function Inspector() {
       {/* Header */}
       <div className="panel-header flex items-center justify-between px-3">
         <h2 className="text-[11px] font-medium text-text-secondary">
-          Inspector
+          {t('Inspector')}
         </h2>
         <span className="text-[10px] text-text-muted capitalize">{clip.type}</span>
       </div>
@@ -300,7 +303,7 @@ export function Inspector() {
           <>
             {/* Blend mode */}
             <div className="flex flex-col gap-1">
-              <label className="text-2xs text-text-muted uppercase tracking-wide">Blend Mode</label>
+              <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Blend Mode')}</label>
               <select
                 value={clip.blendMode || 'normal'}
                 onChange={handleBlendChange}
@@ -317,7 +320,7 @@ export function Inspector() {
             {/* Opacity */}
             <div className="flex flex-col gap-1">
               <div className="flex items-center justify-between">
-                <label className="text-2xs text-text-muted uppercase tracking-wide">Opacity</label>
+                <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Opacity')}</label>
                 <span className="text-2xs text-text-secondary tabular-nums">{opacityPct}%</span>
               </div>
               <input
@@ -332,10 +335,10 @@ export function Inspector() {
 
             {/* Transition fades */}
             <div className="flex flex-col gap-1">
-              <label className="text-2xs text-text-muted uppercase tracking-wide">Fades (seconds)</label>
+              <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Fades (seconds)')}</label>
               <div className="flex gap-2">
                 <div className="flex flex-1 flex-col gap-0.5">
-                  <span className="text-2xs text-text-muted">In</span>
+                  <span className="text-2xs text-text-muted">{t('In')}</span>
                   <input
                     type="number"
                     min={0}
@@ -346,7 +349,7 @@ export function Inspector() {
                   />
                 </div>
                 <div className="flex flex-1 flex-col gap-0.5">
-                  <span className="text-2xs text-text-muted">Out</span>
+                  <span className="text-2xs text-text-muted">{t('Out')}</span>
                   <input
                     type="number"
                     min={0}
@@ -368,7 +371,7 @@ export function Inspector() {
 
             {/* Geometric transition (wipe / slide) */}
             <div className="flex flex-col gap-1">
-              <label className="text-2xs text-text-muted uppercase tracking-wide">Transition In</label>
+              <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Transition In')}</label>
               <div className="flex gap-2">
                 <select
                   value={clip.transitionIn?.type ?? 'none'}
@@ -380,9 +383,9 @@ export function Inspector() {
                   }
                   className="flex-1 rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none"
                 >
-                  <option value="none">None</option>
-                  <option value="wipe">Wipe</option>
-                  <option value="slide">Slide</option>
+                  <option value="none">{t('None')}</option>
+                  <option value="wipe">{t('Wipe')}</option>
+                  <option value="slide">{t('Slide')}</option>
                 </select>
                 <select
                   value={clip.transitionIn?.direction ?? 'left'}
@@ -395,10 +398,10 @@ export function Inspector() {
                   }
                   className="flex-1 rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none disabled:opacity-40"
                 >
-                  <option value="left">From left</option>
-                  <option value="right">From right</option>
-                  <option value="up">From top</option>
-                  <option value="down">From bottom</option>
+                  <option value="left">{t('From left')}</option>
+                  <option value="right">{t('From right')}</option>
+                  <option value="up">{t('From top')}</option>
+                  <option value="down">{t('From bottom')}</option>
                 </select>
               </div>
             </div>
@@ -457,7 +460,7 @@ export function Inspector() {
                   }}
                   className="accent-[var(--color-accent)]"
                 />
-                <span className="text-2xs text-text-muted uppercase tracking-wide">Invert Colors</span>
+                <span className="text-2xs text-text-muted uppercase tracking-wide">{t('Invert Colors')}</span>
               </label>
             </div>
 
@@ -478,7 +481,7 @@ export function Inspector() {
                 <div className="flex flex-col gap-2 pt-1">
                   <div className="flex flex-col gap-1">
                     <div className="flex items-center justify-between">
-                      <label className="text-2xs text-text-muted uppercase tracking-wide">Edge Rounding</label>
+                      <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Edge Rounding')}</label>
                       <span className="text-2xs text-text-secondary tabular-nums">{roundingPct}%</span>
                     </div>
                     <input
@@ -501,7 +504,7 @@ export function Inspector() {
                   </div>
                   <div className="flex flex-col gap-1">
                     <div className="flex items-center justify-between">
-                      <label className="text-2xs text-text-muted uppercase tracking-wide">Edge Softness</label>
+                      <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Edge Softness')}</label>
                       <span className="text-2xs text-text-secondary tabular-nums">{softnessPct}%</span>
                     </div>
                     <input
@@ -533,7 +536,7 @@ export function Inspector() {
         {isAudio && (
           <>
             <p className="text-2xs text-text-muted">
-              Audio clip — compositing properties don't apply.
+              {t("Audio clip — compositing properties don't apply.")}
             </p>
             <EqControls clipId={clip.id} clip={clip} />
             <CompressorControls clipId={clip.id} clip={clip} />
@@ -673,6 +676,7 @@ export function ColorGradeControls({
   clip: Clip;
   controller: EditorController;
 }) {
+  const t = useTranslation();
   const userPresets = useGradePresetsStore((state) => state.presets);
   const saveUserPreset = useGradePresetsStore((state) => state.save);
   const removeUserPreset = useGradePresetsStore((state) => state.remove);
@@ -806,7 +810,7 @@ export function ColorGradeControls({
       // The async store returns null for a refused or failed save; the
       // repository owns the reason, so name the class of refusals here.
       setSaveError(
-        `Could not save — enter a name (max ${GRADE_PRESET_NAME_MAX} characters) that is not already used.`,
+        t('Could not save — enter a name (max {max} characters) that is not already used.', { max: GRADE_PRESET_NAME_MAX }),
       );
       return;
     }
@@ -823,7 +827,7 @@ export function ColorGradeControls({
       setSaveError('');
       return;
     }
-    setSaveError(`Could not delete “${lastUserPreset.label}”.`);
+    setSaveError(t('Could not delete “{label}”.', { label: lastUserPreset.label }));
   };
 
   const reset = () => {
@@ -851,13 +855,13 @@ export function ColorGradeControls({
   return (
     <div className="flex flex-col gap-2 border-t border-white/10 pt-1" data-color-grade>
       <div className="flex items-center justify-between">
-        <label className="text-2xs uppercase tracking-wide text-text-muted">Color Grade</label>
+        <label className="text-2xs uppercase tracking-wide text-text-muted">{t('Color Grade')}</label>
         {graded && (
           <button
             onClick={reset}
             className="text-2xs text-text-muted underline decoration-dotted transition hover:text-text-secondary"
           >
-            Reset
+            {t('Reset')}
           </button>
         )}
       </div>
@@ -869,14 +873,14 @@ export function ColorGradeControls({
             .find((candidate) => candidate.id === event.target.value);
           if (preset) applyPreset(preset);
         }}
-        aria-label="Apply grade preset"
+        aria-label={t('Apply grade preset')}
         data-grade-preset
         className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none"
       >
         <option value="" disabled>
-          Apply a preset…
+          {t('Apply a preset…')}
         </option>
-        <optgroup label="Built-in">
+        <optgroup label={t('Built-in')}>
           {GRADE_PRESETS.map((preset) => (
             <option key={preset.id} value={preset.id}>
               {preset.label}
@@ -884,7 +888,7 @@ export function ColorGradeControls({
           ))}
         </optgroup>
         {userPresets.length > 0 && (
-          <optgroup label="My presets">
+          <optgroup label={t('My presets')}>
             {userPresets.map((preset) => (
               <option key={preset.id} value={preset.id}>
                 {presetOptionLabel(preset)}
@@ -903,10 +907,10 @@ export function ColorGradeControls({
             checked={propagateLinked}
             onChange={(event) => setPropagateLinked(event.target.checked)}
             data-grade-preset-propagate="linked"
-            aria-label="Also apply to linked clips"
+            aria-label={t('Also apply to linked clips')}
             className="accent-[var(--color-accent)]"
           />
-          <span className="text-2xs uppercase tracking-wide text-text-muted">Also linked clips</span>
+          <span className="text-2xs uppercase tracking-wide text-text-muted">{t('Also linked clips')}</span>
         </label>
         <label className="flex items-center gap-1.5 cursor-pointer">
           <input
@@ -914,10 +918,10 @@ export function ColorGradeControls({
             checked={propagateSyncLock}
             onChange={(event) => setPropagateSyncLock(event.target.checked)}
             data-grade-preset-propagate="syncLock"
-            aria-label="Also apply to sync-locked tracks"
+            aria-label={t('Also apply to sync-locked tracks')}
             className="accent-[var(--color-accent)]"
           />
-          <span className="text-2xs uppercase tracking-wide text-text-muted">Also sync-locked tracks</span>
+          <span className="text-2xs uppercase tracking-wide text-text-muted">{t('Also sync-locked tracks')}</span>
         </label>
       </div>
       {applyError && (
@@ -932,10 +936,10 @@ export function ColorGradeControls({
             setSaveError('');
           }}
           data-grade-preset-save
-          title="Saves the clip's color grade, effects, and current framing (position, scale, rotation, opacity, crop) under one name"
+          title={t("Saves the clip's color grade, effects, and current framing (position, scale, rotation, opacity, crop) under one name")}
           className="rounded border border-surface-4 px-1.5 py-0.5 text-[9px] text-text-secondary hover:bg-white/10 hover:text-text-primary"
         >
-          Save current as preset…
+          {t('Save current as preset…')}
         </button>
         {lastUserPreset && (
           <button
@@ -944,7 +948,7 @@ export function ColorGradeControls({
             data-grade-preset-delete
             className="rounded px-1.5 py-0.5 text-[9px] text-red-400 hover:bg-red-500/10"
           >
-            Delete “{lastUserPreset.label}”
+            {t('Delete “{label}”', { label: lastUserPreset.label })}
           </button>
         )}
         {/* Which saved look this clip is linked to (#157). Plain, factual, and
@@ -955,12 +959,12 @@ export function ColorGradeControls({
             data-grade-preset-link
             title={
               linked.kind === 'linked'
-                ? `Linked to “${linked.label}” — manual grade edits since then are not tracked`
-                : 'This clip points at a saved preset that no longer exists'
+                ? t('Linked to “{label}” — manual grade edits since then are not tracked', { label: linked.label })
+                : t('This clip points at a saved preset that no longer exists')
             }
           >
             <span className="min-w-0 truncate">
-              {linked.kind === 'linked' ? `Using “${linked.label}”` : 'Preset no longer exists'}
+              {linked.kind === 'linked' ? t('Using “{label}”', { label: linked.label }) : t('Preset no longer exists')}
             </span>
             <button
               type="button"
@@ -968,7 +972,7 @@ export function ColorGradeControls({
               data-grade-preset-unlink
               className="shrink-0 rounded px-1 py-0.5 text-[9px] text-text-secondary underline decoration-dotted hover:text-text-primary"
             >
-              Clear link
+              {t('Clear link')}
             </button>
           </span>
         )}
@@ -982,10 +986,10 @@ export function ColorGradeControls({
               if (event.key === 'Enter') void commitSave();
               if (event.key === 'Escape') setSaving(false);
             }}
-            placeholder="Preset name"
+            placeholder={t('Preset name')}
             maxLength={GRADE_PRESET_NAME_MAX}
             autoFocus
-            aria-label="New grade preset name"
+            aria-label={t('New grade preset name')}
             className="min-w-0 flex-1 rounded border border-surface-3 bg-surface-2 px-1.5 py-0.5 text-[10px] text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
           />
           <button
@@ -993,7 +997,7 @@ export function ColorGradeControls({
             onClick={commitSave}
             className="rounded bg-accent px-1.5 py-0.5 text-[9px] font-medium text-surface-0 hover:bg-accent-hover"
           >
-            Save
+            {t('Save')}
           </button>
         </div>
       )}
@@ -1143,6 +1147,7 @@ function LutControls({
   clip: Clip;
   controller: EditorController;
 }) {
+  const t = useTranslation();
   const lut = sanitizeLutRef(clip.lut);
   const [notice, setNotice] = useState<string | null>(null);
   const [choosing, setChoosing] = useState(false);
@@ -1164,10 +1169,10 @@ function LutControls({
       .then((result) => {
         if (cancelled) return;
         const res = result as { valid?: boolean; error?: unknown };
-        setNotice(res.valid ? null : (typeof res.error === 'string' ? res.error : 'LUT file is missing or invalid.'));
+        setNotice(res.valid ? null : (typeof res.error === 'string' ? res.error : t('LUT file is missing or invalid.')));
       })
       .catch(() => {
-        if (!cancelled) setNotice('LUT file could not be checked.');
+        if (!cancelled) setNotice(t('LUT file could not be checked.'));
       });
     return () => {
       cancelled = true;
@@ -1192,7 +1197,7 @@ function LutControls({
       }
       const sanitized = sanitizeLutRef(result.lut);
       if (!sanitized) {
-        setNotice('That file is not a usable .cube LUT.');
+        setNotice(t('That file is not a usable .cube LUT.'));
         return;
       }
       const existingIntensity = sanitizeLutRef(clip.lut)?.intensity;
@@ -1232,7 +1237,7 @@ function LutControls({
   return (
     <div className="flex flex-col gap-2 border-t border-white/10 pt-1" data-lut>
       <div className="flex items-center justify-between">
-        <label className="text-2xs uppercase tracking-wide text-text-muted">LUT</label>
+        <label className="text-2xs uppercase tracking-wide text-text-muted">{t('LUT')}</label>
         {lut && (
           <button
             type="button"
@@ -1240,7 +1245,7 @@ function LutControls({
             data-lut-remove
             className="rounded px-1.5 py-0.5 text-[9px] text-red-400 hover:bg-red-500/10"
           >
-            Remove
+            {t('Remove')}
           </button>
         )}
       </div>
@@ -1248,12 +1253,12 @@ function LutControls({
         type="button"
         onClick={choose}
         disabled={choosing}
-        aria-label="Choose LUT file"
+        aria-label={t('Choose LUT file')}
         data-lut-choose
-        title={lut?.path ?? 'Choose a .cube LUT file'}
+        title={lut?.path ?? t('Choose a .cube LUT file')}
         className="w-full truncate rounded border border-surface-3 bg-surface-2 px-2 py-1 text-left text-xs text-text-primary focus:border-accent focus:outline-none disabled:opacity-60"
       >
-        {fileName ?? 'Choose .cube…'}
+        {fileName ?? t('Choose .cube…')}
       </button>
       {lut && (
         <GradeSlider
@@ -1291,6 +1296,7 @@ function EffectsControls({
   clip: Clip;
   controller: EditorController;
 }) {
+  const t = useTranslation();
   const effected = effectsOf(clip) !== null;
 
   const setBlur = (value: number) => {
@@ -1367,13 +1373,13 @@ function EffectsControls({
   return (
     <div className="flex flex-col gap-2 border-t border-white/10 pt-1" data-effects>
       <div className="flex items-center justify-between">
-        <label className="text-2xs uppercase tracking-wide text-text-muted">Effects</label>
+        <label className="text-2xs uppercase tracking-wide text-text-muted">{t('Effects')}</label>
         {effected && (
           <button
             onClick={reset}
             className="text-2xs text-text-muted underline decoration-dotted transition hover:text-text-secondary"
           >
-            Reset
+            {t('Reset')}
           </button>
         )}
       </div>
@@ -1508,7 +1514,7 @@ function GradeSlider({
   onChange,
   ariaLabel,
 }: {
-  label: string;
+  label: MessageKey;
   value: number;
   min: number;
   max: number;
@@ -1516,12 +1522,13 @@ function GradeSlider({
   format: (value: number) => string;
   onChange: (value: number) => void;
   /** Accessible name override; defaults to the color-grade wording. */
-  ariaLabel?: string;
+  ariaLabel?: MessageKey;
 }) {
+  const t = useTranslation();
   return (
     <div className="flex flex-col gap-0.5">
       <div className="flex items-center justify-between">
-        <span className="text-2xs text-text-muted uppercase tracking-wide">{label}</span>
+        <span className="text-2xs text-text-muted uppercase tracking-wide">{t(label)}</span>
         <span className="text-2xs tabular-nums text-text-secondary">{format(value)}</span>
       </div>
       <input
@@ -1531,7 +1538,7 @@ function GradeSlider({
         step={step}
         value={value}
         onChange={(event) => onChange(Number(event.target.value))}
-        aria-label={ariaLabel ?? `Color grade ${label.toLowerCase()}`}
+        aria-label={ariaLabel ? t(ariaLabel) : t('Color grade {label}', { label: t(label).toLowerCase() })}
         aria-valuetext={format(value)}
         className="w-full accent-accent"
       />
@@ -1564,6 +1571,7 @@ function ShapeControls({
   clip: Clip;
   controller: EditorController;
 }) {
+  const t = useTranslation();
   const kind = clip.shapeKind ?? 'rect';
   const strokeWidth = clip.shapeStrokeWidth ?? 0;
   const fill = clip.shapeFillColor ?? null;
@@ -1587,7 +1595,7 @@ function ShapeControls({
   return (
     <div className="flex flex-col gap-2 border-t border-white/10 pt-1">
       <div className="flex flex-col gap-1">
-        <label className="text-2xs text-text-muted uppercase tracking-wide">Shape Kind</label>
+        <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Shape Kind')}</label>
         <select
           value={kind}
           onChange={(e) => {
@@ -1609,7 +1617,7 @@ function ShapeControls({
         </select>
       </div>
       <div className="flex items-center justify-between gap-2">
-        <label className="text-2xs text-text-muted uppercase tracking-wide">Stroke Color</label>
+        <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Stroke Color')}</label>
         <input
           type="color"
           value={clip.shapeStrokeColor ?? '#ffffff'}
@@ -1621,13 +1629,13 @@ function ShapeControls({
               return true;
             });
           }}
-          aria-label="Shape stroke color"
+          aria-label={t('Shape stroke color')}
           className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
         />
       </div>
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between">
-          <label className="text-2xs text-text-muted uppercase tracking-wide">Stroke Width</label>
+          <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Stroke Width')}</label>
           <span className="text-2xs text-text-secondary tabular-nums">{strokeWidth}px</span>
         </div>
         <input
@@ -1644,7 +1652,7 @@ function ShapeControls({
               return true;
             });
           }}
-          aria-label="Shape stroke width"
+          aria-label={t('Shape stroke width')}
           className="w-full accent-accent"
         />
       </div>
@@ -1666,14 +1674,14 @@ function ShapeControls({
             }}
             className="accent-[var(--color-accent)]"
           />
-          <span className="text-2xs text-text-muted uppercase tracking-wide">Fill</span>
+          <span className="text-2xs text-text-muted uppercase tracking-wide">{t('Fill')}</span>
         </label>
         {fill !== null && (
           <input
             type="color"
             value={fillRgb}
             onChange={(e) => setFill(e.target.value, fillAlphaPct)}
-            aria-label="Shape fill color"
+            aria-label={t('Shape fill color')}
             className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
           />
         )}
@@ -1681,7 +1689,7 @@ function ShapeControls({
       {fill !== null && (
         <div className="flex flex-col gap-1">
           <div className="flex items-center justify-between">
-            <label className="text-2xs text-text-muted uppercase tracking-wide">Fill Opacity</label>
+            <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Fill Opacity')}</label>
             <span className="text-2xs text-text-secondary tabular-nums">{fillAlphaPct}%</span>
           </div>
           <input
@@ -1690,7 +1698,7 @@ function ShapeControls({
             max={100}
             value={fillAlphaPct}
             onChange={(e) => setFill(fillRgb, Number(e.target.value))}
-            aria-label="Shape fill opacity"
+            aria-label={t('Shape fill opacity')}
             className="w-full accent-accent"
           />
         </div>
@@ -1718,6 +1726,7 @@ export function TitleColorControls({
   clip: Clip;
   controller: EditorController;
 }) {
+  const t = useTranslation();
   // Inverted glyphs are a white difference silhouette that ignores color,
   // so the row hides itself as well as at the callsite (upstream
   // showsColorControl = fillMode != inverted).
@@ -1730,7 +1739,7 @@ export function TitleColorControls({
     <div className="flex flex-col gap-2 border-t border-white/10 pt-1">
       <div className="flex items-center justify-between gap-2">
         <label className="text-2xs text-text-muted uppercase tracking-wide">
-          {footage ? 'Matte color' : 'Title color'}
+          {footage ? t('Matte color') : t('Title color')}
         </label>
         <input
           type="color"
@@ -1743,7 +1752,7 @@ export function TitleColorControls({
               return true;
             });
           }}
-          aria-label={footage ? 'Title matte color' : 'Title color'}
+          aria-label={footage ? t('Title matte color') : t('Title color')}
           className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
         />
       </div>
@@ -1765,17 +1774,18 @@ function TitleSegmentedRow<T extends string>({
   onSelect,
   dataAttribute,
 }: {
-  label: string;
-  groupLabel: string;
+  label: MessageKey;
+  groupLabel: MessageKey;
   value: T;
-  options: readonly { value: T; label: string }[];
+  options: readonly { value: T; label: MessageKey }[];
   onSelect: (value: T) => void;
   dataAttribute: string;
 }) {
+  const t = useTranslation();
   return (
     <div className="flex flex-col gap-0.5">
-      <span className="text-2xs text-text-muted uppercase tracking-wide">{label}</span>
-      <div role="group" aria-label={groupLabel} className="flex gap-0.5">
+      <span className="text-2xs text-text-muted uppercase tracking-wide">{t(label)}</span>
+      <div role="group" aria-label={t(groupLabel)} className="flex gap-0.5">
         {options.map((option) => (
           <button
             key={option.value}
@@ -1790,7 +1800,7 @@ function TitleSegmentedRow<T extends string>({
                 : 'border-surface-3 bg-surface-2 text-text-muted hover:bg-surface-3 hover:text-text-secondary'
             }`}
           >
-            {option.label}
+            {t(option.label)}
           </button>
         ))}
       </div>
@@ -1798,7 +1808,7 @@ function TitleSegmentedRow<T extends string>({
   );
 }
 
-const TITLE_FILL_OPTIONS: readonly { value: TitleFillChoice; label: string }[] = [
+const TITLE_FILL_OPTIONS: readonly { value: TitleFillChoice; label: MessageKey }[] = [
   { value: 'color', label: 'Solid' },
   { value: 'footage', label: 'Footage' },
   { value: 'inverted', label: 'Inverted' },
@@ -1843,6 +1853,7 @@ export function TitleTextStyleControls({
   clip: Clip;
   controller: EditorController;
 }) {
+  const t = useTranslation();
   if (clip.type !== 'title') return null;
   const blur = Math.max(TITLE_BLUR_RADIUS_MIN, Math.min(TITLE_BLUR_RADIUS_MAX, clip.titleBlurRadius ?? 0));
   const tiltX = Math.max(TITLE_TILT_MIN_DEG, Math.min(TITLE_TILT_MAX_DEG, clip.titleTiltXDeg ?? 0));
@@ -1937,20 +1948,20 @@ export function TitleTextStyleControls({
             type="checkbox"
             checked={shadow.enabled}
             onChange={(e) => writeTitleShadowEnabled(controller, clipId, e.target.checked)}
-            aria-label="Title drop shadow"
+            aria-label={t('Title drop shadow')}
             className="accent-[var(--color-accent)]"
           />
-          <span className="text-2xs text-text-muted uppercase tracking-wide">Drop shadow</span>
+          <span className="text-2xs text-text-muted uppercase tracking-wide">{t('Drop shadow')}</span>
         </label>
         {shadow.enabled && (
           <div className="flex flex-col gap-2 pl-0.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-2xs text-text-muted uppercase tracking-wide">Shadow color</label>
+              <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Shadow color')}</label>
               <input
                 type="color"
                 value={shadow.color.slice(0, 7)}
                 onChange={(e) => writeTitleShadowColor(controller, clipId, e.target.value)}
-                aria-label="Title shadow color"
+                aria-label={t('Title shadow color')}
                 className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
               />
             </div>
@@ -2112,6 +2123,7 @@ function TitleVariationControls({
  * must not become one, and Escape discards it.
  */
 export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
+  const t = useTranslation();
   const clip = useTimelineStore((s) =>
     s.getScopeTimeline().clips.find((candidate) => candidate.id === clipId));
   const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
@@ -2151,14 +2163,14 @@ export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-title-size-keyframes>
       <div className="rounded border border-surface-3 bg-surface-2 px-2 py-1">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] font-medium text-text-secondary">Size</span>
+          <span className="text-[10px] font-medium text-text-secondary">{t('Size')}</span>
           <div className="flex items-center gap-1">
             {frames.map((frame) => {
               const value = titleSizeAt(tracks, clip.scaleX, clip.scaleY, frame);
               return (
                 <button
                   key={frame}
-                  title={`Frame ${frame}: ×${format(value)} - click to remove`}
+                  title={t('Frame {frame}: ×{value} - click to remove', { frame, value: format(value) })}
                   onClick={() =>
                     writeTitleSizeEdit(
                       controller,
@@ -2178,7 +2190,7 @@ export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
               data-add-keyframe="title-size"
               className="rounded border border-surface-4 px-1 py-0.5 text-[9px] text-text-secondary hover:bg-white/10 hover:text-text-primary"
             >
-              + Keyframe
+              {t('+ Keyframe')}
             </button>
           </div>
         </div>
@@ -2205,7 +2217,7 @@ export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
               event.currentTarget.blur();
             }
           }}
-          aria-label="Title size at the playhead"
+          aria-label={t('Title size at the playhead')}
           data-title-size-input
           className="mt-1 w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none"
         />
@@ -2220,13 +2232,13 @@ export function TitleSizeKeyframeControls({ clipId }: { clipId: string }) {
                 'Title size keyframe easing',
               )}
             data-easing="title-size"
-            aria-label="Title size keyframe easing"
+            aria-label={t('Title size keyframe easing')}
             className="mt-1 w-full rounded border border-surface-3 bg-surface-1 px-1 py-0.5 text-[9px] text-text-secondary focus:border-accent focus:outline-none"
           >
-            <option value="linear">Linear</option>
-            <option value="easeIn">Ease in</option>
-            <option value="easeOut">Ease out</option>
-            <option value="easeInOut">Ease in-out</option>
+            <option value="linear">{t('Linear')}</option>
+            <option value="easeIn">{t('Ease in')}</option>
+            <option value="easeOut">{t('Ease out')}</option>
+            <option value="easeInOut">{t('Ease in-out')}</option>
           </select>
         )}
       </div>
@@ -2242,6 +2254,7 @@ function ChromaKeyControls({  clipId,
   chromaKey: Clip['chromaKey'];
   controller: EditorController;
 }) {
+  const t = useTranslation();
   const active = (chromaKey?.tolerance ?? 0) > 0;
   const tolerancePct = Math.round((chromaKey?.tolerance ?? 0) * 100);
   const softnessPct = Math.round((chromaKey?.softness ?? 0.05) * 100);
@@ -2285,26 +2298,26 @@ function ChromaKeyControls({  clipId,
           }}
           className="accent-[var(--color-accent)]"
         />
-        <span className="text-2xs text-text-muted uppercase tracking-wide">Chroma Key</span>
+        <span className="text-2xs text-text-muted uppercase tracking-wide">{t('Chroma Key')}</span>
       </label>
       {active && (
         <div className="flex flex-col gap-2 pl-0.5">
           <div className="flex items-center justify-between gap-2">
-            <label className="text-2xs text-text-muted uppercase tracking-wide">Key Color</label>
+            <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Key Color')}</label>
             <div className="flex items-center gap-1.5">
               <input
                 type="color"
                 value={chromaKey?.keyColor ?? DEFAULT_CHROMA_KEY_COLOR}
                 onChange={(e) => update({ keyColor: e.target.value })}
-                aria-label="Chroma key color"
+                aria-label={t('Chroma key color')}
                 className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
               />
               {eyedropSupported && (
                 <button
                   type="button"
                   onClick={pickColor}
-                  title="Pick color from preview"
-                  aria-label="Pick chroma key color from preview"
+                  title={t('Pick color from preview')}
+                  aria-label={t('Pick chroma key color from preview')}
                   className="flex h-6 w-6 items-center justify-center rounded border border-surface-3 bg-surface-2 text-text-muted transition hover:bg-surface-3 hover:text-text-primary"
                 >
                   <Pipette size={12} />
@@ -2314,7 +2327,7 @@ function ChromaKeyControls({  clipId,
           </div>
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between">
-              <label className="text-2xs text-text-muted uppercase tracking-wide">Tolerance</label>
+              <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Tolerance')}</label>
               <span className="text-2xs text-text-secondary tabular-nums">{tolerancePct}%</span>
             </div>
             <input
@@ -2323,13 +2336,13 @@ function ChromaKeyControls({  clipId,
               max={100}
               value={Math.max(1, tolerancePct)}
               onChange={(e) => update({ tolerance: Number(e.target.value) / 100 })}
-              aria-label="Chroma key tolerance"
+              aria-label={t('Chroma key tolerance')}
               className="w-full accent-accent"
             />
           </div>
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between">
-              <label className="text-2xs text-text-muted uppercase tracking-wide">Softness</label>
+              <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Softness')}</label>
               <span className="text-2xs text-text-secondary tabular-nums">{softnessPct}%</span>
             </div>
             <input
@@ -2338,13 +2351,13 @@ function ChromaKeyControls({  clipId,
               max={100}
               value={softnessPct}
               onChange={(e) => update({ softness: Number(e.target.value) / 100 })}
-              aria-label="Chroma key softness"
+              aria-label={t('Chroma key softness')}
               className="w-full accent-accent"
             />
           </div>
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between">
-              <label className="text-2xs text-text-muted uppercase tracking-wide">Spill</label>
+              <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Spill')}</label>
               <span className="text-2xs text-text-secondary tabular-nums">{spillPct}%</span>
             </div>
             <input
@@ -2353,7 +2366,7 @@ function ChromaKeyControls({  clipId,
               max={100}
               value={spillPct}
               onChange={(e) => update({ spill: Number(e.target.value) / 100 })}
-              aria-label="Chroma key spill suppression"
+              aria-label={t('Chroma key spill suppression')}
               className="w-full accent-accent"
             />
           </div>
@@ -2371,6 +2384,7 @@ function ChromaKeyControls({  clipId,
  * deletes the field, matching the color grade.
  */
 function EqControls({ clipId, clip }: { clipId: string; clip: Clip }) {
+  const t = useTranslation();
   const controller = useTimelineStore((s) => s.controller);
   const current = {
     lowDb: clip.eqLowDb ?? 0,
@@ -2401,13 +2415,13 @@ function EqControls({ clipId, clip }: { clipId: string; clip: Clip }) {
   return (
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-audio-eq>
       <div className="flex items-center justify-between">
-        <label className="text-2xs uppercase tracking-wide text-text-muted">EQ</label>
+        <label className="text-2xs uppercase tracking-wide text-text-muted">{t('EQ')}</label>
         {modified && (
           <button
             onClick={reset}
             className="text-2xs text-text-muted underline decoration-dotted transition hover:text-text-secondary"
           >
-            Reset
+            {t('Reset')}
           </button>
         )}
       </div>
@@ -2441,6 +2455,7 @@ function EqControls({ clipId, clip }: { clipId: string; clip: Clip }) {
  * auditioned is what renders.
  */
 function CompressorControls({ clipId, clip }: { clipId: string; clip: Clip }) {
+  const t = useTranslation();
   const controller = useTimelineStore((s) => s.controller);
   const active = hasCompressor(clip);
   const config = normalizeCompressor(clip.compressor);
@@ -2454,7 +2469,7 @@ function CompressorControls({ clipId, clip }: { clipId: string; clip: Clip }) {
     });
   };
 
-  const fields: Array<[string, keyof CompressorConfig, number, number, number, (v: number) => string]> = [
+  const fields: Array<[MessageKey, keyof CompressorConfig, number, number, number, (v: number) => string]> = [
     ['Threshold', 'thresholdDb', COMPRESSOR_LIMITS.thresholdDb.min, COMPRESSOR_LIMITS.thresholdDb.max, 1, (v) => `${v} dB`],
     ['Ratio', 'ratio', COMPRESSOR_LIMITS.ratio.min, COMPRESSOR_LIMITS.ratio.max, 0.5, (v) => `${v}:1`],
     ['Attack', 'attackMs', 1, 500, 1, (v) => `${v} ms`],
@@ -2471,7 +2486,7 @@ function CompressorControls({ clipId, clip }: { clipId: string; clip: Clip }) {
           onChange={(event) => update(event.target.checked ? DEFAULT_COMPRESSOR : { ratio: 1 })}
           className="accent-[var(--color-accent)]"
         />
-        <span className="text-2xs uppercase tracking-wide text-text-muted">Compressor</span>
+        <span className="text-2xs uppercase tracking-wide text-text-muted">{t('Compressor')}</span>
       </label>
       {active && fields.map(([label, field, min, max, step, format]) => (
         <GradeSlider
@@ -2497,6 +2512,7 @@ function CompressorControls({ clipId, clip }: { clipId: string; clip: Clip }) {
  * unarmed exactly like the EQ and compressor stages.
  */
 function NoiseReductionControls({ clipId, clip }: { clipId: string; clip: Clip }) {
+  const t = useTranslation();
   const controller = useTimelineStore((s) => s.controller);
   const amount = noiseReductionOf(clip);
 
@@ -2517,7 +2533,7 @@ function NoiseReductionControls({ clipId, clip }: { clipId: string; clip: Clip }
           onChange={(event) => update(event.target.checked ? DEFAULT_NOISE_REDUCTION : null)}
           className="accent-[var(--color-accent)]"
         />
-        <span className="text-2xs uppercase tracking-wide text-text-muted">Noise Reduction</span>
+        <span className="text-2xs uppercase tracking-wide text-text-muted">{t('Noise Reduction')}</span>
       </label>
       {amount !== null && (
         <GradeSlider
@@ -2542,6 +2558,7 @@ function NoiseReductionControls({ clipId, clip }: { clipId: string; clip: Clip }
  * entirely, so removing the last chip restores static control.
  */
 function VolumeKeyframeControls({ clipId }: { clipId: string }) {
+  const t = useTranslation();
   const clip = useTimelineStore((s) => s.getScopeTimeline().clips.find((c) => c.id === clipId));
   const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
   const applyClipProperties = useTimelineStore((s) => s.controller.applyClipProperties);
@@ -2568,13 +2585,13 @@ function VolumeKeyframeControls({ clipId }: { clipId: string }) {
   return (
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1">
       <div className="flex items-center justify-between">
-        <label className="text-2xs uppercase tracking-wide text-text-muted">Volume Keyframes</label>
+        <label className="text-2xs uppercase tracking-wide text-text-muted">{t('Volume Keyframes')}</label>
         <button
           onClick={addKeyframe}
           data-add-keyframe="volumeDb"
           className="rounded border border-surface-4 px-1 py-0.5 text-[9px] text-text-secondary hover:bg-white/10 hover:text-text-primary"
         >
-          + Keyframe
+          {t('+ Keyframe')}
         </button>
       </div>
       {track && track.length > 0 ? (
@@ -2583,7 +2600,7 @@ function VolumeKeyframeControls({ clipId }: { clipId: string }) {
             {track.map((point) => (
               <button
                 key={point.frame}
-                title={`Frame ${point.frame}: ${point.value} dB — click to remove`}
+                title={t('Frame {frame}: {value} dB — click to remove', { frame: point.frame, value: point.value })}
                 onClick={() => setTrack(track.filter((p) => p.frame !== point.frame))}
                 className="rounded bg-surface-4/60 px-1 py-0.5 font-mono text-[8px] text-text-secondary hover:bg-red-500/20 hover:text-red-300"
               >
@@ -2602,19 +2619,19 @@ function VolumeKeyframeControls({ clipId }: { clipId: string }) {
                     : {}),
                 })))}
               data-easing="volumeDb"
-              aria-label="Volume keyframe easing"
+              aria-label={t('Volume keyframe easing')}
               className="mt-1 w-full rounded border border-surface-3 bg-surface-1 px-1 py-0.5 text-[9px] text-text-secondary focus:border-accent focus:outline-none"
             >
-              <option value="linear">Linear</option>
-              <option value="easeIn">Ease in</option>
-              <option value="easeOut">Ease out</option>
-              <option value="easeInOut">Ease in-out</option>
+              <option value="linear">{t('Linear')}</option>
+              <option value="easeIn">{t('Ease in')}</option>
+              <option value="easeOut">{t('Ease out')}</option>
+              <option value="easeInOut">{t('Ease in-out')}</option>
             </select>
           )}
         </div>
       ) : (
         <p className="text-[10px] text-text-muted">
-          No keyframes — volume follows the clip's static level. Add two or more to animate.
+          {t("No keyframes — volume follows the clip's static level. Add two or more to animate.")}
         </p>
       )}
     </div>
@@ -2629,6 +2646,7 @@ function VolumeKeyframeControls({ clipId }: { clipId: string }) {
  * collects intent.
  */
 function MotionControls({ clipId }: { clipId: string }) {
+  const t = useTranslation();
   const clip = useTimelineStore((s) =>
     s.getScopeTimeline().clips.find((c) => c.id === clipId));
   const playhead = useTimelineStore((s) => s.project.timeline.playheadFrame);
@@ -2641,7 +2659,7 @@ function MotionControls({ clipId }: { clipId: string }) {
   if (!clip) return null;
   type MotionAxis = 'x' | 'y' | 'r' | 'sx' | 'sy';
   type MotionPointWithEasing = { frame: number; value: number; easing?: 'linear' | 'easeIn' | 'easeOut' | 'easeInOut' };
-  const axes: Array<{ axis: MotionAxis; label: string; track: MotionPointWithEasing[] | undefined; base: number }> = [
+  const axes: Array<{ axis: MotionAxis; label: MessageKey; track: MotionPointWithEasing[] | undefined; base: number }> = [
     { axis: 'x', label: 'X', track: clip.motionX, base: clip.x },
     { axis: 'y', label: 'Y', track: clip.motionY, base: clip.y },
     { axis: 'r', label: 'Rotation', track: clip.motionRot, base: clip.rotation },
@@ -2671,17 +2689,17 @@ function MotionControls({ clipId }: { clipId: string }) {
 
   return (
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-motion-controls>
-      <label className="text-2xs uppercase tracking-wide text-text-muted">Motion</label>
-      <Hint>Keyframes interpolate position, rotation, and scale between frames.</Hint>
+      <label className="text-2xs uppercase tracking-wide text-text-muted">{t('Motion')}</label>
+      <Hint>{t('Keyframes interpolate position, rotation, and scale between frames.')}</Hint>
       {axes.map(({ axis, label, track, base: _base }) => (
         <div key={axis} className="rounded border border-surface-3 bg-surface-2 px-2 py-1">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-medium text-text-secondary">{label}</span>
+            <span className="text-[10px] font-medium text-text-secondary">{t(label)}</span>
             <div className="flex items-center gap-1">
               {(track ?? []).map((point) => (
                 <button
                   key={point.frame}
-                  title={`Frame ${point.frame}: ${point.value}px — click to remove`}
+                  title={t('Frame {frame}: {value}px — click to remove', { frame: point.frame, value: point.value })}
                   onClick={() =>
                     setAxis(axis, (track ?? []).filter((p) => p.frame !== point.frame))}
                   className="rounded bg-surface-4/60 px-1 py-0.5 font-mono text-[8px] text-text-secondary hover:bg-red-500/20 hover:text-red-300"
@@ -2694,7 +2712,7 @@ function MotionControls({ clipId }: { clipId: string }) {
                 data-add-keyframe={axis}
                 className="rounded border border-surface-4 px-1 py-0.5 text-[9px] text-text-secondary hover:bg-white/10 hover:text-text-primary"
               >
-                + Keyframe
+                {t('+ Keyframe')}
               </button>
             </div>
           </div>
@@ -2709,13 +2727,13 @@ function MotionControls({ clipId }: { clipId: string }) {
                     : {}),
                 })))}
               data-easing={axis}
-              aria-label={`${label} axis easing`}
+              aria-label={t('{label} axis easing', { label: t(label) })}
               className="mt-1 w-full rounded border border-surface-3 bg-surface-1 px-1 py-0.5 text-[9px] text-text-secondary focus:border-accent focus:outline-none"
             >
-              <option value="linear">Linear</option>
-              <option value="easeIn">Ease in</option>
-              <option value="easeOut">Ease out</option>
-              <option value="easeInOut">Ease in-out</option>
+              <option value="linear">{t('Linear')}</option>
+              <option value="easeIn">{t('Ease in')}</option>
+              <option value="easeOut">{t('Ease out')}</option>
+              <option value="easeInOut">{t('Ease in-out')}</option>
             </select>
           )}
         </div>
@@ -2739,6 +2757,7 @@ function MotionControls({ clipId }: { clipId: string }) {
  * two multiply independently.
  */
 function OpacityKeyframeControls({ clipId }: { clipId: string }) {
+  const t = useTranslation();
   const clip = useTimelineStore((s) =>
     s.getScopeTimeline().clips.find((c) => c.id === clipId));
   const playhead = useTimelineStore((s) => s.project.timeline.playheadFrame);
@@ -2758,14 +2777,14 @@ function OpacityKeyframeControls({ clipId }: { clipId: string }) {
   return (
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1" data-opacity-keyframes>
       <div className="flex items-center justify-between">
-        <label className="text-2xs uppercase tracking-wide text-text-muted">Opacity Keyframes</label>
+        <label className="text-2xs uppercase tracking-wide text-text-muted">{t('Opacity Keyframes')}</label>
         {animated && (
           <button
             onClick={() => submit(undefined)}
             data-reset-opacity-track
             className="text-2xs text-text-muted underline decoration-dotted transition hover:text-text-secondary"
           >
-            Reset
+            {t('Reset')}
           </button>
         )}
       </div>
@@ -2775,7 +2794,7 @@ function OpacityKeyframeControls({ clipId }: { clipId: string }) {
             {(track ?? []).map((point) => (
               <button
                 key={point.frame}
-                title={`Frame ${point.frame}: ${opacityPercent(point.value)}% — click to remove`}
+                title={t('Frame {frame}: {value}% — click to remove', { frame: point.frame, value: opacityPercent(point.value) })}
                 onClick={() => submit(removeOpacityKeyframe(track, point.frame))}
                 data-opacity-keyframe={point.frame}
                 className="rounded bg-surface-4/60 px-1 py-0.5 font-mono text-[8px] text-text-secondary hover:bg-red-500/20 hover:text-red-300"
@@ -2789,7 +2808,7 @@ function OpacityKeyframeControls({ clipId }: { clipId: string }) {
             data-add-keyframe="opacity"
             className="rounded border border-surface-4 px-1 py-0.5 text-[9px] text-text-secondary hover:bg-white/10 hover:text-text-primary"
           >
-            + Keyframe
+            {t('+ Keyframe')}
           </button>
         </div>
         {track && track.length >= 2 && (
@@ -2798,19 +2817,19 @@ function OpacityKeyframeControls({ clipId }: { clipId: string }) {
             onChange={(event) =>
               submit(withOpacityEasing(track, event.target.value as MotionEasing))}
             data-easing="opacity"
-            aria-label="Opacity keyframe easing"
+            aria-label={t('Opacity keyframe easing')}
             className="mt-1 w-full rounded border border-surface-3 bg-surface-1 px-1 py-0.5 text-[9px] text-text-secondary focus:border-accent focus:outline-none"
           >
-            <option value="linear">Linear</option>
-            <option value="easeIn">Ease in</option>
-            <option value="easeOut">Ease out</option>
-            <option value="easeInOut">Ease in-out</option>
+            <option value="linear">{t('Linear')}</option>
+            <option value="easeIn">{t('Ease in')}</option>
+            <option value="easeOut">{t('Ease out')}</option>
+            <option value="easeInOut">{t('Ease in-out')}</option>
           </select>
         )}
       </div>
       {!animated && (
         <p className="text-[10px] text-text-muted">
-          No keyframes — opacity follows the clip's static value. Add two or more to animate.
+          {t("No keyframes — opacity follows the clip's static value. Add two or more to animate.")}
         </p>
       )}
     </div>
@@ -2841,6 +2860,7 @@ function SilenceRemovalControls({
   working: boolean;
   status: string | null;
 }) {
+  const t = useTranslation();
   const { settings, update, reset, isModified } = useSilenceSettings();
   const showSilenceSpans = useMediaPanelStore((state) => state.showSilenceSpans);
   const toggleSilenceSpans = useMediaPanelStore((state) => state.toggleSilenceSpans);
@@ -2848,21 +2868,21 @@ function SilenceRemovalControls({
   return (
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1">
       <div className="flex items-center justify-between pt-1">
-        <label className="text-2xs text-text-muted uppercase tracking-wide">Audio</label>
+        <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Audio')}</label>
         {isModified && (
           <button
             onClick={reset}
             className="text-2xs text-text-muted underline decoration-dotted transition hover:text-text-secondary"
           >
-            Reset
+            {t('Reset')}
           </button>
         )}
       </div>
 
       <SilenceSlider
         id="silence-minimum-pause"
-        label="Minimum Pause"
-        title="Silent gaps shorter than this are left alone."
+        label={t('Minimum Pause')}
+        title={t('Silent gaps shorter than this are left alone.')}
         value={settings?.minSilenceSec ?? DEFAULT_SILENCE_CONFIG.minSilenceSec}
         min={SILENCE_LIMITS.minSilenceSec.min}
         max={SILENCE_LIMITS.minSilenceSec.max}
@@ -2873,8 +2893,8 @@ function SilenceRemovalControls({
       />
       <SilenceSlider
         id="silence-speech-padding"
-        label="Speech Padding"
-        title="Audio kept either side of speech, so a transient is not clipped. Not applied where the silence reaches the start or end of the source."
+        label={t('Speech Padding')}
+        title={t('Audio kept either side of speech, so a transient is not clipped. Not applied where the silence reaches the start or end of the source.')}
         value={settings?.edgePaddingSec ?? DEFAULT_SILENCE_CONFIG.edgePaddingSec}
         min={SILENCE_LIMITS.edgePaddingSec.min}
         max={SILENCE_LIMITS.edgePaddingSec.max}
@@ -2885,8 +2905,8 @@ function SilenceRemovalControls({
       />
       <SilenceSlider
         id="silence-threshold"
-        label="Threshold"
-        title="Audio quieter than this counts as silence. Lower values cut only near-digital silence."
+        label={t('Threshold')}
+        title={t('Audio quieter than this counts as silence. Lower values cut only near-digital silence.')}
         value={settings?.thresholdDb ?? DEFAULT_SILENCE_CONFIG.thresholdDb}
         min={SILENCE_LIMITS.thresholdDb.min}
         max={SILENCE_LIMITS.thresholdDb.max}
@@ -2901,11 +2921,11 @@ function SilenceRemovalControls({
         disabled={working}
         className="mt-0.5 rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary transition hover:border-surface-4 hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-50"
       >
-        {working ? 'Analyzing…' : 'Remove Silence'}
+        {working ? t('Analyzing…') : t('Remove Silence')}
       </button>
       <label
         className="flex cursor-pointer items-center gap-1.5 text-2xs text-text-secondary"
-        title="Shade the silent spans on audio clips; click a shaded span to remove just that gap."
+        title={t('Shade the silent spans on audio clips; click a shaded span to remove just that gap.')}
       >
         <input
           type="checkbox"
@@ -2913,7 +2933,7 @@ function SilenceRemovalControls({
           onChange={(event) => toggleSilenceSpans(event.target.checked)}
           className="accent-[var(--color-accent)]"
         />
-        Mark silent spans on the timeline
+        {t('Mark silent spans on the timeline')}
       </label>
       {status && (
         <span className="text-2xs text-text-muted" role="status">
@@ -2993,6 +3013,7 @@ function SilenceSlider({
  * upstream's multi-select behaviour rather than pretending one clip is authoritative.
  */
 function MultiClipInspector() {
+  const t = useTranslation();
   const setSelectedClipsBlendMode = useTimelineStore((s) => s.setSelectedClipsBlendMode);
   const setSelectedClipsOpacity = useTimelineStore((s) => s.setSelectedClipsOpacity);
   const setSelectedClipsFade = useTimelineStore((s) => s.setSelectedClipsFade);
@@ -3015,19 +3036,19 @@ function MultiClipInspector() {
   return (
     <div className="flex flex-1 flex-col overflow-y-auto">
       <div className="panel-header flex items-center justify-between px-3">
-        <h2 className="text-[11px] font-medium text-text-secondary">Inspector</h2>
-        <span className="text-[10px] text-text-muted">{clips.length} clips</span>
+        <h2 className="text-[11px] font-medium text-text-secondary">{t('Inspector')}</h2>
+        <span className="text-[10px] text-text-muted">{t('{count} clips', { count: clips.length })}</span>
       </div>
 
       <div className="space-y-3 px-3 py-3">
         <p className="text-2xs text-text-muted">
-          Changes apply to all {clips.length} selected clips as one undoable edit.
+          {t('Changes apply to all {count} selected clips as one undoable edit.', { count: clips.length })}
         </p>
 
         {visualClips.length > 0 && (
           <>
             <div className="flex flex-col gap-1">
-              <label className="text-2xs text-text-muted uppercase tracking-wide">Blend Mode</label>
+              <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Blend Mode')}</label>
               <select
                 value={sharedBlendMode ?? 'mixed'}
                 disabled={marqueeActive}
@@ -3039,7 +3060,7 @@ function MultiClipInspector() {
                 className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none"
               >
                 {sharedBlendMode === undefined && (
-                  <option value="mixed">Mixed</option>
+                  <option value="mixed">{t('Mixed')}</option>
                 )}
                 {BLEND_MODES.map((mode) => (
                   <option key={mode} value={mode}>
@@ -3051,9 +3072,9 @@ function MultiClipInspector() {
 
             <div className="flex flex-col gap-1">
               <div className="flex items-center justify-between">
-                <label className="text-2xs text-text-muted uppercase tracking-wide">Opacity</label>
+                <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Opacity')}</label>
                 <span className="text-2xs text-text-secondary tabular-nums">
-                  {sharedOpacity === undefined ? 'Mixed' : `${Math.round(sharedOpacity * 100)}%`}
+                  {sharedOpacity === undefined ? t('Mixed') : `${Math.round(sharedOpacity * 100)}%`}
                 </span>
               </div>
               <input
@@ -3063,7 +3084,7 @@ function MultiClipInspector() {
                 value={sharedOpacity === undefined ? 100 : Math.round(sharedOpacity * 100)}
                 disabled={marqueeActive}
                 onChange={(e) => setSelectedClipsOpacity(parseInt(e.target.value, 10) / 100)}
-                aria-label="Opacity for the selected clips"
+                aria-label={t('Opacity for the selected clips')}
                 className="w-full accent-accent"
               />
             </div>
@@ -3073,7 +3094,7 @@ function MultiClipInspector() {
                 recoloring it — the option text says so. */}
             {visualClips.length > 0 && visualClips.every((clip) => supportsMediaAdjustmentControls(clip.type)) && (
               <div className="flex flex-col gap-1">
-                <label className="text-2xs text-text-muted uppercase tracking-wide">Grade Preset</label>
+                <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Grade Preset')}</label>
                 <select
                   value=""
                   onChange={(event) => {
@@ -3089,14 +3110,14 @@ function MultiClipInspector() {
                       applyGradePresetTo(controller, visualClips.map((item) => item.id), preset, isUserPreset);
                     }
                   }}
-                  aria-label="Apply grade preset to the selected clips"
+                  aria-label={t('Apply grade preset to the selected clips')}
                   data-grade-preset-multi
                   className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none"
                 >
                   <option value="" disabled>
-                    Apply to all {visualClips.length} clips…
+                    {t('Apply to all {count} clips…', { count: visualClips.length })}
                   </option>
-                  <optgroup label="Built-in">
+                  <optgroup label={t('Built-in')}>
                     {GRADE_PRESETS.map((preset) => (
                       <option key={preset.id} value={preset.id}>
                         {preset.label}
@@ -3104,7 +3125,7 @@ function MultiClipInspector() {
                     ))}
                   </optgroup>
                   {userPresets.length > 0 && (
-                    <optgroup label="My presets">
+                    <optgroup label={t('My presets')}>
                       {userPresets.map((preset) => (
                         <option key={preset.id} value={preset.id}>
                           {presetOptionLabel(preset)}
@@ -3119,10 +3140,10 @@ function MultiClipInspector() {
         )}
 
         <div className="flex flex-col gap-1">
-          <label className="text-2xs text-text-muted uppercase tracking-wide">Fades (seconds)</label>
+          <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Fades (seconds)')}</label>
           <div className="flex gap-2">
             <div className="flex flex-1 flex-col gap-0.5">
-              <span className="text-2xs text-text-muted">In{sharedFadeIn === undefined ? ' (mixed)' : ''}</span>
+              <span className="text-2xs text-text-muted">{t('In')}{sharedFadeIn === undefined ? t(' (mixed)') : ''}</span>
               <input
                 type="number"
                 min={0}
@@ -3132,12 +3153,12 @@ function MultiClipInspector() {
                 onChange={(e) =>
                   setSelectedClipsFade(Math.round(parseFloat(e.target.value || '0') * fps), undefined)
                 }
-                aria-label="Fade in seconds for the selected clips"
+                aria-label={t('Fade in seconds for the selected clips')}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none"
               />
             </div>
             <div className="flex flex-1 flex-col gap-0.5">
-              <span className="text-2xs text-text-muted">Out{sharedFadeOut === undefined ? ' (mixed)' : ''}</span>
+              <span className="text-2xs text-text-muted">{t('Out')}{sharedFadeOut === undefined ? t(' (mixed)') : ''}</span>
               <input
                 type="number"
                 min={0}
@@ -3147,7 +3168,7 @@ function MultiClipInspector() {
                 onChange={(e) =>
                   setSelectedClipsFade(undefined, Math.round(parseFloat(e.target.value || '0') * fps))
                 }
-                aria-label="Fade out seconds for the selected clips"
+                aria-label={t('Fade out seconds for the selected clips')}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-xs text-text-primary focus:border-accent focus:outline-none"
               />
             </div>
@@ -3156,12 +3177,12 @@ function MultiClipInspector() {
 
         {visualClips.length > 0 && (
           <div className="flex flex-col gap-1">
-            <label className="text-2xs text-text-muted uppercase tracking-wide">Label Color</label>
+            <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Label Color')}</label>
             <div className="flex flex-wrap gap-1">
               {CLIP_LABEL_COLORS.map(({ color, label }) => (
                 <button
                   key={label}
-                  title={label}
+                  title={t(label)}
                   onClick={() => {
                     controller.applyClipProperties(
                       visualClips.map((c) => c.id),
@@ -3190,7 +3211,7 @@ function MultiClipInspector() {
 
         {visualClips.length === 0 && (
           <p className="text-2xs text-text-muted">
-            Audio only — compositing properties don't apply.
+            {t("Audio only — compositing properties don't apply.")}
           </p>
         )}
       </div>
@@ -3208,6 +3229,7 @@ function MultiClipInspector() {
  * preview and export follow the new canvas.
  */
 function ProjectSettingsSection() {
+  const t = useTranslation();
   const settings = useTimelineStore((s) => s.project.settings);
   const applyProjectSettings = useTimelineStore((s) => s.applyProjectSettings);
   const [customOpen, setCustomOpen] = useState(false);
@@ -3244,10 +3266,10 @@ function ProjectSettingsSection() {
 
   return (
     <>
-      <InspectorSection title="Settings">
+      <InspectorSection title={t('Settings')}>
         <div className="flex items-center gap-3 text-[10px]">
           <label htmlFor="project-quality" className="text-text-muted">
-            Resolution
+            {t('Resolution')}
           </label>
           <span className="ml-auto flex items-center gap-2">
             <span className="text-text-secondary tabular-nums">
@@ -3259,7 +3281,7 @@ function ProjectSettingsSection() {
               onChange={(e) => handleQualityPreset(e.target.value)}
               className="rounded border border-surface-3 bg-surface-2 px-1 py-0.5 text-[10px] text-text-primary focus:border-accent focus:outline-none"
             >
-              {!currentQualityPreset && <option value="custom">Custom</option>}
+              {!currentQualityPreset && <option value="custom">{t('Custom')}</option>}
               {QUALITY_PRESETS.map((preset) => (
                 <option key={preset.id} value={preset.id}>
                   {preset.label}
@@ -3271,7 +3293,7 @@ function ProjectSettingsSection() {
 
         <div className="flex items-center gap-3 text-[10px]">
           <label htmlFor="project-fps" className="text-text-muted">
-            Frame Rate
+            {t('Frame Rate')}
           </label>
           <select
             id="project-fps"
@@ -3290,7 +3312,7 @@ function ProjectSettingsSection() {
 
         <div className="flex items-center gap-3 text-[10px]">
           <label htmlFor="project-aspect" className="text-text-muted">
-            Aspect Ratio
+            {t('Aspect Ratio')}
           </label>
           <span className="ml-auto flex items-center gap-2">
             <span className="text-text-secondary tabular-nums">
@@ -3302,13 +3324,13 @@ function ProjectSettingsSection() {
               onChange={(e) => handleAspectPreset(e.target.value)}
               className="rounded border border-surface-3 bg-surface-2 px-1 py-0.5 text-[10px] text-text-primary focus:border-accent focus:outline-none"
             >
-              {!currentAspectPreset && <option value="current">Custom</option>}
+              {!currentAspectPreset && <option value="current">{t('Custom')}</option>}
               {ASPECT_PRESETS.map((preset) => (
                 <option key={preset.id} value={preset.id}>
                   {preset.label}
                 </option>
               ))}
-              <option value="custom">Custom…</option>
+              <option value="custom">{t('Custom…')}</option>
             </select>
           </span>
         </div>
@@ -3341,6 +3363,7 @@ function CustomAspectRatioEditor({
   height: number;
   onClose: () => void;
 }) {
+  const t = useTranslation();
   const applyProjectSettings = useTimelineStore((s) => s.applyProjectSettings);
   const context = { width, height };
   const initial = customRatioInput(context);
@@ -3353,17 +3376,17 @@ function CustomAspectRatioEditor({
   try {
     resolution = customRatioResolution(context, horizontal, vertical);
   } catch (err) {
-    message = err instanceof Error ? err.message : 'Enter a valid aspect ratio.';
+    message = err instanceof Error ? err.message : t('Enter a valid aspect ratio.');
   }
 
   return (
     <section className="border-b border-white/10 px-3 py-3">
-      <h3 className="mb-1 text-[10px] font-semibold text-text-primary">Custom Aspect Ratio</h3>
-      <p className="mb-2 text-2xs text-text-muted">Changing the ratio preserves the shorter edge.</p>
+      <h3 className="mb-1 text-[10px] font-semibold text-text-primary">{t('Custom Aspect Ratio')}</h3>
+      <p className="mb-2 text-2xs text-text-muted">{t('Changing the ratio preserves the shorter edge.')}</p>
       <div className="flex items-end gap-2">
         <div className="flex flex-1 flex-col gap-0.5">
           <label htmlFor="aspect-horizontal" className="text-2xs text-text-muted">
-            Width
+            {t('Width')}
           </label>
           <input
             id="aspect-horizontal"
@@ -3376,7 +3399,7 @@ function CustomAspectRatioEditor({
         <span className="pb-1.5 text-xs text-text-muted">:</span>
         <div className="flex flex-1 flex-col gap-0.5">
           <label htmlFor="aspect-vertical" className="text-2xs text-text-muted">
-            Height
+            {t('Height')}
           </label>
           <input
             id="aspect-vertical"
@@ -3392,7 +3415,7 @@ function CustomAspectRatioEditor({
         className={`mt-2 text-2xs ${message ? 'text-red-400' : 'text-text-muted'}`}
         role={message ? 'alert' : undefined}
       >
-        {message ?? `Resolution ${resolution!.width} x ${resolution!.height}`}
+        {message ?? t('Resolution {width} x {height}', { width: resolution!.width, height: resolution!.height })}
       </p>
 
       <div className="mt-2 flex justify-end gap-2">
@@ -3400,7 +3423,7 @@ function CustomAspectRatioEditor({
           onClick={onClose}
           className="rounded border border-surface-3 bg-surface-2 px-2 py-1 text-2xs text-text-primary transition hover:bg-surface-3"
         >
-          Cancel
+          {t('Cancel')}
         </button>
         <button
           disabled={!resolution || !changed}
@@ -3411,7 +3434,7 @@ function CustomAspectRatioEditor({
           }}
           className="rounded border border-accent bg-accent/20 px-2 py-1 text-2xs text-text-primary transition hover:bg-accent/30 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          Apply
+          {t('Apply')}
         </button>
       </div>
     </section>
@@ -3445,7 +3468,7 @@ function InspectorSection({
  * Color label picker — assigns a visual tag color to clips for timeline organization.
  * Uses the existing clip.color field (hex string).
  */
-const CLIP_LABEL_COLORS = [
+const CLIP_LABEL_COLORS: readonly { color: string; label: MessageKey }[] = [
   { color: '', label: 'None' },
   { color: '#ef4444', label: 'Red' },
   { color: '#f97316', label: 'Orange' },
@@ -3459,6 +3482,7 @@ const CLIP_LABEL_COLORS = [
 ];
 
 function ColorLabelPicker({ clipId, currentColor }: { clipId: string; currentColor?: string }) {
+  const t = useTranslation();
   const controller = useTimelineStore((s) => s.controller);
 
   const handleColorChange = (color: string) => {
@@ -3471,12 +3495,12 @@ function ColorLabelPicker({ clipId, currentColor }: { clipId: string; currentCol
 
   return (
     <div className="flex flex-col gap-1 border-t border-white/10 pt-1">
-      <label className="text-2xs text-text-muted uppercase tracking-wide">Label</label>
+      <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Label')}</label>
       <div className="flex flex-wrap gap-1">
         {CLIP_LABEL_COLORS.map(({ color, label }) => (
           <button
             key={label}
-            title={label}
+            title={t(label)}
             onClick={() => handleColorChange(color)}
             className={`h-5 w-5 rounded-full border-2 transition ${
               (currentColor ?? '') === color
@@ -3507,6 +3531,7 @@ function ColorLabelPicker({ clipId, currentColor }: { clipId: string; currentCol
  * and retry states on the button itself.
  */
 function AssetDescription({ clipId }: { clipId: string }) {
+  const t = useTranslation();
   const asset = useTimelineStore((s) => {
     const clip = s.getScopeTimeline().clips.find((c) => c.id === clipId);
     if (!clip) return undefined;
@@ -3543,7 +3568,7 @@ function AssetDescription({ clipId }: { clipId: string }) {
         ...(typeof asset!.height === 'number' ? { assetHeight: asset!.height } : {}),
       }) as { success: boolean; description?: string; provider?: string; model?: string; error?: string };
       if (!res.success || typeof res.description !== 'string') {
-        setError(res.error ?? 'Description failed.');
+        setError(res.error ?? t('Description failed.'));
         return;
       }
       controller.setAssetDescription(asset!.id, res.description);
@@ -3557,14 +3582,14 @@ function AssetDescription({ clipId }: { clipId: string }) {
 
   return (
     <div className="flex flex-col gap-1 border-t border-white/10 pt-1">
-      <label className="text-2xs text-text-muted uppercase tracking-wide">Description</label>
+      <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Description')}</label>
       {description ? (
         <p className="text-[10px] leading-4 text-text-secondary" title={description}>
           {description}
         </p>
       ) : (
         <p className="text-[10px] text-text-muted">
-          No description — {visionLabel ? `uses ${visionLabel}, billed to your key.` : 'uses your AI provider, billed to your key.'}
+          {visionLabel ? t('No description — uses {provider}, billed to your key.', { provider: visionLabel }) : t('No description — uses your AI provider, billed to your key.')}
         </p>
       )}
       <div className="flex items-center gap-2">
@@ -3574,12 +3599,12 @@ function AssetDescription({ clipId }: { clipId: string }) {
           disabled={busy}
           title={
             visionLabel
-              ? `Describe with ${visionLabel} — billed to your key (one vision request)`
-              : 'Describe with your AI provider — billed to your key (one vision request)'
+              ? t('Describe with {provider} — billed to your key (one vision request)', { provider: visionLabel })
+              : t('Describe with your AI provider — billed to your key (one vision request)')
           }
           className="rounded border border-white/15 px-2 py-0.5 text-[10px] text-text-secondary hover:bg-white/10 disabled:opacity-60"
         >
-          {busy ? 'Describing…' : error ? 'Retry description' : description ? 'Refresh description' : 'Describe (AI)'}
+          {busy ? t('Describing…') : error ? t('Retry description') : description ? t('Refresh description') : t('Describe (AI)')}
         </button>
         {visionLabel && !description && (
           <span className="text-[10px] tabular-nums text-text-muted">{visionLabel}</span>
@@ -3600,6 +3625,7 @@ function AssetDescription({ clipId }: { clipId: string }) {
  * conditioned on, when the clip was AI-generated.
  */
 export function GenerationInfo({ clipId }: { clipId: string }) {
+  const t = useTranslation();
   const asset = useTimelineStore((s) => {
     const clip = s.getScopeTimeline().clips.find((c) => c.id === clipId);
     if (!clip) return undefined;
@@ -3616,7 +3642,7 @@ export function GenerationInfo({ clipId }: { clipId: string }) {
 
   return (
     <div className="flex flex-col gap-1 border-t border-white/10 pt-1">
-      <label className="text-2xs text-text-muted uppercase tracking-wide">Generated</label>
+      <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Generated')}</label>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px]">
         <span className="text-text-secondary">
           {provider} / {model}
