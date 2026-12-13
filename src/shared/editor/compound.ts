@@ -374,8 +374,8 @@ function shiftTrackPoints(
   // duplicate frame would make evaluateMotion divide by zero, and keeping a
   // single last value would move the value for frames before the fold, so a
   // folded run keeps the value the renderer shows at that root frame (the
-  // original track sampled at the inverse-mapped local frame) plus the run's
-  // last value one frame later when it differs.
+  // original track sampled at the inverse-mapped local frame) plus the
+  // sampled values one frame either side of the fold when they differ.
   const rebased: KeyframePoint[] = [];
   for (let start = 0; start < mapped.length;) {
     let end = start;
@@ -388,16 +388,27 @@ function shiftTrackPoints(
     }
     const first = points[start]!;
     const last = points[end]!;
-    const localFrame = scale > 0 ? Math.round((frame - delta) / scale) : first.frame;
-    const sampled = evaluateMotion(points.slice(), localFrame) ?? first.value;
+    // The renderer shows the original track at the inverse-mapped local
+    // frame, so the fold point - and both inserted neighbours - sample it
+    // there. Copying the run's first/last value instead would read wrong
+    // one frame either side of the fold whenever the neighbouring segment
+    // is still moving (e.g. a speed-4 run folding onto root 21 between
+    // locals 3 and 10: root 22 shows 5/7, not the run's last value 0).
+    const sampleAtRoot = (rootFrame: number): number => {
+      const localFrame = scale > 0 ? Math.round((rootFrame - delta) / scale) : first.frame;
+      return evaluateMotion(points.slice(), localFrame) ?? first.value;
+    };
+    const sampled = sampleAtRoot(frame);
     const previous = rebased[rebased.length - 1];
-    if (first.value !== sampled && previous?.frame !== frame - 1) {
-      rebased.push({ ...first, frame: frame - 1 });
+    const beforeValue = sampleAtRoot(frame - 1);
+    if (beforeValue !== sampled && previous?.frame !== frame - 1) {
+      rebased.push({ ...first, frame: frame - 1, value: beforeValue });
     }
     rebased.push({ ...first, frame, value: sampled });
     const next = mapped[end + 1];
-    if (last.value !== sampled && next?.frame !== frame + 1) {
-      rebased.push({ ...last, frame: frame + 1 });
+    const afterValue = sampleAtRoot(frame + 1);
+    if (afterValue !== sampled && next?.frame !== frame + 1) {
+      rebased.push({ ...last, frame: frame + 1, value: afterValue });
     }
     start = end + 1;
   }
