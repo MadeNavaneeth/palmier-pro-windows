@@ -6,8 +6,8 @@
  * full-canvas, and the returned x/y) without rendering real pixels.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import type { Clip } from '../../shared/types/project';
-import { rasterizeTitle, clearTitleRasterCache, TITLE_RASTER_CACHE_MAX_BYTES } from './title-raster-cache';
+import { createEmptyProject, type Clip } from '../../shared/types/project';
+import { rasterizeTitle, visibleTitleRasters, clearTitleRasterCache, TITLE_RASTER_CACHE_MAX_BYTES } from './title-raster-cache';
 
 interface ImageDataCall {
   x: number;
@@ -41,6 +41,8 @@ class FakeContext {
     this.drawImageAlphas.push(this.globalAlpha);
   }
   transform(): void {}
+  translate(): void {}
+  scale(): void {}
   measureText() {
     return { width: 40 };
   }
@@ -124,6 +126,44 @@ describe('rasterizeTitle geometry contract', () => {
     expect(result).not.toBeNull();
     expect(result).toMatchObject({ width: 400, height: 120, x: 100, y: 50 });
     expect(firstCanvas!.ctx.getImageDataCalls).toEqual([{ x: 100, y: 50, w: 400, h: 120 }]);
+  });
+
+  it('flags only expanded-bounds rasters as expanded, even when a legacy crop coincides with the canvas', () => {
+    // Plain legacy crop: not expanded.
+    const plain = rasterizeTitle(titleClip({ x: 100, y: 50, width: 400, height: 120 }), 1920, 1080);
+    expect(plain).toMatchObject({ width: 400, height: 120, x: 100, y: 50, expanded: false });
+
+    clearTitleRasterCache();
+    // Coincident-full-canvas legacy crop: left-aligned, x=8 with 8px
+    // background padding -> 1920x1080 at (0,0), but still a box crop.
+    const coincident = rasterizeTitle(titleClip({
+      x: 8, y: 0, width: 1912, height: 1080,
+      titleAlign: 'left', titleBackgroundColor: '#00000080', titleBackgroundPadding: 8,
+    }), 1920, 1080);
+    expect(coincident).toMatchObject({ width: 1920, height: 1080, x: 0, y: 0, expanded: false });
+
+    clearTitleRasterCache();
+    // Genuine expanded bounds (text-animation preset): full-canvas + flag.
+    const preset = rasterizeTitle(titleClip({
+      x: 100, y: 50, width: 400, height: 120, textAnimationPreset: 'popIn',
+    }), 1920, 1080, 3);
+    expect(preset).toMatchObject({ width: 1920, height: 1080, x: 0, y: 0, expanded: true });
+
+    // The flag threads through the IPC-shaped payload the compositor reads.
+    clearTitleRasterCache();
+    const project = createEmptyProject();
+    project.timeline.clips = [
+      titleClip({
+        id: 'legacy-title', x: 8, y: 0, width: 1912, height: 1080,
+        titleAlign: 'left', titleBackgroundColor: '#00000080', titleBackgroundPadding: 8,
+      }),
+      titleClip({ id: 'preset-title', textAnimationPreset: 'popIn' }),
+    ];
+    const rasters = visibleTitleRasters(project, 3);
+    expect(rasters.map((r) => [r.clipId, r.expanded])).toEqual([
+      ['legacy-title', false],
+      ['preset-title', true],
+    ]);
   });
 
   it('expands the crop past the box on the anchored side for background/stroke (#509 review)', () => {

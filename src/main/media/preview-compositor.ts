@@ -124,6 +124,14 @@ export interface TitleRasterInput {
   /** Canvas position to place this raster at (top-left origin). See title-raster-cache.ts. */
   x: number;
   y: number;
+  /**
+   * Producer-declared expanded raster (full-canvas bounds chosen by
+   * title-raster-cache.ts for preset/advanced/grown titles), as opposed to
+   * a legacy box crop. Only `true` remaps wipe geometry into raster-local
+   * coordinates; absent/false keeps legacy raster-relative mapping even
+   * when a crop coincidentally covers the whole canvas.
+   */
+  expanded?: boolean;
   rgba: Uint8Array | Buffer;
 }
 
@@ -280,8 +288,13 @@ export class PreviewCompositor {
         // clip.x - padding for a left title), and remapping would reveal that
         // strip before the wipe edge reaches the text.
         const wipeParams = wipeParamsFor(clip, frameIndex);
-        const expandedRaster = raster.x === 0 && raster.y === 0
-          && raster.width === width && raster.height === height;
+        // Expanded is producer-declared (raster.expanded, set by
+        // title-raster-cache.ts where the expanded bounds are chosen),
+        // never inferred from origin/size equality with the canvas: a
+        // legacy box crop can coincidentally cover the full canvas (a
+        // left-aligned title at x = its background padding) and must keep
+        // the legacy raster-relative mapping below.
+        const expandedRaster = raster.expanded === true;
         const wipe = expandedRaster
           ? wipeParamsForRaster(wipeParams, storedTitle ?? clip, raster)
           : wipeParams;

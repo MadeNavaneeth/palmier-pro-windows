@@ -58,6 +58,15 @@ export interface RasterizedTitle {
   /** Absolute canvas position this raster is meant to be placed at (top-left origin). */
   x: number;
   y: number;
+  /**
+   * Producer-declared expanded bounds: true only when rasterizeTitle kept
+   * the full canvas (advanced title, grown animated size, or text-animation
+   * preset) instead of cropping to the clip box. The compositor remaps
+   * box-relative wipe geometry only for expanded rasters; a legacy box crop
+   * that coincidentally covers the whole canvas keeps this false and retains
+   * raster-relative wipe progress.
+   */
+  expanded: boolean;
   /** RGBA, width*height*4 bytes, top-left origin -- matches a decoded video/image frame's sizing. */
   data: Uint8ClampedArray;
 }
@@ -218,7 +227,7 @@ export function rasterizeTitle(
   if (isAdvancedTitle(clip) || grownByAnimation || animatedByPreset) {
     // Matches the export bake path exactly: full canvas, placed at the origin.
     const imageData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-    result = { width: canvasWidth, height: canvasHeight, x: 0, y: 0, data: imageData.data };
+    result = { width: canvasWidth, height: canvasHeight, x: 0, y: 0, expanded: true, data: imageData.data };
   } else {
     // Crop to the clip's own box after drawing. getImageData returns
     // transparent black for any part of the requested rect outside the
@@ -242,7 +251,7 @@ export function rasterizeTitle(
     const boxX = Math.round(clip.x) - (align === 'left' ? anchoredExtra : 0);
     const boxY = Math.round(clip.y);
     const imageData = ctx.getImageData(boxX, boxY, boxWidth, boxHeight);
-    result = { width: boxWidth, height: boxHeight, x: boxX, y: boxY, data: imageData.data };
+    result = { width: boxWidth, height: boxHeight, x: boxX, y: boxY, expanded: false, data: imageData.data };
   }
   remember(key, result);
   return result;
@@ -261,6 +270,8 @@ export type TitleRasterForIpc = {
   height: number;
   x: number;
   y: number;
+  /** Producer-declared expanded bounds (see RasterizedTitle); threaded to the compositor's wipe remap. */
+  expanded: boolean;
   rgba: Uint8ClampedArray;
 };
 
@@ -349,6 +360,7 @@ function collectTitleRasters(
       height: rasterized.height,
       x: rasterized.x,
       y: rasterized.y,
+      expanded: rasterized.expanded,
       rgba: rasterized.data,
     });
   }
