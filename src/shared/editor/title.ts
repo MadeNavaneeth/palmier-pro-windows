@@ -1155,6 +1155,24 @@ export function titleTextAnimationWordState(
   }
 }
 
+let titleGraphemeSegmenter: Intl.Segmenter | undefined;
+
+/**
+ * Grapheme clusters of a token (Intl.Segmenter, code-point fallback).
+ * Typewriter reveal counts graphemes, never UTF-16 code units, so a
+ * mid-token cut can never split a surrogate pair or combining sequence
+ * and leave a lone surrogate in the drawn substring.
+ */
+function titleGraphemes(text: string): string[] {
+  if (titleGraphemeSegmenter === undefined && typeof Intl.Segmenter === 'function') {
+    titleGraphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  }
+  if (titleGraphemeSegmenter !== undefined) {
+    return [...titleGraphemeSegmenter.segment(text)].map((part) => part.segment);
+  }
+  return Array.from(text);
+}
+
 /**
  * Typewriter visible substring plus blinking caret (upstream
  * renderTypewriter over even token timings): each token types across
@@ -1171,12 +1189,13 @@ export function titleTypewriterVisibleText(text: string, durationFrames: number,
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
     const t = timings[i]!;
+    const graphemes = titleGraphemes(tok.text);
     let revealEnd = t.endFrame;
     if (i === tokens.length - 1 && t.endFrame > t.startFrame) {
       const desiredHold = Math.min(holdFrames, Math.max(1, Math.trunc(duration / 3)));
       const existingHold = Math.max(1, duration - t.endFrame + 1);
       const timingSpan = t.endFrame - t.startFrame;
-      const minimumRevealFrames = Math.min(timingSpan - 1, tok.end - tok.start) + 1;
+      const minimumRevealFrames = Math.min(timingSpan - 1, graphemes.length) + 1;
       const availableHoldFrames = timingSpan - minimumRevealFrames;
       const extraHold = Math.min(Math.max(0, desiredHold - existingHold), availableHoldFrames);
       revealEnd = Math.max(t.startFrame + 1, t.endFrame - extraHold);
@@ -1186,7 +1205,8 @@ export function titleTypewriterVisibleText(text: string, durationFrames: number,
     } else if (rel >= t.startFrame) {
       const span = revealEnd - t.startFrame;
       const p = span === 1 ? 1 : (rel - t.startFrame) / (span - 1);
-      visLen = tok.start + Math.floor((tok.end - tok.start) * p);
+      const shown = Math.min(graphemes.length, Math.max(0, Math.floor(graphemes.length * p)));
+      visLen = tok.start + graphemes.slice(0, shown).join('').length;
       break;
     } else {
       break;

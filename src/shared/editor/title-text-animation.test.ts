@@ -216,6 +216,21 @@ describe('titleTypewriterVisibleText (upstream renderTypewriter, even timings)',
     expect(titleTypewriterVisibleText('Aa Bb Cc', 54, 0)).toBe('|');
     expect(titleTypewriterVisibleText('Aa Bb Cc', 54, 18)).toBe('Aa ');
   });
+
+  it('cuts mid-token reveals at grapheme boundaries, never inside a surrogate pair', () => {
+    // Token 1 is two emoji graphemes (4 UTF-16 units) spanning [0, 45).
+    // Code-unit cutting at rel 11 would leave a lone surrogate; grapheme
+    // counting shows zero graphemes there and one at rel 22/33.
+    expect(titleTypewriterVisibleText('\uD83D\uDE00\uD83D\uDE00 go', 90, 11)).toBe('|');
+    expect(titleTypewriterVisibleText('\uD83D\uDE00\uD83D\uDE00 go', 90, 22)).toBe('\uD83D\uDE00');
+    expect(titleTypewriterVisibleText('\uD83D\uDE00\uD83D\uDE00 go', 90, 33)).toBe('\uD83D\uDE00|');
+  });
+
+  it('keeps combining marks with their base character during reveal', () => {
+    // 'e' + combining acute is ONE grapheme; a code-unit cut would
+    // strand the combining mark. rel 22 of the [0,45) span shows it whole.
+    expect(titleTypewriterVisibleText('e\u0301x y', 90, 22)).toBe('e\u0301');
+  });
 });
 
 describe('stored text-animation fields', () => {
