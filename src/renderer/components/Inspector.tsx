@@ -3712,6 +3712,7 @@ function MediaAssetInspector({
   assetId: string | null;
   children: React.ReactNode;
 }) {
+  const t = useTranslation();
   const asset = useTimelineStore((s) =>
     assetId ? s.project.media.find((m) => m.id === assetId) : undefined,
   );
@@ -3722,7 +3723,7 @@ function MediaAssetInspector({
   return (
     <div className="flex flex-1 flex-col overflow-y-auto">
       <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
-        Inspector
+        {t('Inspector')}
       </div>
       <MediaAssetInfo asset={asset} fps={fps} />
     </div>
@@ -3731,6 +3732,7 @@ function MediaAssetInspector({
 
 /** Identity header, file rows and provenance for one media asset. */
 export function MediaAssetInfo({ asset, fps }: { asset: MediaAsset; fps: number }) {
+  const t = useTranslation();
   const TypeIcon =
     asset.type === 'video' ? Film : asset.type === 'audio' ? Music2 : ImageIcon;
   const provenance = mediaAssetProvenance(asset);
@@ -3747,21 +3749,21 @@ export function MediaAssetInfo({ asset, fps }: { asset: MediaAsset; fps: number 
         </span>
       </div>
 
-      <InspectorSection title="File">
+      <InspectorSection title={t('File')}>
         {mediaAssetInfoRows(asset, fps).map((row) => (
-          <InspectorValue key={row.label} label={row.label} value={row.value} />
+          <InspectorValue key={row.label} label={t(row.label)} value={row.value} />
         ))}
       </InspectorSection>
 
       {provenance && (
-        <InspectorSection title="Generated">
-          <InspectorValue label="Model" value={provenance.modelLine} />
+        <InspectorSection title={t('Generated')}>
+          <InspectorValue label={t('Model')} value={provenance.modelLine} />
           {typeof provenance.costCredits === 'number' && (
-            <InspectorValue label="Cost" value={provenance.costCredits + ' cr'} />
+            <InspectorValue label={t('Cost')} value={provenance.costCredits + ' cr'} />
           )}
           {provenance.referenceName && (
             <div className="flex items-center gap-3 text-[10px]">
-              <span className="text-text-muted">Reference</span>
+              <span className="text-text-muted">{t('Reference')}</span>
               <span
                 className="ml-auto max-w-[190px] truncate text-right text-text-secondary"
                 title={provenance.referencePath}

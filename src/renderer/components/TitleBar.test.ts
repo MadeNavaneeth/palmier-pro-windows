@@ -77,6 +77,14 @@ describe('TitleBar language switcher', () => {
     expect(html).toContain('value="pt-BR"');
   });
 
+  it('keeps the shared focus-visible outline on the language picker', () => {
+    useUiStore.setState({ languagePreference: 'system' });
+    const html = renderToStaticMarkup(React.createElement(TitleBar, {}));
+    const select = html.match(/<select[^>]*aria-label="Language"[^>]*>/)?.[0];
+    expect(select).toBeTruthy();
+    expect(select).not.toContain('outline-none');
+  });
+
   // Explicit-locale rendering is covered in lib/localization.test.ts, where
   // a fresh module load can seed the stored preference before the store
   // exists (zustand's server snapshot is the state at creation).
