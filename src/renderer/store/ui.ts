@@ -144,12 +144,22 @@ const DEFAULT_PANELS: PanelVisibility = { media: true, inspector: true, agent: f
  * narrowed rather than trusted. Anything unusable falls back to that panel's
  * default instead of preventing the app from starting.
  */
-function loadPanels(): PanelVisibility {
+/**
+ * The stored layout, or null when storage cannot be read (no window or
+ * localStorage, a throwing getItem, or malformed JSON). Empty storage is a
+ * successful read of the defaults, not a failure — togglePanel needs that
+ * distinction, because on failure only this window's in-memory layout can
+ * be trusted. loadPanels maps null back to the defaults for startup, which
+ * keeps the previous fallback behaviour there.
+ */
+function readStoredPanels(): PanelVisibility | null {
   try {
-    const raw = window.localStorage?.getItem(PANELS_STORAGE_KEY);
+    const storage = window.localStorage;
+    if (!storage) return null;
+    const raw = storage.getItem(PANELS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_PANELS };
     const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== 'object' || parsed === null) return { ...DEFAULT_PANELS };
+    if (typeof parsed !== 'object' || parsed === null) return null;
     const stored = parsed as Partial<Record<PanelKey, unknown>>;
     const panels = { ...DEFAULT_PANELS };
     for (const key of PANEL_KEYS) {
@@ -157,15 +167,32 @@ function loadPanels(): PanelVisibility {
     }
     return panels;
   } catch {
-    return { ...DEFAULT_PANELS };
+    return null;
   }
 }
 
-function savePanels(panels: PanelVisibility): void {
+function loadPanels(): PanelVisibility {
+  return readStoredPanels() ?? { ...DEFAULT_PANELS };
+}
+
+/**
+ * Whether the last savePanels write actually landed. While writes are
+ * failing, the stored layout is stale relative to this window's session
+ * toggles, so togglePanel falls back to in-memory state and retries the
+ * persist on every toggle instead of flipping from an unchanged stored
+ * value forever.
+ */
+let panelsWriteOk = true;
+
+function savePanels(panels: PanelVisibility): boolean {
   try {
-    window.localStorage?.setItem(PANELS_STORAGE_KEY, JSON.stringify(panels));
+    const storage = window.localStorage;
+    if (!storage) return false;
+    storage.setItem(PANELS_STORAGE_KEY, JSON.stringify(panels));
+    return true;
   } catch {
     // A full or unavailable storage quota must not break the toggle itself.
+    return false;
   }
 }
 
@@ -476,24 +503,30 @@ export const useUiStore = create<UiState>((set) => ({
     }),
 
   togglePanel: (panel) =>
-    set(() => {
-      // Base the flip on the stored layout, not only this window's state:
-      // windows share local storage, so another window may have saved an
-      // unrelated panel flag since this one loaded. Writing this window's
-      // stale copy back would silently revert that save (the onboarding
-      // tour's panel preparation is one such automatic write). Storage is
-      // write-through on every toggle, so the stored value is this
-      // window's last saved layout or a fresher one from another window.
-      const stored = loadPanels();
-      const next = { ...stored, [panel]: !stored[panel] };
-      savePanels(next);
+    set((state) => {
+      // Windows share local storage but nothing listens for storage events,
+      // so this window's state can be stale by the time it toggles. Compose
+      // the next layout from both sources: start from a fresh stored read
+      // so another window's unrelated saves since this window loaded are
+      // preserved (and returning `next` refreshes this window's state from
+      // that read), but invert the clicked panel from what THIS window
+      // shows — otherwise a click on a panel another window already hid
+      // would compute the same value it already displays and do nothing.
+      // When storage cannot be read, or the last write failed (so the
+      // stored layout no longer reflects this session's toggles), the
+      // in-memory panels are the base instead: toggles keep alternating
+      // within the session and every toggle retries the persist.
+      const stored = panelsWriteOk ? readStoredPanels() : null;
+      const base = stored ?? state.panels;
+      const next = { ...base, [panel]: !state.panels[panel] };
+      panelsWriteOk = savePanels(next);
       return { panels: next };
     }),
 
   resetPanels: () =>
     set(() => {
       const next = { ...DEFAULT_PANELS };
-      savePanels(next);
+      panelsWriteOk = savePanels(next);
       return { panels: next };
     }),
 
