@@ -49,6 +49,23 @@ function render(): string {
   return renderToStaticMarkup(React.createElement(ChatPanel));
 }
 
+/**
+ * Returns the [start, end] offsets of the element opening at `openIndex`,
+ * counting nested `<div>` tags so a message can be proven to sit inside the
+ * scroll box rather than merely after its opening tag.
+ */
+function elementRange(html: string, openIndex: number): { start: number; end: number } {
+  const tag = /<\/?div\b/g;
+  tag.lastIndex = openIndex;
+  let depth = 0;
+  for (let match = tag.exec(html); match; match = tag.exec(html)) {
+    if (match[0] === '</div') depth -= 1;
+    else depth += 1;
+    if (depth === 0) return { start: openIndex, end: match.index };
+  }
+  throw new Error('unbalanced <div> in rendered markup');
+}
+
 afterEach(() => {
   state.current.isConfigured = true;
   state.current.messages = [
@@ -68,12 +85,19 @@ describe('Agent chat stacking (upstream PR #558)', () => {
 
     // The list scrolls in its own box between the header and the composer:
     // a sibling in the column flex, never an absolutely positioned layer.
-    // The scroll box itself opens after the header and before the first
-    // message, so the header cannot drift inside the scrolling area.
-    const scrollBox = html.indexOf('min-h-0 flex-1 space-y-3 overflow-y-auto p-3');
-    expect(scrollBox).toBeGreaterThan(header);
-    expect(scrollBox).toBeLessThan(firstMessage);
-    expect(html.indexOf('second message')).toBeLessThan(html.indexOf('Ask Palmier Agent'));
+    // The scroll box itself opens after the header, and both messages are
+    // descendants of it rather than merely later in the markup.
+    const scrollBoxClass = html.indexOf('min-h-0 flex-1 space-y-3 overflow-y-auto p-3');
+    const scrollBox = elementRange(html, html.lastIndexOf('<div', scrollBoxClass));
+    expect(scrollBox.start).toBeGreaterThan(header);
+    expect(firstMessage).toBeGreaterThan(scrollBox.start);
+    expect(firstMessage).toBeLessThan(scrollBox.end);
+    expect(html.indexOf('second message')).toBeLessThan(scrollBox.end);
+
+    // The composer (the prompt textarea) is outside the scroll box, so it
+    // cannot scroll away with the transcript.
+    const composer = html.indexOf('Ask Palmier Agent');
+    expect(composer).toBeGreaterThan(scrollBox.end);
     expect(html).not.toContain('absolute');
   });
 
