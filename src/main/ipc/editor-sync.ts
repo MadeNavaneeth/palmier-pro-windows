@@ -842,7 +842,7 @@ export function registerEditorSyncHandlers(
   // grouped read-only from the session executor's remembered transcript
   // session. No session, or one that no longer describes this sender's
   // document, answers empty rows with the reason named.
-  ipcMain.handle('editor:get-transcript-document', (event) => {
+  ipcMain.handle('editor:get-transcript-document', async (event) => {
     const controller = controllerForSender(event.sender);
     if (!controller) {
       return { rows: [], fps: 0, trackId: null, reason: 'no-session', timelineId: null, projectUpdatedAt: '' };
