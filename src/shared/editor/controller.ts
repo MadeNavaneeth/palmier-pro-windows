@@ -341,14 +341,22 @@ function rescaleFrame(frame: Frame, scale: number): Frame {
   return clampFrame(Math.round(frame * scale), 0);
 }
 
-/** Rescale keyframe times while preserving each point's value and easing. */
+/**
+ * Rescale keyframe times while preserving each point's value and easing.
+ * Point frames are rounded but NOT clamped at 0 like clip positions: a nest
+ * rebases pre-start fade points to negative frames inside the sub-timeline,
+ * and clamping those here would silently change the ramp's slope (the
+ * resolved value at a given root frame would no longer match the pre-rescale
+ * edit). Negative pre-start points are meaningful and survive rescale,
+ * exactly as they survive sanitizeMotion on load.
+ */
 function rescaleKeyframeTrack(
   track: MotionTrack | undefined,
   scale: number,
 ): MotionTrack | undefined {
   return track?.map((point) => ({
     ...point,
-    frame: rescaleFrame(point.frame, scale),
+    frame: Math.round(point.frame * scale),
   }));
 }
 

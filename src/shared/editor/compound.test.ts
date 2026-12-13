@@ -249,6 +249,37 @@ describe('planNest', () => {
     expect(effectiveAnimatedOpacity(resolved, 70)).toBeCloseTo(0.5, 10);
   });
 
+  it('keeps rebased negative opacity frames through an fps rescale (PR #184 follow-up)', () => {
+    // A fade that starts before the nest point rebases to a negative frame
+    // inside the sub-timeline; an fps change must scale that point, not
+    // clamp it to 0 and change the ramp.
+    const project = mediaProject();
+    project.timeline.clips = [
+      videoClip({
+        id: 'k',
+        startFrame: 40,
+        durationFrames: 60,
+        inPoint: 0,
+        outPoint: 60,
+        opacityTrack: [{ frame: 0, value: 0 }, { frame: 100, value: 1 }],
+      }),
+    ];
+    const { project: nested, receipt } = planNest(project, ['k']);
+    const inner = nested.timelines![receipt.timelineId].clips[0]!;
+    expect(inner.opacityTrack).toEqual([{ frame: -40, value: 0 }, { frame: 60, value: 1 }]);
+
+    const controller = new EditorController();
+    controller.loadProject(nested);
+    controller.applyProjectSettings({ fps: 60 });
+    const after = controller.getProject();
+
+    const scaledInner = after.timelines![receipt.timelineId].clips[0]!;
+    expect(scaledInner.opacityTrack).toEqual([{ frame: -80, value: 0 }, { frame: 120, value: 1 }]);
+    const resolved = resolveRenderTimeline(after).clips[0]!;
+    expect(resolved.opacityTrack).toEqual([{ frame: 0, value: 0 }, { frame: 200, value: 1 }]);
+    expect(effectiveAnimatedOpacity(resolved, 80)).toBeCloseTo(0.4, 10);
+  });
+
   it('scales opacityTrack frames through a sped-up compound window', () => {
     // Hand-built sped compound (see compound-speed.test.ts): speed 2, window
     // [0,100) satisfies duration === out-in while frameScale is 1/2.
