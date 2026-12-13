@@ -25,9 +25,10 @@
  *    floored like upstream's maximumGapFrames; 0 disables), and the final
  *    generated caption is held for up to that budget past its last word,
  *    capped at the pre-caption timeline end so generation can never create
- *    a black tail. This layer is generation-only: the SRT/VTT importer
- *    places through placeCaptionCue directly and keeps exact cue timing,
- *    as upstream's importer does. Upstream also extends word-cycle word
+ *    a black tail. This gap-closing layer is generation-only: the SRT/VTT
+ *    importer places through placeCaptionCue and runs only the overlap
+ *    half of the pass (upstream #518), never closing a gap or holding the
+ *    final cue. Upstream also extends word-cycle word
  *    timing on resize; generated Windows title clips carry no per-word
  *    timings, so that half has no analogue here. Overlaps resolve before
  *    any gap closes (upstream's adjustedCaptionTiming, the pass #476
@@ -35,7 +36,9 @@
  *    caption at the next start, a one-frame rounding collision goes to
  *    the shorter original caption, and same-frame starts keep every
  *    caption at one-frame offsets — no caption is dropped. The SRT/VTT
- *    importer keeps exact authored timing through placeCaptionCue.
+ *    importer runs that same overlap pass with the budget at zero
+ *    (upstream #518's build(cues:) with zero-gap settings), so only
+ *    overlapping imported cues move; gaps and the final cue stay exact.
  *
  * The whole placement — the new track and every cue — is ONE assignment:
  * one project mutation and one undo step, never a per-clip add.
@@ -248,6 +251,36 @@ export function adjustCaptionPlacements<T extends { startFrame: Frame; durationF
     }
   }
   return adjusted;
+}
+
+/**
+ * Import timing (upstream #518): the SRT/VTT importer runs upstream's
+ * adjustedCaptionTiming with a zero gap budget and no timeline end, so
+ * overlaps resolve exactly as they do for generated captions while gaps
+ * are never closed and the final cue is never held. With no overlap every
+ * range is byte-identical. The one Windows-only step is the re-clamp at the
+ * end: a same-frame shift at the representable ceiling could otherwise
+ * push a start past MAX_FRAME - 1 (placeCaptionCue's ceiling), so the
+ * resolved range is truncated back into [0, MAX_FRAME] with its end inside
+ * it. Generation does not take this step and is unchanged.
+ */
+export function resolveImportedCaptionPlacements<T extends { startFrame: Frame; durationFrames: Frame }>(
+  placements: readonly T[],
+  fps: number,
+): T[] {
+  const adjusted = adjustCaptionPlacements(placements, {
+    closeGapSec: 0,
+    fps,
+    timelineEndFrame: 0,
+  });
+  return adjusted.map((placement) => {
+    const startFrame = Math.min(placement.startFrame, MAX_FRAME - 1);
+    return {
+      ...placement,
+      startFrame,
+      durationFrames: clampFrame(Math.min(placement.durationFrames, MAX_FRAME - startFrame), 1),
+    };
+  });
 }
 
 export function applyCaptionPlacements(
