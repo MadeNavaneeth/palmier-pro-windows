@@ -13,7 +13,7 @@ import { createEmptyProject } from '../../shared/types/project';
 import { visibleTitleRasters, rasterizeTitle, clearTitleRasterCache } from './title-raster-cache';
 import { visibleShapeRasters, clearShapeRasterCache } from './shape-raster-cache';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
-import { titleTextScaleAt } from '../../shared/editor/title';
+import { titleTextScaleAt, titleFontSizeExpression } from '../../shared/editor/title';
 
 class FakeContext {
   font = '';
@@ -237,6 +237,62 @@ describe('nested raster coverage', () => {
       // Boolean identity, per the rule in the sampling test above.
       expect(raster!.rgba === rasterizeTitle(nestedTitle, width, height, localFrame)?.data).toBe(true);
     }
+  });
+
+  it('rasterizes a nested title under a reflected compound at the static size, matching export', () => {
+    const { project, nestedTitle } = projectWithAnimatedNest();
+    const { width, height } = project.settings;
+    // A reflected compound (scaleX -1, reachable via FCPXML import) negates
+    // the resolved title's static scale; export's size guard rejects the
+    // negative base, so export is static at every frame. Preview must
+    // sample the same static size instead of animating from the stored
+    // clip's positive scales.
+    project.timeline.clips[0] = { ...project.timeline.clips[0]!, scaleX: -1 };
+    const resolved = resolveRenderTimeline(project).clips.find(
+      (candidate) => candidate.id === 'nested-title',
+    )!;
+    expect(titleTextScaleAt(resolved, 95)).toBe(1);
+    expect(titleFontSizeExpression(resolved, 100, 1 / project.settings.fps)).toBeUndefined();
+
+    const raster = visibleTitleRasters(project, 95).find(
+      (candidate) => candidate.clipId === 'nested-title',
+    );
+    expect(raster).toBeDefined();
+    // Static box crop (width 100), not the grown full-canvas raster the
+    // stored clip's local-frame factor 1.5 would produce; identity with the
+    // frame-less sample pins it.
+    expect(raster!.width).toBe(100);
+    expect(raster!.rgba === rasterizeTitle(nestedTitle, width, height)?.data).toBe(true);
+  });
+
+  it('uses the visible occurrence frame when a hidden compound shares the nested title', () => {
+    const { project, nestedTitle } = projectWithAnimatedNest();
+    const { width, height } = project.settings;
+    const nestedTracks = project.timelines!.n1.tracks;
+    const v1 = nestedTracks.find((track) => track.id === 'v1')!;
+    project.timeline.tracks = [
+      ...nestedTracks.map((track) => (track.id === 'v1' ? { ...track, visible: false } : track)),
+      { ...v1, id: 'v2', visible: true, order: 99 },
+    ];
+    project.timeline.clips = [
+      clip({
+        id: 'nest-hidden', assetId: '__compound__', type: 'compound', compoundTimelineId: 'n1',
+        trackId: 'v1', startFrame: 0, durationFrames: 90, inPoint: 0, outPoint: 90, label: 'Hidden',
+      }),
+      clip({
+        id: 'nest-visible', assetId: '__compound__', type: 'compound', compoundTimelineId: 'n1',
+        trackId: 'v2', startFrame: 40, durationFrames: 90, inPoint: 0, outPoint: 90, label: 'Visible',
+      }),
+    ];
+
+    // Root 50 is in both windows; the visible occurrence (local 10) must
+    // supply the sampling frame, not the hidden one (local 50).
+    const raster = visibleTitleRasters(project, 50).find(
+      (candidate) => candidate.clipId === 'nested-title',
+    );
+    expect(raster).toBeDefined();
+    expect(raster!.rgba === rasterizeTitle(nestedTitle, width, height, 10)?.data).toBe(true);
+    expect(raster!.rgba === rasterizeTitle(nestedTitle, width, height, 50)?.data).toBe(false);
   });
 
   it('skips an animated nested title outside its compound window', () => {

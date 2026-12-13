@@ -911,6 +911,24 @@ interface RenderedLeafFrame {
   renderEnd: number;
   frameScale: number;
   frameOffset: number;
+  /** Effective visibility of the leaf's synthesized track (outer && inner). */
+  trackVisible: boolean;
+  /** Whether the leaf's synthesized track is soloed. */
+  trackSoloed: boolean;
+  /**
+   * Forward (resolved-clip) sampling static-degrades for this leaf: an
+   * animated size axis whose COMPOSED static scale is non-positive or
+   * non-finite. Mirrors the title guard (validStaticScale in title.ts)
+   * export evaluates on the resolved clip — a reflected compound
+   * (scaleX -1, reachable via FCPXML import) negates the composed base, so
+   * export samples the static size while the stored clip would animate.
+   */
+  samplesStatic: boolean;
+}
+
+/** The composed-scale validity rule the title size guard applies (finite, > 0). */
+function composedScaleInvalid(value: number): boolean {
+  return !Number.isFinite(value) || value <= 0;
 }
 
 /**
@@ -1155,12 +1173,20 @@ function emitLeaf(
     // content in this slice (documented above); inner clips keep their own.
   }
   if (!atRoot) {
+    const synthTrack = outTracks.get(trackId);
     outLeaves?.push({
       clipId: clip.id,
       renderStart,
       renderEnd,
       frameScale: ctx.frameScale,
       frameOffset: ctx.frameOffset,
+      trackVisible: synthTrack?.visible !== false,
+      trackSoloed: synthTrack?.soloed === true,
+      samplesStatic: clip.type === 'title' && ((
+        clip.motionScaleX?.length ? composedScaleInvalid(clip.scaleX * ctx.scaleX) : false
+      ) || (
+        clip.motionScaleY?.length ? composedScaleInvalid(clip.scaleY * ctx.scaleY) : false
+      )),
     });
   }
   outClips.push(emitted);
@@ -1243,17 +1269,35 @@ export function resolveRenderTimeline(project: Project): Timeline {
  * One entry per clip id: when a shared nested timeline is placed under
  * several compounds, the first occurrence whose slice contains the frame
  * wins — rasters are keyed by clip id and shared between occurrences, the
- * pre-existing contract the export bake follows too.
+ * pre-existing contract the export bake follows too. Occurrences the
+ * compositor would exclude are skipped BEFORE that selection: a leaf on a
+ * hidden synthesized track, or on a non-soloed track while any resolved
+ * track is soloed (the visualClipsAtFrame rule), never supplies the
+ * shared frame — a hidden earlier compound must not set the sampling frame
+ * for a visible later one.
+ *
+ * A selected occurrence whose forward sampling static-degrades (see
+ * RenderedLeafFrame.samplesStatic) maps to null instead of a frame:
+ * the caller rasterizes frame-less there, exactly the static size export
+ * emits for the resolved clip, rather than animating from the stored
+ * clip's positive scales. Absent (undefined) still means not shown at
+ * this frame.
  */
-export function nestedFramesAtRenderFrame(project: Project, renderFrame: number): Map<string, Frame> {
+export function nestedFramesAtRenderFrame(project: Project, renderFrame: number): Map<string, Frame | null> {
   const leaves: RenderedLeafFrame[] = [];
-  expandRenderTimeline(project, leaves);
-  const frames = new Map<string, Frame>();
+  const timeline = expandRenderTimeline(project, leaves);
+  const anySoloed = timeline.tracks.some((track) => track.soloed);
+  const frames = new Map<string, Frame | null>();
   for (const leaf of leaves) {
+    if (!leaf.trackVisible) continue;
+    if (anySoloed && !leaf.trackSoloed) continue;
     if (frames.has(leaf.clipId)) continue;
     if (renderFrame < leaf.renderStart || renderFrame >= leaf.renderEnd) continue;
     if (leaf.frameScale === 0 || !Number.isFinite(leaf.frameScale)) continue;
-    frames.set(leaf.clipId, Math.round((renderFrame - leaf.frameOffset) / leaf.frameScale));
+    frames.set(
+      leaf.clipId,
+      leaf.samplesStatic ? null : Math.round((renderFrame - leaf.frameOffset) / leaf.frameScale),
+    );
   }
   return frames;
 }

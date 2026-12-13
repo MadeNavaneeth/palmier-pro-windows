@@ -266,7 +266,12 @@ export type TitleRasterForIpc = {
  * resolver maps this root frame to (`nestedFramesAtRenderFrame`, the inverse
  * of the forward rebase export evaluates) and are skipped when no compound
  * reaches them at this frame — exactly the resolved visibility the
- * compositor applies.
+ * compositor applies, hidden and non-soloed occurrences included. A
+ * reflected compound (composed scale negates the resolved static scale)
+ * maps to a frame-less sample instead: export static-degrades animated
+ * size there (its validity guard rejects the negative base), so preview
+ * rasterizes the static size too rather than animating from the stored
+ * clip's positive scales.
  *
  * Shared by the playback engine's preview requests and the marker-index
  * thumbnails, so both surfaces composite a title the same way.
@@ -285,7 +290,7 @@ export function visibleTitleRasters(project: Project, frame: number): TitleRaste
   // Lazily built on the first animated nested title that passes the track
   // checks: one shared-resolver expansion per call, and only when a nested
   // title's pixels actually depend on the frame (see doc above).
-  let nestedFrames: Map<string, number> | null = null;
+  let nestedFrames: Map<string, number | null> | null = null;
   const nestedFrameFor = (clip: Clip): number | null | undefined => {
     if (!hasAnimatedTitleSize(clip)) return null;
     nestedFrames ??= nestedFramesAtRenderFrame(project, frame);

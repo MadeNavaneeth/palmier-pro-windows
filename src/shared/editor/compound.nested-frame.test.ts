@@ -161,4 +161,80 @@ describe('nestedFramesAtRenderFrame', () => {
     flat.timeline.clips = [title('main-title')];
     expect(nestedFramesAtRenderFrame(flat, 10).size).toBe(0);
   });
+
+  it('skips a hidden occurrence when selecting the shared frame', () => {
+    const project = createEmptyProject();
+    // Build the nested timeline BEFORE reassigning main tracks, so the
+    // nested scope keeps the original (visible) track list.
+    const nested = nestedTimeline(project, 'n1', [title('nested-title')]);
+    const v1 = project.timeline.tracks.find((t) => t.id === 'v1')!;
+    project.timeline.tracks = [
+      ...project.timeline.tracks.map((t) => (t.id === 'v1' ? { ...t, visible: false } : t)),
+      { ...v1, id: 'v2', visible: true, order: 99 },
+    ];
+    project.timeline.clips = [
+      compound({ id: 'nest-hidden', trackId: 'v1', startFrame: 0, durationFrames: 90, inPoint: 0, outPoint: 90 }),
+      compound({ id: 'nest-visible', trackId: 'v2', startFrame: 40, durationFrames: 90, inPoint: 0, outPoint: 90 }),
+    ];
+    project.timelines = { n1: nested };
+
+    // Root 50 sits in both windows; the hidden occurrence (local 50) must
+    // not win over the visible one (local 10) — the compositor excludes the
+    // hidden layer but consumes the selected frame for the visible one.
+    expect(nestedFramesAtRenderFrame(project, 50).get('nested-title')).toBe(10);
+    // Root 10 is inside ONLY the hidden occurrence: no visible frame at all.
+    expect(nestedFramesAtRenderFrame(project, 10).has('nested-title')).toBe(false);
+  });
+
+  it('skips non-soloed occurrences when another resolved track is soloed', () => {
+    const project = createEmptyProject();
+    const nested = nestedTimeline(project, 'n1', [title('nested-title')]);
+    const v1 = project.timeline.tracks.find((t) => t.id === 'v1')!;
+    project.timeline.tracks = [
+      ...project.timeline.tracks.map((t) => (t.id === 'v1' ? { ...t, visible: true, soloed: false } : t)),
+      { ...v1, id: 'v2', visible: true, soloed: true, order: 99 },
+    ];
+    project.timeline.clips = [
+      compound({ id: 'nest-plain', trackId: 'v1', startFrame: 0, durationFrames: 90, inPoint: 0, outPoint: 90 }),
+      compound({ id: 'nest-solo', trackId: 'v2', startFrame: 40, durationFrames: 90, inPoint: 0, outPoint: 90 }),
+    ];
+    project.timelines = { n1: nested };
+
+    expect(nestedFramesAtRenderFrame(project, 50).get('nested-title')).toBe(10);
+  });
+
+  it('maps to null under a reflected compound (export static-degrades), axis-aware', () => {
+    const animatedBoth = {
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 90, value: 2 }],
+      motionScaleY: [{ frame: 0, value: 1 }, { frame: 90, value: 2 }],
+    };
+    const reflected = createEmptyProject();
+    reflected.timeline.clips = [
+      compound({ id: 'nest', startFrame: 50, durationFrames: 90, inPoint: 0, outPoint: 90, scaleX: -1 }),
+    ];
+    reflected.timelines = {
+      n1: nestedTimeline(reflected, 'n1', [title('nested-title', animatedBoth)]),
+    };
+    // The occurrence IS shown at root 95, but the composed static scale is
+    // negative, so forward sampling static-degrades: null (sample
+    // frame-less), exactly export's resolved-clip result — not the stored
+    // clip's animated local frame 45.
+    const reflectedFrames = nestedFramesAtRenderFrame(reflected, 95);
+    expect(reflectedFrames.has('nested-title')).toBe(true);
+    expect(reflectedFrames.get('nested-title')).toBeNull();
+
+    // Axis-aware: with only X animated, a Y reflection does not degrade the
+    // X ratio (the guard only rejects bases of ANIMATED axes), so the local
+    // frame still maps numerically.
+    const flippedY = createEmptyProject();
+    flippedY.timeline.clips = [
+      compound({ id: 'nest', startFrame: 50, durationFrames: 90, inPoint: 0, outPoint: 90, scaleY: -1 }),
+    ];
+    flippedY.timelines = {
+      n1: nestedTimeline(flippedY, 'n1', [
+        title('nested-title', { motionScaleX: animatedBoth.motionScaleX }),
+      ]),
+    };
+    expect(nestedFramesAtRenderFrame(flippedY, 95).get('nested-title')).toBe(45);
+  });
 });
