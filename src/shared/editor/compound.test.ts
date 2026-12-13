@@ -24,6 +24,8 @@ import {
 } from './compound';
 import { createEmptyProject } from '../types/project';
 import type { Clip, Project } from '../types/project';
+import { evaluateMotion } from '../media/motion';
+import { effectiveAnimatedOpacity } from './fade';
 
 let clipSeq = 0;
 
@@ -205,6 +207,434 @@ describe('planNest', () => {
     const resolved = resolveRenderTimeline(next).clips[0];
     expect(resolved.motionX).toEqual([{ frame: 40, value: 0 }, { frame: 100, value: 80 }]);
     expect(resolved.startFrame).toBe(40);
+  });
+
+  it('rebases opacityTrack on nest and resolution (siblings unchanged)', () => {
+    const project = mediaProject();
+    project.timeline.clips = [
+      videoClip({
+        id: 'k',
+        startFrame: 40,
+        durationFrames: 60,
+        inPoint: 0,
+        outPoint: 60,
+        motionX: [{ frame: 40, value: 0 }, { frame: 100, value: 80 }],
+        volumeDb: [{ frame: 40, value: 0 }, { frame: 100, value: -12 }],
+        opacityTrack: [{ frame: 40, value: 0.2 }, { frame: 100, value: 0.8 }],
+      }),
+    ];
+    const { project: next, receipt } = planNest(project, ['k']);
+    const inner = next.timelines![receipt.timelineId].clips[0]!;
+    // Inner timeline: every absolute-frame track rebased by -40.
+    expect(inner.opacityTrack).toEqual([{ frame: 0, value: 0.2 }, { frame: 60, value: 0.8 }]);
+    expect(inner.motionX).toEqual([{ frame: 0, value: 0 }, { frame: 60, value: 80 }]);
+    expect(inner.volumeDb).toEqual([{ frame: 0, value: 0 }, { frame: 60, value: -12 }]);
+
+    // Resolution shifts it back to absolute main-timeline frames.
+    const resolved = resolveRenderTimeline(next).clips[0]!;
+    expect(resolved.opacityTrack).toEqual([{ frame: 40, value: 0.2 }, { frame: 100, value: 0.8 }]);
+    expect(resolved.motionX).toEqual([{ frame: 40, value: 0 }, { frame: 100, value: 80 }]);
+
+    // Evaluation equivalence: nested opacity at root frame T equals the
+    // inner evaluation at the mapped local frame (T - compound start).
+    // (100 is the clip's exclusive end, where the fade gate is legitimately 0.)
+    for (const rootFrame of [40, 55, 70, 99]) {
+      const localFrame = rootFrame - 40;
+      expect(evaluateMotion(resolved.opacityTrack, rootFrame))
+        .toBeCloseTo(evaluateMotion(inner.opacityTrack, localFrame)!, 10);
+      expect(effectiveAnimatedOpacity(resolved, rootFrame))
+        .toBeCloseTo(evaluateMotion(inner.opacityTrack, localFrame)!, 10);
+    }
+    // Mid-ramp spot check, independent of interpolation above.
+    expect(effectiveAnimatedOpacity(resolved, 70)).toBeCloseTo(0.5, 10);
+  });
+
+  it('keeps rebased negative opacity frames through an fps rescale (PR #184 follow-up)', () => {
+    // A fade that starts before the nest point rebases to a negative frame
+    // inside the sub-timeline; an fps change must scale that point, not
+    // clamp it to 0 and change the ramp.
+    const project = mediaProject();
+    project.timeline.clips = [
+      videoClip({
+        id: 'k',
+        startFrame: 40,
+        durationFrames: 60,
+        inPoint: 0,
+        outPoint: 60,
+        opacityTrack: [{ frame: 0, value: 0 }, { frame: 100, value: 1 }],
+      }),
+    ];
+    const { project: nested, receipt } = planNest(project, ['k']);
+    const inner = nested.timelines![receipt.timelineId].clips[0]!;
+    expect(inner.opacityTrack).toEqual([{ frame: -40, value: 0 }, { frame: 60, value: 1 }]);
+
+    const controller = new EditorController();
+    controller.loadProject(nested);
+    controller.applyProjectSettings({ fps: 60 });
+    const after = controller.getProject();
+
+    const scaledInner = after.timelines![receipt.timelineId].clips[0]!;
+    expect(scaledInner.opacityTrack).toEqual([{ frame: -80, value: 0 }, { frame: 120, value: 1 }]);
+    const resolved = resolveRenderTimeline(after).clips[0]!;
+    expect(resolved.opacityTrack).toEqual([{ frame: 0, value: 0 }, { frame: 200, value: 1 }]);
+    expect(effectiveAnimatedOpacity(resolved, 80)).toBeCloseTo(0.4, 10);
+  });
+
+  it('scales opacityTrack frames through a sped-up compound window', () => {
+    // Hand-built sped compound (see compound-speed.test.ts): speed 2, window
+    // [0,100) satisfies duration === out-in while frameScale is 1/2.
+    const leaf = videoClip({
+      id: 'leaf',
+      startFrame: 0,
+      durationFrames: 200,
+      inPoint: 0,
+      outPoint: 200,
+      opacityTrack: [{ frame: 0, value: 0 }, { frame: 200, value: 1 }],
+      motionX: [{ frame: 0, value: 0 }, { frame: 200, value: 400 }],
+    });
+    const compound = videoClip({
+      id: 'outer',
+      type: 'compound',
+      assetId: COMPOUND_ASSET_ID,
+      compoundTimelineId: 'leaf-tl',
+      startFrame: 20,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      speed: 2,
+    });
+    const tracks = mediaProject().timeline.tracks;
+    const base = mediaProject();
+    const project: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [leaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const resolved = resolveRenderTimeline(project).clips.find((clip) => clip.id === 'leaf');
+    expect(resolved).toBeDefined();
+    // frameScale 1/2, frameOffset = startFrame - inPoint/speed = 20.
+    expect(resolved!.opacityTrack).toEqual([{ frame: 20, value: 0 }, { frame: 120, value: 1 }]);
+    expect(resolved!.motionX).toEqual([{ frame: 20, value: 0 }, { frame: 120, value: 400 }]);
+    // Root T=70 -> local 100 (20 + (70-20)*2); both evaluate to 0.5.
+    expect(evaluateMotion(resolved!.opacityTrack, 70))
+      .toBeCloseTo(evaluateMotion(leaf.opacityTrack, 100)!, 10);
+    expect(evaluateMotion(resolved!.opacityTrack, 70)).toBeCloseTo(0.5, 10);
+  });
+
+  it('rounds the complete frame mapping for a fractional sped window offset', () => {
+    // speed 2, window [1,101) at startFrame 20: frameOffset = 20 - 1/2 = 19.5.
+    // Points go through round(scale*frame + offset) like nestFrame; rounding
+    // the scaled frame before adding 19.5 left fractional keyframes and read
+    // 0.5 at the root frame whose local frame is already 3.
+    const leaf = videoClip({
+      id: 'leaf',
+      startFrame: 0,
+      durationFrames: 200,
+      inPoint: 0,
+      outPoint: 200,
+      opacityTrack: [{ frame: 1, value: 0 }, { frame: 3, value: 1 }],
+    });
+    const compound = videoClip({
+      id: 'outer',
+      type: 'compound',
+      assetId: COMPOUND_ASSET_ID,
+      compoundTimelineId: 'leaf-tl',
+      startFrame: 20,
+      durationFrames: 100,
+      inPoint: 1,
+      outPoint: 101,
+      speed: 2,
+    });
+    const tracks = mediaProject().timeline.tracks;
+    const base = mediaProject();
+    const project: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [leaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const resolved = resolveRenderTimeline(project).clips.find((clip) => clip.id === 'leaf');
+    expect(resolved).toBeDefined();
+    expect(resolved!.opacityTrack).toEqual([{ frame: 20, value: 0 }, { frame: 21, value: 1 }]);
+    // Root 21 maps to local 3, whose opacity is already 1.
+    expect(evaluateMotion(resolved!.opacityTrack, 21)).toBe(1);
+
+    const { project: flat } = planFlatten(project, 'outer');
+    expect(flat.timeline.clips.find((clip) => clip.id === 'leaf')!.opacityTrack)
+      .toEqual([{ frame: 20, value: 0 }, { frame: 21, value: 1 }]);
+  });
+
+  it('folds collapsed opacity points into static opacity instead of a one-point track', () => {
+    // speed 4 maps the leaf's (0,0),(1,1) points onto root frame 20 twice. A
+    // one-point track is deleted by sanitizeOpacityTrack on load, which would
+    // silently replace the animated 1 with the leaf's static 0.2.
+    const leaf = videoClip({
+      id: 'leaf',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      opacity: 0.2,
+      opacityTrack: [{ frame: 0, value: 0 }, { frame: 1, value: 1 }],
+    });
+    const compound = videoClip({
+      id: 'outer',
+      type: 'compound',
+      assetId: COMPOUND_ASSET_ID,
+      compoundTimelineId: 'leaf-tl',
+      startFrame: 20,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      speed: 4,
+    });
+    const tracks = mediaProject().timeline.tracks;
+    const base = mediaProject();
+    const project: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [leaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const resolved = resolveRenderTimeline(project).clips.find((clip) => clip.id === 'leaf')!;
+    // The ramp collapses to the two frames it spans, so the sanitizer keeps
+    // it and the root frame past the fold reads 1, not the static 0.2.
+    expect(resolved.opacityTrack).toEqual([{ frame: 20, value: 0 }, { frame: 21, value: 1 }]);
+    expect(resolved.opacity).toBe(0.2);
+    expect(effectiveAnimatedOpacity(resolved, 20)).toBeCloseTo(0, 10);
+    expect(effectiveAnimatedOpacity(resolved, 21)).toBeCloseTo(1, 10);
+
+    // Survives the load-time narrowing that would delete a one-point track.
+    const { project: flat } = planFlatten(project, 'outer');
+    const controller = new EditorController();
+    controller.loadProject(flat);
+    const loaded = controller.getProject().timeline.clips.find((clip) => clip.id === 'leaf')!;
+    expect(loaded.opacityTrack).toEqual([{ frame: 20, value: 0 }, { frame: 21, value: 1 }]);
+    expect(effectiveAnimatedOpacity(loaded, 21)).toBeCloseTo(1, 10);
+
+    // A fade-OUT folds to (last frame, 1), (last frame + 1, 0) rather than a
+    // constant 0, so the clip stays visible for its whole render span.
+    const fadeOutLeaf = videoClip({
+      id: 'fade-out',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      opacity: 0.2,
+      opacityTrack: [{ frame: 100, value: 1 }, { frame: 101, value: 0 }],
+    });
+    const fadeOutProject: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [fadeOutLeaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const fadeOut = resolveRenderTimeline(fadeOutProject).clips.find((clip) => clip.id === 'fade-out')!;
+    expect(fadeOut.opacityTrack).toEqual([{ frame: 45, value: 1 }, { frame: 46, value: 0 }]);
+    expect(effectiveAnimatedOpacity(fadeOut, 30)).toBeCloseTo(1, 10);
+  });
+
+  it('preserves pre-collapse motion and volume values for a sped window', () => {
+    // speed 4 folds both (80,*) and (81,*) onto root frame 40. A last-value
+    // singleton would read 100 at root 30; the value the renderer shows at 40
+    // is the sample at local 80, and the run's last value lands one frame on.
+    const leaf = videoClip({
+      id: 'leaf',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      motionX: [{ frame: 80, value: 0 }, { frame: 81, value: 100 }],
+      volumeDb: [{ frame: 80, value: -20 }, { frame: 81, value: 0 }],
+    });
+    const compound = videoClip({
+      id: 'outer',
+      type: 'compound',
+      assetId: COMPOUND_ASSET_ID,
+      compoundTimelineId: 'leaf-tl',
+      startFrame: 20,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      speed: 4,
+    });
+    const tracks = mediaProject().timeline.tracks;
+    const base = mediaProject();
+    const project: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [leaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const resolved = resolveRenderTimeline(project).clips.find((clip) => clip.id === 'leaf')!;
+    expect(resolved.motionX).toEqual([{ frame: 40, value: 0 }, { frame: 41, value: 100 }]);
+    expect(resolved.volumeDb).toEqual([{ frame: 40, value: -20 }, { frame: 41, value: 0 }]);
+    expect(evaluateMotion(resolved.motionX, 30)).toBe(0);
+    expect(evaluateMotion(resolved.motionX, 41)).toBe(100);
+  });
+
+  it('samples the frame after a folded run instead of restoring its last value', () => {
+    // CodeRabbit #184: speed 4 from frame 20 folds (2,0),(3,0) onto root 21
+    // and (10,1) onto 23. The fold sample at 21 is the local-4 value (1/7);
+    // the inserted point at 22 must be the local-8 value (5/7), not the
+    // run's last value 0, which would punch a transparent frame into a fade.
+    const leaf = videoClip({
+      id: 'leaf',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      opacityTrack: [{ frame: 2, value: 0 }, { frame: 3, value: 0 }, { frame: 10, value: 1 }],
+    });
+    const compound = videoClip({
+      id: 'outer',
+      type: 'compound',
+      assetId: COMPOUND_ASSET_ID,
+      compoundTimelineId: 'leaf-tl',
+      startFrame: 20,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      speed: 4,
+    });
+    const tracks = mediaProject().timeline.tracks;
+    const base = mediaProject();
+    const project: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [leaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const resolved = resolveRenderTimeline(project).clips.find((clip) => clip.id === 'leaf')!;
+    expect(resolved.opacityTrack!.map((point) => point.frame)).toEqual([20, 21, 22, 23]);
+    expect(evaluateMotion(resolved.opacityTrack, 21)).toBeCloseTo(1 / 7, 10);
+    expect(evaluateMotion(resolved.opacityTrack, 22)).toBeCloseTo(5 / 7, 10);
+    expect(evaluateMotion(resolved.opacityTrack, 23)).toBeCloseTo(1, 10);
+    // And it equals the inner track evaluated at the inverse-mapped locals.
+    expect(evaluateMotion(resolved.opacityTrack, 22))
+      .toBeCloseTo(evaluateMotion(leaf.opacityTrack, 8)!, 10);
+  });
+
+  it('samples the frame before a folded run instead of restoring its first value', () => {
+    // Symmetric case: (-8,1) lands on root 18, the (2,0),(3,0) run folds
+    // onto 21, and root 20 inverse-maps to local 0, where the falling
+    // segment (-8,1)->(2,0) reads 0.2 - not the run's first value 0.
+    const leaf = videoClip({
+      id: 'leaf',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      opacityTrack: [
+        { frame: -8, value: 1 },
+        { frame: 2, value: 0 },
+        { frame: 3, value: 0 },
+        { frame: 10, value: 1 },
+      ],
+    });
+    const compound = videoClip({
+      id: 'outer',
+      type: 'compound',
+      assetId: COMPOUND_ASSET_ID,
+      compoundTimelineId: 'leaf-tl',
+      startFrame: 20,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      speed: 4,
+    });
+    const tracks = mediaProject().timeline.tracks;
+    const base = mediaProject();
+    const project: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [leaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const resolved = resolveRenderTimeline(project).clips.find((clip) => clip.id === 'leaf')!;
+    expect(resolved.opacityTrack!.map((point) => point.frame)).toEqual([18, 20, 21, 22, 23]);
+    expect(evaluateMotion(resolved.opacityTrack, 20)).toBeCloseTo(0.2, 10);
+    expect(evaluateMotion(resolved.opacityTrack, 21)).toBeCloseTo(1 / 7, 10);
+    expect(evaluateMotion(resolved.opacityTrack, 22)).toBeCloseTo(5 / 7, 10);
+  });
+
+  it('does not fold a V-shaped opacity run that hides an interior peak', () => {
+    // Equal endpoints (0 and 0) with an interior 1; folding to a constant 0
+    // would make the clip invisible at root frame 0, where it renders 1.
+    const leaf = videoClip({
+      id: 'v-shape',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      opacity: 0.2,
+      opacityTrack: [{ frame: -1, value: 0 }, { frame: 0, value: 1 }, { frame: 1, value: 0 }],
+    });
+    const compound = videoClip({
+      id: 'outer',
+      type: 'compound',
+      assetId: COMPOUND_ASSET_ID,
+      compoundTimelineId: 'leaf-tl',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      speed: 4,
+    });
+    const tracks = mediaProject().timeline.tracks;
+    const base = mediaProject();
+    const project: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [leaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const resolved = resolveRenderTimeline(project).clips.find((clip) => clip.id === 'v-shape')!;
+    expect(resolved.opacityTrack).toEqual([
+      { frame: -1, value: 0 },
+      { frame: 0, value: 1 },
+      { frame: 1, value: 0 },
+    ]);
+    expect(effectiveAnimatedOpacity(resolved, 0)).toBeCloseTo(1, 10);
+
+    const { project: flat } = planFlatten(project, 'outer');
+    const controller = new EditorController();
+    controller.loadProject(flat);
+    const loaded = controller.getProject().timeline.clips.find((clip) => clip.id === 'v-shape')!;
+    expect(loaded.opacityTrack).toEqual([
+      { frame: -1, value: 0 },
+      { frame: 0, value: 1 },
+      { frame: 1, value: 0 },
+    ]);
+    expect(effectiveAnimatedOpacity(loaded, 0)).toBeCloseTo(1, 10);
+  });
+
+  it('restores opacityTrack frames exactly on flatten', () => {
+    const project = mediaProject();
+    project.timeline.clips = [
+      videoClip({
+        id: 'k',
+        startFrame: 40,
+        durationFrames: 60,
+        inPoint: 0,
+        outPoint: 60,
+        opacityTrack: [{ frame: 40, value: 0.2 }, { frame: 100, value: 0.8 }],
+      }),
+    ];
+    const nested = planNest(project, ['k']).project;
+    const compoundId = nested.timeline.clips[0]!.id;
+    const { project: flat } = planFlatten(nested, compoundId);
+    expect(flat.timeline.clips.find((clip) => clip.id === 'k')!.opacityTrack)
+      .toEqual([{ frame: 40, value: 0.2 }, { frame: 100, value: 0.8 }]);
   });
 
   it('auto-includes linked partners and refuses bad selections', () => {

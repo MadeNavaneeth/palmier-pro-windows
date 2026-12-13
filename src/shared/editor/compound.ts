@@ -17,7 +17,7 @@
  *   therefore apply verbatim, and nested fps-vs-project-fps mapping is a
  *   non-issue by construction.
  * - Absolute-frame keyframe tracks (`motionX/Y/Rot/ScaleX/ScaleY`,
- *   `volumeDb`) are rebased on nest (−minStart) and flatten (+offset) because
+ *   `opacityTrack`, `volumeDb`) are rebased on nest (−minStart) and flatten (+offset) because
  *   they move across timelines; the render resolution shifts them back to
  *   absolute main-timeline frames so preview and export evaluate them with
  *   zero downstream changes.
@@ -40,6 +40,7 @@ import type { Clip, Frame, Project, Timeline, Track } from '../types/project';
 import { clampFrame } from '../utils/safe-number';
 import { clampPan } from '../audio/pan';
 import { effectiveSpeed } from '../media/source-time';
+import { evaluateMotion } from '../media/motion';
 import { timelineExtent } from './edit-points';
 
 /** Synthetic asset id for compound clips, mirroring `__title__`/`__shape__`. */
@@ -345,18 +346,97 @@ type KeyframedClip = Clip & {
   motionRot?: KeyframePoint[];
   motionScaleX?: KeyframePoint[];
   motionScaleY?: KeyframePoint[];
+  opacityTrack?: KeyframePoint[];
   volumeDb?: KeyframePoint[];
 };
 
-function shiftTrackPoints<
-  T extends { frame: number },
->(points: readonly T[] | undefined, delta: number, scale = 1): T[] | undefined {
+/** round() as a frame number: never emits the -0 that Object.is distinguishes from 0. */
+function keyframeNumber(value: number): number {
+  const rounded = Math.round(value);
+  return rounded === 0 ? 0 : rounded;
+}
+
+function shiftTrackPoints(
+  points: readonly KeyframePoint[] | undefined,
+  delta: number,
+  scale = 1,
+): KeyframePoint[] | undefined {
   if (!points) return undefined;
   // Keyframe frames are absolute in the clip's OWN timeline, so moving them
   // into render space is the same timeline→render map the placement uses: a
   // scale plus a delta. `scale` is 1 everywhere except under a nest whose
   // compound carries `speed !== 1`, where the frames are not just displaced.
-  return points.map((point) => ({ ...point, frame: Math.round(point.frame * scale) + delta }));
+  // The SUM is rounded exactly like nestFrame: rounding the scaled frame
+  // before adding a fractional offset (a sped compound's start - inPoint /
+  // speed) can land a keyframe one frame away from where the clip renders.
+  const mapped = points.map((point) => ({ ...point, frame: keyframeNumber(point.frame * scale + delta) }));
+  // A sped-up nest can fold several source frames onto one root frame. A
+  // duplicate frame would make evaluateMotion divide by zero, and keeping a
+  // single last value would move the value for frames before the fold, so a
+  // folded run keeps the value the renderer shows at that root frame (the
+  // original track sampled at the inverse-mapped local frame) plus the
+  // sampled values one frame either side of the fold when they differ.
+  const rebased: KeyframePoint[] = [];
+  for (let start = 0; start < mapped.length;) {
+    let end = start;
+    while (end + 1 < mapped.length && mapped[end + 1]!.frame === mapped[start]!.frame) end += 1;
+    const frame = mapped[start]!.frame;
+    if (start === end) {
+      rebased.push(mapped[start]!);
+      start += 1;
+      continue;
+    }
+    const first = points[start]!;
+    const last = points[end]!;
+    // The renderer shows the original track at the inverse-mapped local
+    // frame, so the fold point - and both inserted neighbours - sample it
+    // there. Copying the run's first/last value instead would read wrong
+    // one frame either side of the fold whenever the neighbouring segment
+    // is still moving (e.g. a speed-4 run folding onto root 21 between
+    // locals 3 and 10: root 22 shows 5/7, not the run's last value 0).
+    const sampleAtRoot = (rootFrame: number): number => {
+      const localFrame = scale > 0 ? Math.round((rootFrame - delta) / scale) : first.frame;
+      return evaluateMotion(points.slice(), localFrame) ?? first.value;
+    };
+    const sampled = sampleAtRoot(frame);
+    const previous = rebased[rebased.length - 1];
+    const beforeValue = sampleAtRoot(frame - 1);
+    if (beforeValue !== sampled && previous?.frame !== frame - 1) {
+      rebased.push({ ...first, frame: frame - 1, value: beforeValue });
+    }
+    rebased.push({ ...first, frame, value: sampled });
+    const next = mapped[end + 1];
+    const afterValue = sampleAtRoot(frame + 1);
+    if (afterValue !== sampled && next?.frame !== frame + 1) {
+      rebased.push({ ...last, frame: frame + 1, value: afterValue });
+    }
+    start = end + 1;
+  }
+  return rebased;
+}
+
+/**
+ * Rebase an opacity track, keeping the result representable for load-time
+ * normalization. Opacity is range-limited by sanitizeOpacityTrack, which
+ * deletes a track of fewer than two points and silently falls back to the
+ * static opacity. A sped-up nest can fold every point onto one root frame:
+ * shiftTrackPoints samples the value the renderer shows at that frame, and a
+ * single surviving point folds into the static field instead.
+ */
+function rebaseOpacityTrack(
+  points: KeyframePoint[] | undefined,
+  delta: number,
+  scale: number,
+): { track?: KeyframePoint[]; constant?: number } {
+  const mapped = shiftTrackPoints(points, delta, scale);
+  if (!mapped) return {};
+  if (mapped.length >= 2) return { track: mapped };
+  if (mapped.length === 0) return {};
+  // One root frame left: shiftTrackPoints already sampled the value the
+  // renderer shows there (a V-shaped fold keeps its interior values), so the
+  // resolved track is a constant. Fold it, or sanitizeOpacityTrack would
+  // delete the one-point track and fall back to the static opacity.
+  return { constant: mapped[0]!.value };
 }
 
 /** Rebase every absolute-frame keyframe track by `delta` frames and a `scale`. */
@@ -365,19 +445,27 @@ function rebaseKeyframeTracks(clip: Clip, delta: number, scale = 1): Clip {
   const keyframed = clip as KeyframedClip;
   if (
     !keyframed.motionX && !keyframed.motionY && !keyframed.motionRot
-    && !keyframed.motionScaleX && !keyframed.motionScaleY && !keyframed.volumeDb
+    && !keyframed.motionScaleX && !keyframed.motionScaleY
+    && !keyframed.opacityTrack && !keyframed.volumeDb
   ) {
     return clip;
   }
-  return {
+  const opacity = rebaseOpacityTrack(keyframed.opacityTrack, delta, scale);
+  const rebased: Clip = {
     ...clip,
     ...(keyframed.motionX ? { motionX: shiftTrackPoints(keyframed.motionX, delta, scale) } : {}),
     ...(keyframed.motionY ? { motionY: shiftTrackPoints(keyframed.motionY, delta, scale) } : {}),
     ...(keyframed.motionRot ? { motionRot: shiftTrackPoints(keyframed.motionRot, delta, scale) } : {}),
     ...(keyframed.motionScaleX ? { motionScaleX: shiftTrackPoints(keyframed.motionScaleX, delta, scale) } : {}),
     ...(keyframed.motionScaleY ? { motionScaleY: shiftTrackPoints(keyframed.motionScaleY, delta, scale) } : {}),
+    ...(opacity.track ? { opacityTrack: opacity.track } : {}),
     ...(keyframed.volumeDb ? { volumeDb: shiftTrackPoints(keyframed.volumeDb, delta, scale) } : {}),
   };
+  if (keyframed.opacityTrack === undefined || opacity.track) return rebased;
+  const folded = { ...rebased };
+  delete folded.opacityTrack;
+  if (opacity.constant !== undefined) folded.opacity = opacity.constant;
+  return folded;
 }
 
 // ─── Nest (selection → sub-timeline + compound clip) ─────────────────────────
@@ -1134,7 +1222,10 @@ function emitLeaf(
     emitted.scaleX = clip.scaleX * ctx.scaleX;
     emitted.scaleY = clip.scaleY * ctx.scaleY;
     emitted.rotation = clip.rotation + ctx.rotation;
-    emitted.opacity = clamp01(clip.opacity * ctx.opacity);
+    // `emitted.opacity` may already carry a folded constant from
+    // rebaseKeyframeTracks (an opacity track the nest collapsed onto one
+    // frame); compose that value, not the original static field.
+    emitted.opacity = clamp01(emitted.opacity * ctx.opacity);
     emitted.volume = clamp01(clip.volume * ctx.volume);
     // Preserve an absent center pan: preview and export both read `?? 0`,
     // so stamping `pan: 0` would only noise up resolved clips and break
