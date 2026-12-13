@@ -355,7 +355,10 @@ interface UiState {
    * Language preference (upstream PR #431): follow the system languages, or
    * an explicitly chosen supported locale. Persisted like the appearance,
    * UI-only, no undo entry. The active locale is derived from this plus the
-   * OS list (see lib/localization), never stored resolved.
+   * OS list (see lib/localization), never stored resolved. A save from
+   * another window reaches this renderer through the storage listener at
+   * the bottom of this module, so a panel detached before a switch follows
+   * it live instead of keeping its startup preference.
    */
   languagePreference: LocalePreference;
   /**
@@ -408,6 +411,13 @@ interface UiState {
   setAppearance: (appearance: Appearance) => void;
   /** Switch language preference; the value is narrowed and persisted. */
   setLanguagePreference: (preference: LocalePreference) => void;
+  /**
+   * Adopt a language preference another window saved (the storage event),
+   * narrowed without persisting: the originating window already wrote the
+   * key, so re-saving would only echo the change back. Equal values are a
+   * no-op, like the setter.
+   */
+  adoptLanguagePreference: (preference: unknown) => void;
   /** Open or close one track's keyframe lane stack (session only). */
   toggleKeyframeTrackLanes: (trackId: string) => void;
   /** Publish the caption preview (Captions tab shown), session only. */
@@ -579,6 +589,15 @@ export const useUiStore = create<UiState>((set) => ({
       return { languagePreference: next };
     }),
 
+  adoptLanguagePreference: (preference) =>
+    set((state) => {
+      // Same narrowing and equality guard as the setter, minus the save:
+      // the value arrived precisely because another window persisted it.
+      const next = narrowLocalePreference(preference);
+      if (next === state.languagePreference) return {};
+      return { languagePreference: next };
+    }),
+
   toggleKeyframeTrackLanes: (trackId) =>
     set((state) => {
       const next = new Set(state.expandedKeyframeTrackIds);
@@ -616,3 +635,34 @@ export const useUiStore = create<UiState>((set) => ({
       return { captionPreviewCenter: next };
     }),
 }));
+
+/**
+ * Follow language-preference writes from other windows (detached panels).
+ *
+ * A detached renderer boots from the same localStorage, so it starts with
+ * the current preference — but its zustand state is a snapshot, and nothing
+ * updated it when the main window later switched languages: the panel kept
+ * its startup locale until reattached or reloaded. The storage event is the
+ * live counterpart of that shared storage: it fires in every other document
+ * sharing the storage area, never in the one that wrote, so single-window
+ * behavior is unchanged (the writer's own setter already applied the change)
+ * and adoption — which deliberately does not re-save — cannot echo back.
+ * A storage clear (`key === null`) re-reads the now-empty key, landing on
+ * follow-the-system exactly as a fresh boot would.
+ */
+function installLanguagePreferenceStorageSync(): void {
+  try {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    window.addEventListener('storage', (event) => {
+      if (event.key !== null && event.key !== LANGUAGE_STORAGE_KEY) return;
+      useUiStore
+        .getState()
+        .adoptLanguagePreference(event.key === null ? loadLanguagePreference() : event.newValue);
+    });
+  } catch {
+    // Storage events unavailable in this host: the preference still loads
+    // on boot and persists from this window's own setter, as before.
+  }
+}
+
+installLanguagePreferenceStorageSync();
