@@ -357,7 +357,51 @@ function shiftTrackPoints<
   // into render space is the same timeline→render map the placement uses: a
   // scale plus a delta. `scale` is 1 everywhere except under a nest whose
   // compound carries `speed !== 1`, where the frames are not just displaced.
-  return points.map((point) => ({ ...point, frame: Math.round(point.frame * scale) + delta }));
+  // The SUM is rounded exactly like nestFrame: rounding the scaled frame
+  // before adding a fractional offset (a sped compound's start - inPoint /
+  // speed) can land a keyframe one frame away from where the clip renders.
+  const mapped = points.map((point) => ({ ...point, frame: Math.round(point.frame * scale + delta) }));
+  // A sped-up nest can fold several source frames onto one root frame. Keep
+  // the last point per frame, matching sanitizeMotion's normalization, so the
+  // in-memory project never holds duplicate frames (evaluateMotion would
+  // divide by zero on them) before a load narrows it.
+  const deduped: T[] = [];
+  for (const point of mapped) {
+    const last = deduped[deduped.length - 1];
+    if (last && last.frame === point.frame) deduped[deduped.length - 1] = point;
+    else deduped.push(point);
+  }
+  return deduped;
+}
+
+/**
+ * Rebase an opacity track, keeping the result representable for load-time
+ * normalization. Opacity is range-limited by sanitizeOpacityTrack, which
+ * deletes a track of fewer than two points and silently falls back to the
+ * static opacity. A sped-up nest can fold every point onto one root frame;
+ * that ramp then spans the two integer frames it actually covers (first value
+ * at the fold frame, last value one frame later), and a collapsed constant
+ * folds into the static field.
+ */
+function rebaseOpacityTrack(
+  points: KeyframePoint[] | undefined,
+  delta: number,
+  scale: number,
+): { track?: KeyframePoint[]; constant?: number } {
+  const mapped = shiftTrackPoints(points, delta, scale);
+  if (!mapped) return {};
+  if (mapped.length >= 2) return { track: mapped };
+  const first = points?.[0];
+  const last = points?.[points.length - 1];
+  if (!first || !last) return {};
+  if (first.value === last.value) return { constant: last.value };
+  const frame = mapped[0]!.frame;
+  return {
+    track: [
+      { ...first, frame, value: first.value },
+      { ...last, frame: frame + 1, value: last.value },
+    ],
+  };
 }
 
 /** Rebase every absolute-frame keyframe track by `delta` frames and a `scale`. */
@@ -371,16 +415,22 @@ function rebaseKeyframeTracks(clip: Clip, delta: number, scale = 1): Clip {
   ) {
     return clip;
   }
-  return {
+  const opacity = rebaseOpacityTrack(keyframed.opacityTrack, delta, scale);
+  const rebased: Clip = {
     ...clip,
     ...(keyframed.motionX ? { motionX: shiftTrackPoints(keyframed.motionX, delta, scale) } : {}),
     ...(keyframed.motionY ? { motionY: shiftTrackPoints(keyframed.motionY, delta, scale) } : {}),
     ...(keyframed.motionRot ? { motionRot: shiftTrackPoints(keyframed.motionRot, delta, scale) } : {}),
     ...(keyframed.motionScaleX ? { motionScaleX: shiftTrackPoints(keyframed.motionScaleX, delta, scale) } : {}),
     ...(keyframed.motionScaleY ? { motionScaleY: shiftTrackPoints(keyframed.motionScaleY, delta, scale) } : {}),
-    ...(keyframed.opacityTrack ? { opacityTrack: shiftTrackPoints(keyframed.opacityTrack, delta, scale) } : {}),
+    ...(opacity.track ? { opacityTrack: opacity.track } : {}),
     ...(keyframed.volumeDb ? { volumeDb: shiftTrackPoints(keyframed.volumeDb, delta, scale) } : {}),
   };
+  if (keyframed.opacityTrack === undefined || opacity.track) return rebased;
+  const folded = { ...rebased };
+  delete folded.opacityTrack;
+  if (opacity.constant !== undefined) folded.opacity = opacity.constant;
+  return folded;
 }
 
 // ─── Nest (selection → sub-timeline + compound clip) ─────────────────────────
@@ -1137,7 +1187,10 @@ function emitLeaf(
     emitted.scaleX = clip.scaleX * ctx.scaleX;
     emitted.scaleY = clip.scaleY * ctx.scaleY;
     emitted.rotation = clip.rotation + ctx.rotation;
-    emitted.opacity = clamp01(clip.opacity * ctx.opacity);
+    // `emitted.opacity` may already carry a folded constant from
+    // rebaseKeyframeTracks (an opacity track the nest collapsed onto one
+    // frame); compose that value, not the original static field.
+    emitted.opacity = clamp01(emitted.opacity * ctx.opacity);
     emitted.volume = clamp01(clip.volume * ctx.volume);
     // Preserve an absent center pan: preview and export both read `?? 0`,
     // so stamping `pan: 0` would only noise up resolved clips and break
