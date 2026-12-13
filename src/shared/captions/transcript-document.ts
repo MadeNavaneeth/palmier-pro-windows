@@ -26,7 +26,7 @@
  * carries no speaker. Row ids keep upstream's browser shape
  * "<clipId>:<per-clip phrase index>:<startFrame>".
  *
- * Nothing here persists: the document is recomputed from the live
+ * The live path persists nothing: the document is recomputed from the live
  * in-memory session on each request (the executor caches the grouped
  * rows per session object), and a session that no longer describes the
  * current sources yields no rows with the reason named, mirroring
@@ -35,7 +35,7 @@
  * executor's own: sessions remembered by other executor instances
  * (in-app agent, MCP) stay invisible here, the same per-executor
  * locality remove_words gating already has, so this panel falls back
- * to captions rather than risking foreign rows.
+ * to captions rather than risking foreign rows. When this executor holds no live session it instead serves the per-asset transcript cache (main/ai/transcript-cache.ts, upstream cachedTimelineTranscript): complete-coverage dominant-track selection over cached source words re-mapped through current clips.
  */
 
 import {
