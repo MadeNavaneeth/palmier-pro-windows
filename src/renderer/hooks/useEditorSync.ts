@@ -421,6 +421,8 @@ export interface EditorSync {
    * refuses the snapshot and its retry: a refused send is not an
    * acknowledgement, so the caller must not dispatch against the stale
    * mirror. The snapshot stays eligible for the next edit or flush.
+   * Playhead-only drift after an accepted send is not a refusal: the
+   * barrier resolves once main holds the current editorial snapshot.
    * Callers dispatching work that main resolves against its mirror (the
    * Index Transcribe track index, PR #185) must flush first, or main
    * silently resolves against the pre-edit timeline. A staged drag frame is
@@ -1229,6 +1231,43 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     await pushToMain(json, pending);
   }
 
+  /**
+   * Whether two serialized snapshots differ only by playhead positions.
+   * Playback ticks move only playheadFrame fields; editorial content is
+   * everything else. Used by the flush barrier to tell post-delivery
+   * playhead drift apart from a snapshot main never accepted.
+   */
+  function sameModuloPlayhead(aJson: string, bJson: string): boolean {
+    let a: unknown;
+    let b: unknown;
+    try {
+      a = JSON.parse(aJson) as unknown;
+      b = JSON.parse(bJson) as unknown;
+    } catch {
+      return false;
+    }
+    const equal = (x: unknown, y: unknown): boolean => {
+      if (x === y) return true;
+      if (Array.isArray(x) || Array.isArray(y)) {
+        return Array.isArray(x) && Array.isArray(y)
+          && x.length === y.length
+          && x.every((value, index) => equal(value, y[index]));
+      }
+      if (x && y && typeof x === 'object' && typeof y === 'object') {
+        const xo = x as Record<string, unknown>;
+        const yo = y as Record<string, unknown>;
+        const keys = new Set([...Object.keys(xo), ...Object.keys(yo)]);
+        for (const key of keys) {
+          if (key === 'playheadFrame') continue;
+          if (!equal(xo[key], yo[key])) return false;
+        }
+        return true;
+      }
+      return false;
+    };
+    return equal(a, b);
+  }
+
   async function flushPending(): Promise<void> {
     if (disposed) return;
     if (pushTimer) {
@@ -1240,6 +1279,14 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // repeats when an edit lands while that send waits - otherwise the
     // caller would resolve a track against state main never received.
     let retriedUnsent = false;
+    // The last snapshot this flush confirmed main accepted. A refusal and
+    // post-delivery playhead drift both leave needsPush true; comparing
+    // against this snapshot tells them apart (editorial content equal =>
+    // only the playhead moved since acceptance).
+    let deliveredJson: string | null = null;
+    const rememberDelivered = (sentJson: string | null) => {
+      if (sentJson && !mirror.needsPush(sentJson)) deliveredJson = sentJson;
+    };
     for (;;) {
       await transmissionChain;
       if (disposed) return;
@@ -1251,6 +1298,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // loses nothing.
         if (useTimelineStore.getState().isGestureFrameStaged()) return;
         await sendPending(pending);
+        rememberDelivered(pending.json);
         // A settled send clears its pending snapshot, or a newer edit
         // supersedes it. Still owning the same pending object means the
         // send settled without either: not an acknowledgement, and looping
@@ -1268,6 +1316,15 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         return;
       }
       if (useTimelineStore.getState().isGestureFrameStaged()) return;
+      if (deliveredJson && sameModuloPlayhead(json, deliveredJson)) {
+        // Main accepted a snapshot with this exact editorial content; only
+        // the playhead has moved since (playback ticks after delivery, with
+        // the debounce timer still armed, never replace pendingLocal). That
+        // is not a refused send, so the barrier resolves: the caller reads
+        // track indices, which the playhead does not affect.
+        if (hasUnsentLocalEdit()) unsentLocalEpoch = undefined;
+        return;
+      }
       if (retriedUnsent) {
         // The armed send and this flush's retry were both refused. A
         // refused send clears pendingLocal without confirming anything, so
@@ -1283,6 +1340,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       const retry: PendingLocalSync = { json };
       pendingLocal = retry;
       await pushToMain(json, retry);
+      rememberDelivered(json);
       // Loop back and verify: success settles on the needsPush check, a
       // refusal lands on the retriedUnsent throw, and a newer edit made
       // while the retry waited is sent before this flush resolves.

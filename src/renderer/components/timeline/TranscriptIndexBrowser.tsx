@@ -304,11 +304,24 @@ export function jumpToTranscriptRow(
 // the displayed track. Flushing first makes main hold the displayed
 // timeline; resolving after the flush also revalidates against any edit
 // that landed while the flush was in flight.
+/** Refusal shown when the document changed while the mirror flush waited. */
+export const INDEX_TRANSCRIBE_DOCUMENT_CHANGED_MESSAGE =
+  'The project changed while syncing. Please try transcribing again.';
+
 export async function flushAndResolveIndexTranscribeTrack(args: {
   flush: () => Promise<void>;
   resolveTrackIndex: () => number | null;
+  /**
+   * True when the document the request was made against is no longer the
+   * open one (controller replaced or its history cleared) at resolve time.
+   * Ordinary edits in the same document keep the post-flush resolution.
+   */
+  isDocumentChanged?: () => boolean;
 }): Promise<number | null> {
   await args.flush();
+  if (args.isDocumentChanged?.()) {
+    throw new Error(INDEX_TRANSCRIBE_DOCUMENT_CHANGED_MESSAGE);
+  }
   return args.resolveTrackIndex();
 }
 
@@ -653,9 +666,22 @@ export function TranscriptIndexBrowser({
       // moved between audio tracks in the last 300 ms is transcribed from
       // the track the user sees (PR #185).
       let trackIndex: number | null;
+      // Bind this request to the document it was made against: if another
+      // project opens while the flush waits, the flush syncs the new
+      // document and resolving its track would transcribe a project the
+      // user never asked about. Ordinary edits in this document do not
+      // change the controller or its history epoch, so they still resolve
+      // against the post-flush timeline below.
+      const requestController = useTimelineStore.getState().controller;
+      const requestEpoch = requestController.getHistoryEpoch();
       try {
         trackIndex = await flushAndResolveIndexTranscribeTrack({
           flush: flushPendingEditorSync,
+          isDocumentChanged: () => {
+            const state = useTimelineStore.getState();
+            return state.controller !== requestController
+              || state.controller.getHistoryEpoch() !== requestEpoch;
+          },
           resolveTrackIndex: () => {
             const state = useTimelineStore.getState();
             if (state.activeTimelineId !== null) return null;
@@ -665,12 +691,18 @@ export function TranscriptIndexBrowser({
             );
           },
         });
-      } catch {
+      } catch (error) {
         // Main refused the mirror flush: dispatching would resolve the track
         // index against the pre-edit timeline. Stop here and say so; the
-        // snapshot stays eligible for a later flush once sync recovers.
+        // snapshot stays eligible for a later flush once sync recovers. A
+        // document switch gets its own refusal: this click never asked to
+        // transcribe the newly opened project.
         if (mountedRef.current) {
-          setTranscribeNotice('Could not sync the latest timeline edits. Please try transcribing again.');
+          setTranscribeNotice(
+            error instanceof Error && error.message === INDEX_TRANSCRIBE_DOCUMENT_CHANGED_MESSAGE
+              ? INDEX_TRANSCRIBE_DOCUMENT_CHANGED_MESSAGE
+              : 'Could not sync the latest timeline edits. Please try transcribing again.',
+          );
         }
         return;
       }

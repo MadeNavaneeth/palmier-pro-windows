@@ -2373,5 +2373,52 @@ describe('flushPending (await the armed mirror push, PR #185)', () => {
     expect(window.pushes).toHaveLength(3);
     window.sync.dispose();
   });
+
+  it('resolves after playhead-only drift once every send was accepted', async () => {
+    // Playback ticks keep moving the serialized playhead after each accepted
+    // send. That drift is not a refused send: once main holds the editorial
+    // snapshot, the flush must resolve instead of rejecting on the retry
+    // flag (CodeRabbit #185 follow-up).
+    const releases: Array<(() => void) | undefined> = [];
+    let calls = 0;
+    const window = mount({
+      pull: async () => projectWithWork('Pre-reload work'),
+      reply: async () => {
+        calls += 1;
+        const call = calls;
+        if (call === 1 || call === 2) {
+          await new Promise<void>((resolve) => {
+            releases[call] = resolve;
+          });
+        }
+        return { success: true, sequence: call };
+      },
+    });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    const flushing = window.sync.flushPending();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(window.pushes).toHaveLength(1);
+
+    // Tick A arms the next pending snapshot while send 1 is unacknowledged.
+    controller().setPlayhead(10);
+    releases[1]!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(window.pushes).toHaveLength(2);
+
+    // Tick B lands while send 2 is held (timer armed: subscriber ignores it,
+    // but the serialized playhead has moved past send 2, so the flush loop
+    // next sees needsPush true with no pending snapshot and no refusal).
+    controller().setPlayhead(20);
+    releases[2]!();
+
+    // Every send was accepted and only the playhead drifted past send 2, so
+    // the flush resolves on the drift check without a retry - and crucially
+    // without rejecting as if a send had been refused.
+    await expect(flushing).resolves.toBeUndefined();
+    expect(window.pushes).toHaveLength(2);
+    window.sync.dispose();
+  });
 });
 

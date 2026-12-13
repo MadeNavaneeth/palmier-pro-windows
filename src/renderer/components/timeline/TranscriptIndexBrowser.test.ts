@@ -406,6 +406,26 @@ describe('flushAndResolveIndexTranscribeTrack (pending mirror flush, PR #185)', 
     })).rejects.toThrow('mirror down');
     expect(resolved).toBe(false);
   });
+
+  it('aborts before resolving when the document changed during the flush', async () => {
+    let resolved = false;
+    let changed = false;
+    await expect(flushAndResolveIndexTranscribeTrack({
+      flush: async () => { changed = true; },
+      isDocumentChanged: () => changed,
+      resolveTrackIndex: () => { resolved = true; return 0; },
+    })).rejects.toThrow(/project changed while syncing/i);
+    expect(resolved).toBe(false);
+  });
+
+  it('resolves the post-flush index when the document is unchanged', async () => {
+    const index = await flushAndResolveIndexTranscribeTrack({
+      flush: async () => undefined,
+      isDocumentChanged: () => false,
+      resolveTrackIndex: () => 2,
+    });
+    expect(index).toBe(2);
+  });
 });
 describe('pickIndexTranscribeTrackIndex (in-Index Transcribe, #557)', () => {
   const speech = (id: string) => ({ id, type: 'audio', path: id + '.wav' }) as unknown as MediaAsset;
