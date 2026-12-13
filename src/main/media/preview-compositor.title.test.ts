@@ -175,6 +175,27 @@ describe('PreviewCompositor title layer geometry', () => {
     expect(cropped[0]!.wipe_softness).toBeCloseTo(0.05, 6);
   });
 
+  it('keeps a padded legacy box crop unmasked until the wipe reaches the box', async () => {
+    // Left-aligned title with an 8px background padding: the legacy crop is
+    // x = clip.x - 8, width = clip.width + 8. Raster-relative progress leaves
+    // the padded strip hidden at progress 0; the full-canvas remap only
+    // applies to expanded rasters.
+    const clip = titleClip({
+      x: 480, y: 270, width: 800, height: 540,
+      titleAlign: 'left',
+      titleBackgroundColor: '#000000',
+      titleBackgroundPadding: 8,
+      transitionIn: { type: 'wipe', direction: 'left', frames: 20 },
+    });
+    const cropped = await compositeWithFakeAddon(clip, [{
+      clipId: clip.id, width: 808, height: 540, x: 472, y: 270,
+      rgba: Buffer.alloc(808 * 540 * 4, 255),
+    }], 0);
+    expect(cropped[0]!.wipe_mode).toBe(1);
+    expect(cropped[0]!.wipe_progress).toBe(0);
+    expect(cropped[0]!.wipe_softness).toBeCloseTo(0.05, 6);
+  });
+
   it('applies the clip opacity and blend mode to the title layer', async () => {
     const clip = titleClip({ opacity: 0.5, blendMode: 'multiply' });
     const raster: TitleRasterInput = {

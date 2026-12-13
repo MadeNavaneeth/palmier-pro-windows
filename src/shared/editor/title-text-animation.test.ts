@@ -226,6 +226,15 @@ describe('titleTypewriterVisibleText (upstream renderTypewriter, even timings)',
     expect(titleTypewriterVisibleText('\uD83D\uDE00\uD83D\uDE00 go', 90, 33)).toBe('\uD83D\uDE00|');
   });
 
+  it('cuts on full-string grapheme boundaries when a token starts inside a cluster', () => {
+    // 'A' + space + combining acute + 'B': whitespace tokenization starts the
+    // second token at the accent, but the space and accent are one grapheme
+    // of the full string, so the cut advances past that cluster.
+    expect(titleTypewriterVisibleText('A ́B', 90, 45)).toBe('A ́');
+    // The accent on the letter itself is already a valid token boundary.
+    expect(titleTypewriterVisibleText('A B́', 90, 45)).toBe('A ');
+  });
+
   it('keeps combining marks with their base character during reveal', () => {
     // 'e' + combining acute is ONE grapheme; a code-unit cut would
     // strand the combining mark. rel 22 of the [0,45) span shows it whole.

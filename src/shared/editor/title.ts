@@ -1180,6 +1180,23 @@ function titleGraphemes(text: string): string[] {
  * holds, and the caret shows on alternate 15-frame phases until
  * 18 frames after the last token ends.
  */
+/**
+ * Advance `cut` (UTF-16 units) to the end of the full-string grapheme that
+ * contains it. Token segmentation can begin inside a cluster (a combining
+ * mark after whitespace belongs to the whitespace cluster), so cutting at
+ * that token boundary would split the full string's grapheme.
+ */
+function titleGraphemeCut(text: string, cut: number): number {
+  if (cut <= 0) return 0;
+  if (cut >= text.length) return text.length;
+  let end = 0;
+  for (const grapheme of titleGraphemes(text)) {
+    end += grapheme.length;
+    if (end >= cut) return end;
+  }
+  return text.length;
+}
+
 export function titleTypewriterVisibleText(text: string, durationFrames: number, rel: number): string {
   const holdFrames = 18;
   const tokens = titleWordTokens(text);
@@ -1212,6 +1229,9 @@ export function titleTypewriterVisibleText(text: string, durationFrames: number,
       break;
     }
   }
+  // Token counting can land the cut inside a full-string cluster; keep the
+  // drawn prefix on grapheme boundaries.
+  visLen = titleGraphemeCut(text, visLen);
   let visible = text.slice(0, Math.min(visLen, text.length));
   const doneAt = timings.length > 0 ? timings[timings.length - 1]!.endFrame : duration;
   if (rel <= doneAt + holdFrames && Math.trunc(rel / 15) % 2 === 0) {

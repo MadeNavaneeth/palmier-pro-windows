@@ -397,6 +397,19 @@ describe('drawTitle text animation presets', () => {
     }
   });
 
+  it('renders the complete title when presets are disabled for a delivery bake', () => {
+    // The delivery PNG passes a frame only to sample animated font size; a
+    // preset evaluated at that frame would bake a partial state (wordReveal
+    // at relative frame 0 draws no token at all).
+    const c = clip({ text: 'ONE TWO THREE', durationFrames: 90, textAnimationPreset: 'wordReveal' });
+    const animated = new RecordingContext();
+    drawTitle(animated as unknown as CanvasRenderingContext2D, c, size, 0);
+    expect(animated.filled).toEqual([]);
+    const baked = new RecordingContext();
+    drawTitle(baked as unknown as CanvasRenderingContext2D, c, size, 0, { textAnimation: false });
+    expect(baked.filled).toEqual(['ONE TWO THREE']);
+  });
+
   it('wordReveal fills tokens separately and skips unrevealed tokens', () => {
     const c = clip({ text: 'ONE TWO THREE', durationFrames: 90, textAnimationPreset: 'wordReveal' });
     const early = new RecordingContext();

@@ -74,6 +74,14 @@ export interface TitleRasterOptions {
    * double-blend seam pixels into holes.
    */
   differenceBlendInverted?: boolean;
+  /**
+   * Evaluate text-animation presets. Default true so the live preview and
+   * the GPU raster animate. The delivery bake passes false: it samples one
+   * frame only to evaluate animated font size, and a preset sampled there
+   * would bake a partial state (wordReveal at relative frame 0 draws
+   * nothing), while export deliberately never plays presets.
+   */
+  textAnimation?: boolean;
 }
 
 function makeLayer(width: number, height: number): { canvas: OffscreenCanvas; ctx: Ctx2D } {
@@ -218,7 +226,11 @@ export function drawTitle(
   // the same per-frame state. Callers with no frame render the legacy
   // static title byte-identically, as if no preset were stored.
   const textAnimation = titleTextAnimationOf(clip);
-  const relFrame = frame !== undefined ? frame - clip.startFrame : undefined;
+  // The delivery bake keeps the frame for animated size but not for presets
+  // (see TitleRasterOptions.textAnimation).
+  const relFrame = raster?.textAnimation !== false && frame !== undefined
+    ? frame - clip.startFrame
+    : undefined;
   const entranceState = relFrame !== undefined
     && (textAnimation.preset === 'popIn' || textAnimation.preset === 'slideUp')
     ? textAnimationClipEntry(textAnimation.preset, textAnimation.perWordFrames, relFrame)

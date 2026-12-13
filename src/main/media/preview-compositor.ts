@@ -275,7 +275,16 @@ export class PreviewCompositor {
         // raster-local UV, so an expanded (full-canvas) raster remaps the
         // box-relative progress/softness by the raster origin — the edge
         // lands at the same canvas position as for a box-cropped raster.
-        const wipe = wipeParamsForRaster(wipeParamsFor(clip, frameIndex), storedTitle ?? clip, raster);
+        // A legacy box crop keeps raster-relative progress: its anchored side
+        // carries the background padding/stroke (raster.x is already
+        // clip.x - padding for a left title), and remapping would reveal that
+        // strip before the wipe edge reaches the text.
+        const wipeParams = wipeParamsFor(clip, frameIndex);
+        const expandedRaster = raster.x === 0 && raster.y === 0
+          && raster.width === width && raster.height === height;
+        const wipe = expandedRaster
+          ? wipeParamsForRaster(wipeParams, storedTitle ?? clip, raster)
+          : wipeParams;
         const titleDx = storedTitle ? clip.x - storedTitle.x : 0;
         const titleDy = storedTitle ? clip.y - storedTitle.y : 0;
         layerDescs.push({
