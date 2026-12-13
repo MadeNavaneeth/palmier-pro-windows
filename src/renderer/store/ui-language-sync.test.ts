@@ -120,20 +120,45 @@ describe('language preference adoption across windows', () => {
     const win = fakeWindow();
     const store = await loadStore(win);
 
-    dispatch(win, LANGUAGE_STORAGE_KEY, 'pt-br');
-    expect(store.getState().languagePreference).toBe('pt-BR');
-
-    dispatch(win, LANGUAGE_STORAGE_KEY, 'zh-tw');
-    expect(store.getState().languagePreference).toBe('zh-Hant');
-
-    dispatch(win, LANGUAGE_STORAGE_KEY, 'xx-YY');
-    expect(store.getState().languagePreference).toBe('system');
+    // The other window's write is already committed to shared storage by
+    // the time its event is delivered; the handler re-reads it from there.
+    for (const [saved, expected] of [
+      ['pt-br', 'pt-BR'],
+      ['zh-tw', 'zh-Hant'],
+      ['xx-YY', 'system'],
+    ] as const) {
+      win.localStorage.setItem(LANGUAGE_STORAGE_KEY, saved);
+      dispatch(win, LANGUAGE_STORAGE_KEY, saved);
+      expect(store.getState().languagePreference).toBe(expected);
+    }
 
     // Key removed in the other window (newValue null).
+    win.localStorage.setItem(LANGUAGE_STORAGE_KEY, 'fr');
     dispatch(win, LANGUAGE_STORAGE_KEY, 'fr');
     expect(store.getState().languagePreference).toBe('fr');
+    backing.delete(LANGUAGE_STORAGE_KEY);
     dispatch(win, LANGUAGE_STORAGE_KEY, null);
     expect(store.getState().languagePreference).toBe('system');
+  });
+
+  it('a queued stale event cannot regress a newer saved preference', async () => {
+    const win = fakeWindow();
+    const store = await loadStore(win);
+
+    // Another window saved fr (its event is queued, snapshot 'fr'), then
+    // this window saved de before that event was delivered — the common
+    // two-main-windows race. Adopting the event's snapshot would regress
+    // this window to fr while storage stays de, with no correcting event
+    // (this window never receives its own writes). Re-reading storage
+    // converges on the latest saved value instead.
+    store.getState().setLanguagePreference('de');
+    const writesBefore = writes.length;
+
+    dispatch(win, LANGUAGE_STORAGE_KEY, 'fr');
+
+    expect(store.getState().languagePreference).toBe('de');
+    expect(backing.get(LANGUAGE_STORAGE_KEY)).toBe('de');
+    expect(writes.length).toBe(writesBefore);
   });
 
   it('ignores unrelated storage keys and follows a storage clear', async () => {

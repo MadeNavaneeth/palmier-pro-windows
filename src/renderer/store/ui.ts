@@ -688,17 +688,20 @@ export const useUiStore = create<UiState>((set) => ({
  * sharing the storage area, never in the one that wrote, so single-window
  * behavior is unchanged (the writer's own setter already applied the change)
  * and adoption — which deliberately does not re-save — cannot echo back.
- * A storage clear (`key === null`) re-reads the now-empty key, landing on
- * follow-the-system exactly as a fresh boot would.
+ * Handled events re-read the currently saved preference rather than
+ * adopting the event's snapshot: events are queued at write time, so an
+ * older event delivered after this window saved a newer preference would
+ * otherwise regress it (and no correcting event follows, since this
+ * window never receives its own writes). A storage clear (`key === null`)
+ * re-reads the now-empty key, landing on follow-the-system exactly as a
+ * fresh boot would.
  */
 function installLanguagePreferenceStorageSync(): void {
   try {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
     window.addEventListener('storage', (event) => {
       if (event.key !== null && event.key !== LANGUAGE_STORAGE_KEY) return;
-      useUiStore
-        .getState()
-        .adoptLanguagePreference(event.key === null ? loadLanguagePreference() : event.newValue);
+      useUiStore.getState().adoptLanguagePreference(loadLanguagePreference());
     });
   } catch {
     // Storage events unavailable in this host: the preference still loads
