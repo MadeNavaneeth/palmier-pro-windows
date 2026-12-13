@@ -106,6 +106,72 @@ describe('panel persistence', () => {
     });
   });
 
+  it('preserves panel flags another window saved after this one loaded', async () => {
+    // Windows share local storage. If window B hides Export after window A
+    // loaded its layout, A's next toggle (the onboarding tour's panel
+    // preparation is one automatic write) must not write A's stale Export
+    // flag back over B's save.
+    const storage = installStorage();
+    const useUiStore = await loadStore();
+
+    storage.set(STORAGE_KEY, JSON.stringify({ media: true, inspector: true, agent: false, export: true }));
+    useUiStore.getState().togglePanel('agent');
+
+    expect(useUiStore.getState().panels).toEqual({
+      media: true, inspector: true, agent: true, export: true,
+    });
+    expect(JSON.parse(storage.get(STORAGE_KEY)!).export).toBe(true);
+  });
+
+  it('inverts the clicked panel from this window state, not a newer stored save', async () => {
+    // This window loaded with Agent showing. Another window then hid Agent
+    // and showed Export. Clicking Agent here must hide it (the visible
+    // effect asked for), not re-show it by inverting the stored false —
+    // while still preserving the other window's Export save.
+    const storage = installStorage({
+      [STORAGE_KEY]: JSON.stringify({ media: true, inspector: true, agent: true, export: false }),
+    });
+    const useUiStore = await loadStore();
+    expect(useUiStore.getState().panels.agent).toBe(true);
+
+    storage.set(STORAGE_KEY, JSON.stringify({ media: true, inspector: true, agent: false, export: true }));
+    useUiStore.getState().togglePanel('agent');
+
+    expect(useUiStore.getState().panels).toEqual({
+      media: true, inspector: true, agent: false, export: true,
+    });
+    expect(JSON.parse(storage.get(STORAGE_KEY)!)).toEqual({
+      media: true, inspector: true, agent: false, export: true,
+    });
+  });
+
+  it('keeps alternating within the session when panel writes keep failing', async () => {
+    // setItem always rejects: the stored layout never changes, so flipping
+    // from storage would compute the same value on every toggle. The
+    // in-memory layout is the fallback and each toggle retries the persist.
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: () => null,
+        setItem: () => {
+          throw new Error('QuotaExceededError');
+        },
+      },
+    });
+    const useUiStore = await loadStore();
+
+    useUiStore.getState().togglePanel('media');
+    expect(useUiStore.getState().panels.media).toBe(false);
+
+    // A different panel must not resurrect Media from the stale defaults.
+    useUiStore.getState().togglePanel('inspector');
+    expect(useUiStore.getState().panels).toEqual({
+      media: false, inspector: false, agent: false, export: false,
+    });
+
+    useUiStore.getState().togglePanel('media');
+    expect(useUiStore.getState().panels.media).toBe(true);
+  });
+
   it('restores a saved layout', async () => {
     installStorage({
       [STORAGE_KEY]: JSON.stringify({ media: false, inspector: false, agent: true }),

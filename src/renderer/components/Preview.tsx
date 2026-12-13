@@ -137,7 +137,7 @@ export function Preview() {
   }, [togglePlayback]);
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface-1">
+    <section data-tour-anchor="preview" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface-1">
       <div className="panel-header flex items-center px-2">
         <div className="flex h-full items-center border-b border-white/80 px-2 text-[10px] font-medium text-text-primary">
           Timeline
