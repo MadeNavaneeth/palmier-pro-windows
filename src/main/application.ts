@@ -51,6 +51,7 @@ import { registerGradePresetHandlers } from './grade-preset-ipc';
 import { isSessionAgentBusy } from './ai/session-agent';
 import { registerGenerationHandlers } from './generation';
 import { registerDetachedPanelsHandlers } from './ipc/detached-panels';
+import { registerMediaSelectionSyncHandlers } from './ipc/media-selection-sync';
 import { DetachedPanelsManager } from './windows/detached-panels';
 import { DETACHED_WINDOW_CONFIG, type DetachablePanel } from '../shared/ui/detached-panels';
 import { initAutoUpdater } from './updater';
@@ -355,6 +356,9 @@ export function startApplication(): void {
     const session = getSessionForSender(sender);
     return session ? panelManagerFor(session) : null;
   });
+  // Media-library selection follows the session's windows (PR #491 follow-up):
+  // a detached Inspector adopts the selection made in the main MediaBin.
+  registerMediaSelectionSyncHandlers();
 
   app.on('web-contents-created', (_event, contents) => {
     contents.on('will-navigate', (event) => {
