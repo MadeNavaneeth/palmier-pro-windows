@@ -144,12 +144,22 @@ const DEFAULT_PANELS: PanelVisibility = { media: true, inspector: true, agent: f
  * narrowed rather than trusted. Anything unusable falls back to that panel's
  * default instead of preventing the app from starting.
  */
-function loadPanels(): PanelVisibility {
+/**
+ * The stored layout, or null when storage cannot be read (no window or
+ * localStorage, a throwing getItem, or malformed JSON). Empty storage is a
+ * successful read of the defaults, not a failure — togglePanel needs that
+ * distinction, because on failure only this window's in-memory layout can
+ * be trusted. loadPanels maps null back to the defaults for startup, which
+ * keeps the previous fallback behaviour there.
+ */
+function readStoredPanels(): PanelVisibility | null {
   try {
-    const raw = window.localStorage?.getItem(PANELS_STORAGE_KEY);
+    const storage = window.localStorage;
+    if (!storage) return null;
+    const raw = storage.getItem(PANELS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_PANELS };
     const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== 'object' || parsed === null) return { ...DEFAULT_PANELS };
+    if (typeof parsed !== 'object' || parsed === null) return null;
     const stored = parsed as Partial<Record<PanelKey, unknown>>;
     const panels = { ...DEFAULT_PANELS };
     for (const key of PANEL_KEYS) {
@@ -157,15 +167,32 @@ function loadPanels(): PanelVisibility {
     }
     return panels;
   } catch {
-    return { ...DEFAULT_PANELS };
+    return null;
   }
 }
 
-function savePanels(panels: PanelVisibility): void {
+function loadPanels(): PanelVisibility {
+  return readStoredPanels() ?? { ...DEFAULT_PANELS };
+}
+
+/**
+ * Whether the last savePanels write actually landed. While writes are
+ * failing, the stored layout is stale relative to this window's session
+ * toggles, so togglePanel falls back to in-memory state and retries the
+ * persist on every toggle instead of flipping from an unchanged stored
+ * value forever.
+ */
+let panelsWriteOk = true;
+
+function savePanels(panels: PanelVisibility): boolean {
   try {
-    window.localStorage?.setItem(PANELS_STORAGE_KEY, JSON.stringify(panels));
+    const storage = window.localStorage;
+    if (!storage) return false;
+    storage.setItem(PANELS_STORAGE_KEY, JSON.stringify(panels));
+    return true;
   } catch {
     // A full or unavailable storage quota must not break the toggle itself.
+    return false;
   }
 }
 
@@ -355,7 +382,10 @@ interface UiState {
    * Language preference (upstream PR #431): follow the system languages, or
    * an explicitly chosen supported locale. Persisted like the appearance,
    * UI-only, no undo entry. The active locale is derived from this plus the
-   * OS list (see lib/localization), never stored resolved.
+   * OS list (see lib/localization), never stored resolved. A save from
+   * another window reaches this renderer through the storage listener at
+   * the bottom of this module, so a panel detached before a switch follows
+   * it live instead of keeping its startup preference.
    */
   languagePreference: LocalePreference;
   /**
@@ -408,6 +438,13 @@ interface UiState {
   setAppearance: (appearance: Appearance) => void;
   /** Switch language preference; the value is narrowed and persisted. */
   setLanguagePreference: (preference: LocalePreference) => void;
+  /**
+   * Adopt a language preference another window saved (the storage event),
+   * narrowed without persisting: the originating window already wrote the
+   * key, so re-saving would only echo the change back. Equal values are a
+   * no-op, like the setter.
+   */
+  adoptLanguagePreference: (preference: unknown) => void;
   /** Open or close one track's keyframe lane stack (session only). */
   toggleKeyframeTrackLanes: (trackId: string) => void;
   /** Publish the caption preview (Captions tab shown), session only. */
@@ -477,15 +514,29 @@ export const useUiStore = create<UiState>((set) => ({
 
   togglePanel: (panel) =>
     set((state) => {
-      const next = { ...state.panels, [panel]: !state.panels[panel] };
-      savePanels(next);
+      // Windows share local storage but nothing listens for storage events,
+      // so this window's state can be stale by the time it toggles. Compose
+      // the next layout from both sources: start from a fresh stored read
+      // so another window's unrelated saves since this window loaded are
+      // preserved (and returning `next` refreshes this window's state from
+      // that read), but invert the clicked panel from what THIS window
+      // shows — otherwise a click on a panel another window already hid
+      // would compute the same value it already displays and do nothing.
+      // When storage cannot be read, or the last write failed (so the
+      // stored layout no longer reflects this session's toggles), the
+      // in-memory panels are the base instead: toggles keep alternating
+      // within the session and every toggle retries the persist.
+      const stored = panelsWriteOk ? readStoredPanels() : null;
+      const base = stored ?? state.panels;
+      const next = { ...base, [panel]: !state.panels[panel] };
+      panelsWriteOk = savePanels(next);
       return { panels: next };
     }),
 
   resetPanels: () =>
     set(() => {
       const next = { ...DEFAULT_PANELS };
-      savePanels(next);
+      panelsWriteOk = savePanels(next);
       return { panels: next };
     }),
 
@@ -579,6 +630,15 @@ export const useUiStore = create<UiState>((set) => ({
       return { languagePreference: next };
     }),
 
+  adoptLanguagePreference: (preference) =>
+    set((state) => {
+      // Same narrowing and equality guard as the setter, minus the save:
+      // the value arrived precisely because another window persisted it.
+      const next = narrowLocalePreference(preference);
+      if (next === state.languagePreference) return {};
+      return { languagePreference: next };
+    }),
+
   toggleKeyframeTrackLanes: (trackId) =>
     set((state) => {
       const next = new Set(state.expandedKeyframeTrackIds);
@@ -616,3 +676,34 @@ export const useUiStore = create<UiState>((set) => ({
       return { captionPreviewCenter: next };
     }),
 }));
+
+/**
+ * Follow language-preference writes from other windows (detached panels).
+ *
+ * A detached renderer boots from the same localStorage, so it starts with
+ * the current preference — but its zustand state is a snapshot, and nothing
+ * updated it when the main window later switched languages: the panel kept
+ * its startup locale until reattached or reloaded. The storage event is the
+ * live counterpart of that shared storage: it fires in every other document
+ * sharing the storage area, never in the one that wrote, so single-window
+ * behavior is unchanged (the writer's own setter already applied the change)
+ * and adoption — which deliberately does not re-save — cannot echo back.
+ * A storage clear (`key === null`) re-reads the now-empty key, landing on
+ * follow-the-system exactly as a fresh boot would.
+ */
+function installLanguagePreferenceStorageSync(): void {
+  try {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    window.addEventListener('storage', (event) => {
+      if (event.key !== null && event.key !== LANGUAGE_STORAGE_KEY) return;
+      useUiStore
+        .getState()
+        .adoptLanguagePreference(event.key === null ? loadLanguagePreference() : event.newValue);
+    });
+  } catch {
+    // Storage events unavailable in this host: the preference still loads
+    // on boot and persists from this window's own setter, as before.
+  }
+}
+
+installLanguagePreferenceStorageSync();

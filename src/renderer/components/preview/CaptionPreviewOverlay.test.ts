@@ -10,7 +10,7 @@
  * at the snapped center, and keep pointer events on the sample and the
  * close button alone.
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
@@ -21,6 +21,22 @@ import {
 import { CaptionPreviewToggle } from '../MediaBin';
 import { DEFAULT_TITLE_STYLE } from '../../../shared/editor/title';
 import { CAPTION_PREVIEW_SAMPLE_TEXT } from '../../../shared/captions/preview';
+
+const originalNavigator = (globalThis as unknown as { navigator?: unknown }).navigator;
+
+beforeEach(() => {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { languages: ['en-US'], language: 'en-US' },
+    configurable: true,
+  });
+});
+
+afterEach(() => {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: originalNavigator,
+    configurable: true,
+  });
+});
 
 function renderView(center: { x: number; y: number } = { x: 0.5, y: 0.9 }) {
   return renderToStaticMarkup(React.createElement(CaptionPreviewOverlayView, {
