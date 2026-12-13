@@ -3,27 +3,63 @@
  * "Project Settings" header with the project duration at the right, over one
  * Canvas group holding the resolution, frame rate, and aspect ratio controls.
  *
- * Rendered to static markup because the contract is the header shape and
- * which fields the group carries; the settings writes themselves are pinned
- * by the stores they already flow through. The branch placement (header only
- * with no selection, clip-selected header untouched) is checked against the
- * source, since rendering the whole Inspector needs a seeded project.
+ * Rendered to static markup because the contract is the header shape, which
+ * fields the group carries, and which selection branch shows which header;
+ * the settings writes themselves are pinned by the stores they already flow
+ * through. The branch tests render the whole Inspector with no-selection
+ * and title-clip fixtures, so they assert what a user sees in each branch
+ * rather than where the JSX sits in the source.
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { readFileSync } from 'node:fs';
+import type { Clip } from '../../shared/types/project';
 
-// The Canvas group reads the project settings and applies edits through the
-// timeline store. A stand-in keeps the module import inert and makes the
-// settings the test's input.
+// The Inspector and the Canvas group read selection, settings, and the
+// controller from the timeline store. A stand-in keeps the module import
+// inert and makes the clips, selection, and settings the test's input.
+const state = vi.hoisted(() => ({
+  clips: [] as Clip[],
+  selectedIds: new Set<string>(),
+}));
+
 vi.mock('../store/timeline', () => ({
   useTimelineStore: (selector: (state: unknown) => unknown) => selector({
-    project: { settings: { width: 1920, height: 1080, fps: 30 } },
+    getScopeTimeline: () => ({ clips: state.clips, playheadFrame: 0 }),
+    selectedClipIds: state.selectedIds,
+    marqueeAnchorIds: null,
+    project: {
+      settings: { width: 1920, height: 1080, fps: 30 },
+      timeline: { clips: state.clips },
+      media: [],
+    },
     applyProjectSettings: () => {},
+    controller: { applyClipProperties: () => {} },
+    setClipBlendMode: () => {},
+    setClipOpacity: () => {},
+    setClipFade: () => {},
+    setClipTransition: () => {},
+    removeSilenceForClip: async () => ({ removed: 0 }),
   }),
 }));
+
+// The project store is mocked for the same reason: its real zustand hook
+// serves the initial state to a server render, so the rendered Name row
+// would not show the fixture name.
+vi.mock('../store/project', () => {
+  const projectState = {
+    name: 'My Project',
+    filePath: null,
+    markDirty: () => {},
+    setName: () => {},
+  };
+  const useProjectStore = Object.assign(
+    (selector: (state: typeof projectState) => unknown) => selector(projectState),
+    { getState: () => projectState },
+  );
+  return { useProjectStore };
+});
 
 vi.mock('../store/grade-presets', () => ({
   useGradePresetsStore: (selector: (state: unknown) => unknown) => selector({
@@ -33,9 +69,30 @@ vi.mock('../store/grade-presets', () => ({
   }),
 }));
 
-const { ProjectSettingsHeader, ProjectSettingsSection } = await import('./Inspector');
+const { Inspector, ProjectSettingsHeader, ProjectSettingsSection } = await import('./Inspector');
 
-const source = readFileSync(new URL('./Inspector.tsx', import.meta.url), 'utf8');
+/** Only the fields the selected-clip Inspector reads matter here. */
+function titleClip(): Clip {
+  return {
+    id: 'clip-1',
+    type: 'title',
+    label: 'Title 1',
+    startFrame: 0,
+    durationFrames: 90,
+    scaleX: 1,
+    scaleY: 1,
+    opacity: 1,
+    blendMode: 'normal',
+    text: 'Hello',
+  } as Clip;
+}
+
+const renderInspector = () => renderToStaticMarkup(React.createElement(Inspector));
+
+beforeEach(() => {
+  state.clips = [];
+  state.selectedIds = new Set<string>();
+});
 
 describe('Inspector Project Settings header (upstream #526)', () => {
   it('renders the clapperboard title with the duration at the right', () => {
@@ -84,24 +141,36 @@ describe('Inspector Project Settings header (upstream #526)', () => {
     expect(frameRateIndex).toBeLessThan(aspectIndex);
   });
 
-  it('keeps the separate Project and Settings blocks out of every branch', () => {
-    expect(source).not.toContain('title="Project"');
-    expect(source).not.toContain('title="Settings"');
-    expect(source).toContain('<InspectorSection title="Canvas">');
+  it('shows the Project Settings header only with no selection', () => {
+    const html = renderInspector();
+
+    expect(html).toContain('data-project-settings-header');
+    expect(html).toContain('Project Settings');
+    // The no-selection duration sits in the header (empty timeline: 0.0 s),
+    // and the preserved project Name row is inside Canvas.
+    expect(html).toContain('0.0 s');
+    expect(html.indexOf('Project Settings')).toBeLessThan(html.indexOf('Canvas'));
+    expect(html).toContain('My Project');
+    expect(html).toContain('id="project-quality"');
+    expect(html).toContain('id="project-fps"');
+    expect(html).toContain('id="project-aspect"');
+    // The separate Project/Settings blocks and the clip header are gone here.
+    expect(html).not.toContain('>Project<');
+    expect(html).not.toContain('>Settings<');
+    expect(html).not.toContain('>Inspector</h2>');
   });
 
-  it('shows the header only in the no-selection branch', () => {
-    const clipBranchIndex = source.indexOf('const isAudio');
-    const headerIndex = source.indexOf('<ProjectSettingsHeader');
-    expect(headerIndex).toBeGreaterThan(-1);
-    expect(headerIndex).toBeLessThan(clipBranchIndex);
-    expect(source.indexOf('<ProjectSettingsHeader', headerIndex + 1)).toBe(-1);
-    // The duration in the header is the no-selection branch's own value.
-    expect(source.slice(headerIndex, clipBranchIndex)).toContain('projectDurationFrames');
-  });
+  it('keeps the clip-selected Inspector header and hides Project Settings', () => {
+    state.clips = [titleClip()];
+    state.selectedIds = new Set(['clip-1']);
 
-  it('leaves the clip-selected header as it was', () => {
-    expect(source).toContain('capitalize">{clip.type}');
-    expect(source).toContain('>Inspector</h2>');
+    const html = renderInspector();
+
+    expect(html).toContain('>Inspector</h2>');
+    expect(html).toContain('capitalize');
+    expect(html).toContain('>title<');
+    expect(html).toContain('Title 1');
+    expect(html).not.toContain('data-project-settings-header');
+    expect(html).not.toContain('Project Settings');
   });
 });
