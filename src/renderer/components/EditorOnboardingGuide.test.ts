@@ -1,11 +1,14 @@
 /**
- * EditorOnboardingGuide show-once gating (upstream PRs #456/#458).
+ * EditorOnboardingGuide show-once gating and spotlight geometry (upstream
+ * PRs #456/#458).
  *
  * The guide appears only after a project is open and the welcome tour is
  * done or skipped, and dismissal persists to the same localStorage contract
- * the welcome tour uses. These tests pin the decision and the rendered
- * first step; there is no DOM in this environment, so click paths are
- * covered by the shared dismiss helper they all call.
+ * the welcome tour uses. The spotlight half ports upstream's TourOverlay
+ * placement and frame guards as pure geometry, so anchor tracking on a
+ * layout change is pinned at the rect level: there is no DOM in this
+ * environment, so click and focus paths are covered by the shared helpers
+ * they call (dismissal, sequencing, and the Tab trap wrap).
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,16 +16,29 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { WELCOME_TOUR_STORAGE_KEY } from './OnboardingTour';
 
-// The guide reads project-open from the store. A tiny stand-in makes that
-// the test's input, the same approach CommandPalette.test.ts uses for the
-// UI store.
+// The guide reads project-open from the project store and panel visibility
+// from the UI store. Tiny stand-ins make those the tests' inputs, the same
+// approach CommandPalette.test.ts uses for the UI store.
 const projectState = vi.hoisted(() => ({ isLoaded: true }));
+const uiState = vi.hoisted(() => ({
+  panels: { media: true, inspector: true, agent: true, export: false },
+  detached: [] as string[],
+  groups: [] as string[][],
+  togglePanel: vi.fn(),
+}));
 
 vi.mock('../store/project', () => {
   const useProjectStore = (selector: (state: typeof projectState) => unknown) =>
     selector(projectState);
   useProjectStore.getState = () => projectState;
   return { useProjectStore };
+});
+
+vi.mock('../store/ui', () => {
+  const useUiStore = (selector: (state: typeof uiState) => unknown) =>
+    selector(uiState);
+  useUiStore.getState = () => uiState;
+  return { useUiStore };
 });
 
 const {
@@ -32,6 +48,13 @@ const {
   dismissEditorGuide,
   isEditorGuideDismissed,
   shouldShowEditorGuide,
+  guideAnchorSelector,
+  hostPanelForTarget,
+  usableGuideRect,
+  spotlightRingRect,
+  placeGuideCard,
+  guideIndexAfter,
+  guideFocusTrapIndex,
 } = await import('./EditorOnboardingGuide');
 
 type StorageStub = {
@@ -79,14 +102,15 @@ describe('shouldShowEditorGuide', () => {
 });
 
 describe('EditorOnboardingGuide rendering', () => {
-  it('renders the first step once a project is open and the welcome tour is done', () => {
+  it('renders the first spotlight step once a project is open and the welcome tour is done', () => {
     backing.set(WELCOME_TOUR_STORAGE_KEY, '1');
     const html = renderGuide();
     expect(html).toContain('aria-label="Editor guide"');
-    expect(html).toContain('Step 1 of 3');
-    expect(html).toContain('Timeline');
+    expect(html).toContain('Step 1 of 6');
+    expect(html).toContain('Media panel');
     expect(html).toContain('Skip tour');
     expect(html).toContain('Next');
+    expect(html).toContain('data-editor-guide-step="media"');
   });
 
   it('stays hidden while the welcome tour has not been done or skipped', () => {
@@ -105,13 +129,136 @@ describe('EditorOnboardingGuide rendering', () => {
     expect(renderGuide()).toBe('');
   });
 
-  it('covers timeline basics and Agent basics across its steps', () => {
+  it('spotlights the existing panels in upstream panel order, with the import element after Media', () => {
+    expect(EDITOR_GUIDE_STEPS.map((s) => s.target)).toEqual([
+      'media', 'import', 'preview', 'timeline', 'inspector', 'agent',
+    ]);
     const titles = EDITOR_GUIDE_STEPS.map((s) => s.title);
     expect(titles).toContain('Timeline');
-    expect(titles.some((t) => t.includes('Agent'))).toBe(true);
+    expect(titles.some((t) => t.includes('agent'))).toBe(true);
     const body = EDITOR_GUIDE_STEPS.map((s) => s.body).join(' ');
     expect(body).toContain('Space');
     expect(body).toContain('Ctrl+Z');
+    expect(body).toContain('drag and drop');
+  });
+
+  it('does not promise surfaces this editor does not have', () => {
+    const body = EDITOR_GUIDE_STEPS.map((s) => s.body).join(' ');
+    // No sign-in flow here (#458 remains unported), no copy-paste import,
+    // and no generation panel (Generate opens a dialog).
+    expect(body).not.toContain('sign');
+    expect(body).not.toContain('copy-paste');
+    expect(body).toContain('connect a provider');
+  });
+});
+
+describe('guide anchors and host panels', () => {
+  it('anchors each panel to its own content wrapper, wherever it is grouped', () => {
+    // Panel wrappers carry data-tour-anchor in App's regions, so a panel
+    // grouped under another region still spotlights only itself.
+    expect(guideAnchorSelector('media')).toBe('[data-tour-anchor="media"]');
+    expect(guideAnchorSelector('inspector')).toBe('[data-tour-anchor="inspector"]');
+    expect(guideAnchorSelector('agent')).toBe('[data-tour-anchor="agent"]');
+    expect(guideAnchorSelector('import')).toBe('[data-tour-anchor="import"]');
+    expect(guideAnchorSelector('preview')).toBe('[data-tour-anchor="preview"]');
+    expect(guideAnchorSelector('timeline')).toBe('[data-tour-anchor="timeline"]');
+  });
+
+  it('prepares only the panels the UI store owns; Preview and Timeline are always mounted', () => {
+    expect(hostPanelForTarget('media')).toBe('media');
+    expect(hostPanelForTarget('import')).toBe('media');
+    expect(hostPanelForTarget('inspector')).toBe('inspector');
+    expect(hostPanelForTarget('agent')).toBe('agent');
+    expect(hostPanelForTarget('preview')).toBeNull();
+    expect(hostPanelForTarget('timeline')).toBeNull();
+  });
+});
+
+describe('spotlight rect math', () => {
+  it('rejects degenerate frames the way upstream rejects sub-1px views', () => {
+    expect(usableGuideRect(null)).toBe(false);
+    expect(usableGuideRect({ x: 0, y: 0, width: 1, height: 10 })).toBe(false);
+    expect(usableGuideRect({ x: 0, y: 0, width: 10, height: 1 })).toBe(false);
+    expect(usableGuideRect({ x: 0, y: 0, width: Number.NaN, height: 10 })).toBe(false);
+    expect(usableGuideRect({ x: 5, y: 5, width: 2, height: 2 })).toBe(true);
+  });
+
+  it('grows the ring by its padding and clamps it to the viewport', () => {
+    const viewport = { width: 1000, height: 800 };
+    expect(spotlightRingRect({ x: 100, y: 50, width: 200, height: 80 }, viewport))
+      .toEqual({ x: 96, y: 46, width: 208, height: 88 });
+    // A panel bleeding off the top-left corner stops at the edge.
+    expect(spotlightRingRect({ x: 2, y: 2, width: 100, height: 50 }, viewport))
+      .toEqual({ x: 0, y: 0, width: 106, height: 56 });
+    // ... and so does one bleeding off the bottom-right.
+    expect(spotlightRingRect({ x: 950, y: 760, width: 100, height: 80 }, viewport))
+      .toEqual({ x: 946, y: 756, width: 54, height: 44 });
+  });
+
+  it('places the card right of the frame when there is room, centred on it vertically', () => {
+    expect(placeGuideCard({
+      rect: { x: 100, y: 100, width: 200, height: 300 },
+      viewport: { width: 1600, height: 1000 },
+    })).toEqual({ x: 316, y: 140 });
+  });
+
+  it('places the card left of the frame when the right side is short of room', () => {
+    expect(placeGuideCard({
+      rect: { x: 1300, y: 100, width: 200, height: 300 },
+      viewport: { width: 1600, height: 1000 },
+    })).toEqual({ x: 964, y: 140 });
+  });
+
+  it('places the card below a wide frame that leaves no side room', () => {
+    expect(placeGuideCard({
+      rect: { x: 300, y: 100, width: 1000, height: 600 },
+      viewport: { width: 1600, height: 1000 },
+    })).toEqual({ x: 640, y: 716 });
+  });
+
+  it('places the card above a wide frame that leaves room above', () => {
+    expect(placeGuideCard({
+      rect: { x: 300, y: 600, width: 1000, height: 300 },
+      viewport: { width: 1600, height: 1000 },
+    })).toEqual({ x: 640, y: 364 });
+  });
+
+  it('centres the card when the anchor has no usable frame', () => {
+    expect(placeGuideCard({ rect: null, viewport: { width: 1600, height: 1000 } }))
+      .toEqual({ x: 640, y: 390 });
+    expect(placeGuideCard({
+      rect: { x: 0, y: 0, width: 0, height: 0 },
+      viewport: { width: 1024, height: 680 },
+    })).toEqual({ x: 352, y: 230 });
+  });
+
+  it('keeps the card on screen at the small matrix size', () => {
+    // Frame mid-height above the margin: the card clamps to the top margin.
+    expect(placeGuideCard({
+      rect: { x: 40, y: 0, width: 200, height: 100 },
+      viewport: { width: 1024, height: 680 },
+    })).toEqual({ x: 256, y: 16 });
+  });
+});
+
+describe('step sequencing and focus trap', () => {
+  it('advances, backs, and closes past the last step', () => {
+    expect(guideIndexAfter(0, 'next', 6)).toBe(1);
+    expect(guideIndexAfter(4, 'next', 6)).toBe(5);
+    expect(guideIndexAfter(5, 'next', 6)).toBeNull();
+    expect(guideIndexAfter(3, 'back', 6)).toBe(2);
+    expect(guideIndexAfter(1, 'back', 6)).toBe(0);
+    expect(guideIndexAfter(0, 'back', 6)).toBe(0);
+    expect(guideIndexAfter(0, 'next', 0)).toBeNull();
+  });
+
+  it('wraps Tab at both ends of the card and leaves middle movement alone', () => {
+    expect(guideFocusTrapIndex({ activeIndex: 2, focusableCount: 3, shiftKey: false })).toBe(0);
+    expect(guideFocusTrapIndex({ activeIndex: 0, focusableCount: 3, shiftKey: true })).toBe(2);
+    expect(guideFocusTrapIndex({ activeIndex: 1, focusableCount: 3, shiftKey: false })).toBeNull();
+    expect(guideFocusTrapIndex({ activeIndex: 1, focusableCount: 3, shiftKey: true })).toBeNull();
+    expect(guideFocusTrapIndex({ activeIndex: -1, focusableCount: 3, shiftKey: false })).toBeNull();
+    expect(guideFocusTrapIndex({ activeIndex: 0, focusableCount: 0, shiftKey: false })).toBeNull();
   });
 });
 
