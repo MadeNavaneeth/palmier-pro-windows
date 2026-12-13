@@ -9,7 +9,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/shallow';
-import { Pipette } from 'lucide-react';
+import { Film, Image as ImageIcon, Music2, Pipette } from 'lucide-react';
 import { useTimelineStore, type SilenceRemovalOutcome } from '../store/timeline';
 import { deferredSelectionIds, primarySelectedClip, selectedRegion } from '../lib/selection';
 import { timelineExtent } from '../../shared/editor/edit-points';
@@ -155,7 +155,8 @@ import {
   noiseReductionOf,
 } from '../../shared/audio/denoise';
 import { linearToDb } from '../../shared/audio/normalize';
-import type { Clip } from '../../shared/types/project';
+import type { Clip, MediaAsset } from '../../shared/types/project';
+import { mediaAssetInfoRows, mediaAssetProvenance } from '../lib/media-asset-info';
 import type { EditorController } from '../../shared/editor/controller';
 import {
   ASPECT_PRESETS,
@@ -191,6 +192,10 @@ export function Inspector() {
     selectedRegion(s).length === 0 ? timelineExtent(s.project.timeline.clips) : -1,
   );
   const projectName = useProjectStore((s) => s.name);
+  // Media-library selection (upstream PR #491): with no clip selected, a
+  // single selected asset takes the panel over from the project view,
+  // matching upstream's clip -> asset -> project precedence.
+  const mediaSelectedIds = useMediaPanelStore((s) => s.selection.selectedIds);
 
   const [silenceStatus, setSilenceStatus] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
@@ -255,19 +260,27 @@ export function Inspector() {
     }
 
     return (
-      <div className="flex flex-1 flex-col overflow-y-auto">
-        <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
-          Inspector
+      <MediaAssetInspector
+        assetId={
+          selectedClipIds.size === 0 && mediaSelectedIds.length === 1
+            ? mediaSelectedIds[0]
+            : null
+        }
+      >
+        <div className="flex flex-1 flex-col overflow-y-auto">
+          <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
+            Inspector
+          </div>
+          <InspectorSection title="Project">
+            <InspectorValue label="Name" value={projectName} />
+            <InspectorValue
+              label="Duration"
+              value={`${(projectDurationFrames / fps).toFixed(1)} s`}
+            />
+          </InspectorSection>
+          <ProjectSettingsSection />
         </div>
-        <InspectorSection title="Project">
-          <InspectorValue label="Name" value={projectName} />
-          <InspectorValue
-            label="Duration"
-            value={`${(projectDurationFrames / fps).toFixed(1)} s`}
-          />
-        </InspectorSection>
-        <ProjectSettingsSection />
-      </div>
+      </MediaAssetInspector>
     );
   }
 
@@ -3635,11 +3648,96 @@ export function GenerationInfo({ clipId }: { clipId: string }) {
     </div>
   );
 }
+
+/**
+ * Selected media asset panel (upstream PR #491): with no clip selected and
+ * exactly one library asset selected, the Inspector shows that asset --
+ * a compact identity header, the file-info rows upstream puts in its Info
+ * popover, and the generation provenance the model carries. Shown inline
+ * rather than in a popover (see lib/media-asset-info.ts); the AI-edit
+ * action tiles upstream prioritises here have no Windows asset actions to
+ * run, so none are presented. Falls back to the project view (children)
+ * when the selected id no longer resolves to an asset.
+ */
+function MediaAssetInspector({
+  assetId,
+  children,
+}: {
+  assetId: string | null;
+  children: React.ReactNode;
+}) {
+  const asset = useTimelineStore((s) =>
+    assetId ? s.project.media.find((m) => m.id === assetId) : undefined,
+  );
+  const fps = useTimelineStore((s) => s.project.settings.fps);
+
+  if (!asset) return <>{children}</>;
+
+  return (
+    <div className="flex flex-1 flex-col overflow-y-auto">
+      <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
+        Inspector
+      </div>
+      <MediaAssetInfo asset={asset} fps={fps} />
+    </div>
+  );
+}
+
+/** Identity header, file rows and provenance for one media asset. */
+export function MediaAssetInfo({ asset, fps }: { asset: MediaAsset; fps: number }) {
+  const TypeIcon =
+    asset.type === 'video' ? Film : asset.type === 'audio' ? Music2 : ImageIcon;
+  const provenance = mediaAssetProvenance(asset);
+
+  return (
+    <>
+      <div className="flex items-center gap-2 px-3 pt-3">
+        <TypeIcon className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden />
+        <span className="truncate text-xs text-text-primary" title={asset.filename}>
+          {asset.filename}
+        </span>
+        <span className="ml-auto shrink-0 text-[10px] capitalize text-text-muted">
+          {asset.type}
+        </span>
+      </div>
+
+      <InspectorSection title="File">
+        {mediaAssetInfoRows(asset, fps).map((row) => (
+          <InspectorValue key={row.label} label={row.label} value={row.value} />
+        ))}
+      </InspectorSection>
+
+      {provenance && (
+        <InspectorSection title="Generated">
+          <InspectorValue label="Model" value={provenance.modelLine} />
+          {typeof provenance.costCredits === 'number' && (
+            <InspectorValue label="Cost" value={provenance.costCredits + ' cr'} />
+          )}
+          {provenance.referenceName && (
+            <div className="flex items-center gap-3 text-[10px]">
+              <span className="text-text-muted">Reference</span>
+              <span
+                className="ml-auto max-w-[190px] truncate text-right text-text-secondary"
+                title={provenance.referencePath}
+              >
+                {provenance.referenceName}
+              </span>
+            </div>
+          )}
+        </InspectorSection>
+      )}
+    </>
+  );
+}
+
 function InspectorValue({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center gap-3 text-[10px]">
       <span className="text-text-muted">{label}</span>
-      <span className="ml-auto max-w-[190px] truncate text-right text-text-secondary">
+      <span
+        className="ml-auto max-w-[190px] truncate text-right text-text-secondary"
+        title={value}
+      >
         {value}
       </span>
     </div>
