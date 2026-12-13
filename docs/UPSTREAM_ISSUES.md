@@ -6,8 +6,8 @@ Every open issue captured in
 the high-priority ledger live in [`UPSTREAM_PARITY.md`](./UPSTREAM_PARITY.md);
 this file is the exhaustive per-issue record.
 
-- Upstream baseline: `23ea3053ec9e059ce5c4ad1cbd95a6aab4365df2` (v1.0.1 appcast, 2026-12-07; source development retired via PR #578, and this baseline is another `appcast.xml`-only move)
-- Open issues captured: 72
+- Upstream baseline: `67ccd2cf03731d0f40c9210aa39c86119ba8a662` (v1.0.5 appcast, 2026-12-12; source development retired via PR #578, and this baseline is another `appcast.xml`-only move)
+- Open issues captured: 73
 - Triage date: 2026-12-08 (baseline moved `2b62304` -> `23ea305`, `appcast.xml` only (v1.0.1 appcast and a critical-update marker), no source or PR movement and no new issues; #593 was closed upstream, so the open-issue count fell 73 -> 72 and its Planned row is retained like #167, so no dispositions changed). Previous pass 2026-12-06 (baseline moved `64b55e3` -> `2b62304`, `appcast.xml` only, no source, issue, or PR movement except #39's updated stamp, so no dispositions changed). Previous pass 2026-12-05 (baseline moved `eeafde2` -> `64b55e3`, `appcast.xml` only, no source or PR movement; added the ten issues filed against the closed-source 0.12.x app: #581, #583-#587, #589, #592-#594). Previous pass 2026-09-26 (baseline bumped to `eeafde2` — a one-commit, one-file change touching only `appcast.xml` for the v0.10.1 release, with no source, issue, or PR movement, so no dispositions changed; previous pass 2026-09-24 added #580; previous pass 2026-09-19 added #579 and #48; previous pass 2026-09-06 added #573, #574, #577 — the first issues filed against the closed-source upstream, so they can no longer be clarified there; previous pass 2026-08-27 against v0.7.6, before that 2026-07-31 at `8d5648d8`, 51 issues)
 
 ## Dispositions
@@ -28,10 +28,10 @@ this file is the exhaustive per-issue record.
 | Planned | 3 |
 | Different by design | 5 |
 | N/A platform | 13 |
-| Needs investigation | 7 |
-| **Total** | **74** |
+| Needs investigation | 8 |
+| **Total** | **75** |
 
-The total counts the 74 rows in the complete disposition table (72 open issues plus the retained #167 Implemented row and #593 Planned row, both closed upstream), so it is two more than the snapshot's open-issue count.
+The total counts the 75 rows in the complete disposition table (73 open issues plus the retained #167 Implemented row and #593 Planned row, both closed upstream), so it is two more than the snapshot's open-issue count.
 
 Three issues filed after upstream retired public development (#573, #574, #577)
 are title-only reports that can no longer be clarified upstream. #573 was
@@ -175,6 +175,7 @@ Ordered by issue number.
 | [#592](https://github.com/palmier-io/palmier-pro/issues/592) | Sped-up speech sounds noisy in exports since 0.12.0 | Different by design | Same reasoning as #581: this port applies clip speed with FFmpeg `atempo` (`src/main/media/export-args.ts:154-160`), which the reporter identifies as clean on the same source. |
 | [#593](https://github.com/palmier-io/palmier-pro/issues/593) | [docs] Consider documenting optional official Kling MCP alongside Palmier | Planned | Docs-only suggestion. The port's MCP documentation is agent-focused and has no third-party MCP section yet. |
 | [#594](https://github.com/palmier-io/palmier-pro/issues/594) | Export: audio crackles / discontinuities when project frame rate is 29.97 | Needs investigation | Filed 2026-11-27 against 0.12.1, after source retirement. The Windows export graph is independent and has no 29.97 HEVC/AAC regression test. |
+| [#595](https://github.com/palmier-io/palmier-pro/issues/595) | FCPXML export: Sony timecode offset, per-clip compounds, missing primary storyline, alias paths, unitless volume | Needs investigation | Filed 2026-12-12 against 1.0.4, after source retirement. Windows FCPXML export exists (shared/fcpxml/exporter.ts); one sub-item does not transfer — its exporter already writes the dB unit on adjust-volume (adjust.test.ts). Primary-storyline structure, per-clip compounds, Sony rtmd timecode and alias-path resolution are not yet verified against this exporter, so no sub-item is claimed fixed or reproduced here. |
 
 ## Implementation notes
 
