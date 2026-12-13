@@ -220,6 +220,7 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
     // properties by stylesheet order, not class order, so listing it in the base
     // string as well would make the winner depend on build output.
     <section
+      data-tour-anchor="timeline"
       className={`flex flex-col overflow-hidden bg-surface-1 ${
         fill ? 'min-h-0 flex-1' : 'min-h-[160px] shrink-0'
       }`}
