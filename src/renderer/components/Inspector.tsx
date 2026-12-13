@@ -9,7 +9,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/shallow';
-import { Film, Image as ImageIcon, Music2, Pipette } from 'lucide-react';
+import { Clapperboard, Film, Image as ImageIcon, Music2, Pipette } from 'lucide-react';
 import { useTimelineStore, type SilenceRemovalOutcome } from '../store/timeline';
 import { deferredSelectionIds, primarySelectedClip, selectedRegion } from '../lib/selection';
 import { timelineExtent } from '../../shared/editor/edit-points';
@@ -271,17 +271,17 @@ export function Inspector() {
         }
       >
         <div className="flex flex-1 flex-col overflow-y-auto">
-          <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
-            {t('Inspector')}
-          </div>
-          <InspectorSection title={t('Project')}>
+          {/* Upstream PR #526: the clapperboard Project Settings header carries
+              the duration at the right over one Canvas group, replacing the
+              separate Project and Settings blocks. The project Name row stays
+              inside Canvas: upstream dropped its Name/Path rows, but Windows
+              shows the project name nowhere else. */}
+          <ProjectSettingsHeader
+            durationLabel={`${(projectDurationFrames / fps).toFixed(1)} s`}
+          />
+          <ProjectSettingsSection>
             <InspectorValue label={t('Name')} value={projectName} />
-            <InspectorValue
-              label={t('Duration')}
-              value={`${(projectDurationFrames / fps).toFixed(1)} s`}
-            />
-          </InspectorSection>
-          <ProjectSettingsSection />
+          </ProjectSettingsSection>
         </div>
       </MediaAssetInspector>
     );
@@ -3233,6 +3233,25 @@ function MultiClipInspector() {
 }
 
 /**
+ * The no-selection Inspector header (upstream PR #526): the clapperboard icon
+ * and "Project Settings" title on the left, the project duration at the right.
+ * Upstream uses the SF Symbol "movieclapper"; lucide's Clapperboard is the
+ * same symbol in the Windows icon set. The strings match upstream's
+ * localization catalog keys verbatim ("Project Settings", "Canvas").
+ */
+export function ProjectSettingsHeader({ durationLabel }: { durationLabel: string }) {
+  return (
+    <div className="panel-header flex items-center gap-2 px-3" data-project-settings-header>
+      <Clapperboard aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+      <h2 className="truncate text-[11px] font-medium text-text-secondary">Project Settings</h2>
+      <span className="ml-auto shrink-0 text-[10px] text-text-muted tabular-nums">
+        {durationLabel}
+      </span>
+    </div>
+  );
+}
+
+/**
  * Editable project settings: resolution, frame rate and aspect ratio
  * (upstream PR #417).
  *
@@ -3241,7 +3260,7 @@ function MultiClipInspector() {
  * the ratio. Every change is one undoable edit and re-fits existing clips, so
  * preview and export follow the new canvas.
  */
-function ProjectSettingsSection() {
+export function ProjectSettingsSection({ children }: { children?: React.ReactNode }) {
   const t = useTranslation();
   const settings = useTimelineStore((s) => s.project.settings);
   const applyProjectSettings = useTimelineStore((s) => s.applyProjectSettings);
@@ -3279,7 +3298,8 @@ function ProjectSettingsSection() {
 
   return (
     <>
-      <InspectorSection title={t('Settings')}>
+      <InspectorSection title="Canvas">
+        {children}
         <div className="flex items-center gap-3 text-[10px]">
           <label htmlFor="project-quality" className="text-text-muted">
             {t('Resolution')}
