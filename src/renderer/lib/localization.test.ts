@@ -204,6 +204,11 @@ describe('language preference persistence', () => {
     expect(MESSAGES.fr['Video codec']).toBeUndefined();
     expect(html).toContain('Video codec');
     expect(html).toContain('FPS');
+    // Lang metadata follows the catalog that supplied each label.
+    expect(html).toMatch(/lang="fr"[^>]*>Fichier<|lang="fr"[^>]*>File</);
+    expect(html).toMatch(/lang="fr"[^>]*>Type</);
+    expect(html).toMatch(/lang="en"[^>]*>Video codec</);
+    expect(html).toMatch(/lang="en"[^>]*>FPS</);
   });
   it('treats unavailable storage as following the system instead of throwing', async () => {
     removeWindow();
