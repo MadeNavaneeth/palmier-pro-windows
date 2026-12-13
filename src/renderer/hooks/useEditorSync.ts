@@ -414,11 +414,14 @@ export interface EditorSync {
   dispose: () => void;
   /**
    * Push the armed local snapshot now instead of waiting out the debounce,
-   * and settle when main has acknowledged it (or when there is nothing to
-   * send). Callers dispatching work that main resolves against its mirror
-   * (the Index Transcribe track index, PR #185) must flush first, or main
-   * silently resolves against the pre-edit timeline. A staged drag frame is
-   * never sent: the gesture's closing commit re-arms the push instead.
+   * then keep going until main holds the current snapshot: an edit made
+   * while the flush waits is sent too, and an earlier refused send is
+   * retried rather than left for the next edit. Resolves when main has
+   * acknowledged it, or when there is nothing to send. Callers dispatching
+   * work that main resolves against its mirror (the Index Transcribe track
+   * index, PR #185) must flush first, or main silently resolves against the
+   * pre-edit timeline. A staged drag frame is never sent: the gesture's
+   * closing commit re-arms the push instead.
    */
   flushPending: () => Promise<void>;
   /**
@@ -1229,16 +1232,40 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       clearTimeout(pushTimer);
       pushTimer = null;
     }
-    const pending = pendingLocal;
-    if (!pending) {
+    // Resolve only once main holds the snapshot the caller will read. The
+    // loop waits out any send already in flight, sends what is armed, and
+    // repeats when an edit lands while that send waits - otherwise the
+    // caller would resolve a track against state main never received.
+    for (;;) {
       await transmissionChain;
+      if (disposed) return;
+      const pending = pendingLocal;
+      if (pending) {
+        // Same staged-frame rule as the debounce timer: a frame the user
+        // is still dragging towards is not state anyone may hold. The
+        // gesture's closing commit re-arms the push, so resolving here
+        // loses nothing.
+        if (useTimelineStore.getState().isGestureFrameStaged()) return;
+        await sendPending(pending);
+        continue;
+      }
+      const json = controller.serialize();
+      if (!mirror.needsPush(json)) {
+        // Main already holds the current snapshot, so an earlier refusal's
+        // marker no longer describes anything unsent.
+        if (hasUnsentLocalEdit()) unsentLocalEpoch = undefined;
+        return;
+      }
+      if (useTimelineStore.getState().isGestureFrameStaged()) return;
+      // Nothing is armed but main lacks this snapshot: a refused send left
+      // its epoch unsent and no edit is coming to retry it. Send it now and
+      // resolve either way; a second refusal keeps the marker for the next
+      // edit, exactly as the debounce path leaves it.
+      const retry: PendingLocalSync = { json };
+      pendingLocal = retry;
+      await pushToMain(json, retry);
       return;
     }
-    // Same staged-frame rule as the debounce timer: a frame the user is
-    // still dragging towards is not state anyone may hold. The gesture's
-    // closing commit re-arms the push, so resolving here loses nothing.
-    if (useTimelineStore.getState().isGestureFrameStaged()) return;
-    await sendPending(pending);
   }
 
   // renderer -> main: mirror authoritative state.

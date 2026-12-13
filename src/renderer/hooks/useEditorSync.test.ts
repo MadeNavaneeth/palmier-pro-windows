@@ -2277,5 +2277,69 @@ describe('flushPending (await the armed mirror push, PR #185)', () => {
     expect(window.pushes).toHaveLength(0);
     window.sync.dispose();
   });
+
+  it('retries a snapshot whose earlier send was refused', async () => {
+    let refuseNext = false;
+    let sequence = 0;
+    const window = mount({
+      pull: async () => projectWithWork('Pre-reload work'),
+      reply: async () => {
+        if (refuseNext) {
+          refuseNext = false;
+          return { success: false };
+        }
+        sequence += 1;
+        return { success: true, sequence };
+      },
+    });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    refuseNext = true;
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    // The debounce push was refused: main still holds the pre-edit project.
+    expect(window.pushes).toHaveLength(1);
+
+    await window.sync.flushPending();
+
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[1]).timeline.clips).toHaveLength(2);
+    // Main holds it now, so the next flush sends nothing.
+    await window.sync.flushPending();
+    expect(window.pushes).toHaveLength(2);
+    window.sync.dispose();
+  });
+
+  it('also sends a snapshot armed while the flush waits on main', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let sequence = 0;
+    const window = mount({
+      pull: async () => projectWithWork('Pre-reload work'),
+      reply: async () => {
+        sequence += 1;
+        if (sequence === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { success: true, sequence };
+      },
+    });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    const flushing = window.sync.flushPending();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(window.pushes).toHaveLength(1);
+
+    // An edit lands while the first send is still unacknowledged.
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 300 });
+    releaseFirst!();
+    await flushing;
+
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[1]).timeline.clips).toHaveLength(3);
+    window.sync.dispose();
+  });
 });
 
