@@ -7,7 +7,10 @@
  * session's current project.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { registerMediaSelectionSyncHandlers } from './media-selection-sync';
+import {
+  registerMediaSelectionSyncHandlers,
+  republishMediaSelection,
+} from './media-selection-sync';
 import {
   addWindow,
   createSession,
@@ -161,6 +164,49 @@ describe('media selection sync', () => {
     projectWithMedia(session, ['b']);
 
     expect(getSelection(1)).toEqual(['b']);
+  });
+
+  it('holds a selection naming media the project mirror has not received yet', () => {
+    const session = createSession();
+    projectWithMedia(session, ['a']);
+    const main = fakeWindow(1);
+    const detached = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, detached);
+
+    // An import is selected inside the renderer's push debounce: the id is
+    // real in that window but main's mirror cannot carry it yet, so it is
+    // remembered without being broadcast.
+    expect(setSelection(1, ['imported'])).toEqual({ ok: true, changed: false });
+    expect(detached.sent).toEqual([]);
+    expect(getSelection(2)).toEqual([]);
+
+    // The debounced snapshot lands; editor-sync re-publishes the selection.
+    projectWithMedia(session, ['a', 'imported']);
+    republishMediaSelection(session);
+
+    expect(detached.sent).toEqual([
+      { channel: 'media:selection-changed', payload: ['imported'] },
+    ]);
+    expect(getSelection(2)).toEqual(['imported']);
+  });
+
+  it('keeps a filtered selection in its reported order as ids become known', () => {
+    const session = createSession();
+    projectWithMedia(session, ['a']);
+    const main = fakeWindow(1);
+    const detached = fakeWindow(2);
+    addWindow(session.id, main);
+    addWindow(session.id, detached);
+
+    setSelection(1, ['late', 'a']);
+    projectWithMedia(session, ['a', 'late']);
+    republishMediaSelection(session);
+
+    expect(detached.sent).toEqual([
+      { channel: 'media:selection-changed', payload: ['a'] },
+      { channel: 'media:selection-changed', payload: ['late', 'a'] },
+    ]);
   });
 
   it('reports the no-session refusal for an unknown sender', () => {
