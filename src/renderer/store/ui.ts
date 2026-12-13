@@ -444,8 +444,16 @@ export const useUiStore = create<UiState>((set) => ({
     }),
 
   togglePanel: (panel) =>
-    set((state) => {
-      const next = { ...state.panels, [panel]: !state.panels[panel] };
+    set(() => {
+      // Base the flip on the stored layout, not only this window's state:
+      // windows share local storage, so another window may have saved an
+      // unrelated panel flag since this one loaded. Writing this window's
+      // stale copy back would silently revert that save (the onboarding
+      // tour's panel preparation is one such automatic write). Storage is
+      // write-through on every toggle, so the stored value is this
+      // window's last saved layout or a fresher one from another window.
+      const stored = loadPanels();
+      const next = { ...stored, [panel]: !stored[panel] };
       savePanels(next);
       return { panels: next };
     }),

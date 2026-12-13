@@ -106,6 +106,23 @@ describe('panel persistence', () => {
     });
   });
 
+  it('preserves panel flags another window saved after this one loaded', async () => {
+    // Windows share local storage. If window B hides Export after window A
+    // loaded its layout, A's next toggle (the onboarding tour's panel
+    // preparation is one automatic write) must not write A's stale Export
+    // flag back over B's save.
+    const storage = installStorage();
+    const useUiStore = await loadStore();
+
+    storage.set(STORAGE_KEY, JSON.stringify({ media: true, inspector: true, agent: false, export: true }));
+    useUiStore.getState().togglePanel('agent');
+
+    expect(useUiStore.getState().panels).toEqual({
+      media: true, inspector: true, agent: true, export: true,
+    });
+    expect(JSON.parse(storage.get(STORAGE_KEY)!).export).toBe(true);
+  });
+
   it('restores a saved layout', async () => {
     installStorage({
       [STORAGE_KEY]: JSON.stringify({ media: false, inspector: false, agent: true }),
