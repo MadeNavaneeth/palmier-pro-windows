@@ -212,6 +212,22 @@ describe('message catalogs', () => {
       'Save',
       'Cancel',
       'Copied',
+      'Media',
+      'Index',
+      'Captions',
+      'Audio',
+      'Import',
+      'Search',
+      'Library',
+      'Delete',
+      'Rename',
+      'Preview',
+      'Remove',
+      'Default',
+      'Close gaps',
+      'Transcribing…',
+      'Downloading…',
+      'Source',
     ];
     for (const locale of SUPPORTED_LOCALES) {
       for (const key of imported) {
