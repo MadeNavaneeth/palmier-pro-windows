@@ -204,6 +204,55 @@ export function pruneMediaSelection(
   return normalize(state, orderedIds);
 }
 
+/**
+ * Narrow an untrusted media-selection payload (cross-window sync, detached
+ * Inspector) to asset ids, or null when the shape is wrong. Strict like the
+ * detached-window project narrow: one non-string or blank entry rejects the
+ * whole payload rather than silently dropping part of someone's selection.
+ * Duplicates collapse, order is preserved.
+ */
+export function narrowMediaSelectionIds(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string' || item.length === 0) return null;
+    if (!seen.has(item)) {
+      seen.add(item);
+      ids.push(item);
+    }
+  }
+  return ids;
+}
+
+/** Whether two selected-id lists are the same selection, order included. */
+export function mediaSelectionIdsEqual(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
+/**
+ * Adopt a selection made in another window of the same session (the detached
+ * Inspector following the main window's MediaBin, upstream PR #491 follow-up).
+ * The adopting window's visible order is not the sender's -- a detached
+ * Inspector has no grid at all -- so unlike the visible-order normalize this
+ * keeps the sender's ids and order as-is, re-derives the anchor (kept when
+ * still selected), and never scrolls this window's grid on someone else's click.
+ */
+export function adoptMediaSelectionIds(
+  state: MediaSelectionState,
+  ids: readonly string[],
+): MediaSelectionState {
+  const selectedIds = [...new Set(ids.filter((id) => id.length > 0))];
+  const anchorId =
+    state.anchorId !== null && selectedIds.includes(state.anchorId)
+      ? state.anchorId
+      : selectedIds[0] ?? null;
+  return { selectedIds, anchorId, scrollTargetId: null };
+}
+
 function normalize(
   state: MediaSelectionState,
   orderedIds: readonly string[],
