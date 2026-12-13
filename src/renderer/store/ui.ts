@@ -17,6 +17,10 @@ import {
   type Appearance,
 } from '../lib/appearance';
 import {
+  narrowLocalePreference,
+  type LocalePreference,
+} from '../../shared/localization/localization';
+import {
   DEFAULT_SHORTCUT_PRESET,
   asShortcutPresetId,
   type ShortcutPresetId,
@@ -55,6 +59,7 @@ const LAYOUT_STORAGE_KEY = 'palmier.layout.preset';
 const SPLITS_STORAGE_KEY = 'palmier.layout.splits';
 const SHORTCUT_PRESET_STORAGE_KEY = 'palmier.shortcuts.preset';
 const APPEARANCE_STORAGE_KEY = 'palmier.ui.appearance';
+const LANGUAGE_STORAGE_KEY = 'palmier.ui.language';
 
 // Re-exported so callers keep importing the panel vocabulary from the store.
 export type { PanelKey, PanelVisibility } from '../../shared/ui/panel-groups';
@@ -106,6 +111,23 @@ function loadAppearance(): Appearance {
 function saveAppearance(appearance: Appearance): void {
   try {
     window.localStorage?.setItem(APPEARANCE_STORAGE_KEY, appearance);
+  } catch {
+    // A full or unavailable storage quota must not break the switch itself.
+  }
+}
+
+/** Persisted language preference, or follow-the-system when unset or unrecognized. */
+function loadLanguagePreference(): LocalePreference {
+  try {
+    return narrowLocalePreference(window.localStorage?.getItem(LANGUAGE_STORAGE_KEY));
+  } catch {
+    return 'system';
+  }
+}
+
+function saveLanguagePreference(preference: LocalePreference): void {
+  try {
+    window.localStorage?.setItem(LANGUAGE_STORAGE_KEY, preference);
   } catch {
     // A full or unavailable storage quota must not break the switch itself.
   }
@@ -330,6 +352,13 @@ interface UiState {
    */
   appearance: Appearance;
   /**
+   * Language preference (upstream PR #431): follow the system languages, or
+   * an explicitly chosen supported locale. Persisted like the appearance,
+   * UI-only, no undo entry. The active locale is derived from this plus the
+   * OS list (see lib/localization), never stored resolved.
+   */
+  languagePreference: LocalePreference;
+  /**
    * Tracks whose keyframe lane stack is open on the timeline (upstream
    * #535-541 remainder).
    *
@@ -377,6 +406,8 @@ interface UiState {
   setShortcutPreset: (preset: ShortcutPresetId) => void;
   /** Switch appearance; the value is narrowed and persisted. */
   setAppearance: (appearance: Appearance) => void;
+  /** Switch language preference; the value is narrowed and persisted. */
+  setLanguagePreference: (preference: LocalePreference) => void;
   /** Open or close one track's keyframe lane stack (session only). */
   toggleKeyframeTrackLanes: (trackId: string) => void;
   /** Publish the caption preview (Captions tab shown), session only. */
@@ -402,6 +433,7 @@ export const useUiStore = create<UiState>((set) => ({
   splits: loadSplits(),
   shortcutPreset: loadShortcutPreset(),
   appearance: loadAppearance(),
+  languagePreference: loadLanguagePreference(),
   expandedKeyframeTrackIds: new Set(),
   captionPreviewEngaged: false,
   captionPreviewEnabled: true,
@@ -534,6 +566,17 @@ export const useUiStore = create<UiState>((set) => ({
       if (next === state.appearance) return {};
       saveAppearance(next);
       return { appearance: next };
+    }),
+
+  setLanguagePreference: (preference) =>
+    set((state) => {
+      // Guarded like setAppearance: narrowing canonicalizes legacy stored
+      // identifiers and degrades anything unrecognized to following the
+      // system, so a bad value cannot persist as the active language.
+      const next = narrowLocalePreference(preference);
+      if (next === state.languagePreference) return {};
+      saveLanguagePreference(next);
+      return { languagePreference: next };
     }),
 
   toggleKeyframeTrackLanes: (trackId) =>
