@@ -212,31 +212,30 @@ pub fn device_lost_message(reason: &str) -> String {
 }
 
 fn create_gpu_state() -> std::result::Result<GpuState, String> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
 
-    let adapter: Adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .ok_or_else(|| "No suitable GPU adapter found".to_string())?;
+    let adapter: Adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("No suitable GPU adapter found: {e}"))?;
 
     let info = adapter.get_info();
     let adapter_name = info.name.clone();
     let backend = format!("{:?}", info.backend);
 
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("palmier-compositor"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("palmier-compositor"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        ..Default::default()
+    }))
     .map_err(|e| format!("Device request failed: {e}"))?;
 
     // Before the pipeline: a device can be lost between here and the first
@@ -278,7 +277,7 @@ fn watch_for_loss(device: &wgpu::Device) -> u64 {
         record_loss(generation, format!("device lost ({reason:?}): {message}"));
     });
 
-    device.on_uncaptured_error(Box::new(move |err| {
+    device.on_uncaptured_error(Arc::new(move |err| {
         // Only an internal error means the device itself is gone; validation
         // and out-of-memory are this caller's bugs and are reported per call.
         if let wgpu::Error::Internal { description, .. } = &err {
