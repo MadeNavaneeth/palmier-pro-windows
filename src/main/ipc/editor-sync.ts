@@ -84,6 +84,7 @@ import {
   type EditorController,
   type StateChangeKind,
 } from '../../shared/editor/controller';
+import { republishMediaSelection } from './media-selection-sync';
 import {
   narrowHistoryRegistration,
   type HistoryRegistration,
@@ -1032,6 +1033,10 @@ export function registerEditorSyncHandlers(
       // Explicitly propagate renderer edits without notifying the controller;
       // siblings adopt this tagged snapshot through setProjectSilent as well.
       const sequence = broadcastRendererSync(session, event.sender.id, project);
+      // The selection this window reported may name media the mirror only just
+      // received (an asset imported and selected inside the push debounce);
+      // publish it now that the filter can see it (media-selection-sync).
+      republishMediaSelection(session);
       await onRendererSync?.(
         project,
         BrowserWindow.fromWebContents(event.sender),

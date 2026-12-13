@@ -7,9 +7,12 @@
 import { describe, it, expect } from 'vitest';
 import {
   EMPTY_MEDIA_SELECTION,
+  adoptMediaSelectionIds,
   applyMediaSelection,
   clearMediaSelection,
+  mediaSelectionIdsEqual,
   moveMediaSelection,
+  narrowMediaSelectionIds,
   pruneMediaSelection,
   selectAllMedia,
   selectionModeFromModifiers,
@@ -187,3 +190,42 @@ describe('pruning against the visible set', () => {
     expect(pruneMediaSelection(current, grid)).toBe(current);
   });
 });
+
+describe('cross-window selection sync (PR #491 follow-up)', () => {
+  it('narrows a well-formed payload, collapsing duplicates in order', () => {
+    expect(narrowMediaSelectionIds(['b', 'a', 'b'])).toEqual(['b', 'a']);
+    expect(narrowMediaSelectionIds([])).toEqual([]);
+  });
+
+  it('rejects payloads that are not a list of non-blank ids', () => {
+    expect(narrowMediaSelectionIds('a')).toBeNull();
+    expect(narrowMediaSelectionIds(null)).toBeNull();
+    expect(narrowMediaSelectionIds(['a', 42])).toBeNull();
+    expect(narrowMediaSelectionIds([''])).toBeNull();
+    expect(narrowMediaSelectionIds([null])).toBeNull();
+  });
+
+  it('compares selections order-sensitively', () => {
+    expect(mediaSelectionIdsEqual(['a', 'b'], ['a', 'b'])).toBe(true);
+    expect(mediaSelectionIdsEqual(['a', 'b'], ['b', 'a'])).toBe(false);
+    expect(mediaSelectionIdsEqual(['a'], [])).toBe(false);
+  });
+
+  it('adopts sender ids in sender order, keeping a still-selected anchor', () => {
+    const adopted = adoptMediaSelectionIds(
+      { selectedIds: ['a'], anchorId: 'a', scrollTargetId: 'a' },
+      ['c', 'a', 'c'],
+    );
+    expect(adopted).toEqual({ selectedIds: ['c', 'a'], anchorId: 'a', scrollTargetId: null });
+  });
+
+  it('re-derives the anchor when the old one is not adopted, and clears on empty', () => {
+    const adopted = adoptMediaSelectionIds(state(['a'], 'a'), ['d', 'e']);
+    expect(adopted.anchorId).toBe('d');
+    expect(adoptMediaSelectionIds(adopted, [])).toEqual(
+      { selectedIds: [], anchorId: null, scrollTargetId: null },
+    );
+    expect(adoptMediaSelectionIds(EMPTY_MEDIA_SELECTION, [''])).toEqual(EMPTY_MEDIA_SELECTION);
+  });
+});
+
