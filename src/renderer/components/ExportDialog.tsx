@@ -14,8 +14,8 @@ import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleText
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
-import { useTranslation, type TranslateFn } from '../lib/localization';
-import { translate } from '../../shared/localization/localization';
+import { useActiveLocale, useTranslation, type TranslateFn } from '../lib/localization';
+import { resolveMessageLocale, translate, type SupportedLocale } from '../../shared/localization/localization';
 import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 
 interface ExportPreset {
@@ -371,7 +371,9 @@ export async function bakeExportLayers(
 }
 
 export function ExportPanel({ onClose }: ExportPanelProps) {
+  const activeLocale = useActiveLocale();
   const t = useTranslation();
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const projectWidth = useTimelineStore((s) => s.project.settings.width);
   const projectHeight = useTimelineStore((s) => s.project.settings.height);
   const projectFps = useTimelineStore((s) => s.getProjectFps());
@@ -624,10 +626,16 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     }
   }, [t]);
 
+  const qualityHintKey: MessageKey = quality === 'draft'
+    ? 'CRF 28 · fastest render, largest file'
+    : quality === 'normal'
+      ? 'CRF 20 · balanced quality and speed'
+      : 'CRF 16 · best quality, slowest render';
+
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
       <div className="panel-header flex h-9 shrink-0 items-center justify-between border-b border-white/10 px-2 text-[10px] font-medium text-text-primary">
-        <span>{t('Export')}</span>
+        <span lang={messageLang('Export')}>{t('Export')}</span>
         <button
           onClick={onClose}
           title={t('Hide export panel')}
@@ -655,7 +663,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 the first preset. Button/input styling is the panel's own
                 secondary-button and select classes above. */}
             <div className="mb-4">
-              <label className="block text-xs text-text-secondary mb-1.5">{t('Presets')}</label>
+              <label lang={messageLang('Presets')} className="block text-xs text-text-secondary mb-1.5">{t('Presets')}</label>
               <select
                 value={selectedPresetId}
                 onChange={(e) => {
@@ -665,7 +673,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 }}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
               >
-                <option value="">{t('Choose a preset…')}</option>
+                <option value="" lang={messageLang('Choose a preset…')}>{t('Choose a preset…')}</option>
                 {presets.map((p) => (
                   <option key={p.id} value={p.id}>{p.name}</option>
                 ))}
@@ -684,6 +692,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                   className="min-w-0 flex-1 rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
                 />
                 <button
+                  lang={messageLang('Save preset')}
                   onClick={savePreset}
                   disabled={!presetsLoaded || !newPresetName}
                   className="rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-xs text-text-secondary transition hover:border-surface-4 hover:text-text-primary disabled:opacity-40"
@@ -691,6 +700,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                   {t('Save preset')}
                 </button>
                 <button
+                  lang={messageLang('Delete preset')}
                   onClick={() => {
                     if (selectedPreset) deletePreset(selectedPreset.id);
                   }}
@@ -702,7 +712,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 </button>
               </div>
               {presetNameTaken && (
-                <p className="mt-1 text-[9px] text-red-400">
+                <p lang={messageLang('A preset with that name already exists.')} className="mt-1 text-[9px] text-red-400">
                   {t('A preset with that name already exists.')}
                 </p>
               )}
@@ -711,6 +721,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             {/* Interchange (#154): project XML for Resolve / FCP / Premiere */}
             <div className="mb-4">
               <button
+                lang={messageLang('Export project XML (Final Cut)…')}
                 onClick={handleExportXml}
                 disabled={isExporting}
                 data-export-xml
@@ -718,17 +729,18 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
               >
                 {t('Export project XML (Final Cut)…')}
               </button>
-              {xmlNote && <XmlExportReport note={xmlNote} summary={xmlOmissions} t={t} />}
+              {xmlNote && <XmlExportReport note={xmlNote} summary={xmlOmissions} t={t} lang={activeLocale} />}
             </div>
 
             {/* Format */}
             <div className="mb-4">
-              <label className="block text-xs text-text-secondary mb-1.5">{t('Format')}</label>
+              <label lang={messageLang('Format')} className="block text-xs text-text-secondary mb-1.5">{t('Format')}</label>
               <div className="flex gap-2">
                 {(['mp4', 'mov', 'webm', 'audio'] as Format[]).map((f) => (
                   <OptionButton
                     key={f}
                     label={f === 'audio' ? t('Audio').toUpperCase() : f.toUpperCase()}
+                    lang={f === 'audio' ? messageLang('Audio') : undefined}
                     selected={format === f}
                     onClick={() => {
                       setFormat(f);
@@ -743,37 +755,34 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
 
             {/* Quality */}
             <div className="mb-2">
-              <label className="block text-xs text-text-secondary mb-1.5">{t('Quality')}</label>
+              <label lang={messageLang('Quality')} className="block text-xs text-text-secondary mb-1.5">{t('Quality')}</label>
               <div className="flex gap-2">
                 {(['draft', 'normal', 'high'] as Quality[]).map((q) => (
                   <OptionButton
                     key={q}
                     label={t(QUALITY_LABEL_KEYS[q])}
+                    lang={messageLang(QUALITY_LABEL_KEYS[q])}
                     selected={quality === q}
                     onClick={() => setQuality(q)}
                   />
                 ))}
               </div>
-              <p className="mt-1 text-[9px] text-text-muted">
-                {quality === 'draft'
-                  ? t('CRF 28 · fastest render, largest file')
-                  : quality === 'normal'
-                    ? t('CRF 20 · balanced quality and speed')
-                    : t('CRF 16 · best quality, slowest render')}
+              <p lang={messageLang(qualityHintKey)} className="mt-1 text-[9px] text-text-muted">
+                {t(qualityHintKey)}
               </p>
             </div>
 
             {/* Encoder (MP4 only, SDR only — HDR selects the software HEVC path) */}
             {format === 'mp4' && hdr === 'sdr' && hwAvailable.length > 1 && (
               <div className="mb-4">
-                <label className="block text-xs text-text-secondary mb-1.5">{t('Encoder')}</label>
+                <label lang={messageLang('Encoder')} className="block text-xs text-text-secondary mb-1.5">{t('Encoder')}</label>
                 <select
                   value={hwAvailable.includes(hw) ? hw : 'x264'}
                   onChange={(e) => setHw(e.target.value as HwEncoder)}
                   className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
                 >
                   {hwAvailable.map((enc) => (
-                    <option key={enc} value={enc}>
+                    <option key={enc} value={enc} lang={enc === 'x264' ? messageLang('Software (x264)') : undefined}>
                       {enc === 'x264' ? t('Software (x264)') : HW_LABELS[enc] ?? enc}
                     </option>
                   ))}
@@ -786,7 +795,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 the timeline preview, the conversion runs at encode time. */}
             {(format === 'mp4' || format === 'mov') && (
               <div className="mb-4">
-                <label className="block text-xs text-text-secondary mb-1.5">{t('HDR')}</label>
+                <label lang={messageLang('HDR')} className="block text-xs text-text-secondary mb-1.5">{t('HDR')}</label>
                 <select
                   value={hdr}
                   onChange={(e) => {
@@ -798,23 +807,23 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                   }}
                   className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
                 >
-                  <option value="sdr">{t('Off (SDR · Rec.709 · 8-bit)')}</option>
-                  <option value="hlg">{t('HLG (BT.2020 · 10-bit)')}</option>
-                  <option value="pq">{t('PQ / HDR10 (BT.2020 · 10-bit)')}</option>
+                  <option value="sdr" lang={messageLang('Off (SDR · Rec.709 · 8-bit)')}>{t('Off (SDR · Rec.709 · 8-bit)')}</option>
+                  <option value="hlg" lang={messageLang('HLG (BT.2020 · 10-bit)')}>{t('HLG (BT.2020 · 10-bit)')}</option>
+                  <option value="pq" lang={messageLang('PQ / HDR10 (BT.2020 · 10-bit)')}>{t('PQ / HDR10 (BT.2020 · 10-bit)')}</option>
                 </select>
               </div>
             )}
 
             {/* Resolution */}
             <div className="mb-6">
-              <label className="block text-xs text-text-secondary mb-1.5">{t('Resolution')}</label>
+              <label lang={messageLang('Resolution')} className="block text-xs text-text-secondary mb-1.5">{t('Resolution')}</label>
               <select
                 value={resIdx}
                 onChange={(e) => setResIdx(parseInt(e.target.value))}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-3 py-1.5 text-sm text-text-primary"
               >
                 {RESOLUTIONS.map((r, i) => (
-                  <option key={i} value={i}>
+                  <option key={i} value={i} lang={r.label === 'Project size' ? messageLang('Project size ({width}×{height})') : undefined}>
                     {r.label === 'Project size'
                       ? t('Project size ({width}×{height})', { width: projectWidth, height: projectHeight })
                       : r.label}
@@ -826,7 +835,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             {/* Range (In/Out marks) */}
             {hasRange && (
               <div className="mb-4">
-                <label className="flex items-center gap-2 text-xs text-text-secondary">
+                <label lang={messageLang('Export In/Out range only ({start}–{end})')} className="flex items-center gap-2 text-xs text-text-secondary">
                   <input
                     type="checkbox"
                     checked={useRange}
@@ -841,7 +850,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             {/* Captions sidecar (R3) */}
             {hasTitles && format !== 'audio' && (
               <div className="mb-4">
-                <label className="flex items-center gap-2 text-xs text-text-secondary">
+                <label lang={messageLang('Export captions (.vtt sidecar)')} className="flex items-center gap-2 text-xs text-text-secondary">
                   <input
                     type="checkbox"
                     checked={exportCaptions}
@@ -856,17 +865,17 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             {/* Duration & estimated size */}
             <div className="mb-4 rounded border border-surface-3 bg-surface-2 px-3 py-2 text-xs text-text-secondary">
               <div className="flex justify-between">
-                <span>{t('Duration')}</span>
+                <span lang={messageLang('Duration')}>{t('Duration')}</span>
                 <span className="font-mono">{Math.floor(durationSec / 60)}:{String(Math.round(durationSec % 60)).padStart(2, '0')}</span>
               </div>
               {format !== 'audio' && (
                 <div className="flex justify-between">
-                  <span>{t('Resolution')}</span>
+                  <span lang={messageLang('Resolution')}>{t('Resolution')}</span>
                   <span className="font-mono">{width}×{height}</span>
                 </div>
               )}
               <div className="flex justify-between">
-                <span>{t('Est. size')}</span>
+                <span lang={messageLang('Est. size')}>{t('Est. size')}</span>
                 <span className="font-mono">
                   {estimatedSizeMb > 1024
                     ? `${(estimatedSizeMb / 1024).toFixed(1)} GB`
@@ -878,12 +887,14 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             {/* Buttons */}
             <div className="flex justify-end gap-3">
               <button
+                lang={messageLang('Cancel')}
                 onClick={onClose}
                 className="rounded px-4 py-2 text-sm text-text-secondary hover:bg-surface-3 transition"
               >
                 {t('Cancel')}
               </button>
               <button
+                lang={messageLang('Export')}
                 onClick={handleExport}
                 className="rounded bg-accent px-4 py-2 text-sm font-medium text-surface-0 hover:bg-accent-hover transition"
               >
@@ -896,7 +907,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
           <div>
             <div className="mb-3">
               <div className="flex justify-between text-xs text-text-secondary mb-1">
-                <span>{t('Exporting...')}</span>
+                <span lang={messageLang('Exporting...')}>{t('Exporting...')}</span>
                 <span>{progress?.percent || 0}%</span>
               </div>
               <div className="h-2 rounded-full bg-surface-3 overflow-hidden">
@@ -907,12 +918,13 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
               </div>
             </div>
             <div className="flex justify-between text-2xs text-text-muted mb-4">
-              <span>{t('Frame {frame} / {total}', { frame: progress?.frame || 0, total: progress?.totalFrames || '?' })}</span>
-              <span>{progress?.fps ? t('{fps} fps', { fps: progress.fps.toFixed(1) }) : ''}</span>
-              <span>{progress?.eta ? t('ETA: {eta}', { eta: progress.eta }) : ''}</span>
+              <span lang={messageLang('Frame {frame} / {total}')}>{t('Frame {frame} / {total}', { frame: progress?.frame || 0, total: progress?.totalFrames || '?' })}</span>
+              <span lang={messageLang('{fps} fps')}>{progress?.fps ? t('{fps} fps', { fps: progress.fps.toFixed(1) }) : ''}</span>
+              <span lang={messageLang('ETA: {eta}')}>{progress?.eta ? t('ETA: {eta}', { eta: progress.eta }) : ''}</span>
             </div>
             <div className="flex justify-end">
               <button
+                lang={messageLang('Cancel Export')}
                 onClick={handleCancel}
                 className="rounded border border-red-500/50 px-4 py-2 text-sm text-red-400 hover:bg-red-500/10 transition"
               >
@@ -928,7 +940,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 <span className="text-xl">✓</span>
               </div>
               <div>
-                <p className="text-sm text-text-primary">{t('Export complete')}</p>
+                <p lang={messageLang('Export complete')} className="text-sm text-text-primary">{t('Export complete')}</p>
                 <p className="text-2xs text-text-muted truncate max-w-[280px]">{outputPath}</p>
                 {outputBytes !== null && (
                   <p className="text-2xs text-text-secondary">
@@ -941,7 +953,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             </div>
             {recentExports.length > 1 && (
               <div className="mb-4">
-                <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-text-muted">{t('Recent deliveries')}</p>
+                <p lang={messageLang('Recent deliveries')} className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-text-muted">{t('Recent deliveries')}</p>
                 {recentExports.slice(0, 5).map((r, i) => (
                   <div key={i} className="flex items-center gap-2 rounded px-1 py-0.5 text-[9px] text-text-muted hover:bg-white/[0.04]">
                     <button
@@ -953,6 +965,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                     </button>
                     {r.options && (
                       <button
+                        lang={messageLang('Re-run')}
                         onClick={() => {
                           void window.palmier.export.start({ ...r.options, outputPath: `output.${r.format === 'audio' ? 'm4a' : r.format}` });
                           setIsExporting(true);
@@ -969,6 +982,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
             )}
             <div className="flex justify-end gap-2">
               <button
+                lang={messageLang('Reveal in Explorer')}
                 onClick={() => {
                   if (outputPath) void handleReveal(outputPath);
                 }}
@@ -977,6 +991,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
                 {t('Reveal in Explorer')}
               </button>
               <button
+                lang={messageLang('Done')}
                 onClick={onClose}
                   className="rounded bg-accent px-4 py-2 text-sm font-medium text-surface-0 hover:bg-accent-hover transition"
               >
@@ -994,13 +1009,16 @@ function OptionButton({
   label,
   selected,
   onClick,
+  lang,
 }: {
   label: string;
   selected: boolean;
   onClick: () => void;
+  lang?: string | undefined;
 }) {
   return (
     <button
+      lang={lang}
       onClick={onClick}
       className={`flex-1 rounded border px-3 py-1.5 text-xs font-medium transition ${
         selected
@@ -1131,15 +1149,19 @@ export function XmlExportReport({
   note,
   summary,
   t = englishTranslate,
+  lang = 'en',
 }: {
   note: string;
   summary: XmlOmissionSummary | null;
   /** Translator for the panel-owned sentences; defaults to English. */
   t?: TranslateFn;
+  /** Active locale the translator is bound to, for lang metadata. */
+  lang?: SupportedLocale;
 }) {
   const total = summary?.total ?? 0;
   const subjects = summary?.subjectCount ?? 0;
   const groups = summary?.groups ?? [];
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, lang, key);
   return (
     <div data-export-xml-result>
       <p className="mt-1 flex items-center gap-1.5 text-[10px] text-emerald-400">
@@ -1150,7 +1172,7 @@ export function XmlExportReport({
           data-export-xml-omissions
           className="mt-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-relaxed text-amber-300"
         >
-          <p>
+          <p lang={messageLang('Final Cut XML cannot represent {total} of these across {subjects} {items}. The file was written without them.')}>
             {t('Final Cut XML cannot represent {total} of these across {subjects} {items}. The file was written without them.', {
               total,
               subjects,
@@ -1173,7 +1195,7 @@ export function XmlExportReport({
             ))}
           </ul>
           {groups.length > MAX_OMISSION_ROWS && (
-            <p>{t('+{count} more kinds', { count: groups.length - MAX_OMISSION_ROWS })}</p>
+            <p lang={messageLang('+{count} more kinds')}>{t('+{count} more kinds', { count: groups.length - MAX_OMISSION_ROWS })}</p>
           )}
         </div>
       )}

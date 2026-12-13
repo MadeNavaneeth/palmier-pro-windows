@@ -101,6 +101,8 @@ describe('ExportPanel in English', () => {
   it('renders the setup view byte-identically to the pre-localization copy', () => {
     const html = renderPanel();
     expect(html).toContain('>Export<');
+    // Translated elements carry lang metadata for their resolved locale.
+    expect(html).toContain('lang="en">Export<');
     expect(html).toContain('title="Hide export panel"');
     expect(html).toContain('aria-label="Hide export panel"');
     expect(html).toContain('>Presets<');
@@ -154,6 +156,11 @@ describe('ExportPanel in an explicit locale', () => {
     expect(html).toContain('>Durée<');
     expect(html).toContain('>Annuler<');
     expect(html).toContain('>AUDIO<');
+    // Translated elements are marked with the active locale; en-only
+    // fallbacks stay marked English, per element rather than panel-wide.
+    expect(html).toContain('lang="fr">Exporter<');
+    expect(html).toContain('lang="fr" class="block text-xs text-text-secondary mb-1.5">Qualité</label>');
+    expect(html).toContain('lang="en" class="block text-xs text-text-secondary mb-1.5">Presets</label>');
     expect(html).not.toContain('>Quality<');
     expect(html).not.toContain('>Draft<');
     // Windows-authored copy has no upstream entry and falls back to English.
@@ -194,11 +201,13 @@ describe('ExportPanel renderer-owned helper strings', () => {
     expect(english).toContain('Clip &quot;c1&quot; carries color grade; FCPXML does not represent it.');
 
     const french = renderToStaticMarkup(
-      React.createElement(XmlExportReport, { note: 'Written to X:/out.fcpxml', summary, t: frenchT }),
+      React.createElement(XmlExportReport, { note: 'Written to X:/out.fcpxml', summary, t: frenchT, lang: 'fr' }),
     );
     expect(french).toContain(
       'Final Cut XML cannot represent 1 of these across 1 item. The file was written without them.',
     );
+    // The en-only sentence stays English-marked even under a French locale.
+    expect(french).toContain('<p lang="en">Final Cut XML cannot represent');
   });
 });
 
