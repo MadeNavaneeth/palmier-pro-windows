@@ -148,6 +148,33 @@ describe('PreviewCompositor title layer geometry', () => {
     expect(layers[0]).toMatchObject({ width: 1920, height: 1080, x: 0, y: 0 });
   });
 
+  it('keeps a wipe edge in clip-box coordinates on an expanded (full-canvas) raster', async () => {
+    // Preset titles rasterize full-canvas; the wipe must still sweep the
+    // clip box (x=480, width=800 on a 1920 canvas), not the whole raster.
+    // At frame 10 of a 20-frame left wipe the box edge is at canvas
+    // x = 480 + 0.5*800 = 880, i.e. raster-local u = 880/1920.
+    const clip = titleClip({
+      x: 480, y: 270, width: 800, height: 540,
+      textAnimationPreset: 'popIn',
+      transitionIn: { type: 'wipe', direction: 'left', frames: 20 },
+    });
+    const full = await compositeWithFakeAddon(clip, [{
+      clipId: clip.id, width: 1920, height: 1080, x: 0, y: 0,
+      rgba: Buffer.alloc(1920 * 1080 * 4, 255),
+    }]);
+    expect(full[0]!.wipe_mode).toBe(1);
+    expect(full[0]!.wipe_progress).toBeCloseTo(880 / 1920, 6);
+    expect(full[0]!.wipe_softness).toBeCloseTo(0.05 * (800 / 1920), 6);
+
+    // A box-cropped raster (the plain-title shape) is the identity remap.
+    const cropped = await compositeWithFakeAddon(clip, [{
+      clipId: clip.id, width: 800, height: 540, x: 480, y: 270,
+      rgba: Buffer.alloc(800 * 540 * 4, 255),
+    }]);
+    expect(cropped[0]!.wipe_progress).toBeCloseTo(0.5, 6);
+    expect(cropped[0]!.wipe_softness).toBeCloseTo(0.05, 6);
+  });
+
   it('applies the clip opacity and blend mode to the title layer', async () => {
     const clip = titleClip({ opacity: 0.5, blendMode: 'multiply' });
     const raster: TitleRasterInput = {

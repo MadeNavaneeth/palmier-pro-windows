@@ -65,6 +65,41 @@ export function wipeParamsFor(clip: Clip, timelineFrame: Frame): WipeParams {
   return { mode: WIPE_MODE[t.direction], progress: p, softness };
 }
 
+/**
+ * Remap box-relative wipe params into a raster's local coordinates.
+ * The GPU wipe mask works in layer-local UV (0..1 across the raster
+ * buffer), so a raster expanded beyond the clip box (full-canvas
+ * advanced/preset titles) would otherwise move the wipe edge: a
+ * left wipe at progress p must land at canvas x = box.x + p*box.width
+ * regardless of raster origin/size. The box range in raster-local
+ * axis fractions [a0, a1] remaps the edge linearly (softness scales
+ * by the same span); identity when the raster is exactly the box.
+ * Modes 1/3 reveal from the low edge (shader edge = progress);
+ * modes 2/4 from the high edge (shader edge = 1 - progress).
+ */
+export function wipeParamsForRaster(
+  wipe: WipeParams,
+  box: { x: number; y: number; width: number; height: number },
+  raster: { x: number; y: number; width: number; height: number },
+): WipeParams {
+  if (wipe.mode === 0 || raster.width <= 0 || raster.height <= 0) return wipe;
+  const horizontal = wipe.mode === 1 || wipe.mode === 2;
+  const rasterStart = horizontal ? raster.x : raster.y;
+  const rasterSize = horizontal ? raster.width : raster.height;
+  const boxStart = horizontal ? box.x : box.y;
+  const boxSize = horizontal ? box.width : box.height;
+  // Not clamped: a box wider than the canvas legitimately starts left of
+  // the raster (a centered 1920-wide box on a 1920 canvas has x=-480), and
+  // clamping would squeeze its sweep into the visible fraction.
+  const a0 = (boxStart - rasterStart) / rasterSize;
+  const span = boxSize / rasterSize;
+  const fromHighEdge = wipe.mode === 2 || wipe.mode === 4;
+  const progress = fromHighEdge
+    ? (1 - a0 - span) + wipe.progress * span
+    : a0 + wipe.progress * span;
+  return { mode: wipe.mode, progress, softness: wipe.softness * span };
+}
+
 export interface SlideOffset {
   dx: number;
   dy: number;

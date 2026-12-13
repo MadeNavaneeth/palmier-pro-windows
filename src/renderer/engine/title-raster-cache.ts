@@ -207,7 +207,11 @@ export function rasterizeTitle(
   // Text animation presets also stay full-canvas (entrance offsets and
   // per-word motion can carry glyphs past the clip box, like upstream's
   // expanded raster bounds) — a preview-raster decision only; presets
-  // deliberately do not join isAdvancedTitle's export bake gate.
+  // deliberately do not join isAdvancedTitle's export bake gate. Wipe
+  // geometry is unaffected by the expansion: the compositor remaps
+  // box-relative wipe params into raster-local coordinates
+  // (wipeParamsForRaster in shared/editor/transition.ts), so the wipe
+  // edge stays at its clip-box canvas position.
   const animatedByPreset = hasTitleTextAnimation(clip);
   let result: RasterizedTitle;
   if (isAdvancedTitle(clip) || grownByAnimation || animatedByPreset) {

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   transitionInProgress,
   wipeParamsFor,
+  wipeParamsForRaster,
   slideOffsetFor,
   WIPE_MODE,
   type TransitionDirection,
@@ -45,6 +46,57 @@ describe('wipeParamsFor', () => {
   it('returns mode 0 (no mask) for slide or when complete', () => {
     expect(wipeParamsFor(clip({ transitionIn: { type: 'slide', direction: 'left', frames: 10 } }), 5).mode).toBe(0);
     expect(wipeParamsFor(clip({ transitionIn: { type: 'wipe', direction: 'left', frames: 10 } }), 99).mode).toBe(0);
+  });
+});
+
+describe('wipeParamsForRaster (expanded raster bounds)', () => {
+  // Box at x=480 (0.25 of 1920), width 800; y=270 (0.25 of 1080), height 540.
+  const box = { x: 480, y: 270, width: 800, height: 540 };
+  const fullCanvas = { x: 0, y: 0, width: 1920, height: 1080 };
+
+  it('is the identity when the raster is exactly the clip box', () => {
+    const wipe = { mode: WIPE_MODE.left, progress: 0.5, softness: 0.05 };
+    expect(wipeParamsForRaster(wipe, box, box)).toEqual(wipe);
+  });
+
+  it('remaps a left wipe edge into raster-local coordinates', () => {
+    const out = wipeParamsForRaster({ mode: WIPE_MODE.left, progress: 0.5, softness: 0.05 }, box, fullCanvas);
+    // Edge at canvas x = 480 + 0.5*800 = 880 -> u = 880/1920.
+    expect(out.progress).toBeCloseTo(880 / 1920, 10);
+    expect(out.softness).toBeCloseTo(0.05 * (800 / 1920), 10);
+  });
+
+  it('remaps a right wipe edge (shader edge = 1 - progress)', () => {
+    const out = wipeParamsForRaster({ mode: WIPE_MODE.right, progress: 0.5, softness: 0.05 }, box, fullCanvas);
+    // Edge at canvas x = 1280 - 0.5*800 = 880 -> 1 - progress' = 880/1920.
+    expect(out.progress).toBeCloseTo(1 - 880 / 1920, 10);
+    expect(out.softness).toBeCloseTo(0.05 * (800 / 1920), 10);
+  });
+
+  it('remaps vertical wipes on the y axis', () => {
+    const up = wipeParamsForRaster({ mode: WIPE_MODE.up, progress: 0.25, softness: 0.1 }, box, fullCanvas);
+    // Edge at canvas y = 270 + 0.25*540 = 405 -> v = 405/1080.
+    expect(up.progress).toBeCloseTo(405 / 1080, 10);
+    expect(up.softness).toBeCloseTo(0.1 * (540 / 1080), 10);
+    const down = wipeParamsForRaster({ mode: WIPE_MODE.down, progress: 0.25, softness: 0.1 }, box, fullCanvas);
+    // Edge at canvas y = 810 - 0.25*540 = 675 -> 1 - progress' = 675/1080.
+    expect(down.progress).toBeCloseTo(1 - 675 / 1080, 10);
+  });
+
+  it('does not squeeze a box that extends past the raster edges', () => {
+    // A centered full-width box on a 1920 canvas starts at x=-480. At 50%
+    // the left-wipe edge is still canvas x=480 (u=0.25), not the cropped
+    // visible-fraction 0.375 that clamping the box origin would give.
+    const centeredFullWidth = { x: -480, y: 0, width: 1920, height: 1080 };
+    const full = { x: 0, y: 0, width: 1920, height: 1080 };
+    const out = wipeParamsForRaster({ mode: WIPE_MODE.left, progress: 0.5, softness: 0.05 }, centeredFullWidth, full);
+    expect(out.progress).toBeCloseTo(0.25, 10);
+    expect(out.softness).toBeCloseTo(0.05, 10);
+  });
+
+  it('passes mode 0 through untouched', () => {
+    const wipe = { mode: 0, progress: 1, softness: 0 };
+    expect(wipeParamsForRaster(wipe, box, fullCanvas)).toBe(wipe);
   });
 });
 
