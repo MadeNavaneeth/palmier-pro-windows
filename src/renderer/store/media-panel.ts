@@ -9,6 +9,7 @@
 import { create } from 'zustand';
 import {
   EMPTY_MEDIA_SELECTION,
+  adoptMediaSelectionIds,
   applyMediaSelection,
   clearMediaSelection,
   moveMediaSelection,
@@ -52,6 +53,12 @@ export interface MediaPanelState {
   moveSelection: (direction: MediaSelectionDirection) => void;
   selectAll: () => void;
   clearSelection: () => void;
+  /**
+   * Adopt a selection made in another window of this session (cross-window
+   * sync, PR #491 follow-up). Sender order and ids are kept as-is; this
+   * window's grid is not scrolled. Local clicks still go through selectItem.
+   */
+  adoptSelectionIds: (ids: readonly string[]) => void;
   consumeScrollTarget: () => void;
   setNotice: (notice: string | null) => void;
   /** Arm (or toggle off) the pick-a-replacement flow for `clipId`. */
@@ -186,6 +193,10 @@ export const useMediaPanelStore = create<MediaPanelState>((set, get) => ({
   selectAll: () => set((state) => ({ selection: selectAllMedia(state.orderedIds) })),
 
   clearSelection: () => set({ selection: clearMediaSelection() }),
+
+  adoptSelectionIds: (ids) => {
+    set((state) => ({ selection: adoptMediaSelectionIds(state.selection, ids) }));
+  },
 
   consumeScrollTarget: () => {
     set((state) =>
