@@ -1264,7 +1264,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       const retry: PendingLocalSync = { json };
       pendingLocal = retry;
       await pushToMain(json, retry);
-      return;
+      // A newer edit made while the retry waited owns the pending state and
+      // must reach main before this flush resolves too.
+      if (pendingLocal === null || pendingLocal === retry) return;
+      continue;
     }
   }
 
