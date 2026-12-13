@@ -4148,6 +4148,10 @@ export class ToolExecutor {
       // are unchanged. A live session (even a stale one) always wins
       // and keeps its named reason.
       const cached = await this.transcriptDocumentFromCache(fps, projectUpdatedAt);
+      // A concurrent transcript-only run can install a live session while
+      // the cache read waits on disk. That session is now authoritative,
+      // so answer from it rather than serving the older cached document.
+      if (this.lastTranscriptSession) return this.getTranscriptDocumentForIndex();
       if (cached) return cached;
       return { rows: [], fps, trackId: null, reason: 'no-session', timelineId: null, projectUpdatedAt };
     }

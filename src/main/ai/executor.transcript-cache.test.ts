@@ -199,6 +199,31 @@ describe('cache-backed transcript document (no live session)', () => {
     expect(doc.rows.map((r) => r.text).join(' ')).not.toContain('Short');
   });
 
+  it('serves a live session installed while the cache lookup was in flight', async () => {
+    const h = harness();
+    h.place(900);
+    const fresh = h.freshExecutor();
+    const target = fresh as unknown as {
+      transcriptDocumentFromCache: (fps: number, updatedAt: string) => Promise<null>;
+    };
+    let lookedUp = false;
+    target.transcriptDocumentFromCache = async () => {
+      lookedUp = true;
+      // A concurrent transcript-only run settles during the disk read.
+      const run = await fresh.execute('transcribe_audio', {
+        timelineTrackIndex: h.audioTrackIndex,
+        transcriptOnly: true,
+      });
+      expect(run.success).toBe(true);
+      return null;
+    };
+
+    const doc = await fresh.getTranscriptDocumentForIndex();
+    expect(lookedUp).toBe(true);
+    expect(doc.reason).toBeNull();
+    expect(doc.rows.map((r) => r.text).join(' ')).toContain('Welcome');
+  });
+
   it('skips the cache write when the asset changes while the engine runs', async () => {
     const h = harness();
     h.place(900);
