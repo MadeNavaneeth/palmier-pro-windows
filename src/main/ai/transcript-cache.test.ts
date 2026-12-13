@@ -6,7 +6,7 @@
  * reads scoped to the requested assets, malformed entries never served.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { promises as fs } from 'fs';
+import { promises as fs, promises as fsp } from 'fs';
 import path from 'path';
 import os from 'os';
 import {
@@ -167,19 +167,46 @@ describe('store-time identity verification', () => {
   });
 
   it('serializes concurrent stores for one asset so the later accepted result wins', async () => {
-    // A large first payload makes an unserialized pair finish out of
-    // order: its slow flush would overwrite the later result.
+    // The store stats the asset before it enqueues, and same-file stat
+    // completions can invert. Gate the second stat behind the first so
+    // the first store reaches the queue first; both stores stay
+    // concurrent, and the large first payload still shows an unserialized
+    // pair finishing out of order (its slow flush would overwrite the
+    // later result).
+    const statModule = fsp as unknown as { stat: typeof fsp.stat };
+    const realStat = statModule.stat;
+    let statCalls = 0;
+    let releaseSecondStat: (() => void) | null = null;
+    const secondStatGate = new Promise<void>((resolve) => {
+      releaseSecondStat = resolve;
+    });
+    statModule.stat = (async (target: string, options?: unknown) => {
+      statCalls += 1;
+      if (statCalls === 1) {
+        const value = await realStat(target as never, options as never);
+        releaseSecondStat?.();
+        return value;
+      }
+      await secondStatGate;
+      return realStat(target as never, options as never);
+    }) as unknown as typeof fsp.stat;
+
     const large: SourceWord[] = Array.from({ length: 20_000 }, (_, i) => ({
       word: `w${i}`, startSec: i, endSec: i + 0.5,
     }));
-    await Promise.all([
-      storeTranscriptCacheEntry(cacheDir, {
-        assetPath: wavPath, provider: 'local', model: 'base', words: large,
-      }),
-      storeTranscriptCacheEntry(cacheDir, {
-        assetPath: wavPath, provider: 'local', model: 'base', words: OTHER_WORDS,
-      }),
-    ]);
+    try {
+      await Promise.all([
+        storeTranscriptCacheEntry(cacheDir, {
+          assetPath: wavPath, provider: 'local', model: 'base', words: large,
+        }),
+        storeTranscriptCacheEntry(cacheDir, {
+          assetPath: wavPath, provider: 'local', model: 'base', words: OTHER_WORDS,
+        }),
+      ]);
+    } finally {
+      statModule.stat = realStat;
+    }
+
     const loaded = await loadTranscriptCacheEntry(cacheDir, { assetPath: wavPath, provider: 'local', model: 'base' });
     expect(loaded?.words).toEqual(OTHER_WORDS);
     expect(await entryFiles()).toHaveLength(1);
