@@ -10,6 +10,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocalePreference } from '../../shared/localization/localization';
+import type { Clip } from '../../shared/types/project';
+import type { EditorController } from '../../shared/editor/controller';
 import { MESSAGES } from '../../shared/localization/messages';
 
 vi.mock('../store/project', () => ({
@@ -17,6 +19,24 @@ vi.mock('../store/project', () => ({
     name: 'Test project',
     hasUnsavedChanges: true,
     isLoaded: true,
+  }),
+}));
+
+// The Inspector's title controls take clip + controller as props; the store
+// stand-ins only keep the module import inert (sibling sections read them),
+// mirroring Inspector.title-text.test.ts.
+vi.mock('../store/timeline', () => ({
+  useTimelineStore: (selector: (state: unknown) => unknown) => selector({
+    getScopeTimeline: () => ({ clips: [], playheadFrame: 0 }),
+    controller: { applyClipProperties: () => {} },
+  }),
+}));
+
+vi.mock('../store/grade-presets', () => ({
+  useGradePresetsStore: (selector: (state: unknown) => unknown) => selector({
+    presets: [],
+    save: async () => null,
+    remove: async () => false,
   }),
 }));
 
@@ -127,6 +147,34 @@ describe('language preference persistence', () => {
     expect(html).toContain('Langue du système');
   });
 
+  it('renders Inspector title controls in the stored locale, falling back to English', async () => {
+    backing.set(LANGUAGE_STORAGE_KEY, 'fr');
+    vi.resetModules();
+    const React = (await import('react')).default;
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { TitleTextStyleControls } = await import('../components/Inspector');
+    const clip = {
+      id: 'clip-1',
+      type: 'title',
+      startFrame: 0,
+      durationFrames: 90,
+      scaleX: 1,
+      scaleY: 1,
+      text: 'Hello',
+    } as Clip;
+    const controller = { applyClipProperties: () => {} } as unknown as EditorController;
+    const html = renderToStaticMarkup(
+      React.createElement(TitleTextStyleControls, { clipId: clip.id, clip, controller }),
+    );
+    // Keys upstream already carries render in French; the Windows-authored
+    // group labels and the Solid segment fall back to English.
+    expect(html).toContain(MESSAGES.fr['Alignment']);
+    expect(html).toContain(MESSAGES.fr['Footage']);
+    expect(html).toContain(MESSAGES.fr['Tracking']);
+    expect(MESSAGES.fr['Title alignment']).toBeUndefined();
+    expect(html).toContain('Title alignment');
+    expect(html).toContain('Solid');
+  });
   it('treats unavailable storage as following the system instead of throwing', async () => {
     removeWindow();
     const useUiStore = await loadStore();

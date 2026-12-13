@@ -4,7 +4,7 @@
  * control must stay out of the way for single-stream assets, and a
  * multi-stream asset lists Default first plus one row per embedded stream.
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { CaptionAudioTrackField } from './MediaBin';
@@ -14,6 +14,22 @@ const MULTI: AudioTrackChoice[] = [
   { trackIndex: 0, streamIndex: 1, streamId: '0x1', codec: 'aac', channels: 2, language: 'en' },
   { trackIndex: 1, streamIndex: 3, streamId: '0x3', codec: 'ac3', channels: 6 },
 ];
+
+const originalNavigator = (globalThis as unknown as { navigator?: unknown }).navigator;
+
+beforeEach(() => {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { languages: ['en-US'], language: 'en-US' },
+    configurable: true,
+  });
+});
+
+afterEach(() => {
+  Object.defineProperty(globalThis, 'navigator', {
+    value: originalNavigator,
+    configurable: true,
+  });
+});
 
 function render(
   tracks: readonly AudioTrackChoice[],
