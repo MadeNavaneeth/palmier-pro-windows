@@ -37,6 +37,7 @@ import {
   useDetachedProject,
 } from './hooks/useDetachedPanels';
 import { useEditorSync } from './hooks/useEditorSync';
+import { useMediaSelectionSync } from './hooks/useMediaSelectionSync';
 
 /**
  * Which panel this window renders, when it is a detached panel window.
@@ -251,6 +252,9 @@ function SyncedPanelBody({
 }) {
   // Keep the main-process controller mirrored so the panel reads live state.
   useEditorSync();
+  // Follow the session's media selection so a detached Inspector (or MediaBin)
+  // tracks clicks made in the sibling windows (PR #491 follow-up).
+  useMediaSelectionSync();
   return <PanelBody panel={panel} onCloseExport={onMoveBack} />;
 }
 
@@ -278,6 +282,9 @@ function MainWorkspace() {
   // Mirror which panels live in their own window so the workspace suppresses
   // them; main-process truth, narrowed on arrival in the store.
   useDetachedPanels();
+  // Share the media-library selection with this session's detached panels so
+  // a click in the MediaBin reaches a detached Inspector (PR #491 follow-up).
+  useMediaSelectionSync();
 
   useEffect(() => {
     // Check system readiness on mount
