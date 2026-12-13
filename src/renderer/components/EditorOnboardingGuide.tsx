@@ -16,8 +16,9 @@
  * order (media, then preview, timeline, inspector, agent): the Media panel,
  * its Import button, Preview, Timeline, the Inspector panel and the Agent
  * panel. The upstream element steps with no Windows surface are not
- * invented: Generate/Generation (here Generate opens a modal dialog, there
- * is no generation panel to spotlight), Smart search (no on-device model
+ * invented: Generate/Generation (the docked generation panel landed in
+ * #170, but this tour does not spotlight a Generate button or that panel),
+ * Smart search (no on-device model
  * download surface), Screenshot a frame (no such Preview control), AI Edit
  * (the Inspector has no AI Edit/Video tabs and no clip-tab request seam, so
  * the clip/tab preparation upstream does for those steps has no analogue),
