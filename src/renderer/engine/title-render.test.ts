@@ -127,6 +127,7 @@ class RecordingContext {
   shadowColorsAtRect: string[] = [];
   fillStyle = '';
   rects: Array<{ style: string; x: number; y: number; w: number; h: number }> = [];
+  rectAlphas: number[] = [];
   textAlign: CanvasTextAlign = 'center';
   textBaseline: CanvasTextBaseline = 'middle';
   globalAlpha = 1;
@@ -171,6 +172,7 @@ class RecordingContext {
   }
   fillRect(x = 0, y = 0, w = 0, h = 0): void {
     this.rects.push({ style: this.fillStyle, x, y, w, h });
+    this.rectAlphas.push(this.globalAlpha);
     this.shadowColorsAtRect.push(this.shadowColor);
   }
   fillText(text: string, x = 0, y = 0): void {
@@ -365,10 +367,34 @@ describe('drawTitle text animation presets', () => {
     const ctx = new RecordingContext();
     drawTitle(ctx as unknown as CanvasRenderingContext2D, c, size, 36);
     expect(ctx.filled).toEqual(['Aa Bb |']);
-    expect(ctx.drawnText[0]!.x).toBe(c.x);
+    // Default clip is center-aligned on an 800px box (anchor 400) and
+    // the mock measures every line as 40px, so the line starts at
+    // titleTextLeftPx(anchor, center, 40) = 380 — not the box left.
+    expect(ctx.drawnText[0]!.x).toBe(380);
     const done = new RecordingContext();
     drawTitle(done as unknown as CanvasRenderingContext2D, c, size, 53);
     expect(done.filled).toEqual(['Aa Bb Cc']);
+  });
+
+  it('typewriter lines start at the static anchor placement for left/center/right', () => {
+    // Factory clip: x=0, width=800; mock measureText returns 40 for any
+    // line, so settled line lefts are 0 / 380 / 760 per alignment, and
+    // a mid-typing line already starts at its settled left.
+    const cases: Array<{ align: 'left' | 'center' | 'right'; left: number }> = [
+      { align: 'left', left: 0 },
+      { align: 'center', left: 380 },
+      { align: 'right', left: 760 },
+    ];
+    for (const { align, left } of cases) {
+      const c = clip({ text: 'Aa Bb Cc', durationFrames: 54, titleAlign: align, textAnimationPreset: 'typewriter' });
+      const mid = new RecordingContext();
+      drawTitle(mid as unknown as CanvasRenderingContext2D, c, size, 36);
+      expect(mid.drawnText[0]!.x).toBe(left);
+      const settled = new RecordingContext();
+      drawTitle(settled as unknown as CanvasRenderingContext2D, c, size, 53);
+      expect(settled.drawnText[0]!.x).toBe(left);
+      expect(settled.filled).toEqual(['Aa Bb Cc']);
+    }
   });
 
   it('wordReveal fills tokens separately and skips unrevealed tokens', () => {
@@ -521,7 +547,7 @@ describe('drawTitle animated text size (#539)', () => {
 describe('drawTitle footage matte (upstream #530)', () => {
   const size = { width: 1920, height: 1080 };
 
-  function footageLayer(overrides: Partial<Clip> = {}): RecordingContext {
+  function footageLayer(overrides: Partial<Clip> = {}, frame?: number): RecordingContext {
     const layerCtx = new RecordingContext();
     vi.stubGlobal('OffscreenCanvas', class {
       getContext() { return layerCtx; }
@@ -531,6 +557,7 @@ describe('drawTitle footage matte (upstream #530)', () => {
         new RecordingContext() as unknown as CanvasRenderingContext2D,
         clip({ titleFillMode: 'footage', ...overrides }),
         size,
+        frame,
       );
     } finally {
       vi.unstubAllGlobals();
@@ -550,6 +577,18 @@ describe('drawTitle footage matte (upstream #530)', () => {
   it('uses black only when no text color is stored (entry default)', () => {
     const layerCtx = footageLayer({ titleBackgroundColor: '#123456' });
     expect(layerCtx.rects[0]!.style).toBe('#000000');
+  });
+
+  it('erases footage glyphs at full strength under popIn entrance alpha', () => {
+    // Entrance opacity 0.5 at the popIn midpoint applies to the matte
+    // raster as a whole (upstream transforms the finished raster), but
+    // the destination-out erase must run at alpha 1 or half the matte
+    // (0.25 residual) would remain inside the glyphs.
+    const layerCtx = footageLayer({ textAnimationPreset: 'popIn' }, 3);
+    expect(layerCtx.rectAlphas).toEqual([0.5]);
+    expect(layerCtx.alphasAtFill).toEqual([1]);
+    expect(layerCtx.globalCompositeOperation).toBe('destination-out');
+    expect(layerCtx.scales).toContainEqual([0.8, 0.8]);
   });
 });
 

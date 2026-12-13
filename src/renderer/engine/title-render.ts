@@ -379,17 +379,19 @@ export function drawTitle(
       }
     } else if (typewriterActive && relFrame !== undefined) {
       // Typewriter (upstream renderTypewriter): draw only the visible
-      // substring (plus caret), left-anchored at the box left edge
-      // (inset by the background padding when a box is drawn, like
-      // upstream's text box), keeping the full text's line slots so
-      // the block does not recenter as glyphs appear.
+      // substring (plus caret), keeping the full text's line slots so
+      // the block does not recenter as glyphs appear. Line x uses the
+      // static path's anchor math (#157/#509): each line starts where
+      // its settled line starts (titleTextLeftPx over the FULL line
+      // width), so the final frame lands exactly on the static
+      // placement for center/right alignment too, and partial lines
+      // grow rightward in place like upstream's left anchor.
       const visible = titleTypewriterVisibleText(
         textLines.join('\n'), clip.durationFrames, relFrame,
       );
       const visibleLines = visible.split('\n');
-      const startX = clip.x + (clip.titleBackgroundColor
-        ? Math.round(clip.titleBackgroundPadding ?? TITLE_BACKGROUND_PADDING_DEFAULT)
-        : 0);
+      const lineStartX = (i: number, line: string): number =>
+        titleTextLeftPx(anchorX, align, g.measureText(textLines[i] ?? line).width);
       g.textAlign = 'left';
       if (clip.titleStrokeWidth && clip.titleStrokeWidth > 0 && clip.titleStrokeColor) {
         g.strokeStyle = clip.titleStrokeColor;
@@ -397,12 +399,12 @@ export function drawTitle(
         g.lineJoin = 'round';
         for (const [i, line] of visibleLines.entries()) {
           const y = centerY + (i - (textLines.length - 1) / 2) * lineH;
-          g.strokeText(line, startX, y);
+          g.strokeText(line, lineStartX(i, line), y);
         }
       }
       for (const [i, line] of visibleLines.entries()) {
         const y = centerY + (i - (textLines.length - 1) / 2) * lineH;
-        g.fillText(line, startX, y);
+        g.fillText(line, lineStartX(i, line), y);
       }
     } else {
       g.textAlign = align;
@@ -476,6 +478,11 @@ export function drawTitle(
     lctx.fillStyle = bg;
     lctx.fillRect(titleTextLeftPx(anchorX, align, maxW) - pad, centerY - blockH / 2 - pad, maxW + pad * 2, blockH + pad * 2);
     lctx.globalCompositeOperation = 'destination-out';
+    // Erase at FULL strength regardless of entrance alpha: upstream
+    // transforms the finished raster (matte and holes together), so
+    // glyphs stay transparent holes. Erasing at entrance opacity 0.5
+    // would leave half the matte alpha (0.25) inside the glyphs.
+    lctx.globalAlpha = 1;
     lctx.fillStyle = '#ffffff';
     lctx.textAlign = align;
     for (const [i, line] of textLines.entries()) {
