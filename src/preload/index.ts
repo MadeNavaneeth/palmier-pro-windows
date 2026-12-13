@@ -336,6 +336,15 @@ const api = {
     listDetached: (): Promise<string[]> => ipcRenderer.invoke('panels:list-detached'),
   },
 
+  // Media-library selection sync (PR #491 follow-up): the selection is
+  // renderer-local view state, so windows report it here and adopt the
+  // session broadcast below through on().
+  mediaSelection: {
+    set: (ids: string[]) => ipcRenderer.invoke('media:set-selection', ids),
+    get: (): Promise<string[]> => ipcRenderer.invoke('media:get-selection'),
+  },
+
+
   // ── Event subscriptions (main → renderer) ───────────────────────────────────
   on: (channel: string, callback: (...args: unknown[]) => void) => {
     const allowed = [
@@ -358,6 +367,7 @@ const api = {
       'transcribe:progress',
       'local-stt:progress',
       'panels:detached-changed',
+      'media:selection-changed',
     ];
     if (!allowed.includes(channel)) {
       console.warn(`[preload] Blocked subscription to unknown channel: ${channel}`);

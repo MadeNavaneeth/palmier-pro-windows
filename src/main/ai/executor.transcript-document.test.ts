@@ -66,10 +66,10 @@ function harness() {
 }
 
 describe('getTranscriptDocumentForIndex (Index primary source seam)', () => {
-  it('answers no-session before any timeline transcribe', () => {
+  it('answers no-session before any timeline transcribe', async () => {
     const h = harness();
     h.place(900);
-    expect(h.executor.getTranscriptDocumentForIndex()).toEqual({
+    expect(await h.executor.getTranscriptDocumentForIndex()).toEqual({
       rows: [], fps: 30, trackId: null, reason: 'no-session', timelineId: null,
       projectUpdatedAt: expect.any(String),
     });
@@ -81,7 +81,7 @@ describe('getTranscriptDocumentForIndex (Index primary source seam)', () => {
     const result = await h.transcribeTimeline();
     expect(result.success).toBe(true);
 
-    const doc = h.executor.getTranscriptDocumentForIndex();
+    const doc = await h.executor.getTranscriptDocumentForIndex();
     expect(doc.reason).toBeNull();
     expect(doc.fps).toBe(30);
     expect(doc.trackId).toBe(h.audioTrack.id);
@@ -96,10 +96,10 @@ describe('getTranscriptDocumentForIndex (Index primary source seam)', () => {
     const h = harness();
     const clipId = h.place(900);
     await h.transcribeTimeline();
-    expect(h.executor.getTranscriptDocumentForIndex().rows).toHaveLength(3);
+    expect((await h.executor.getTranscriptDocumentForIndex()).rows).toHaveLength(3);
 
     h.editor.moveClip(clipId, 1200);
-    expect(h.executor.getTranscriptDocumentForIndex()).toMatchObject({
+    expect(await h.executor.getTranscriptDocumentForIndex()).toMatchObject({
       rows: [], reason: 'stale-mapping', trackId: h.audioTrack.id,
     });
 
@@ -114,7 +114,7 @@ describe('getTranscriptDocumentForIndex (Index primary source seam)', () => {
     }));
     const refreshed = await h.transcribeTimeline();
     expect(refreshed.success).toBe(true);
-    const doc = h.executor.getTranscriptDocumentForIndex();
+    const doc = await h.executor.getTranscriptDocumentForIndex();
     expect(doc.reason).toBeNull();
     expect(doc.rows).toEqual([
       { id: `${clipId}:0:1200`, clipId, text: 'Fresh text.', startFrame: 1200, endFrame: 1227 },
@@ -128,7 +128,7 @@ describe('getTranscriptDocumentForIndex (Index primary source seam)', () => {
 
     const removed = await h.executor.execute('remove_words', { words: [0] });
     expect(removed.success).toBe(true);
-    expect(h.executor.getTranscriptDocumentForIndex()).toMatchObject({
+    expect(await h.executor.getTranscriptDocumentForIndex()).toMatchObject({
       rows: [], reason: 'stale-mapping',
     });
   });
@@ -137,11 +137,11 @@ describe('getTranscriptDocumentForIndex (Index primary source seam)', () => {
     const h = harness();
     h.place(900);
     await h.transcribeTimeline();
-    expect(h.executor.getTranscriptDocumentForIndex().rows.length).toBeGreaterThan(0);
+    expect((await h.executor.getTranscriptDocumentForIndex()).rows.length).toBeGreaterThan(0);
 
     const switched = await h.executor.execute('new_project', { name: 'Other Doc' });
     expect(switched.success).toBe(true);
-    expect(h.executor.getTranscriptDocumentForIndex()).toMatchObject({
+    expect(await h.executor.getTranscriptDocumentForIndex()).toMatchObject({
       rows: [], reason: 'no-session',
     });
   });
