@@ -439,6 +439,98 @@ describe('planNest', () => {
     expect(effectiveAnimatedOpacity(fadeOut, 30)).toBeCloseTo(1, 10);
   });
 
+  it('preserves pre-collapse motion and volume values for a sped window', () => {
+    // speed 4 folds both (80,*) and (81,*) onto root frame 40. A last-value
+    // singleton would read 100 at root 30; the value the renderer shows at 40
+    // is the sample at local 80, and the run's last value lands one frame on.
+    const leaf = videoClip({
+      id: 'leaf',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      motionX: [{ frame: 80, value: 0 }, { frame: 81, value: 100 }],
+      volumeDb: [{ frame: 80, value: -20 }, { frame: 81, value: 0 }],
+    });
+    const compound = videoClip({
+      id: 'outer',
+      type: 'compound',
+      assetId: COMPOUND_ASSET_ID,
+      compoundTimelineId: 'leaf-tl',
+      startFrame: 20,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      speed: 4,
+    });
+    const tracks = mediaProject().timeline.tracks;
+    const base = mediaProject();
+    const project: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [leaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const resolved = resolveRenderTimeline(project).clips.find((clip) => clip.id === 'leaf')!;
+    expect(resolved.motionX).toEqual([{ frame: 40, value: 0 }, { frame: 41, value: 100 }]);
+    expect(resolved.volumeDb).toEqual([{ frame: 40, value: -20 }, { frame: 41, value: 0 }]);
+    expect(evaluateMotion(resolved.motionX, 30)).toBe(0);
+    expect(evaluateMotion(resolved.motionX, 41)).toBe(100);
+  });
+
+  it('does not fold a V-shaped opacity run that hides an interior peak', () => {
+    // Equal endpoints (0 and 0) with an interior 1; folding to a constant 0
+    // would make the clip invisible at root frame 0, where it renders 1.
+    const leaf = videoClip({
+      id: 'v-shape',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      opacity: 0.2,
+      opacityTrack: [{ frame: -1, value: 0 }, { frame: 0, value: 1 }, { frame: 1, value: 0 }],
+    });
+    const compound = videoClip({
+      id: 'outer',
+      type: 'compound',
+      assetId: COMPOUND_ASSET_ID,
+      compoundTimelineId: 'leaf-tl',
+      startFrame: 0,
+      durationFrames: 100,
+      inPoint: 0,
+      outPoint: 100,
+      speed: 4,
+    });
+    const tracks = mediaProject().timeline.tracks;
+    const base = mediaProject();
+    const project: Project = {
+      ...base,
+      timeline: { ...base.timeline, clips: [compound] },
+      timelines: {
+        'leaf-tl': { tracks, clips: [leaf], playheadFrame: 0, name: 'Leaf' },
+      },
+    };
+    const resolved = resolveRenderTimeline(project).clips.find((clip) => clip.id === 'v-shape')!;
+    expect(resolved.opacityTrack).toEqual([
+      { frame: -1, value: 0 },
+      { frame: 0, value: 1 },
+      { frame: 1, value: 0 },
+    ]);
+    expect(effectiveAnimatedOpacity(resolved, 0)).toBeCloseTo(1, 10);
+
+    const { project: flat } = planFlatten(project, 'outer');
+    const controller = new EditorController();
+    controller.loadProject(flat);
+    const loaded = controller.getProject().timeline.clips.find((clip) => clip.id === 'v-shape')!;
+    expect(loaded.opacityTrack).toEqual([
+      { frame: -1, value: 0 },
+      { frame: 0, value: 1 },
+      { frame: 1, value: 0 },
+    ]);
+    expect(effectiveAnimatedOpacity(loaded, 0)).toBeCloseTo(1, 10);
+  });
+
   it('restores opacityTrack frames exactly on flatten', () => {
     const project = mediaProject();
     project.timeline.clips = [

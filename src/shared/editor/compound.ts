@@ -40,6 +40,7 @@ import type { Clip, Frame, Project, Timeline, Track } from '../types/project';
 import { clampFrame } from '../utils/safe-number';
 import { clampPan } from '../audio/pan';
 import { effectiveSpeed } from '../media/source-time';
+import { evaluateMotion } from '../media/motion';
 import { timelineExtent } from './edit-points';
 
 /** Synthetic asset id for compound clips, mirroring `__title__`/`__shape__`. */
@@ -349,9 +350,17 @@ type KeyframedClip = Clip & {
   volumeDb?: KeyframePoint[];
 };
 
-function shiftTrackPoints<
-  T extends { frame: number },
->(points: readonly T[] | undefined, delta: number, scale = 1): T[] | undefined {
+/** round() as a frame number: never emits the -0 that Object.is distinguishes from 0. */
+function keyframeNumber(value: number): number {
+  const rounded = Math.round(value);
+  return rounded === 0 ? 0 : rounded;
+}
+
+function shiftTrackPoints(
+  points: readonly KeyframePoint[] | undefined,
+  delta: number,
+  scale = 1,
+): KeyframePoint[] | undefined {
   if (!points) return undefined;
   // Keyframe frames are absolute in the clip's OWN timeline, so moving them
   // into render space is the same timeline→render map the placement uses: a
@@ -360,28 +369,48 @@ function shiftTrackPoints<
   // The SUM is rounded exactly like nestFrame: rounding the scaled frame
   // before adding a fractional offset (a sped compound's start - inPoint /
   // speed) can land a keyframe one frame away from where the clip renders.
-  const mapped = points.map((point) => ({ ...point, frame: Math.round(point.frame * scale + delta) }));
-  // A sped-up nest can fold several source frames onto one root frame. Keep
-  // the last point per frame, matching sanitizeMotion's normalization, so the
-  // in-memory project never holds duplicate frames (evaluateMotion would
-  // divide by zero on them) before a load narrows it.
-  const deduped: T[] = [];
-  for (const point of mapped) {
-    const last = deduped[deduped.length - 1];
-    if (last && last.frame === point.frame) deduped[deduped.length - 1] = point;
-    else deduped.push(point);
+  const mapped = points.map((point) => ({ ...point, frame: keyframeNumber(point.frame * scale + delta) }));
+  // A sped-up nest can fold several source frames onto one root frame. A
+  // duplicate frame would make evaluateMotion divide by zero, and keeping a
+  // single last value would move the value for frames before the fold, so a
+  // folded run keeps the value the renderer shows at that root frame (the
+  // original track sampled at the inverse-mapped local frame) plus the run's
+  // last value one frame later when it differs.
+  const rebased: KeyframePoint[] = [];
+  for (let start = 0; start < mapped.length;) {
+    let end = start;
+    while (end + 1 < mapped.length && mapped[end + 1]!.frame === mapped[start]!.frame) end += 1;
+    const frame = mapped[start]!.frame;
+    if (start === end) {
+      rebased.push(mapped[start]!);
+      start += 1;
+      continue;
+    }
+    const first = points[start]!;
+    const last = points[end]!;
+    const localFrame = scale > 0 ? Math.round((frame - delta) / scale) : first.frame;
+    const sampled = evaluateMotion(points.slice(), localFrame) ?? first.value;
+    const previous = rebased[rebased.length - 1];
+    if (first.value !== sampled && previous?.frame !== frame - 1) {
+      rebased.push({ ...first, frame: frame - 1 });
+    }
+    rebased.push({ ...first, frame, value: sampled });
+    const next = mapped[end + 1];
+    if (last.value !== sampled && next?.frame !== frame + 1) {
+      rebased.push({ ...last, frame: frame + 1 });
+    }
+    start = end + 1;
   }
-  return deduped;
+  return rebased;
 }
 
 /**
  * Rebase an opacity track, keeping the result representable for load-time
  * normalization. Opacity is range-limited by sanitizeOpacityTrack, which
  * deletes a track of fewer than two points and silently falls back to the
- * static opacity. A sped-up nest can fold every point onto one root frame;
- * that ramp then spans the two integer frames it actually covers (first value
- * at the fold frame, last value one frame later), and a collapsed constant
- * folds into the static field.
+ * static opacity. A sped-up nest can fold every point onto one root frame:
+ * shiftTrackPoints samples the value the renderer shows at that frame, and a
+ * single surviving point folds into the static field instead.
  */
 function rebaseOpacityTrack(
   points: KeyframePoint[] | undefined,
@@ -391,17 +420,12 @@ function rebaseOpacityTrack(
   const mapped = shiftTrackPoints(points, delta, scale);
   if (!mapped) return {};
   if (mapped.length >= 2) return { track: mapped };
-  const first = points?.[0];
-  const last = points?.[points.length - 1];
-  if (!first || !last) return {};
-  if (first.value === last.value) return { constant: last.value };
-  const frame = mapped[0]!.frame;
-  return {
-    track: [
-      { ...first, frame, value: first.value },
-      { ...last, frame: frame + 1, value: last.value },
-    ],
-  };
+  if (mapped.length === 0) return {};
+  // One root frame left: shiftTrackPoints already sampled the value the
+  // renderer shows there (a V-shaped fold keeps its interior values), so the
+  // resolved track is a constant. Fold it, or sanitizeOpacityTrack would
+  // delete the one-point track and fall back to the static opacity.
+  return { constant: mapped[0]!.value };
 }
 
 /** Rebase every absolute-frame keyframe track by `delta` frames and a `scale`. */
