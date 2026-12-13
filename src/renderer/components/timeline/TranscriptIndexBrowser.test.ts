@@ -52,6 +52,8 @@ const {
   jumpToTranscriptRow,
   nextTranscriptRowIndex,
   loadDominantTranscriptDocument,
+  loadDominantForRevision,
+  flushAndResolveIndexTranscribeTrack,
   pickTranscriptSourceDocument,
   transcriptDurationLabel,
   transcriptIndexDocumentFromResult,
@@ -308,6 +310,103 @@ describe('loadDominantTranscriptDocument (snapshot-bound adoption)', () => {
   });
 });
 
+describe('loadDominantForRevision (remounted Index refresh, PR #185)', () => {
+  const rows = [{ id: 's:0:0', clipId: 's', text: 'Phrase.', startFrame: 0, endFrame: 10 }];
+  const stamped = (withRows: boolean) => ({
+    rows: withRows ? rows : [], fps: 30, trackId: 'a-1', reason: null,
+    timelineId: null, projectUpdatedAt: 't2',
+  });
+  const expected = { projectUpdatedAt: 't2', timelineId: null };
+
+  it('reloads when the completion revision advances during the first load', async () => {
+    let revision = 5;
+    let calls = 0;
+    const doc = await loadDominantForRevision({
+      load: async () => {
+        calls += 1;
+        if (calls === 1) revision = 6;
+        return stamped(calls > 1);
+      },
+      expected,
+      isStale: () => false,
+      revisionAtLoad: 5,
+      currentRevision: () => revision,
+    });
+    expect(calls).toBe(2);
+    expect(doc?.rows).toEqual(rows);
+  });
+
+  it('settles on the empty document when no run settled during the load', async () => {
+    let calls = 0;
+    const doc = await loadDominantForRevision({
+      load: async () => { calls += 1; return stamped(false); },
+      expected,
+      isStale: () => false,
+      revisionAtLoad: 5,
+      currentRevision: () => 5,
+    });
+    expect(calls).toBe(1);
+    expect(doc).toBeNull();
+  });
+
+  it('does not reload after a document arrives, even if a run settled', async () => {
+    let revision = 5;
+    let calls = 0;
+    const doc = await loadDominantForRevision({
+      load: async () => { calls += 1; revision = 6; return stamped(true); },
+      expected,
+      isStale: () => false,
+      revisionAtLoad: 5,
+      currentRevision: () => revision,
+    });
+    expect(calls).toBe(1);
+    expect(doc?.rows).toEqual(rows);
+  });
+
+  it('does not reload for a newer revision once the snapshot moved on', async () => {
+    let revision = 5;
+    let stale = false;
+    let calls = 0;
+    const doc = await loadDominantForRevision({
+      load: async () => { calls += 1; revision = 6; stale = true; return stamped(true); },
+      expected,
+      isStale: () => stale,
+      revisionAtLoad: 5,
+      currentRevision: () => revision,
+    });
+    expect(calls).toBe(1);
+    expect(doc).toBeNull();
+  });
+});
+
+describe('flushAndResolveIndexTranscribeTrack (pending mirror flush, PR #185)', () => {
+  it('resolves the track index only after the flush settles', async () => {
+    const order: string[] = [];
+    let resolvedIndex: number | null = 0;
+    const index = await flushAndResolveIndexTranscribeTrack({
+      flush: async () => {
+        order.push('flush');
+        await Promise.resolve();
+        resolvedIndex = 1;
+      },
+      resolveTrackIndex: () => {
+        order.push('resolve');
+        return resolvedIndex;
+      },
+    });
+    expect(order).toEqual(['flush', 'resolve']);
+    expect(index).toBe(1);
+  });
+
+  it('propagates a flush failure without resolving', async () => {
+    let resolved = false;
+    await expect(flushAndResolveIndexTranscribeTrack({
+      flush: async () => { throw new Error('mirror down'); },
+      resolveTrackIndex: () => { resolved = true; return 0; },
+    })).rejects.toThrow('mirror down');
+    expect(resolved).toBe(false);
+  });
+});
 describe('pickIndexTranscribeTrackIndex (in-Index Transcribe, #557)', () => {
   const speech = (id: string) => ({ id, type: 'audio', path: id + '.wav' }) as unknown as MediaAsset;
   const talkie = (id: string) => ({

@@ -69,9 +69,11 @@ import { resolveAutomaticTranscriptionTargets } from '../../../shared/captions/t
 import {
   beginTranscription,
   endTranscription,
+  getTranscriptionRunRevision,
   useTranscriptionRunRevision,
   useTranscriptionRunning,
 } from '../../lib/transcription-busy';
+import { flushPendingEditorSync } from '../../hooks/useEditorSync';
 
 /** One browsable caption row: a caption clip's text and timeline range. */
 export interface TranscriptIndexRow {
@@ -293,6 +295,50 @@ export function jumpToTranscriptRow(
  * returns null here: the Captions tab transcribes that asset instead,
  * with placement, rather than this mode inventing a video-track scope.
  */
+// Flush the armed renderer-to-main mirror push, then resolve the Transcribe
+// track index (PR #185). Main resolves the index against its own mirrored
+// timeline, which trails renderer edits by the 300 ms sync debounce: a clip
+// moved between audio tracks with Transcribe clicked inside that window
+// would dispatch the new index against the pre-move timeline and refuse on
+// the displayed track. Flushing first makes main hold the displayed
+// timeline; resolving after the flush also revalidates against any edit
+// that landed while the flush was in flight.
+export async function flushAndResolveIndexTranscribeTrack(args: {
+  flush: () => Promise<void>;
+  resolveTrackIndex: () => number | null;
+}): Promise<number | null> {
+  await args.flush();
+  return args.resolveTrackIndex();
+}
+
+// Load the dominant document, then load again for any newer completion
+// revision a shared run published while the load was in flight (PR #185).
+// The remount case: Transcribe starts, the user switches Index mode away
+// (unmounting this panel) and back before the run settles. The new instance
+// loads before the transcript exists and gets no document; when the run
+// settles, the shared revision advances. The effect subscription normally
+// re-runs the load for that revision, but a settle landing in any gap
+// (for example between first render and subscription) must not be lost:
+// comparing the revision this load started from against the latest at
+// completion and reloading for a newer one closes it at the load seam.
+export async function loadDominantForRevision(args: {
+  load: () => Promise<unknown>;
+  expected: DominantDocumentExpectation;
+  isStale: () => boolean;
+  revisionAtLoad: number;
+  currentRevision: () => number;
+}): Promise<TranscriptIndexDocument | null> {
+  let seenRevision = args.revisionAtLoad;
+  for (;;) {
+    const document = await loadDominantTranscriptDocument(args.load, args.expected, args.isStale);
+    const latestRevision = args.currentRevision();
+    if (document !== null || args.isStale() || latestRevision <= seenRevision) {
+      return document;
+    }
+    seenRevision = latestRevision;
+  }
+}
+
 export function pickIndexTranscribeTrackIndex(
   timeline: Pick<Timeline, 'tracks' | 'clips'>,
   media: readonly MediaAsset[],
@@ -499,10 +545,15 @@ export function TranscriptIndexBrowser({
       return state.project.updatedAt !== expected.projectUpdatedAt
         || state.activeTimelineId !== expected.timelineId;
     };
-    void loadDominantTranscriptDocument(load, expected, isStale)
-      .then((document) => {
-        if (!isStale()) setFetchedDominant(document);
-      });
+    void loadDominantForRevision({
+      load,
+      expected,
+      isStale,
+      revisionAtLoad: runRevision,
+      currentRevision: getTranscriptionRunRevision,
+    }).then((document) => {
+      if (!isStale()) setFetchedDominant(document);
+    });
     return () => {
       cancelled = true;
     };
@@ -595,8 +646,24 @@ export function TranscriptIndexBrowser({
     setTranscribeNotice(null);
     beginTranscription();
     try {
+      // Main resolves the track index against its mirrored timeline, which
+      // trails renderer edits by the sync debounce: flush the armed mirror
+      // push first, then re-resolve the index from the live store so a clip
+      // moved between audio tracks in the last 300 ms is transcribed from
+      // the track the user sees (PR #185).
+      const trackIndex = await flushAndResolveIndexTranscribeTrack({
+        flush: flushPendingEditorSync,
+        resolveTrackIndex: () => {
+          const state = useTimelineStore.getState();
+          if (state.activeTimelineId !== null) return null;
+          return pickIndexTranscribeTrackIndex(
+            state.getScopeTimeline(),
+            state.project.media ?? [],
+          );
+        },
+      });
       const outcome = await runIndexTranscribe({
-        trackIndex: indexTranscribeTrackIndex,
+        trackIndex,
         running: false,
         transcribe: transcribeTrackProp ?? executeIndexTranscribe,
       });

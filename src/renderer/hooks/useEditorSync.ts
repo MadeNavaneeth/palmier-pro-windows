@@ -413,6 +413,15 @@ export interface EditorSync {
   /** Stop pushing, listening, and drain nothing further. */
   dispose: () => void;
   /**
+   * Push the armed local snapshot now instead of waiting out the debounce,
+   * and settle when main has acknowledged it (or when there is nothing to
+   * send). Callers dispatching work that main resolves against its mirror
+   * (the Index Transcribe track index, PR #185) must flush first, or main
+   * silently resolves against the pre-edit timeline. A staged drag frame is
+   * never sent: the gesture's closing commit re-arms the push instead.
+   */
+  flushPending: () => Promise<void>;
+  /**
    * Settles when the mount-time seed and its first push have finished. The
    * hook does not need this; it exists so a caller can await one mount instead
    * of racing the initial pull.
@@ -1191,6 +1200,47 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     return true;
   }
 
+  /**
+   * Send the armed pending snapshot if main does not already hold it,
+   * exactly as the debounce timer does when it fires. Shared by the timer
+   * and by flushPending so both paths settle the queues identically.
+   */
+  async function sendPending(pending: PendingLocalSync): Promise<void> {
+    const json = controller.serialize();
+    if (!mirror.needsPush(json)) {
+      // Main already holds this exact snapshot: any earlier failure's
+      // unsent state no longer exists.
+      unsentLocalEpoch = undefined;
+      if (pendingLocal === pending) {
+        pendingLocal = null;
+        drainQueuedMainPushes();
+        drainQueuedRendererSyncs();
+        if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
+      }
+      return;
+    }
+    pending.json = json;
+    await pushToMain(json, pending);
+  }
+
+  async function flushPending(): Promise<void> {
+    if (disposed) return;
+    if (pushTimer) {
+      clearTimeout(pushTimer);
+      pushTimer = null;
+    }
+    const pending = pendingLocal;
+    if (!pending) {
+      await transmissionChain;
+      return;
+    }
+    // Same staged-frame rule as the debounce timer: a frame the user is
+    // still dragging towards is not state anyone may hold. The gesture's
+    // closing commit re-arms the push, so resolving here loses nothing.
+    if (useTimelineStore.getState().isGestureFrameStaged()) return;
+    await sendPending(pending);
+  }
+
   // renderer -> main: mirror authoritative state.
   const unsubscribe = controller.subscribe((_project, kind) => {
     // An editorial mutation (local UI edit or adopted agent edit) means the
@@ -1238,24 +1288,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // staged frame notifies, so the next push carries the committed position
       // and releases the commit then. Nothing is owed by not sending now.
       if (useTimelineStore.getState().isGestureFrameStaged()) return;
-      const json = controller.serialize();
-      if (!mirror.needsPush(json)) {
-        // Main already holds this exact snapshot: any earlier failure's
-        // unsent state no longer exists.
-        unsentLocalEpoch = undefined;
-        if (pendingLocal === pending) {
-          pendingLocal = null;
-          // Both drains hold while an older transmission is in flight; the
-          // queued press likewise waits for reconcileLatestLocalSnapshot,
-          // which dispatches it once that transmission settles.
-          drainQueuedMainPushes();
-          drainQueuedRendererSyncs();
-          if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
-        }
-        return;
-      }
-      pending.json = json;
-      void pushToMain(json, pending);
+      void sendPending(pending);
     }, PUSH_DEBOUNCE_MS);
   });
 
@@ -2354,6 +2387,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
 
   return {
     ready,
+    flushPending,
     dispose: () => {
       disposed = true;
       if (pushTimer) clearTimeout(pushTimer);
@@ -2373,20 +2407,45 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   };
 }
 
+/** The live sync for this window, held for callers that must flush before
+ * dispatching work main resolves against its mirror (PR #185). One sync is
+ * mounted per window; a later mount replaces it and teardown only clears
+ * the holder when it is still its own. */
+let activeEditorSync: EditorSync | null = null;
+
+/**
+ * Settle the armed mirror push now. Resolves immediately when no sync is
+ * mounted in this window (detached surfaces that never mount the mirror,
+ * tests), so callers can await it unconditionally before dispatching.
+ * A failed flush still resolves: mirror failures are surfaced by the sync
+ * itself (the snapshot stays eligible for the next push), and blocking the
+ * caller's dispatch on it would strand its busy state with no message.
+ */
+export function flushPendingEditorSync(): Promise<void> {
+  return activeEditorSync?.flushPending().catch(() => undefined) ?? Promise.resolve();
+}
+
 export function useEditorSync() {
   const controller = useTimelineStore((s) => s.controller);
-  useEffect(() => createEditorSync({
-    controller,
-    pullSessionState,
-    pushSnapshot: (payload, filePath, history) =>
-      window.palmier.editor.syncState(payload, filePath, history),
-    reportHistory: (registration) => window.palmier.editor.reportHistory(registration),
-    onApply: (listener) => window.palmier.on('editor:apply-from-main', listener),
-    reportSessionPath: (filePath) => window.palmier.project.setSessionPath(filePath),
-    requestMainHistory: (direction, mainEntryId) => direction === 'undo'
-      ? window.palmier.editor.undo(mainEntryId)
-      : window.palmier.editor.redo(mainEntryId),
-  }).dispose, [controller]);
+  useEffect(() => {
+    const sync = createEditorSync({
+      controller,
+      pullSessionState,
+      pushSnapshot: (payload, filePath, history) =>
+        window.palmier.editor.syncState(payload, filePath, history),
+      reportHistory: (registration) => window.palmier.editor.reportHistory(registration),
+      onApply: (listener) => window.palmier.on('editor:apply-from-main', listener),
+      reportSessionPath: (filePath) => window.palmier.project.setSessionPath(filePath),
+      requestMainHistory: (direction, mainEntryId) => direction === 'undo'
+        ? window.palmier.editor.undo(mainEntryId)
+        : window.palmier.editor.redo(mainEntryId),
+    });
+    activeEditorSync = sync;
+    return () => {
+      sync.dispose();
+      if (activeEditorSync === sync) activeEditorSync = null;
+    };
+  }, [controller]);
 }
 
 /**

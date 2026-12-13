@@ -2247,3 +2247,35 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 });
+
+describe('flushPending (await the armed mirror push, PR #185)', () => {
+  it('pushes the armed snapshot immediately instead of waiting out the debounce', async () => {
+    const window = mount({ pull: async () => projectWithWork('Pre-reload work') });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    // The debounce is still armed: main has not seen the edit yet.
+    expect(window.pushes).toHaveLength(0);
+
+    await window.sync.flushPending();
+
+    expect(window.pushes).toHaveLength(1);
+    expect(JSON.parse(window.pushes[0]).timeline.clips).toHaveLength(2);
+    // The cancelled timer must not push a duplicate when it would have fired.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+    window.sync.dispose();
+  });
+
+  it('resolves without pushing when nothing is armed', async () => {
+    const window = mount({ pull: async () => projectWithWork('Pre-reload work') });
+    await window.sync.ready;
+
+    await window.sync.flushPending();
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    expect(window.pushes).toHaveLength(0);
+    window.sync.dispose();
+  });
+});
+
