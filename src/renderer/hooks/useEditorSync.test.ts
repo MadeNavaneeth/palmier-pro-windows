@@ -2341,5 +2341,37 @@ describe('flushPending (await the armed mirror push, PR #185)', () => {
     expect(JSON.parse(window.pushes[1]).timeline.clips).toHaveLength(3);
     window.sync.dispose();
   });
+
+  it('rejects when the armed send and its retry are both refused, then resolves once acknowledged', async () => {
+    let refuseAll = true;
+    let sequence = 0;
+    const window = mount({
+      pull: async () => projectWithWork('Pre-reload work'),
+      reply: async () => {
+        if (refuseAll) return { success: false };
+        sequence += 1;
+        return { success: true, sequence };
+      },
+    });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    // The armed send is refused and so is the flush's retry of the unsent
+    // snapshot: the flush must say so instead of resolving as if main held
+    // the edit (a caller resolving a track index against main would then
+    // read the pre-edit timeline).
+    await expect(window.sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(window.pushes).toHaveLength(2);
+
+    // Retry eligibility survives the refusal: once main accepts again, a
+    // later flush pushes the same snapshot and resolves.
+    refuseAll = false;
+    await window.sync.flushPending();
+    expect(window.pushes).toHaveLength(3);
+    expect(JSON.parse(window.pushes[2]).timeline.clips).toHaveLength(2);
+    await window.sync.flushPending();
+    expect(window.pushes).toHaveLength(3);
+    window.sync.dispose();
+  });
 });
 

@@ -651,17 +651,28 @@ export function TranscriptIndexBrowser({
       // push first, then re-resolve the index from the live store so a clip
       // moved between audio tracks in the last 300 ms is transcribed from
       // the track the user sees (PR #185).
-      const trackIndex = await flushAndResolveIndexTranscribeTrack({
-        flush: flushPendingEditorSync,
-        resolveTrackIndex: () => {
-          const state = useTimelineStore.getState();
-          if (state.activeTimelineId !== null) return null;
-          return pickIndexTranscribeTrackIndex(
-            state.getScopeTimeline(),
-            state.project.media ?? [],
-          );
-        },
-      });
+      let trackIndex: number | null;
+      try {
+        trackIndex = await flushAndResolveIndexTranscribeTrack({
+          flush: flushPendingEditorSync,
+          resolveTrackIndex: () => {
+            const state = useTimelineStore.getState();
+            if (state.activeTimelineId !== null) return null;
+            return pickIndexTranscribeTrackIndex(
+              state.getScopeTimeline(),
+              state.project.media ?? [],
+            );
+          },
+        });
+      } catch {
+        // Main refused the mirror flush: dispatching would resolve the track
+        // index against the pre-edit timeline. Stop here and say so; the
+        // snapshot stays eligible for a later flush once sync recovers.
+        if (mountedRef.current) {
+          setTranscribeNotice('Could not sync the latest timeline edits. Please try transcribing again.');
+        }
+        return;
+      }
       const outcome = await runIndexTranscribe({
         trackIndex,
         running: false,

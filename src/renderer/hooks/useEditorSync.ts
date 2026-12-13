@@ -417,11 +417,14 @@ export interface EditorSync {
    * then keep going until main holds the current snapshot: an edit made
    * while the flush waits is sent too, and an earlier refused send is
    * retried rather than left for the next edit. Resolves when main has
-   * acknowledged it, or when there is nothing to send. Callers dispatching
-   * work that main resolves against its mirror (the Index Transcribe track
-   * index, PR #185) must flush first, or main silently resolves against the
-   * pre-edit timeline. A staged drag frame is never sent: the gesture's
-   * closing commit re-arms the push instead.
+   * acknowledged it, or when there is nothing to send. Rejects when main
+   * refuses the snapshot and its retry: a refused send is not an
+   * acknowledgement, so the caller must not dispatch against the stale
+   * mirror. The snapshot stays eligible for the next edit or flush.
+   * Callers dispatching work that main resolves against its mirror (the
+   * Index Transcribe track index, PR #185) must flush first, or main
+   * silently resolves against the pre-edit timeline. A staged drag frame is
+   * never sent: the gesture's closing commit re-arms the push instead.
    */
   flushPending: () => Promise<void>;
   /**
@@ -1236,6 +1239,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // loop waits out any send already in flight, sends what is armed, and
     // repeats when an edit lands while that send waits - otherwise the
     // caller would resolve a track against state main never received.
+    let retriedUnsent = false;
     for (;;) {
       await transmissionChain;
       if (disposed) return;
@@ -1247,6 +1251,13 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // loses nothing.
         if (useTimelineStore.getState().isGestureFrameStaged()) return;
         await sendPending(pending);
+        // A settled send clears its pending snapshot, or a newer edit
+        // supersedes it. Still owning the same pending object means the
+        // send settled without either: not an acknowledgement, and looping
+        // on it would resend forever. Say so instead.
+        if (pendingLocal === pending && !disposed) {
+          throw new Error('Could not sync the latest edits to the main process.');
+        }
         continue;
       }
       const json = controller.serialize();
@@ -1257,16 +1268,24 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         return;
       }
       if (useTimelineStore.getState().isGestureFrameStaged()) return;
+      if (retriedUnsent) {
+        // The armed send and this flush's retry were both refused. A
+        // refused send clears pendingLocal without confirming anything, so
+        // resolving here would let the caller dispatch against the stale
+        // mirror. Reject instead; the unsent marker stays set, so the next
+        // edit (or a later flush) retries exactly as the debounce path does.
+        throw new Error('Could not sync the latest edits to the main process.');
+      }
       // Nothing is armed but main lacks this snapshot: a refused send left
-      // its epoch unsent and no edit is coming to retry it. Send it now and
-      // resolve either way; a second refusal keeps the marker for the next
-      // edit, exactly as the debounce path leaves it.
+      // its epoch unsent and no edit is coming to retry it. Send it now;
+      // the loop above then verifies main actually holds it.
+      retriedUnsent = true;
       const retry: PendingLocalSync = { json };
       pendingLocal = retry;
       await pushToMain(json, retry);
-      // A newer edit made while the retry waited owns the pending state and
-      // must reach main before this flush resolves too.
-      if (pendingLocal === null || pendingLocal === retry) return;
+      // Loop back and verify: success settles on the needsPush check, a
+      // refusal lands on the retriedUnsent throw, and a newer edit made
+      // while the retry waited is sent before this flush resolves.
       continue;
     }
   }
@@ -2447,12 +2466,13 @@ let activeEditorSync: EditorSync | null = null;
  * Settle the armed mirror push now. Resolves immediately when no sync is
  * mounted in this window (detached surfaces that never mount the mirror,
  * tests), so callers can await it unconditionally before dispatching.
- * A failed flush still resolves: mirror failures are surfaced by the sync
- * itself (the snapshot stays eligible for the next push), and blocking the
- * caller's dispatch on it would strand its busy state with no message.
+ * When a sync is mounted, its outcome is propagated: a flush main refused
+ * rejects, so a caller that would dispatch against main's mirror stops and
+ * reports instead of resolving a track index against the pre-edit timeline.
+ * The snapshot stays eligible for the next edit or flush either way.
  */
 export function flushPendingEditorSync(): Promise<void> {
-  return activeEditorSync?.flushPending().catch(() => undefined) ?? Promise.resolve();
+  return activeEditorSync?.flushPending() ?? Promise.resolve();
 }
 
 export function useEditorSync() {
