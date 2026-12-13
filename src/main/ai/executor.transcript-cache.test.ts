@@ -15,7 +15,7 @@ import os from 'os';
 import { ToolExecutor } from './executor';
 import { EditorController } from '../../shared/editor/controller';
 import type { TranscriptionResult } from './transcribe';
-import { storeTranscriptCacheEntry } from './transcript-cache';
+import { listTranscriptCacheEntries, storeTranscriptCacheEntry } from './transcript-cache';
 
 const mocks = vi.hoisted(() => ({ transcribeAudio: vi.fn() }));
 vi.mock('./transcribe', () => ({
@@ -90,10 +90,10 @@ function harness() {
 }
 
 describe('cache-backed transcript document (no live session)', () => {
-  it('answers no-session before anything was ever transcribed', () => {
+  it('answers no-session before anything was ever transcribed', async () => {
     const h = harness();
     h.place(900);
-    expect(h.freshExecutor().getTranscriptDocumentForIndex()).toMatchObject({
+    expect(await h.freshExecutor().getTranscriptDocumentForIndex()).toMatchObject({
       rows: [], reason: 'no-session', trackId: null,
     });
   });
@@ -104,7 +104,7 @@ describe('cache-backed transcript document (no live session)', () => {
     const result = await h.transcribeTimeline();
     expect(result.success).toBe(true);
 
-    const doc = h.freshExecutor().getTranscriptDocumentForIndex();
+    const doc = await h.freshExecutor().getTranscriptDocumentForIndex();
     expect(doc.reason).toBeNull();
     expect(doc.trackId).toBe(h.audioTrack.id);
     expect(doc.timelineId).toBe(h.editor.getActiveTimelineId());
@@ -121,7 +121,7 @@ describe('cache-backed transcript document (no live session)', () => {
     await h.transcribeTimeline();
     h.editor.moveClip(clipId, 1200);
 
-    const doc = h.freshExecutor().getTranscriptDocumentForIndex();
+    const doc = await h.freshExecutor().getTranscriptDocumentForIndex();
     expect(doc.reason).toBeNull();
     expect(doc.rows[0]).toMatchObject({ id: `${clipId}:0:1200`, startFrame: 1200, endFrame: 1230 });
   });
@@ -134,10 +134,10 @@ describe('cache-backed transcript document (no live session)', () => {
     expect(removed.success).toBe(true);
     // The live session on this executor answers stale-mapping (#147,
     // unchanged); a fresh executor serves the cut-aware cache mapping.
-    expect(h.executor.getTranscriptDocumentForIndex()).toMatchObject({
+    expect(await h.executor.getTranscriptDocumentForIndex()).toMatchObject({
       rows: [], reason: 'stale-mapping',
     });
-    const doc = h.freshExecutor().getTranscriptDocumentForIndex();
+    const doc = await h.freshExecutor().getTranscriptDocumentForIndex();
     const text = doc.rows.map((r) => r.text).join(' ');
     expect(text).not.toContain('Welcome');
     expect(text).toContain('back.');
@@ -147,10 +147,10 @@ describe('cache-backed transcript document (no live session)', () => {
     const h = harness();
     h.place(900);
     await h.transcribeTimeline();
-    expect(h.freshExecutor().getTranscriptDocumentForIndex().rows.length).toBeGreaterThan(0);
+    expect((await h.freshExecutor().getTranscriptDocumentForIndex()).rows.length).toBeGreaterThan(0);
 
     await fs.appendFile(wavA, Buffer.alloc(32));
-    expect(h.freshExecutor().getTranscriptDocumentForIndex()).toMatchObject({
+    expect(await h.freshExecutor().getTranscriptDocumentForIndex()).toMatchObject({
       rows: [], reason: 'no-session',
     });
   });
@@ -168,10 +168,10 @@ describe('cache-backed transcript document (no live session)', () => {
       ],
     });
 
-    const live = h.executor.getTranscriptDocumentForIndex();
+    const live = await h.executor.getTranscriptDocumentForIndex();
     expect(live.rows.map((r) => r.text).join(' ')).toContain('Welcome');
 
-    const cached = h.freshExecutor().getTranscriptDocumentForIndex();
+    const cached = await h.freshExecutor().getTranscriptDocumentForIndex();
     expect(cached.rows.map((r) => r.text).join(' ')).toBe('Cacheonly words.');
   });
 
@@ -192,11 +192,32 @@ describe('cache-backed transcript document (no live session)', () => {
       transcriptOnly: true,
     })).success).toBe(true);
 
-    const doc = h.freshExecutor().getTranscriptDocumentForIndex();
+    const doc = await h.freshExecutor().getTranscriptDocumentForIndex();
     expect(doc.trackId).toBe(h.audioTrack.id);
     expect(doc.rows.length).toBeGreaterThan(0);
     expect(doc.rows.every((r) => r.clipId === clipA)).toBe(true);
     expect(doc.rows.map((r) => r.text).join(' ')).not.toContain('Short');
+  });
+
+  it('skips the cache write when the asset changes while the engine runs', async () => {
+    const h = harness();
+    h.place(900);
+    mocks.transcribeAudio.mockImplementation(async (_runtime: unknown, filePath: string) => {
+      if (filePath === wavA) await fs.appendFile(wavA, Buffer.alloc(32));
+      const words = filePath === wavB ? WORDS_B : WORDS_A;
+      return {
+        text: words.map((w) => w.word).join(' '),
+        words: words.map((w) => ({ ...w })),
+        segments: [],
+        model: 'whisper-1',
+      };
+    });
+
+    expect((await h.transcribeTimeline()).success).toBe(true);
+    expect(await listTranscriptCacheEntries(cacheDir)).toEqual([]);
+    expect(await h.freshExecutor().getTranscriptDocumentForIndex()).toMatchObject({
+      rows: [], reason: 'no-session',
+    });
   });
 
   it('serves nothing while any automatic target asset is uncached (complete coverage)', async () => {
@@ -211,7 +232,7 @@ describe('cache-backed transcript document (no live session)', () => {
 
     // Only track 1 is transcribed, so asset B has no cache entry.
     expect((await h.transcribeTimeline()).success).toBe(true);
-    expect(h.freshExecutor().getTranscriptDocumentForIndex()).toMatchObject({
+    expect(await h.freshExecutor().getTranscriptDocumentForIndex()).toMatchObject({
       rows: [], reason: 'no-session',
     });
   });

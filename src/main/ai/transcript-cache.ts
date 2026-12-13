@@ -23,9 +23,11 @@
  * selectable local model, so the Windows key prefixes
  * "<provider>|<model>|<language>|" before upstream's
  * "<path>|<mtimeMs>|<size>" base, and the file name is the same
- * SHA-256 hex truncated to 32 chars. Language absent reads as "auto"
+ * SHA-256 hex truncated to 32 chars, inside a per-asset shard named
+ * for the asset path alone so a read touches only its own targets.
+ * Language absent reads as "auto"
  * (upstream's cloud default), which keeps a forced-language entry from
- * ever serving an auto-detect read and vice versa �?" the same
+ * ever serving an auto-detect read and vice versa — the same
  * no-cross-talk property upstream gets by bypassing the cache for a
  * forced locale. Windows transcriptions are always full-asset, so
  * there is no cloud range component. Stored JSON is
@@ -36,7 +38,7 @@
  * Scope: WRITE-THROUGH only. `transcribeAssets` persists each
  * transcription after a successful run (never a selected-stream
  * extraction, whose words belong to that stream, not the asset file),
- * but no transcription path READS the cache �?" an explicit
+ * but no transcription path READS the cache — an explicit
  * `transcribe_audio` still runs the engine, preserving the #147
  * session-refresh contract. The only reader is
  * `getTranscriptDocumentForIndex`, and only when the executor holds no
@@ -46,9 +48,9 @@
 
 import { app } from 'electron';
 import { createHash } from 'crypto';
-import * as fsSync from 'fs';
+import { promises as fs } from 'fs';
 import path from 'path';
-import { atomicWriteFile } from '../services/project-writer';
+import { atomicWriteFile, enqueueWrite } from '../services/project-writer';
 import type { SourceWord } from '../../shared/captions/transcript-session';
 
 /** One asset's cached full-asset source words, narrowed on every read. */
@@ -75,7 +77,7 @@ const CACHE_VERSION = 1;
 
 /**
  * Electron userData transcripts directory (upstream: Caches/<subsystem>/
- * Transcripts). Null outside a real Electron main (unit tests) �?" the
+ * Transcripts). Null outside a real Electron main (unit tests) — the
  * module must not force `app.getPath` at import time, the same rule
  * marker-settings follows. Tests inject their own directory instead.
  */
@@ -142,17 +144,41 @@ export function narrowTranscriptCacheEntry(raw: unknown): TranscriptCacheEntry |
 }
 
 /**
- * Persist one asset's transcription. The file identity is stat'ed at
- * store time, so an asset replaced mid-transcription is keyed to the
- * file actually read last �?" and a later read re-stats and misses if
- * the file changed again. Best effort: throws only on stat failure,
- * which callers swallow (the cache must never fail a transcription).
+ * The shard directory holding every cached variant of one asset: a
+ * hash of the asset PATH only, so the Index reads that asset's own
+ * entries instead of the whole transcription history. The file name
+ * inside still carries the full identity key (path + size + mtime +
+ * provider/model/language), so every version of a source file stays
+ * grouped in one shard instead of scattering across the cache.
+ */
+function assetShardDir(dir: string, assetPath: string): string {
+  return path.join(dir, createHash('sha256').update(assetPath, 'utf8').digest('hex').slice(0, 32));
+}
+
+/**
+ * Persist one asset's transcription. The identity the caller captured
+ * BEFORE the engine read the source is verified here, and the store is
+ * skipped when the file no longer matches: otherwise words from the
+ * replaced file would be filed under the replacement's key and served
+ * for it. Callers that omit the capture keep the store-time stat, and
+ * a null capture (unreadable source) has nothing to verify, so it
+ * skips. Best effort: throws only on stat failure, which callers
+ * swallow (the cache must never fail a transcription).
  */
 export async function storeTranscriptCacheEntry(
   dir: string,
-  input: TranscriptCacheIdentity & { words: readonly SourceWord[] },
+  input: TranscriptCacheIdentity & {
+    words: readonly SourceWord[];
+    expectedIdentity?: { size: number; mtimeMs: number } | null;
+  },
 ): Promise<void> {
-  const stat = fsSync.statSync(input.assetPath);
+  const stat = await fs.stat(input.assetPath);
+  if (input.expectedIdentity !== undefined
+    && (input.expectedIdentity === null
+      || stat.size !== input.expectedIdentity.size
+      || stat.mtimeMs !== input.expectedIdentity.mtimeMs)) {
+    return;
+  }
   const entry: TranscriptCacheEntry = {
     version: CACHE_VERSION,
     assetPath: input.assetPath,
@@ -165,7 +191,21 @@ export async function storeTranscriptCacheEntry(
     words: input.words.map((w) => ({ word: w.word, startSec: w.startSec, endSec: w.endSec })),
   };
   const key = transcriptCacheKey(entry);
-  await atomicWriteFile(path.join(dir, `${key}.json`), `${JSON.stringify(entry)}\n`);
+  const filePath = path.join(assetShardDir(dir, entry.assetPath), `${key}.json`);
+  // Serialized per destination: two concurrent transcriptions of one
+  // asset are both accepted, and the later accepted result must win on
+  // disk rather than whichever flush finishes last. A failed store is
+  // contained by the queue and does not block the next.
+  await enqueueWrite(filePath, () => atomicWriteFile(filePath, `${JSON.stringify(entry)}\n`));
+}
+
+/** Parsed, narrowed entry at `filePath`, or null when missing, torn, or foreign. */
+async function readEntryFile(filePath: string): Promise<TranscriptCacheEntry | null> {
+  try {
+    return narrowTranscriptCacheEntry(JSON.parse(await fs.readFile(filePath, 'utf8')) as unknown);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -175,24 +215,18 @@ export async function storeTranscriptCacheEntry(
  * since the store; missing or malformed entry). This is the
  * invalidation contract: no silent stale transcripts.
  */
-export function loadTranscriptCacheEntry(
+export async function loadTranscriptCacheEntry(
   dir: string,
   identity: TranscriptCacheIdentity,
-): TranscriptCacheEntry | null {
-  let stat: fsSync.Stats;
+): Promise<TranscriptCacheEntry | null> {
+  let stat: { size: number; mtimeMs: number };
   try {
-    stat = fsSync.statSync(identity.assetPath);
+    stat = await fs.stat(identity.assetPath);
   } catch {
     return null;
   }
   const key = transcriptCacheKey({ ...identity, size: stat.size, mtimeMs: stat.mtimeMs });
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(fsSync.readFileSync(path.join(dir, `${key}.json`), 'utf8')) as unknown;
-  } catch {
-    return null;
-  }
-  const entry = narrowTranscriptCacheEntry(parsed);
+  const entry = await readEntryFile(path.join(assetShardDir(dir, identity.assetPath), `${key}.json`));
   if (!entry) return null;
   // Defense in depth: the filename already encodes the identity, but a
   // hand-moved file must not serve under a key it was not written for.
@@ -208,39 +242,77 @@ export function loadTranscriptCacheEntry(
 }
 
 /**
- * Every narrowed entry in `dir` (missing directory = no entries).
- * Used by the Index serve path, which mirrors upstream's
- * provider-by-provider coverage scan and therefore needs to see all
- * variants of an asset, not one exact key.
+ * Every narrowed entry stored for one of `assetPaths` (missing
+ * directory or shard = no entries). This is the Index serve path,
+ * which mirrors upstream's provider-by-provider coverage scan and
+ * therefore needs every variant of the current target assets: cost
+ * follows the targets, not the user's whole transcription history,
+ * and the reads are asynchronous so a large cache never blocks main.
  */
-export function listTranscriptCacheEntries(dir: string): TranscriptCacheEntry[] {
-  let names: string[];
+export async function readTranscriptCacheEntriesForAssets(
+  dir: string,
+  assetPaths: Iterable<string>,
+): Promise<TranscriptCacheEntry[]> {
+  const paths = [...new Set(assetPaths)];
+  const perAsset = await Promise.all(paths.map(async (assetPath) => {
+    const shardDir = assetShardDir(dir, assetPath);
+    let names: string[];
+    try {
+      names = await fs.readdir(shardDir);
+    } catch {
+      return [];
+    }
+    const entries = await Promise.all(names
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => readEntryFile(path.join(shardDir, name))));
+    // A hand-moved entry must not serve under an asset it was not
+    // written for; the shard is a lookup shortcut, not proof.
+    return entries.filter((entry): entry is TranscriptCacheEntry =>
+      entry !== null && entry.assetPath === assetPath);
+  }));
+  return perAsset.flat();
+}
+
+/** Every narrowed entry in `dir` across all asset shards (missing directory = none). */
+export async function listTranscriptCacheEntries(dir: string): Promise<TranscriptCacheEntry[]> {
+  let shards: string[];
   try {
-    names = fsSync.readdirSync(dir);
+    shards = await fs.readdir(dir);
   } catch {
     return [];
   }
-  const entries: TranscriptCacheEntry[] = [];
-  for (const name of names) {
-    if (!name.endsWith('.json')) continue;
+  const perShard = await Promise.all(shards.map(async (shard) => {
+    const shardDir = path.join(dir, shard);
+    let names: string[];
     try {
-      const entry = narrowTranscriptCacheEntry(
-        JSON.parse(fsSync.readFileSync(path.join(dir, name), 'utf8')) as unknown,
-      );
-      if (entry) entries.push(entry);
+      names = await fs.readdir(shardDir);
     } catch {
-      // A torn or foreign file is skipped, never served.
+      return [];
     }
-  }
-  return entries;
+    const entries = await Promise.all(names
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => readEntryFile(path.join(shardDir, name))));
+    return entries.filter((entry): entry is TranscriptCacheEntry => entry !== null);
+  }));
+  return perShard.flat();
 }
 
 /** Current file identity for an asset path, or null when unreadable. */
-export function statAssetIdentity(assetPath: string): { size: number; mtimeMs: number } | null {
+export async function statAssetIdentity(assetPath: string): Promise<{ size: number; mtimeMs: number } | null> {
   try {
-    const stat = fsSync.statSync(assetPath);
+    const stat = await fs.stat(assetPath);
     return stat.isFile() ? { size: stat.size, mtimeMs: stat.mtimeMs } : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * The transcript cache directory: the injected resolver when the caller
+ * supplies one (its null disables the cache), otherwise Electron's
+ * userData location. Only an absent resolver falls back to the default,
+ * which is the contract the executor's dependency documents.
+ */
+export function resolveTranscriptCacheDir(injected?: () => string | null): string | null {
+  return injected ? injected() : defaultTranscriptCacheDir();
 }

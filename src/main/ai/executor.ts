@@ -181,8 +181,8 @@ import {
 } from '../../shared/captions/transcript-document';
 import type { TranscriptionResult } from './transcribe';
 import {
-  defaultTranscriptCacheDir,
-  listTranscriptCacheEntries,
+  readTranscriptCacheEntriesForAssets,
+  resolveTranscriptCacheDir,
   statAssetIdentity,
   storeTranscriptCacheEntry,
   type TranscriptCacheEntry,
@@ -3983,7 +3983,12 @@ export class ToolExecutor {
     // One transcription per DISTINCT source asset (upstream caches per
     // source URL the same way). Failures throw with the messages the
     // transcribe_audio inline branches returned before.
+    // File identity captured before the engine reads each source, so the
+    // write-through store can refuse words from a file that was replaced
+    // while the engine ran (the batch delay between assets permits it).
+    const identityByAssetId = new Map<string, { size: number; mtimeMs: number } | null>();
     const transcribeTarget = async (targetAsset: MediaAsset): Promise<TranscriptionResult> => {
+      if (!selectedTrack) identityByAssetId.set(targetAsset.id, await statAssetIdentity(targetAsset.path));
       if (resolution.kind === 'local') {
         const runLocal = this.deps.runLocalTranscription ?? ((input) => runWhisperLocal({
           userDataDir: localDir,
@@ -4051,7 +4056,7 @@ export class ToolExecutor {
     // Best-effort: a cache failure must not fail a transcription that
     // already succeeded (upstream's store swallows errors too).
     if (!selectedTrack) {
-      const cacheDir = this.deps.getTranscriptCacheDir?.() ?? defaultTranscriptCacheDir();
+      const cacheDir = resolveTranscriptCacheDir(this.deps.getTranscriptCacheDir);
       if (cacheDir) {
         const assetsById = new Map(assets.map((asset) => [asset.id, asset]));
         const language = typeof opts.language === 'string' ? opts.language : undefined;
@@ -4062,6 +4067,9 @@ export class ToolExecutor {
             provider: resolution.kind,
             model: resolvedModel,
             language,
+            // Captured before the engine read this source; the store
+            // skips when the file changed under the run.
+            expectedIdentity: identityByAssetId.get(assetId) ?? null,
             words: result.words.map((w) => ({ word: w.word, startSec: w.startSec, endSec: w.endSec })),
           });
         }));
@@ -4126,7 +4134,7 @@ export class ToolExecutor {
    * return no rows with the reason named instead of serving phrases at
    * frames that no longer hold that speech.
    */
-  getTranscriptDocumentForIndex(): TranscriptDocumentResult {
+  async getTranscriptDocumentForIndex(): Promise<TranscriptDocumentResult> {
     const project = this.editor.getProject();
     const fps = project.settings.fps;
     const projectUpdatedAt = project.updatedAt;
@@ -4139,7 +4147,7 @@ export class ToolExecutor {
       // serves after a document switch; the live-session epoch rules
       // are unchanged. A live session (even a stale one) always wins
       // and keeps its named reason.
-      const cached = this.transcriptDocumentFromCache(fps, projectUpdatedAt);
+      const cached = await this.transcriptDocumentFromCache(fps, projectUpdatedAt);
       if (cached) return cached;
       return { rows: [], fps, trackId: null, reason: 'no-session', timelineId: null, projectUpdatedAt };
     }
@@ -4177,7 +4185,7 @@ export class ToolExecutor {
   /**
    * Cache-backed Index document (upstream `cachedTimelineTranscript`,
    * #504/#557): mirror upstream's provider-by-provider coverage scan
-   * over the automatic targets �?" providers in upstream order (cloud
+   * over the automatic targets — providers in upstream order (cloud
    * first), each requiring a cache entry matching the asset's CURRENT
    * file identity (path + size + mtime) for EVERY distinct target
    * asset; the first complete provider wins. Within a provider the
@@ -4192,22 +4200,31 @@ export class ToolExecutor {
    * cuts never mutate it. Returns null when no provider covers every
    * asset, so the caller answers the honest no-session.
    */
-  private transcriptDocumentFromCache(
+  private async transcriptDocumentFromCache(
     fps: number,
     projectUpdatedAt: string,
-  ): TranscriptDocumentResult | null {
-    const dir = this.deps.getTranscriptCacheDir?.() ?? defaultTranscriptCacheDir();
+  ): Promise<TranscriptDocumentResult | null> {
+    const dir = resolveTranscriptCacheDir(this.deps.getTranscriptCacheDir);
     if (!dir) return null;
     const targets = resolveAutomaticTranscriptionTargets(this.editor.getClips(), this.editor.getMedia());
     if (targets.length === 0) return null;
-    const entries = listTranscriptCacheEntries(dir);
-    if (entries.length === 0) return null;
     const assetPathById = new Map<string, string>();
     for (const target of targets) assetPathById.set(target.asset.id, target.asset.path);
     const identityByAssetId = new Map<string, { size: number; mtimeMs: number }>();
-    for (const [assetId, assetPath] of assetPathById) {
-      const identity = statAssetIdentity(assetPath);
+    await Promise.all([...assetPathById].map(async ([assetId, assetPath]) => {
+      const identity = await statAssetIdentity(assetPath);
       if (identity) identityByAssetId.set(assetId, identity);
+    }));
+    // Reads are limited to the current targets' shards, so a large
+    // transcription history costs no more than a small one, and the
+    // document load never blocks main on synchronous disk work.
+    const entries = await readTranscriptCacheEntriesForAssets(dir, assetPathById.values());
+    if (entries.length === 0) return null;
+    const entriesByAssetPath = new Map<string, TranscriptCacheEntry[]>();
+    for (const entry of entries) {
+      const forAsset = entriesByAssetPath.get(entry.assetPath);
+      if (forAsset) forAsset.push(entry);
+      else entriesByAssetPath.set(entry.assetPath, [entry]);
     }
     const trackOrder = new Map(this.editor.getTracks().map((track, index) => [track.id, index]));
     const timelineId = this.editor.getActiveTimelineId();
@@ -4217,9 +4234,8 @@ export class ToolExecutor {
       for (const [assetId, assetPath] of assetPathById) {
         const identity = identityByAssetId.get(assetId);
         if (!identity) { complete = false; break; }
-        const candidates = entries.filter((entry: TranscriptCacheEntry) =>
+        const candidates = (entriesByAssetPath.get(assetPath) ?? []).filter((entry: TranscriptCacheEntry) =>
           entry.provider === provider
-          && entry.assetPath === assetPath
           && entry.size === identity.size
           && entry.mtimeMs === identity.mtimeMs);
         if (candidates.length === 0) { complete = false; break; }
