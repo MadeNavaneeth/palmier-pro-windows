@@ -141,8 +141,9 @@ import { ColorWheels } from './ColorWheels';
 import { hueCurvesForEditing } from '../lib/hue-curves';
 import { HueCurveEditor } from './HueCurveEditor';
 import { useGradePresetsStore } from '../store/grade-presets';
-import { useTranslation } from '../lib/localization';
-import type { MessageKey } from '../../shared/localization/messages';
+import { useActiveLocale, useTranslation } from '../lib/localization';
+import { resolveMessageLocale } from '../../shared/localization/localization';
+import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 import {
   COMPRESSOR_LIMITS,
   DEFAULT_COMPRESSOR,
@@ -3483,14 +3484,17 @@ function sharedValue<T>(values: T[]): T | undefined {
 
 function InspectorSection({
   title,
+  titleLang,
   children,
 }: {
   title: string;
+  /** Locale the title actually rendered in, for screen-reader lang metadata. */
+  titleLang?: string;
   children: React.ReactNode;
 }) {
   return (
     <section className="border-b border-white/10 px-3 py-3">
-      <h3 className="mb-2 text-[10px] font-semibold text-text-primary">{title}</h3>
+      <h3 lang={titleLang} className="mb-2 text-[10px] font-semibold text-text-primary">{title}</h3>
       <div className="space-y-2">{children}</div>
     </section>
   );
@@ -3712,6 +3716,8 @@ function MediaAssetInspector({
   assetId: string | null;
   children: React.ReactNode;
 }) {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
   const asset = useTimelineStore((s) =>
     assetId ? s.project.media.find((m) => m.id === assetId) : undefined,
   );
@@ -3721,8 +3727,8 @@ function MediaAssetInspector({
 
   return (
     <div className="flex flex-1 flex-col overflow-y-auto">
-      <div className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
-        Inspector
+      <div lang={resolveMessageLocale(MESSAGES, activeLocale, 'Inspector')} className="panel-header flex items-center px-3 text-[11px] font-medium text-text-secondary">
+        {t('Inspector')}
       </div>
       <MediaAssetInfo asset={asset} fps={fps} />
     </div>
@@ -3731,6 +3737,9 @@ function MediaAssetInspector({
 
 /** Identity header, file rows and provenance for one media asset. */
 export function MediaAssetInfo({ asset, fps }: { asset: MediaAsset; fps: number }) {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const TypeIcon =
     asset.type === 'video' ? Film : asset.type === 'audio' ? Music2 : ImageIcon;
   const provenance = mediaAssetProvenance(asset);
@@ -3747,21 +3756,21 @@ export function MediaAssetInfo({ asset, fps }: { asset: MediaAsset; fps: number 
         </span>
       </div>
 
-      <InspectorSection title="File">
+      <InspectorSection title={t('File')} titleLang={messageLang('File')}>
         {mediaAssetInfoRows(asset, fps).map((row) => (
-          <InspectorValue key={row.label} label={row.label} value={row.value} />
+          <InspectorValue key={row.label} label={t(row.label)} labelLang={messageLang(row.label)} value={row.value} />
         ))}
       </InspectorSection>
 
       {provenance && (
-        <InspectorSection title="Generated">
-          <InspectorValue label="Model" value={provenance.modelLine} />
+        <InspectorSection title={t('Generated')} titleLang={messageLang('Generated')}>
+          <InspectorValue label={t('Model')} labelLang={messageLang('Model')} value={provenance.modelLine} />
           {typeof provenance.costCredits === 'number' && (
-            <InspectorValue label="Cost" value={provenance.costCredits + ' cr'} />
+            <InspectorValue label={t('Cost')} labelLang={messageLang('Cost')} value={provenance.costCredits + ' cr'} />
           )}
           {provenance.referenceName && (
             <div className="flex items-center gap-3 text-[10px]">
-              <span className="text-text-muted">Reference</span>
+              <span lang={messageLang('Reference')} className="text-text-muted">{t('Reference')}</span>
               <span
                 className="ml-auto max-w-[190px] truncate text-right text-text-secondary"
                 title={provenance.referencePath}
@@ -3776,10 +3785,10 @@ export function MediaAssetInfo({ asset, fps }: { asset: MediaAsset; fps: number 
   );
 }
 
-function InspectorValue({ label, value }: { label: string; value: string }) {
+function InspectorValue({ label, labelLang, value }: { label: string; labelLang?: string; value: string }) {
   return (
     <div className="flex items-center gap-3 text-[10px]">
-      <span className="text-text-muted">{label}</span>
+      <span lang={labelLang} className="text-text-muted">{label}</span>
       <span
         className="ml-auto max-w-[190px] truncate text-right text-text-secondary"
         title={value}
