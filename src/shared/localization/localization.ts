@@ -94,22 +94,27 @@ export function canonicalizeLocale(value: unknown): SupportedLocale | null {
   }
   const direct = BY_LOWERCASE.get(canonical.toLowerCase());
   if (direct) return direct;
+  // A singleton subtag opens an extension (-u-, -t-) or private-use (-x-)
+  // sequence; its values are not script or region data, so zh-TW-x-hans is
+  // Hant and pt-PT-x-br is pt-PT.
   const parts = canonical.split('-');
-  const language = parts[0].toLowerCase();
+  const extension = parts.findIndex((part) => part.length === 1);
+  const base = extension === -1 ? parts : parts.slice(0, extension);
+  const language = base[0].toLowerCase();
+  // Script and region are read positionally (language-script-region): a
+  // four-letter subtag after the language is the script, and the region
+  // follows it. zh-TW-fonipa is Hant, not Hans-by-last-subtag.
+  const scriptIndex = /^[A-Za-z]{4}$/.test(base[1] ?? '') ? 1 : 0;
+  const script = (base[scriptIndex] ?? '').toLowerCase();
+  const region = (base[scriptIndex + 1] ?? '').toLowerCase();
   if (language === 'zh') {
-    const script = parts.find((part) => /^(hans|hant)$/i.test(part));
-    if (script) return script.toLowerCase() === 'hans' ? 'zh-Hans' : 'zh-Hant';
-    // The region sits right after the language (and optional script),
-    // before any variants: zh-TW-fonipa is Hant, not Hans-by-last-subtag.
-    let index = 1;
-    if (parts[index] && /^[A-Za-z]{4}$/.test(parts[index])) index += 1;
-    const region = /^[A-Za-z]{2}$|^[0-9]{3}$/.test(parts[index] ?? '')
-      ? parts[index].toLowerCase()
-      : '';
-    return region === 'tw' || region === 'hk' || region === 'mo' ? 'zh-Hant' : 'zh-Hans';
+    if (script === 'hans' || script === 'hant') {
+      return script === 'hans' ? 'zh-Hans' : 'zh-Hant';
+    }
+    return ['tw', 'hk', 'mo'].includes(region) ? 'zh-Hant' : 'zh-Hans';
   }
   if (language === 'pt') {
-    return parts.some((part) => part.toLowerCase() === 'br') ? 'pt-BR' : 'pt-PT';
+    return region === 'br' ? 'pt-BR' : 'pt-PT';
   }
   return (
     SUPPORTED_LOCALES.find(

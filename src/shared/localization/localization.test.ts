@@ -56,6 +56,14 @@ describe('canonicalizeLocale', () => {
     expect(canonicalizeLocale('zh-Hans-fonipa')).toBe('zh-Hans');
   });
 
+  it('reads script and region before extension and private-use sequences', () => {
+    expect(canonicalizeLocale('zh-TW-x-hans')).toBe('zh-Hant');
+    expect(canonicalizeLocale('zh-CN-x-hant')).toBe('zh-Hans');
+    expect(canonicalizeLocale('zh-Hans-u-ca-chinese')).toBe('zh-Hans');
+    expect(canonicalizeLocale('pt-PT-x-br')).toBe('pt-PT');
+    expect(canonicalizeLocale('pt-BR-u-nu-latn')).toBe('pt-BR');
+  });
+
   it('accepts valid extension and private-use subtags, rejecting incomplete ones', () => {
     expect(canonicalizeLocale('de-DE-u-co-phonebk')).toBe('de');
     expect(canonicalizeLocale('de-DE-x-test')).toBe('de');
