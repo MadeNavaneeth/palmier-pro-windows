@@ -48,7 +48,7 @@
  */
 
 import type { Clip, Project } from '../../shared/types/project';
-import { TITLE_BACKGROUND_PADDING_DEFAULT, hasAnimatedTitleSize, isAdvancedTitle, titleAlignOf, titleTextScaleAt } from '../../shared/editor/title';
+import { TITLE_BACKGROUND_PADDING_DEFAULT, hasAnimatedTitleSize, hasTitleTextAnimation, isAdvancedTitle, titleAlignOf, titleTextAnimationStateKey, titleTextScaleAt } from '../../shared/editor/title';
 import { nestedFramesAtRenderFrame } from '../../shared/editor/compound';
 import { drawTitle } from './title-render';
 
@@ -58,6 +58,15 @@ export interface RasterizedTitle {
   /** Absolute canvas position this raster is meant to be placed at (top-left origin). */
   x: number;
   y: number;
+  /**
+   * Producer-declared expanded bounds: true only when rasterizeTitle kept
+   * the full canvas (advanced title, grown animated size, or text-animation
+   * preset) instead of cropping to the clip box. The compositor remaps
+   * box-relative wipe geometry only for expanded rasters; a legacy box crop
+   * that coincidentally covers the whole canvas keeps this false and retains
+   * raster-relative wipe progress.
+   */
+  expanded: boolean;
   /** RGBA, width*height*4 bytes, top-left origin -- matches a decoded video/image frame's sizing. */
   data: Uint8ClampedArray;
 }
@@ -112,6 +121,9 @@ function styleKey(clip: Clip): string {
     clip.titleVariationWdth,
     clip.titleVariationSlnt,
     clip.titleVariationItal,
+    clip.textAnimationPreset,
+    clip.textAnimationPerWordFrames,
+    clip.textAnimationHighlightColor,
     clip.opacity,
     clip.x,
     clip.y,
@@ -129,7 +141,12 @@ function cacheKey(clip: Clip, canvasWidth: number, canvasHeight: number, frame?:
   const sizeSuffix = frame !== undefined && hasAnimatedTitleSize(clip)
     ? `|ts=${titleTextScaleAt(clip, frame).toFixed(6)}`
     : '';
-  return `${clip.id}|${canvasWidth}x${canvasHeight}|${styleKey(clip)}${sizeSuffix}`;
+  // Text animation presets: the raster is a function of the evaluated
+  // preset state at the frame (upstream caches by word states / visible
+  // substring), so suffix the state signature — settled frames share
+  // one raster, animating frames each get their own.
+  const animationSuffix = titleTextAnimationStateKey(clip, frame);
+  return `${clip.id}|${canvasWidth}x${canvasHeight}|${styleKey(clip)}${sizeSuffix}${animationSuffix}`;
 }
 
 /**
@@ -197,11 +214,20 @@ export function rasterizeTitle(
   const grownByAnimation = frame !== undefined
     && hasAnimatedTitleSize(clip)
     && titleTextScaleAt(clip, frame) > 1;
+  // Text animation presets also stay full-canvas (entrance offsets and
+  // per-word motion can carry glyphs past the clip box, like upstream's
+  // expanded raster bounds) — a preview-raster decision only; presets
+  // deliberately do not join isAdvancedTitle's export bake gate. Wipe
+  // geometry is unaffected by the expansion: the compositor remaps
+  // box-relative wipe params into raster-local coordinates
+  // (wipeParamsForRaster in shared/editor/transition.ts), so the wipe
+  // edge stays at its clip-box canvas position.
+  const animatedByPreset = hasTitleTextAnimation(clip);
   let result: RasterizedTitle;
-  if (isAdvancedTitle(clip) || grownByAnimation) {
+  if (isAdvancedTitle(clip) || grownByAnimation || animatedByPreset) {
     // Matches the export bake path exactly: full canvas, placed at the origin.
     const imageData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-    result = { width: canvasWidth, height: canvasHeight, x: 0, y: 0, data: imageData.data };
+    result = { width: canvasWidth, height: canvasHeight, x: 0, y: 0, expanded: true, data: imageData.data };
   } else {
     // Crop to the clip's own box after drawing. getImageData returns
     // transparent black for any part of the requested rect outside the
@@ -225,7 +251,7 @@ export function rasterizeTitle(
     const boxX = Math.round(clip.x) - (align === 'left' ? anchoredExtra : 0);
     const boxY = Math.round(clip.y);
     const imageData = ctx.getImageData(boxX, boxY, boxWidth, boxHeight);
-    result = { width: boxWidth, height: boxHeight, x: boxX, y: boxY, data: imageData.data };
+    result = { width: boxWidth, height: boxHeight, x: boxX, y: boxY, expanded: false, data: imageData.data };
   }
   remember(key, result);
   return result;
@@ -244,6 +270,8 @@ export type TitleRasterForIpc = {
   height: number;
   x: number;
   y: number;
+  /** Producer-declared expanded bounds (see RasterizedTitle); threaded to the compositor's wipe remap. */
+  expanded: boolean;
   rgba: Uint8ClampedArray;
 };
 
@@ -332,6 +360,7 @@ function collectTitleRasters(
       height: rasterized.height,
       x: rasterized.x,
       y: rasterized.y,
+      expanded: rasterized.expanded,
       rgba: rasterized.data,
     });
   }

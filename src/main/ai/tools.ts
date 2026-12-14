@@ -560,6 +560,10 @@ export const tools = {
           .describe('Variable-font slant axis (slnt -90..90 degrees, default 0). Same behavior as variationWght.'),
         variationItal: z.number().finite().min(0).max(1).optional()
           .describe('Variable-font italic axis (ital 0-1, default 0). Same behavior as variationWght.'),
+        animation: z.enum(['off', 'popIn', 'slideUp', 'typewriter', 'wordReveal', 'wordSlide', 'highlightPop', 'highlightBlock']).optional()
+          .describe('Text animation preset (upstream TextAnimation): whole-clip entrances popIn/slideUp, typewriter, per-word wordReveal/wordSlide/highlightPop/highlightBlock; "off" means no animation. Preview evaluates it per frame; export currently reports it unsupported rather than flattening it.'),
+        highlightColor: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/).optional()
+          .describe('Highlight tint as #RRGGBB or #RRGGBBAA for the animation (upstream highlightColor): tints the active word in wordReveal/wordSlide and colors highlightPop/highlightBlock. Defaults to warm yellow when omitted. Ignored unless animation names a preset on add_texts; on set_title_text it also updates an existing preset on its own.'),
       }).strict()).min(1).describe('Titles to add.'),
     }).strict(),
   },
@@ -644,6 +648,10 @@ export const tools = {
         .describe('Variable-font slant axis (slnt -90..90 degrees). 0 clears.'),
       variationItal: z.number().finite().min(0).max(1).optional()
         .describe('Variable-font italic axis (ital 0-1). 0 clears.'),
+      animation: z.enum(['off', 'popIn', 'slideUp', 'typewriter', 'wordReveal', 'wordSlide', 'highlightPop', 'highlightBlock']).optional()
+        .describe('Text animation preset (upstream TextAnimation): popIn/slideUp entrances, typewriter, wordReveal/wordSlide/highlightPop/highlightBlock per word. "off" clears any existing preset. Preview evaluates it per frame; export currently reports it unsupported rather than flattening it.'),
+      highlightColor: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/).optional()
+        .describe('Highlight tint as #RRGGBB or #RRGGBBAA (upstream highlightColor). With animation it applies to the new preset; on its own it updates the highlight of the existing animation (or stores one for a later animation) without changing the preset.'),
     }).strict().refine(
       (op) => op.text !== undefined || op.style !== undefined || op.fontSize !== undefined || op.color !== undefined
         || op.bold !== undefined || op.fontFamily !== undefined || op.align !== undefined
@@ -655,7 +663,8 @@ export const tools = {
         || op.fillMode !== undefined || op.blurRadius !== undefined
         || op.tiltX !== undefined || op.tiltY !== undefined
         || op.variationWght !== undefined || op.variationWdth !== undefined
-        || op.variationSlnt !== undefined || op.variationItal !== undefined,
+        || op.variationSlnt !== undefined || op.variationItal !== undefined
+        || op.animation !== undefined || op.highlightColor !== undefined,
       { message: 'Pass at least one field to update.' },
     ),
   },

@@ -14,7 +14,7 @@ import { BrowserWindow, ipcMain } from 'electron';
 import { getFrameDecoder, type DecodeRequest } from './frame-decoder';
 import { blendModeToIndex } from '../../shared/types/blend-mode';
 import { effectiveAnimatedOpacity } from '../../shared/editor/fade';
-import { wipeParamsFor, slideOffsetFor } from '../../shared/editor/transition';
+import { wipeParamsFor, wipeParamsForRaster, slideOffsetFor } from '../../shared/editor/transition';
 import type { Project, Clip, Frame } from '../../shared/types/project';
 import {
   assetDurationSeconds,
@@ -124,6 +124,14 @@ export interface TitleRasterInput {
   /** Canvas position to place this raster at (top-left origin). See title-raster-cache.ts. */
   x: number;
   y: number;
+  /**
+   * Producer-declared expanded raster (full-canvas bounds chosen by
+   * title-raster-cache.ts for preset/advanced/grown titles), as opposed to
+   * a legacy box crop. Only `true` remaps wipe geometry into raster-local
+   * coordinates; absent/false keeps legacy raster-relative mapping even
+   * when a crop coincidentally covers the whole canvas.
+   */
+  expanded?: boolean;
   rgba: Uint8Array | Buffer;
 }
 
@@ -266,12 +274,30 @@ export class PreviewCompositor {
       if (clip.type === 'title') {
         const raster = titleByClipId.get(clip.id);
         if (!raster) continue;
-        const wipe = wipeParamsFor(clip, frameIndex);
         const slide = slideOffsetFor(clip, frameIndex);
         // Nested titles: the renderer rasterizes box content from the STORED
         // (inner) fields, while this layer resolves the composed placement —
         // the delta keeps preview on the same box export composites.
         const storedTitle = findNestedClip(project, clip.id);
+        // Wipe geometry stays in clip-box coordinates: the shader masks in
+        // raster-local UV, so an expanded (full-canvas) raster remaps the
+        // box-relative progress/softness by the raster origin — the edge
+        // lands at the same canvas position as for a box-cropped raster.
+        // A legacy box crop keeps raster-relative progress: its anchored side
+        // carries the background padding/stroke (raster.x is already
+        // clip.x - padding for a left title), and remapping would reveal that
+        // strip before the wipe edge reaches the text.
+        const wipeParams = wipeParamsFor(clip, frameIndex);
+        // Expanded is producer-declared (raster.expanded, set by
+        // title-raster-cache.ts where the expanded bounds are chosen),
+        // never inferred from origin/size equality with the canvas: a
+        // legacy box crop can coincidentally cover the full canvas (a
+        // left-aligned title at x = its background padding) and must keep
+        // the legacy raster-relative mapping below.
+        const expandedRaster = raster.expanded === true;
+        const wipe = expandedRaster
+          ? wipeParamsForRaster(wipeParams, storedTitle ?? clip, raster)
+          : wipeParams;
         const titleDx = storedTitle ? clip.x - storedTitle.x : 0;
         const titleDy = storedTitle ? clip.y - storedTitle.y : 0;
         layerDescs.push({

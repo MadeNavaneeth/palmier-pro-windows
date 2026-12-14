@@ -91,6 +91,11 @@ export interface MediaFolder {
 
 export type ClipType = 'video' | 'audio' | 'image' | 'title' | 'generated' | 'shape' | 'compound';
 
+/** Upstream TextAnimation.Preset raw values (2a5a3f7), excluding 'none'/'off'. */
+export type TitleTextAnimationPreset =
+  | 'popIn' | 'slideUp' | 'typewriter'
+  | 'wordReveal' | 'wordSlide' | 'highlightPop' | 'highlightBlock';
+
 export interface Clip {
   id: string;
   assetId: string; // references MediaAsset.id
@@ -234,6 +239,24 @@ export interface Clip {
   titleShadowOffsetY?: number;
   /** Drop shadow blur radius in canvas points at 1080p (#330, 0..100). Default 6. */
   titleShadowBlur?: number;
+  /**
+   * Text animation preset (upstream TextAnimation.preset at 2a5a3f7):
+   * whole-clip entrances popIn/slideUp, typewriter, and per-word
+   * wordReveal/wordSlide/highlightPop/highlightBlock. Absent = off, and
+   * legacy titles render byte-identically (see titleTextAnimationOf in
+   * shared/editor/title.ts). Preview and the bake-init raster evaluate
+   * the preset per frame; FFmpeg/FCPXML export report it unsupported
+   * because neither route can redraw titles per frame yet.
+   */
+  textAnimationPreset?: TitleTextAnimationPreset;
+  /** Entrance/per-word ramp length in frames (upstream perWordFrames). Default 6. */
+  textAnimationPerWordFrames?: number;
+  /**
+   * Highlight tint as #rrggbbaa (upstream TextAnimation.highlight).
+   * Absent = nil upstream: highlightPop/highlightBlock fall back to the
+   * default warm yellow, while wordReveal/wordSlide do not tint.
+   */
+  textAnimationHighlightColor?: string;
   /**
    * Advanced fill mode (upstream TextFillMode): footage knocks the glyphs
    * out of a matte band so the video shows through; inverted difference-

@@ -334,6 +334,9 @@ export async function bakeExportLayers(
         offsetY: padTop,
         logicalWidth: width,
         logicalHeight: height,
+        // The frame above only samples animated font size; export never
+        // bakes a preset, so the PNG must hold the complete title.
+        textAnimation: false,
       });
       const blob = await targetCanvas.convertToBlob({ type: 'image/png' });
       files.push({ clipId, bytes: await blob.arrayBuffer() });

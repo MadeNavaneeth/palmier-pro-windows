@@ -715,6 +715,60 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(warnings[0]).toMatch(/letter tracking/);
     expect(warnings[0]).toMatch(/drop shadow/);
   });
+
+  it('reports a text animation preset in drawtext export instead of flattening it silently', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Animated card',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Pop in',
+        textAnimationPreset: 'popIn',
+      }, {
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-1',
+        label: 'Plain card',
+        startFrame: 30,
+        durationFrames: 30,
+        text: 'Plain',
+      }],
+    );
+    const warnings: string[] = [];
+    const args = build(project, undefined, warnings);
+    expect(args.some((arg) => arg.includes('drawtext'))).toBe(true);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/Animated card/);
+    expect(warnings[0]).toMatch(/"popIn" text animation preset/);
+    expect(warnings[0]).toMatch(/one static frame/);
+  });
+
+  it('reports a text animation preset in baked export too (one static raster cannot animate)', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Baked animated card',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Reveal',
+        titleFillMode: 'footage',
+        textAnimationPreset: 'wordReveal',
+      }],
+    );
+    const warnings: string[] = [];
+    const args = build(project, { bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/clip-0.png' }] }, warnings);
+    expect(args.some((arg) => arg.includes('overlay=eof_action=pass'))).toBe(true);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/Baked animated card/);
+    expect(warnings[0]).toMatch(/"wordReveal" text animation preset/);
+  });
   it('schedules baked title fades on the timeline clock, not the still clock (#330 review)', () => {
     // A delayed tracking title takes the bake path; its looped PNG keeps
     // timeline pts for the overlay sync, so fade st must offset by the
