@@ -16,6 +16,7 @@ import { TrackHeader } from './timeline/TrackHeader';
 import { TimelineKeyframeLanes, TimelineLaneLabels } from './timeline/TimelineKeyframeLanes';
 import { PlayheadIndicator } from './timeline/PlayheadIndicator';
 import { SnapLine } from './timeline/SnapLine';
+import { useTranslation } from '../lib/localization';
 import {
   timelineLaneRowsForTrack,
   timelineTrackBlocks,
@@ -31,6 +32,7 @@ import {
  *   Clamped upstream of this component; the class floor below still applies.
  */
 export function Timeline({ fill = false, height }: { fill?: boolean; height?: number } = {}) {
+  const t = useTranslation();
   const tracks = useTimelineStore((s) => s.getTracks());
   const clips = useTimelineStore((s) => s.getClips());
   const selectedClipIds = useTimelineStore((s) => s.selectedClipIds);
@@ -228,7 +230,7 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
     >
       <div className="panel-header flex items-center px-2">
         <div className="flex h-full items-center gap-1 border-b border-white/80 px-2 text-[10px] font-medium text-text-primary">
-          Timeline 1
+          {t('Timeline 1')}
         </div>
       </div>
 
@@ -255,14 +257,14 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
             <button
               onClick={() => addTrack('video')}
               className="rounded px-1 py-0.5 text-[9px] text-text-muted transition hover:bg-white/[0.08] hover:text-text-primary"
-              title="Add video track"
+              title={t('Add video track')}
             >
               +V
             </button>
             <button
               onClick={() => addTrack('audio')}
               className="rounded px-1 py-0.5 text-[9px] text-text-muted transition hover:bg-white/[0.08] hover:text-text-primary"
-              title="Add audio track"
+              title={t('Add audio track')}
             >
               +A
             </button>

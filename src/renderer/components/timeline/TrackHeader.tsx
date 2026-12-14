@@ -15,6 +15,7 @@ import {
 import type { Track } from '../../../shared/types/project';
 import { useTimelineStore } from '../../store/timeline';
 import { useUiStore } from '../../store/ui';
+import { useTranslation } from '../../lib/localization';
 
 interface TrackHeaderProps {
   track: Track;
@@ -26,6 +27,7 @@ interface TrackHeaderProps {
 }
 
 export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
+  const t = useTranslation();
   const isAudio = track.type === 'audio';
   const tint = isAudio ? '#2e7765' : '#1d5878';
   const setTrackLocked = useTimelineStore((state) => state.setTrackLocked);
@@ -89,8 +91,8 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
           onClick={() => toggleKeyframeTrackLanes(track.id)}
           aria-expanded={keyframeLanesOpen}
           aria-controls={`track-keyframe-lanes-${track.id}`}
-          aria-label={keyframeLanesOpen ? 'Hide keyframes' : 'Show keyframes'}
-          title={keyframeLanesOpen ? 'Hide keyframe lanes' : 'Show keyframe lanes'}
+          aria-label={keyframeLanesOpen ? t('Hide keyframes') : t('Show keyframes')}
+          title={keyframeLanesOpen ? t('Hide keyframe lanes') : t('Show keyframe lanes')}
           data-keyframe-lanes-toggle
           className={`flex size-3 shrink-0 items-center justify-center rounded transition hover:bg-white/[0.08] hover:text-text-primary ${
             keyframeLanesOpen ? 'text-accent' : 'text-text-muted'
@@ -110,13 +112,13 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
             if (event.key === 'Escape') setRenaming(false);
           }}
           maxLength={200}
-          aria-label="Track name"
+          aria-label={t('Track name')}
           className="min-w-0 flex-1 rounded-sm border border-accent/60 bg-surface-0 px-1 py-0.5 text-[10px] text-text-primary outline-none"
         />
       ) : (
         <span
           className="min-w-0 flex-1 cursor-text truncate text-[10px] font-medium text-text-secondary"
-          title={`${track.name} - double-click to rename`}
+          title={t('{name} - double-click to rename', { name: track.name })}
           onDoubleClick={(event) => {
             event.stopPropagation();
             setDraft(track.name);
@@ -130,8 +132,8 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
         type="button"
         className={controlClass}
         onClick={() => setTrackSyncLocked(track.id, !syncLocked)}
-        title={syncLocked ? 'Disable sync lock' : 'Enable sync lock'}
-        aria-label={syncLocked ? 'Disable sync lock' : 'Enable sync lock'}
+        title={syncLocked ? t('Disable sync lock') : t('Enable sync lock')}
+        aria-label={syncLocked ? t('Disable sync lock') : t('Enable sync lock')}
       >
         {syncLocked ? <Link2 size={11} /> : <Unlink2 size={11} />}
       </button>
@@ -139,8 +141,8 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
         type="button"
         className={controlClass}
         onClick={() => setTrackLocked(track.id, !track.locked)}
-        title={track.locked ? 'Unlock track' : 'Lock track'}
-        aria-label={track.locked ? 'Unlock track' : 'Lock track'}
+        title={track.locked ? t('Unlock track') : t('Lock track')}
+        aria-label={track.locked ? t('Unlock track') : t('Lock track')}
       >
         {track.locked ? <LockKeyhole size={11} /> : <LockKeyholeOpen size={11} />}
       </button>
@@ -150,13 +152,13 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
         onClick={() => setTrackVisible(track.id, !track.visible)}
         title={
           isAudio
-            ? track.visible ? 'Mute track' : 'Unmute track'
-            : track.visible ? 'Hide track' : 'Show track'
+            ? track.visible ? t('Mute track') : t('Unmute track')
+            : track.visible ? t('Hide track') : t('Show track')
         }
         aria-label={
           isAudio
-            ? track.visible ? 'Mute track' : 'Unmute track'
-            : track.visible ? 'Hide track' : 'Show track'
+            ? track.visible ? t('Mute track') : t('Unmute track')
+            : track.visible ? t('Hide track') : t('Show track')
         }
       >
         {isAudio
@@ -167,8 +169,8 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
         type="button"
         className={track.soloed ? controlClass + " text-yellow-400" : controlClass}
         onClick={() => toggleTrackSolo(track.id)}
-        title={track.soloed ? "Unsolo track" : "Solo track"}
-        aria-label={track.soloed ? "Unsolo track" : "Solo track"}
+        title={track.soloed ? t('Unsolo track') : t('Solo track')}
+        aria-label={track.soloed ? t('Unsolo track') : t('Solo track')}
       >
         <Headphones size={11} />
       </button>
@@ -190,7 +192,7 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
               }}
               className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10 disabled:cursor-default disabled:text-text-muted disabled:hover:bg-transparent"
             >
-              Select all clips on track
+              {t('Select all clips on track')}
             </button>
             <button
               role="menuitem"
@@ -201,7 +203,7 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
               }}
               className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
             >
-              Rename track
+              {t('Rename track')}
             </button>
             {isAudio && clipCount > 0 && (
               <button
@@ -212,7 +214,7 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
                 }}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Auto-crossfade audio
+                {t('Auto-crossfade audio')}
               </button>
             )}
             <MoveUpDownItems track={track} onDone={() => setMenuOpen(false)} />
@@ -229,7 +231,7 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
                 }}
                 className="block w-full px-2 py-1 text-left text-[10px] text-red-300 hover:bg-red-500/10"
               >
-                Delete track
+                {t('Delete track')}
               </button>
             )}
           </div>
@@ -240,6 +242,7 @@ export function TrackHeader({ track, laneRowCount = 0 }: TrackHeaderProps) {
 }
 
 function MoveUpDownItems({ track, onDone }: { track: Track; onDone: () => void }) {
+  const t = useTranslation();
   const controller = useTimelineStore((s) => s.controller);
   const allTracks = controller.getTracks();
   const sameType = allTracks.filter((t) => t.type === track.type);
@@ -270,7 +273,7 @@ function MoveUpDownItems({ track, onDone }: { track: Track; onDone: () => void }
         onClick={() => move(-1)}
         className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10 disabled:text-text-muted disabled:hover:bg-transparent"
       >
-        Move up
+        {t('Move up')}
       </button>
       <button
         role="menuitem"
@@ -278,7 +281,7 @@ function MoveUpDownItems({ track, onDone }: { track: Track; onDone: () => void }
         onClick={() => move(1)}
         className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10 disabled:text-text-muted disabled:hover:bg-transparent"
       >
-        Move down
+        {t('Move down')}
       </button>
     </>
   );
