@@ -66,9 +66,9 @@ pub struct GpuLayer<'a> {
 /// this budget covers the common case, and it is short enough that a wedged GPU
 /// is reported rather than waited on. Measured uncontended, the value is not
 /// sensitive: budgets of 0.25 ms, 1 ms and 4 ms were all within noise of each
-/// other and of a plain `Maintain::Wait`. It is a *budget*, not a loop bound —
+/// other and of a plain `PollType::Wait`. It is a *budget*, not a loop bound —
 /// the spin cannot outlast it, and the escalation after it is a single
-/// `Maintain::Wait`, so the wait is bounded twice over.
+/// `PollType::Wait`, so the wait is bounded twice over.
 const READBACK_SPIN_BUDGET_MS: u64 = 4;
 
 /// How many non-blocking polls run between yields.
@@ -181,22 +181,24 @@ impl ReadbackPool {
 ///
 /// This is a *robustness* change, not a throughput one. Measured on this
 /// machine at 6 layers / 1080p over 400 frames, the spin and a plain
-/// `Maintain::Wait` are within noise of each other (medians 9.20 vs
-/// 9.09 ms/frame) — a D3D12 `Maintain::Wait` parks on
+/// `PollType::Wait` are within noise of each other (medians 9.20 vs
+/// 9.09 ms/frame) — a D3D12 `PollType::Wait` parks on
 /// `SetEventOnCompletion`, so it never burned a core to begin with. What it did
 /// do was make the outcome unbounded:
 ///
-/// - `Maintain::Wait` blocks inside wgpu-core's `Device::maintain` while
+/// - `PollType::Wait` blocks inside wgpu-core's `Device::maintain` while
 ///   holding the device's snatch lock, its fence read lock *and* the queue's
-///   lifetime-tracker mutex, for up to `CLEANUP_WAIT_MS` = 60 s, and it returns
-///   "not done" rather than failing when that expires. The old code then called
+///   lifetime-tracker mutex, for up to the 60 s timeout passed here
+///   (wgpu 24's built-in `CLEANUP_WAIT_MS`; `PollType` makes the timeout
+///   caller-specified), and it returns "not done" rather than failing when
+///   that expires. The old code then called
 ///   `rx.recv()`, which has no timeout at all — and on a lost device the
 ///   callback never fires, because `Device::lose` leaves the queue submissions
 ///   untriaged ("future calls to poll_devices will continue to check the work
 ///   queues until they are cleared") and the fence stops advancing. So the
 ///   failure mode of the old path was a permanently parked calling thread
 ///   with no error, not a slow frame.
-/// - `Maintain::Poll` takes the same three locks for one non-blocking pass and
+/// - `PollType::Poll` takes the same three locks for one non-blocking pass and
 ///   releases them, so a poll can be abandoned and a genuine failure reported.
 ///
 /// Hence the shape: a bounded spin, then one real (still bounded) wait, then an
@@ -240,17 +242,20 @@ fn await_mapped(
         }
         // Checked before the escalation, not after it. On a lost device the
         // map callback is never invoked, so the only outcomes are "spin until
-        // the budget expires" and "sit in a `Maintain::Wait` for up to 60 s
+        // the budget expires" and "sit in a `PollType::Wait` for up to 60 s
         // waiting for a fence that will never advance". Both park the calling
         // (pool) thread indefinitely; the first check here turns the second
         // into an immediate, reportable failure.
         if gpu::is_lost_for(generation) || Instant::now() >= deadline {
             if !gpu::is_lost_for(generation) {
-                device.poll(wgpu::Maintain::Wait);
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(60)),
+                });
             }
             return settle(slot.take(), generation);
         }
-        device.poll(wgpu::Maintain::Poll);
+        let _ = device.poll(wgpu::PollType::Poll);
         passes = passes.wrapping_add(1);
         if passes % POLLS_BETWEEN_YIELDS == 0 {
             std::thread::yield_now();
@@ -478,8 +483,8 @@ impl CompositorPipeline {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("compositor-pipeline-layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -510,7 +515,7 @@ impl CompositorPipeline {
                 })],
                 compilation_options: Default::default(),
             }),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -518,7 +523,7 @@ impl CompositorPipeline {
             label: Some("layer-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
 
@@ -593,6 +598,7 @@ impl CompositorPipeline {
                     format: COMPOSITE_FORMAT,
                     usage,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
             };
             let a = make("composite-texture-a");
@@ -622,6 +628,7 @@ impl CompositorPipeline {
         fn clear(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
             wgpu::RenderPassColorAttachment {
                 view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -690,16 +697,17 @@ impl CompositorPipeline {
                 format: COMPOSITE_FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 layer.rgba_data.as_ref(),
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(layer.width * 4),
                     rows_per_image: Some(layer.height),
@@ -771,6 +779,7 @@ impl CompositorPipeline {
                     label: Some("layer-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: target_view,
+                        depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             // The pass writes every pixel inside its scissor
@@ -817,15 +826,15 @@ impl CompositorPipeline {
         let output_buffer = self.readback().acquire(device, output_buffer_size);
 
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: final_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &output_buffer,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bytes_per_row),
                     rows_per_image: Some(output_height),
@@ -849,7 +858,9 @@ impl CompositorPipeline {
         await_mapped(device, &slot, self.device_generation)?;
 
         let frame = {
-            let mapped = buffer_slice.get_mapped_range();
+            let mapped = buffer_slice
+                .get_mapped_range()
+                .map_err(|e| format!("Buffer readback range failed: {e}"))?;
             depad_rows(&mapped, output_width, output_height, padded_bytes_per_row)
         };
         output_buffer.unmap();
@@ -1070,8 +1081,9 @@ mod tests {
     /// render a different preview from the file it delivers.
     #[test]
     fn the_compositor_does_not_blend_in_linear_light() {
-        assert!(
-            !COMPOSITE_FORMAT.is_srgb(),
+        assert_ne!(
+            COMPOSITE_FORMAT,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
             "{COMPOSITE_FORMAT:?} would blend in linear light"
         );
     }
@@ -1142,6 +1154,7 @@ mod tests {
             format: COMPOSITE_FORMAT,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let pixels: Vec<u8> = (0..(width as usize * height as usize * 4))
             .map(|i| (i % 251) as u8)
@@ -1196,7 +1209,10 @@ mod tests {
         queue.submit(std::iter::once(encoder.finish()));
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(60)),
+        });
         (buffer, stride)
     }
 
@@ -1322,7 +1338,7 @@ mod tests {
 
         let frame_len = 1920 * 4 * 1080;
         let slice = buffer.slice(..);
-        let mapped = slice.get_mapped_range();
+        let mapped = slice.get_mapped_range().expect("readback buffer is mapped");
         let walk = || -> Vec<u8> { row_loop_depad(&mapped, 1920, 1080, stride) };
         let fast = || -> Vec<u8> { mapped[..frame_len].to_vec() };
 

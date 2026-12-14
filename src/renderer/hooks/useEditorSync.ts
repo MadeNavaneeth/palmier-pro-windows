@@ -413,6 +413,23 @@ export interface EditorSync {
   /** Stop pushing, listening, and drain nothing further. */
   dispose: () => void;
   /**
+   * Push the armed local snapshot now instead of waiting out the debounce,
+   * then keep going until main holds the current snapshot: an edit made
+   * while the flush waits is sent too, and an earlier refused send is
+   * retried rather than left for the next edit. Resolves when main has
+   * acknowledged it, or when there is nothing to send. Rejects when main
+   * refuses the snapshot and its retry: a refused send is not an
+   * acknowledgement, so the caller must not dispatch against the stale
+   * mirror. The snapshot stays eligible for the next edit or flush.
+   * Playhead-only drift after an accepted send is not a refusal: the
+   * barrier resolves once main holds the current editorial snapshot.
+   * Callers dispatching work that main resolves against its mirror (the
+   * Index Transcribe track index, PR #185) must flush first, or main
+   * silently resolves against the pre-edit timeline. A staged drag frame is
+   * never sent: the gesture's closing commit re-arms the push instead.
+   */
+  flushPending: () => Promise<void>;
+  /**
    * Settles when the mount-time seed and its first push have finished. The
    * hook does not need this; it exists so a caller can await one mount instead
    * of racing the initial pull.
@@ -1191,6 +1208,146 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     return true;
   }
 
+  /**
+   * Send the armed pending snapshot if main does not already hold it,
+   * exactly as the debounce timer does when it fires. Shared by the timer
+   * and by flushPending so both paths settle the queues identically.
+   */
+  async function sendPending(pending: PendingLocalSync): Promise<void> {
+    const json = controller.serialize();
+    if (!mirror.needsPush(json)) {
+      // Main already holds this exact snapshot: any earlier failure's
+      // unsent state no longer exists.
+      unsentLocalEpoch = undefined;
+      if (pendingLocal === pending) {
+        pendingLocal = null;
+        drainQueuedMainPushes();
+        drainQueuedRendererSyncs();
+        if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
+      }
+      return;
+    }
+    pending.json = json;
+    await pushToMain(json, pending);
+  }
+
+  /**
+   * Whether two serialized snapshots differ only by playhead positions.
+   * Playback ticks move only playheadFrame fields; editorial content is
+   * everything else. Used by the flush barrier to tell post-delivery
+   * playhead drift apart from a snapshot main never accepted.
+   */
+  function sameModuloPlayhead(aJson: string, bJson: string): boolean {
+    let a: unknown;
+    let b: unknown;
+    try {
+      a = JSON.parse(aJson) as unknown;
+      b = JSON.parse(bJson) as unknown;
+    } catch {
+      return false;
+    }
+    const equal = (x: unknown, y: unknown): boolean => {
+      if (x === y) return true;
+      if (Array.isArray(x) || Array.isArray(y)) {
+        return Array.isArray(x) && Array.isArray(y)
+          && x.length === y.length
+          && x.every((value, index) => equal(value, y[index]));
+      }
+      if (x && y && typeof x === 'object' && typeof y === 'object') {
+        const xo = x as Record<string, unknown>;
+        const yo = y as Record<string, unknown>;
+        const keys = new Set([...Object.keys(xo), ...Object.keys(yo)]);
+        for (const key of keys) {
+          if (key === 'playheadFrame') continue;
+          if (!equal(xo[key], yo[key])) return false;
+        }
+        return true;
+      }
+      return false;
+    };
+    return equal(a, b);
+  }
+
+  async function flushPending(): Promise<void> {
+    if (disposed) return;
+    if (pushTimer) {
+      clearTimeout(pushTimer);
+      pushTimer = null;
+    }
+    // Resolve only once main holds the snapshot the caller will read. The
+    // loop waits out any send already in flight, sends what is armed, and
+    // repeats when an edit lands while that send waits - otherwise the
+    // caller would resolve a track against state main never received.
+    let retriedUnsent = false;
+    // The last snapshot this flush confirmed main accepted. A refusal and
+    // post-delivery playhead drift both leave needsPush true; comparing
+    // against this snapshot tells them apart (editorial content equal =>
+    // only the playhead moved since acceptance).
+    let deliveredJson: string | null = null;
+    const rememberDelivered = (sentJson: string | null) => {
+      if (sentJson && !mirror.needsPush(sentJson)) deliveredJson = sentJson;
+    };
+    for (;;) {
+      await transmissionChain;
+      if (disposed) return;
+      const pending = pendingLocal;
+      if (pending) {
+        // Same staged-frame rule as the debounce timer: a frame the user
+        // is still dragging towards is not state anyone may hold. The
+        // gesture's closing commit re-arms the push, so resolving here
+        // loses nothing.
+        if (useTimelineStore.getState().isGestureFrameStaged()) return;
+        await sendPending(pending);
+        rememberDelivered(pending.json);
+        // A settled send clears its pending snapshot, or a newer edit
+        // supersedes it. Still owning the same pending object means the
+        // send settled without either: not an acknowledgement, and looping
+        // on it would resend forever. Say so instead.
+        if (pendingLocal === pending && !disposed) {
+          throw new Error('Could not sync the latest edits to the main process.');
+        }
+        continue;
+      }
+      const json = controller.serialize();
+      if (!mirror.needsPush(json)) {
+        // Main already holds the current snapshot, so an earlier refusal's
+        // marker no longer describes anything unsent.
+        if (hasUnsentLocalEdit()) unsentLocalEpoch = undefined;
+        return;
+      }
+      if (useTimelineStore.getState().isGestureFrameStaged()) return;
+      if (deliveredJson && sameModuloPlayhead(json, deliveredJson)) {
+        // Main accepted a snapshot with this exact editorial content; only
+        // the playhead has moved since (playback ticks after delivery, with
+        // the debounce timer still armed, never replace pendingLocal). That
+        // is not a refused send, so the barrier resolves: the caller reads
+        // track indices, which the playhead does not affect.
+        if (hasUnsentLocalEdit()) unsentLocalEpoch = undefined;
+        return;
+      }
+      if (retriedUnsent) {
+        // The armed send and this flush's retry were both refused. A
+        // refused send clears pendingLocal without confirming anything, so
+        // resolving here would let the caller dispatch against the stale
+        // mirror. Reject instead; the unsent marker stays set, so the next
+        // edit (or a later flush) retries exactly as the debounce path does.
+        throw new Error('Could not sync the latest edits to the main process.');
+      }
+      // Nothing is armed but main lacks this snapshot: a refused send left
+      // its epoch unsent and no edit is coming to retry it. Send it now;
+      // the loop above then verifies main actually holds it.
+      retriedUnsent = true;
+      const retry: PendingLocalSync = { json };
+      pendingLocal = retry;
+      await pushToMain(json, retry);
+      rememberDelivered(json);
+      // Loop back and verify: success settles on the needsPush check, a
+      // refusal lands on the retriedUnsent throw, and a newer edit made
+      // while the retry waited is sent before this flush resolves.
+      continue;
+    }
+  }
+
   // renderer -> main: mirror authoritative state.
   const unsubscribe = controller.subscribe((_project, kind) => {
     // An editorial mutation (local UI edit or adopted agent edit) means the
@@ -1238,24 +1395,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // staged frame notifies, so the next push carries the committed position
       // and releases the commit then. Nothing is owed by not sending now.
       if (useTimelineStore.getState().isGestureFrameStaged()) return;
-      const json = controller.serialize();
-      if (!mirror.needsPush(json)) {
-        // Main already holds this exact snapshot: any earlier failure's
-        // unsent state no longer exists.
-        unsentLocalEpoch = undefined;
-        if (pendingLocal === pending) {
-          pendingLocal = null;
-          // Both drains hold while an older transmission is in flight; the
-          // queued press likewise waits for reconcileLatestLocalSnapshot,
-          // which dispatches it once that transmission settles.
-          drainQueuedMainPushes();
-          drainQueuedRendererSyncs();
-          if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
-        }
-        return;
-      }
-      pending.json = json;
-      void pushToMain(json, pending);
+      void sendPending(pending);
     }, PUSH_DEBOUNCE_MS);
   });
 
@@ -2354,6 +2494,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
 
   return {
     ready,
+    flushPending,
     dispose: () => {
       disposed = true;
       if (pushTimer) clearTimeout(pushTimer);
@@ -2373,20 +2514,46 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   };
 }
 
+/** The live sync for this window, held for callers that must flush before
+ * dispatching work main resolves against its mirror (PR #185). One sync is
+ * mounted per window; a later mount replaces it and teardown only clears
+ * the holder when it is still its own. */
+let activeEditorSync: EditorSync | null = null;
+
+/**
+ * Settle the armed mirror push now. Resolves immediately when no sync is
+ * mounted in this window (detached surfaces that never mount the mirror,
+ * tests), so callers can await it unconditionally before dispatching.
+ * When a sync is mounted, its outcome is propagated: a flush main refused
+ * rejects, so a caller that would dispatch against main's mirror stops and
+ * reports instead of resolving a track index against the pre-edit timeline.
+ * The snapshot stays eligible for the next edit or flush either way.
+ */
+export function flushPendingEditorSync(): Promise<void> {
+  return activeEditorSync?.flushPending() ?? Promise.resolve();
+}
+
 export function useEditorSync() {
   const controller = useTimelineStore((s) => s.controller);
-  useEffect(() => createEditorSync({
-    controller,
-    pullSessionState,
-    pushSnapshot: (payload, filePath, history) =>
-      window.palmier.editor.syncState(payload, filePath, history),
-    reportHistory: (registration) => window.palmier.editor.reportHistory(registration),
-    onApply: (listener) => window.palmier.on('editor:apply-from-main', listener),
-    reportSessionPath: (filePath) => window.palmier.project.setSessionPath(filePath),
-    requestMainHistory: (direction, mainEntryId) => direction === 'undo'
-      ? window.palmier.editor.undo(mainEntryId)
-      : window.palmier.editor.redo(mainEntryId),
-  }).dispose, [controller]);
+  useEffect(() => {
+    const sync = createEditorSync({
+      controller,
+      pullSessionState,
+      pushSnapshot: (payload, filePath, history) =>
+        window.palmier.editor.syncState(payload, filePath, history),
+      reportHistory: (registration) => window.palmier.editor.reportHistory(registration),
+      onApply: (listener) => window.palmier.on('editor:apply-from-main', listener),
+      reportSessionPath: (filePath) => window.palmier.project.setSessionPath(filePath),
+      requestMainHistory: (direction, mainEntryId) => direction === 'undo'
+        ? window.palmier.editor.undo(mainEntryId)
+        : window.palmier.editor.redo(mainEntryId),
+    });
+    activeEditorSync = sync;
+    return () => {
+      sync.dispose();
+      if (activeEditorSync === sync) activeEditorSync = null;
+    };
+  }, [controller]);
 }
 
 /**

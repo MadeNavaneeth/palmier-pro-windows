@@ -2247,3 +2247,178 @@ describe('a UI undo of an adopted AI step is delegated to main', () => {
     window.sync.dispose();
   });
 });
+
+describe('flushPending (await the armed mirror push, PR #185)', () => {
+  it('pushes the armed snapshot immediately instead of waiting out the debounce', async () => {
+    const window = mount({ pull: async () => projectWithWork('Pre-reload work') });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    // The debounce is still armed: main has not seen the edit yet.
+    expect(window.pushes).toHaveLength(0);
+
+    await window.sync.flushPending();
+
+    expect(window.pushes).toHaveLength(1);
+    expect(JSON.parse(window.pushes[0]).timeline.clips).toHaveLength(2);
+    // The cancelled timer must not push a duplicate when it would have fired.
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    expect(window.pushes).toHaveLength(1);
+    window.sync.dispose();
+  });
+
+  it('resolves without pushing when nothing is armed', async () => {
+    const window = mount({ pull: async () => projectWithWork('Pre-reload work') });
+    await window.sync.ready;
+
+    await window.sync.flushPending();
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+
+    expect(window.pushes).toHaveLength(0);
+    window.sync.dispose();
+  });
+
+  it('retries a snapshot whose earlier send was refused', async () => {
+    let refuseNext = false;
+    let sequence = 0;
+    const window = mount({
+      pull: async () => projectWithWork('Pre-reload work'),
+      reply: async () => {
+        if (refuseNext) {
+          refuseNext = false;
+          return { success: false };
+        }
+        sequence += 1;
+        return { success: true, sequence };
+      },
+    });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    refuseNext = true;
+    await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+    // The debounce push was refused: main still holds the pre-edit project.
+    expect(window.pushes).toHaveLength(1);
+
+    await window.sync.flushPending();
+
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[1]).timeline.clips).toHaveLength(2);
+    // Main holds it now, so the next flush sends nothing.
+    await window.sync.flushPending();
+    expect(window.pushes).toHaveLength(2);
+    window.sync.dispose();
+  });
+
+  it('also sends a snapshot armed while the flush waits on main', async () => {
+    let releaseFirst: (() => void) | null = null;
+    let sequence = 0;
+    const window = mount({
+      pull: async () => projectWithWork('Pre-reload work'),
+      reply: async () => {
+        sequence += 1;
+        if (sequence === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { success: true, sequence };
+      },
+    });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    const flushing = window.sync.flushPending();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(window.pushes).toHaveLength(1);
+
+    // An edit lands while the first send is still unacknowledged.
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 300 });
+    releaseFirst!();
+    await flushing;
+
+    expect(window.pushes).toHaveLength(2);
+    expect(JSON.parse(window.pushes[1]).timeline.clips).toHaveLength(3);
+    window.sync.dispose();
+  });
+
+  it('rejects when the armed send and its retry are both refused, then resolves once acknowledged', async () => {
+    let refuseAll = true;
+    let sequence = 0;
+    const window = mount({
+      pull: async () => projectWithWork('Pre-reload work'),
+      reply: async () => {
+        if (refuseAll) return { success: false };
+        sequence += 1;
+        return { success: true, sequence };
+      },
+    });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    // The armed send is refused and so is the flush's retry of the unsent
+    // snapshot: the flush must say so instead of resolving as if main held
+    // the edit (a caller resolving a track index against main would then
+    // read the pre-edit timeline).
+    await expect(window.sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(window.pushes).toHaveLength(2);
+
+    // Retry eligibility survives the refusal: once main accepts again, a
+    // later flush pushes the same snapshot and resolves.
+    refuseAll = false;
+    await window.sync.flushPending();
+    expect(window.pushes).toHaveLength(3);
+    expect(JSON.parse(window.pushes[2]).timeline.clips).toHaveLength(2);
+    await window.sync.flushPending();
+    expect(window.pushes).toHaveLength(3);
+    window.sync.dispose();
+  });
+
+  it('resolves after playhead-only drift once every send was accepted', async () => {
+    // Playback ticks keep moving the serialized playhead after each accepted
+    // send. That drift is not a refused send: once main holds the editorial
+    // snapshot, the flush must resolve instead of rejecting on the retry
+    // flag (CodeRabbit #185 follow-up).
+    const releases: Array<(() => void) | undefined> = [];
+    let calls = 0;
+    const window = mount({
+      pull: async () => projectWithWork('Pre-reload work'),
+      reply: async () => {
+        calls += 1;
+        const call = calls;
+        if (call === 1 || call === 2) {
+          await new Promise<void>((resolve) => {
+            releases[call] = resolve;
+          });
+        }
+        return { success: true, sequence: call };
+      },
+    });
+    await window.sync.ready;
+
+    controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+    const flushing = window.sync.flushPending();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(window.pushes).toHaveLength(1);
+
+    // Tick A arms the next pending snapshot while send 1 is unacknowledged.
+    controller().setPlayhead(10);
+    releases[1]!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(window.pushes).toHaveLength(2);
+
+    // Tick B lands while send 2 is held (timer armed: subscriber ignores it,
+    // but the serialized playhead has moved past send 2, so the flush loop
+    // next sees needsPush true with no pending snapshot and no refusal).
+    controller().setPlayhead(20);
+    releases[2]!();
+
+    // Every send was accepted and only the playhead drifted past send 2, so
+    // the flush resolves on the drift check without a retry - and crucially
+    // without rejecting as if a send had been refused.
+    await expect(flushing).resolves.toBeUndefined();
+    expect(window.pushes).toHaveLength(2);
+    window.sync.dispose();
+  });
+});
+

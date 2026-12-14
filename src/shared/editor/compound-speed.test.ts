@@ -1209,8 +1209,11 @@ describe('flatten places a sped-up compound\'s children on the composed map', ()
       const flat = planFlatten(project, compoundId).project;
       const f = flat.timeline.clips.find((clip) => clip.id === 'b')!;
       const offset = compound.startFrame - compound.inPoint / speed;
+      // The SUM is rounded, matching nestFrame: with a fractional offset
+      // (speed 1.25) rounding the scaled frame first lands a keyframe one
+      // frame away from where the clip renders.
       expect(f.motionX?.map((point) => point.frame), `speed ${speed}: keyframes not scaled`)
-        .toEqual([Math.round(away / speed) + offset, Math.round((away + 30) / speed) + offset]);
+        .toEqual([Math.round(away / speed + offset), Math.round((away + 30) / speed + offset)]);
     }
   });
 

@@ -157,6 +157,19 @@ describe('translate', () => {
     expect(translate(MESSAGES, 'en', 'Plain missing key')).toBe('Plain missing key');
   });
 
+  it('treats only own catalog entries as translations, never prototype members', () => {
+    // Plain catalog objects inherit Object.prototype members; a missing key
+    // named like one of them must fall through to the key itself, not
+    // resolve to the inherited function (or throw when params are given).
+    expect(translate(MESSAGES, 'fr', 'toString')).toBe('toString');
+    expect(translate(MESSAGES, 'fr', 'toString', { current: 1 })).toBe('toString');
+    expect(translate(MESSAGES, 'de', 'constructor')).toBe('constructor');
+    expect(translate(MESSAGES, 'de', '__proto__')).toBe('__proto__');
+    // An explicitly present string under a prototype name stays eligible.
+    expect(translate({ fr: { toString: 'own entry' } }, 'fr', 'toString')).toBe('own entry');
+    expect(translate({ fr: { toString: 'own entry' } }, 'de', 'toString')).toBe('toString');
+  });
+
   it('substitutes params on the fallback template', () => {
     expect(translate(MESSAGES, 'fr', 'Step {current} of {total}', { current: 2, total: 3 })).toBe('Step 2 of 3');
   });
@@ -168,6 +181,9 @@ describe('resolveMessageLocale', () => {
     expect(resolveMessageLocale(MESSAGES, 'fr', 'Welcome screen')).toBe('en');
     expect(resolveMessageLocale(MESSAGES, 'de', 'No such key')).toBe('en');
     expect(resolveMessageLocale(MESSAGES, 'en', 'Language')).toBe('en');
+    // Inherited prototype members are not a locale's own entry.
+    expect(resolveMessageLocale(MESSAGES, 'fr', 'toString')).toBe('en');
+    expect(resolveMessageLocale({ fr: { toString: 'own entry' } }, 'fr', 'toString')).toBe('fr');
   });
 });
 
@@ -198,7 +214,7 @@ describe('message catalogs', () => {
     }
   });
 
-  it('imports the language-row and shared chrome keys in every locale', () => {
+  it('imports the language-row, shared chrome, and settings-panel keys in every locale', () => {
     const imported: MessageKey[] = [
       'Language',
       'Language for the editor UI',
@@ -208,6 +224,88 @@ describe('message catalogs', () => {
       'Done',
       'New Project',
       'Open Project',
+      'Model',
+      'Save',
+      'Cancel',
+      'Copied',
+      'Media',
+      'Index',
+      'Captions',
+      'Audio',
+      'Import',
+      'Search',
+      'Library',
+      'Delete',
+      'Rename',
+      'Preview',
+      'Remove',
+      'Default',
+      'Close gaps',
+      'Transcribing…',
+      'Downloading…',
+      'Source',
+      'Alignment',
+      'Apply',
+      'Aspect Ratio',
+      'Blacks',
+      'Blur',
+      'Center',
+      'Changing the ratio preserves the shorter edge.',
+      'Choose a .cube LUT file',
+      'Chroma Key',
+      'Clarity',
+      'Contrast',
+      'Custom Aspect Ratio',
+      'Custom…',
+      'Dehaze',
+      'Description',
+      'Duration',
+      'Edge Rounding',
+      'Edge Softness',
+      'Effects',
+      'Exposure',
+      'Fill',
+      'Footage',
+      'Frame Rate',
+      'Height',
+      'Highlights',
+      'Hue',
+      'Inspector',
+      'Intensity',
+      'Invert Colors',
+      'Inverted',
+      'Left',
+      'Linear',
+      'Minimum Pause',
+      'Mixed',
+      'Name',
+      'Noise Reduction',
+      'None',
+      'Opacity',
+      'Original',
+      'Project',
+      'Resolution',
+      'Right',
+      'Rotation',
+      'Saturation',
+      'Settings',
+      'Shadows',
+      'Size',
+      'Speech Padding',
+      'Spill',
+      'Temperature',
+      'Threshold',
+      'Tint',
+      'Tracking',
+      'Vibrance',
+      'Whites',
+      'Width',
+      'X',
+      'File',
+      'Type',
+      'Dimensions',
+      'Path',
+      'Reference',
     ];
     for (const locale of SUPPORTED_LOCALES) {
       for (const key of imported) {

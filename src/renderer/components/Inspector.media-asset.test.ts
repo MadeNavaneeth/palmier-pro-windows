@@ -44,6 +44,13 @@ describe('MediaAssetInfo (upstream PR #491 selection panel)', () => {
   it('shows the file header and probed rows for a video asset', () => {
     const html = render(VIDEO);
     expect(html).toContain('harbour.mp4');
+    // Section and row labels render through t() (English byte-identical).
+    expect(html).toContain('>File<');
+    expect(html).toContain('Type');
+    expect(html).toContain('Dimensions');
+    expect(html).toContain('Video codec');
+    expect(html).toContain('Audio codec');
+    expect(html).toContain('Path');
     expect(html).toContain('1920');
     expect(html).toContain('1080');
     expect(html).toContain('29.97 fps');

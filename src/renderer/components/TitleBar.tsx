@@ -248,7 +248,7 @@ function LanguageSwitcher() {
         onChange={(event) => setLanguagePreference(event.target.value as LocalePreference)}
         aria-label={t('Language')}
         title={t('Language for the editor UI')}
-        className="cursor-pointer bg-transparent text-[11px] text-inherit outline-none"
+        className="cursor-pointer bg-transparent text-[11px] text-inherit"
       >
         <option value="system" lang={resolveMessageLocale(MESSAGES, activeLocale, 'System Language')} className="bg-surface-2 text-text-primary">
           {t('System Language')}
