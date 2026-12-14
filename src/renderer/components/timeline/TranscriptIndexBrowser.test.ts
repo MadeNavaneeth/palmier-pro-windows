@@ -55,6 +55,7 @@ const {
   loadDominantForRevision,
   flushAndResolveIndexTranscribeTrack,
   pickTranscriptSourceDocument,
+  transcriptDocumentSourceKey,
   transcriptDurationLabel,
   transcriptIndexDocumentFromResult,
   pickIndexTranscribeTrackIndex,
@@ -125,6 +126,58 @@ describe('buildTranscriptDocuments (#504 grouping)', () => {
 
   it('returns no documents when the timeline has no caption clips', () => {
     expect(buildTranscriptDocuments({ tracks: [track('t-1', 'Video 1')], clips: [] })).toEqual([]);
+  });
+
+  // Upstream #557/#504 caption-group sources: one document per
+  // (track, captionGroupId) in first-seen clip order, with the legacy
+  // ungrouped per-track document as a fallback segment on the same track.
+  it('splits one track into caption-group documents plus the legacy ungrouped segment', () => {
+    const timeline = {
+      tracks: [track('t-1', 'Video 1')],
+      clips: [
+        clip({ id: 'late', trackId: 't-1', startFrame: 90, text: 'Translated late', captionGroupId: 'translated' }),
+        clip({ id: 'manual', trackId: 't-1', startFrame: 0, text: 'Manual title' }),
+        clip({ id: 'one-b', trackId: 't-1', startFrame: 60, text: 'Batch cue two', captionGroupId: 'batch-1' }),
+        clip({ id: 'one-a', trackId: 't-1', startFrame: 30, text: 'Batch cue one', captionGroupId: 'batch-1' }),
+        clip({ id: 'early', trackId: 't-1', startFrame: 10, text: 'Translated early', captionGroupId: 'translated' }),
+      ],
+    } as Pick<Timeline, 'tracks' | 'clips'>;
+    const documents = buildTranscriptDocuments(timeline);
+    expect(documents.map((entry) => entry.captionGroupId)).toEqual(['translated', undefined, 'batch-1']);
+    expect(documents.map((entry) => transcriptDocumentSourceKey(entry)))
+      .toEqual(['t-1:translated', 't-1', 't-1:batch-1']);
+    expect(documents[0].rows.map((entry) => entry.text)).toEqual(['Translated early', 'Translated late']);
+    expect(documents[1].rows.map((entry) => entry.text)).toEqual(['Manual title']);
+    expect(documents[2].rows.map((entry) => entry.text)).toEqual(['Batch cue one', 'Batch cue two']);
+    expect(documents.every((entry) => entry.trackId === 't-1' && entry.trackName === 'Video 1')).toBe(true);
+  });
+
+  it('reads a hostile caption group id as ungrouped', () => {
+    const timeline = {
+      tracks: [track('t-1', 'Video 1')],
+      clips: [
+        clip({ id: 'bad', trackId: 't-1', startFrame: 0, text: 'Bad group', captionGroupId: 42 as unknown as string }),
+        clip({ id: 'good', trackId: 't-1', startFrame: 30, text: 'Good group', captionGroupId: 'batch-1' }),
+      ],
+    } as Pick<Timeline, 'tracks' | 'clips'>;
+    const documents = buildTranscriptDocuments(timeline);
+    expect(documents.map((entry) => entry.captionGroupId)).toEqual([undefined, 'batch-1']);
+    expect(documents[0].rows.map((entry) => entry.text)).toEqual(['Bad group']);
+  });
+
+  it('picks a group document by composite key, bare group id, and legacy track id', () => {
+    const captions = buildTranscriptDocuments({
+      tracks: [track('t-1', 'Video 1')],
+      clips: [
+        clip({ id: 'manual', trackId: 't-1', startFrame: 0, text: 'Manual title' }),
+        clip({ id: 'one-a', trackId: 't-1', startFrame: 30, text: 'Batch cue', captionGroupId: 'batch-1' }),
+      ],
+    } as Pick<Timeline, 'tracks' | 'clips'>);
+    expect(pickTranscriptSourceDocument(null, captions, 't-1:batch-1')?.rows[0].text).toBe('Batch cue');
+    expect(pickTranscriptSourceDocument(null, captions, 'batch-1')?.rows[0].text).toBe('Batch cue');
+    expect(pickTranscriptSourceDocument(null, captions, 't-1')?.rows[0].text).toBe('Manual title');
+    // A stale key degrades to the automatic first caption document.
+    expect(pickTranscriptSourceDocument(null, captions, 't-1:gone')?.rows[0].text).toBe('Manual title');
   });
 });
 
