@@ -818,10 +818,14 @@ export function narrowTitleTrackingShadowClip<T extends TitleTrackingShadowLike 
  * shared drawTitle for preview and bake-init. Word timings are not
  * stored yet, so token timings use upstream's even-split fallback
  * (tokenTimings with no words); planner timings are a later slice.
- * Export routes deliberately do NOT bake presets (see isAdvancedTitle):
- * a bake is one static raster and cannot play a per-frame animation,
- * so FFmpeg/FCPXML export report the preset as unsupported instead of
- * silently flattening it.
+ * Export plays presets from the delivery panel by segment bake:
+ * one PNG per maximal constant-state segment (see
+ * titleTextAnimationExportSegments below), drawn with the same
+ * drawTitle at the segment sample frame and composited through
+ * FFmpeg overlay enable windows. The single static bake and FCPXML
+ * still cannot animate, so routes without segment bakes report the
+ * preset as unsupported instead of silently flattening it, and
+ * presets alone stay out of isAdvancedTitle (the static bake gate).
  */
 export const TITLE_TEXT_ANIMATION_PRESETS = [
   'popIn', 'slideUp', 'typewriter',
@@ -1285,6 +1289,110 @@ export function titleTextAnimationStateKey(clip: Clip, frame: number | undefined
 }
 
 /**
+ * Segment-bake export planner for text animation presets.
+ *
+ * Upstream evaluates the preset per frame inside the one compositor
+ * shared by preview and export, so every frame draws its exact
+ * evaluator state. Windows export is a single FFmpeg graph with no
+ * renderer hook, so the delivery panel instead bakes one PNG per
+ * maximal run of frames whose full drawTitle state is identical --
+ * preset state plus, for animated-size titles, the exact text-scale
+ * factor -- and the graph shows each PNG only inside its enable
+ * window. Within a segment the sampled raster is therefore the exact
+ * raster for every frame, and segment boundaries are exactly the
+ * frames where the evaluator state changes.
+ *
+ * Returns null (the caller keeps the static route and its loss
+ * report) when the clip has no preset, when inverted fill applies
+ * (its difference blend has no per-segment enable window, so chained
+ * segment silhouettes would blend more than once), when footage fill
+ * carries a non-entrance preset (drawTitle's layer path keeps those
+ * glyphs whole-line, so segmenting the evaluator state would claim
+ * an animation preview does not show), or when the run count exceeds
+ * TITLE_TEXT_ANIMATION_EXPORT_MAX_SEGMENTS.
+ */
+export const TITLE_TEXT_ANIMATION_EXPORT_MAX_SEGMENTS = 160;
+/** Longest clip the per-frame segment scan will walk (3 h at 10 fps). */
+export const TITLE_TEXT_ANIMATION_EXPORT_MAX_SCAN_FRAMES = 108000;
+
+export interface TitleTextAnimationSegment {
+  /** First clip-relative frame of the segment, inclusive. */
+  startFrame: number;
+  /** Clip-relative frame after the segment, exclusive. */
+  endFrame: number;
+  /** Clip-relative frame the segment raster is sampled at (its first frame). */
+  sampleFrame: number;
+}
+
+function titleTextAnimationExportStateKey(clip: Clip, rel: number): string {
+  const anim = titleTextAnimationOf(clip);
+  const text = applyTitleFontCase(clip.text ?? '', clip.titleFontCase);
+  let key: string;
+  switch (anim.preset) {
+    case 'popIn':
+    case 'slideUp': {
+      const st = textAnimationClipEntry(anim.preset, anim.perWordFrames, rel);
+      key = anim.preset + ':' + String(st.opacity) + ',' + String(st.scale) + ',' + String(st.dy);
+      break;
+    }
+    case 'typewriter':
+      key = 'typewriter:' + titleTypewriterVisibleText(text, clip.durationFrames, rel);
+      break;
+    default: {
+      const base = parseTitleTextAnimationColor(clip.titleColor ?? '#ffffff')
+        ?? { r: 1, g: 1, b: 1, a: 1 };
+      const timings = evenTitleWordTimings(text, clip.durationFrames);
+      key = (anim.preset ?? '') + ':' + timings.map((word, index) => {
+        const st = titleTextAnimationWordState(
+          anim, word, timings[index + 1] ?? null, rel, base,
+        );
+        const c = st.color;
+        const bg = st.bgColor
+          ? String(st.bgColor.r) + ',' + String(st.bgColor.g) + ',' + String(st.bgColor.b) + ',' + String(st.bgColor.a)
+          : '';
+        return String(st.opacity) + '/' + String(st.scale) + '/' + String(st.dy) + '/'
+          + String(c.r) + ',' + String(c.g) + ',' + String(c.b) + ',' + String(c.a) + '/'
+          + bg;
+      }).join(';');
+      break;
+    }
+  }
+  // Animated text size is part of the raster state: drawTitle scales
+  // glyphs (and tracking/shadow) by the factor at the sampled frame,
+  // so a preset-constant segment over a moving size track is NOT one
+  // raster. Including the exact factor keeps segment rasters exact at
+  // their true size, with no peak-bake warp composed on top.
+  if (hasAnimatedTitleSize(clip)) {
+    key += '|size=' + String(titleTextScaleAt(clip, clip.startFrame + rel));
+  }
+  return key;
+}
+
+export function titleTextAnimationExportSegments(clip: Clip): TitleTextAnimationSegment[] | null {
+  if (clip.type !== 'title' || !clip.text) return null;
+  const anim = titleTextAnimationOf(clip);
+  if (anim.preset === null) return null;
+  if (clip.titleFillMode === 'inverted') return null;
+  if (clip.titleFillMode === 'footage' && anim.preset !== 'popIn' && anim.preset !== 'slideUp') return null;
+  const duration = Math.max(0, Math.trunc(clip.durationFrames) || 0);
+  if (duration === 0 || duration > TITLE_TEXT_ANIMATION_EXPORT_MAX_SCAN_FRAMES) return null;
+  const segments: TitleTextAnimationSegment[] = [];
+  let segmentStart = 0;
+  let previousKey = titleTextAnimationExportStateKey(clip, 0);
+  for (let rel = 1; rel < duration; rel += 1) {
+    const key = titleTextAnimationExportStateKey(clip, rel);
+    if (key !== previousKey) {
+      segments.push({ startFrame: segmentStart, endFrame: rel, sampleFrame: segmentStart });
+      if (segments.length > TITLE_TEXT_ANIMATION_EXPORT_MAX_SEGMENTS) return null;
+      segmentStart = rel;
+      previousKey = key;
+    }
+  }
+  segments.push({ startFrame: segmentStart, endFrame: duration, sampleFrame: segmentStart });
+  return segments.length <= TITLE_TEXT_ANIMATION_EXPORT_MAX_SEGMENTS ? segments : null;
+}
+
+/**
  * Animated text size (upstream PR #539): text clips reuse the ordinary
  * scale motion tracks, exactly as upstream reuses its visual scaleTrack —
  * there is no text-only size track. Windows stores scale as factors
@@ -1573,12 +1681,15 @@ export function applyTitleFillMode(
  * loses its styling, so the two used to hold separate copies of this
  * predicate and drift.
  *
- * Text animation presets are deliberately NOT advanced here: the bake
- * is one static raster, so routing a preset through it would silently
- * flatten a per-frame animation to whichever frame the bake sampled.
- * Preset titles keep their drawtext/baked route and export reports the
- * preset as unsupported (export-args warnings, FCPXML loss report)
- * until a per-frame export path exists.
+ * Text animation presets are deliberately NOT advanced here: this
+ * gate selects the ONE static raster bake, and routing a preset
+ * through it would flatten a per-frame animation to whichever frame
+ * the bake sampled. Eligible preset titles instead join the delivery
+ * panel bake through the segment planner
+ * (titleTextAnimationExportSegments), which bakes one raster per
+ * constant-state segment; titles the planner declines keep their
+ * drawtext/single-bake route and export reports the preset
+ * (export-args warnings, FCPXML loss report) instead of flattening it.
  */
 export function isAdvancedTitle(clip: Clip): boolean {
   return clip.type === 'title'

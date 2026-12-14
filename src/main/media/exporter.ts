@@ -115,6 +115,9 @@ export interface ExportOptions {
     bakeHeight?: number;
     bakePadLeft?: number;
     bakePadTop?: number;
+    /** Segment bake window, absolute timeline frames (see export-args). */
+    segmentStartFrame?: number;
+    segmentEndFrame?: number;
   }>;
   /** Directory holding `bakedTitles`; removed when the export settles. */
   bakedTempDir?: string;
@@ -507,7 +510,9 @@ export function registerExportHandlers(
   // persists them to a per-export directory it reports back for cleanup.
   ipcMain.handle('export:bake-titles', async (_event, payload: unknown) => {
     const files = (payload as { files?: unknown } | null)?.files;
-    if (!Array.isArray(files) || files.length === 0 || files.length > 64) {
+    // Segment bakes send one file per constant-state segment, so the
+    // cap covers many segments of one title, not just many titles.
+    if (!Array.isArray(files) || files.length === 0 || files.length > 256) {
       return { success: false, error: 'Invalid bake payload.' };
     }
     const dir = path.join(
@@ -518,13 +523,20 @@ export function registerExportHandlers(
     try {
       await fs.mkdir(dir, { recursive: true });
       const paths: string[] = [];
+      const usedNames = new Map<string, number>();
       for (const file of files as Array<{ clipId?: unknown; bytes?: unknown }>) {
         if (typeof file.clipId !== 'string' || !(file.bytes instanceof ArrayBuffer)) {
           return { success: false, error: 'Invalid bake entry.' };
         }
         // A clip id is a nanoid, but never let it steer the filesystem.
+        // Segment bakes repeat one clip id per segment file, so later
+        // files for the same id are suffixed instead of overwriting the
+        // first segment's PNG.
         const safeName = file.clipId.replace(/[^A-Za-z0-9_-]/g, '_');
-        const filePath = path.join(dir, `${safeName}.png`);
+        const seen = (usedNames.get(safeName) ?? 0) + 1;
+        usedNames.set(safeName, seen);
+        const fileName = seen === 1 ? `${safeName}.png` : `${safeName}-${seen}.png`;
+        const filePath = path.join(dir, fileName);
         await fs.writeFile(filePath, Buffer.from(file.bytes));
         paths.push(filePath);
       }

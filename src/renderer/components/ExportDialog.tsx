@@ -10,7 +10,7 @@ import { useTimelineStore } from '../store/timeline';
 import { drawTitle } from '../engine/title-render';
 import { drawShapeBox } from '../engine/shape-render';
 import { hasShapeContent } from '../../shared/editor/shape';
-import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale, titleAnchorXPx } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale, titleAnchorXPx, titleTextAnimationExportSegments, type TitleTextAnimationSegment } from '../../shared/editor/title';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
@@ -148,7 +148,10 @@ export function hasCaptionTitles(project: Project): boolean {
 
 /** The layers an export must rasterize before FFmpeg can composite them. */
 export interface BakeCandidates {
-  /** Advanced titles, in render order — baked full-canvas. */
+  /**
+   * Advanced titles plus segment-eligible preset titles, in render order
+   * — baked full-canvas (one PNG per preset segment when planned).
+   */
   titles: Clip[];
   /** Shapes with drawable content, in render order — baked box-sized. */
   shapes: Clip[];
@@ -182,7 +185,10 @@ export interface BakeCandidates {
 export function collectBakeCandidates(project: Project): BakeCandidates {
   const resolved = resolveRenderTimeline(project).clips;
   return {
-    titles: resolved.filter(isAdvancedTitle),
+    // isAdvancedTitle alone stays the single-static-bake gate (#182):
+    // preset titles join only through the segment planner, so a preset
+    // never routes into the one-raster bake that would flatten it.
+    titles: resolved.filter((clip) => isAdvancedTitle(clip) || titleTextAnimationExportSegments(clip) !== null),
     shapes: resolved.filter((clip) => clip.type === 'shape' && hasShapeContent(clip)),
   };
 }
@@ -198,6 +204,9 @@ export interface BakedLayer {
   bakeHeight?: number;
   bakePadLeft?: number;
   bakePadTop?: number;
+  /** Segment bake window, absolute timeline [start, end) frames; see export-args. */
+  segmentStartFrame?: number;
+  segmentEndFrame?: number;
 }
 
 /**
@@ -228,11 +237,13 @@ export async function bakeExportLayers(
     // no per-frame bake service is needed. Static titles record nothing,
     // keeping their bakedTitles entries byte-identical to before.
     const fileBakeMeta: Array<{
-      bakeTextScale: number;
+      bakeTextScale?: number;
       bakeWidth?: number;
       bakeHeight?: number;
       bakePadLeft?: number;
       bakePadTop?: number;
+      segmentStartFrame?: number;
+      segmentEndFrame?: number;
     } | undefined> = [];
     // One resolved timeline can emit the same clip id more than once
     // (a shared nested timeline under several compounds). Baking per
@@ -251,6 +262,41 @@ export async function bakeExportLayers(
       const group = titlesById.get(clip.id);
       if (group) group.push(clip);
       else titlesById.set(clip.id, [clip]);
+    }
+    // Segment plans per clip id: instances sharing an id segment-bake
+    // only when every instance plans identical relative segments AND
+    // starts at the same frame (the stamped windows are absolute).
+    // Divergent instances (e.g. the same nested timeline placed twice)
+    // keep the single-bake path, where export reports the preset
+    // instead of showing segment windows computed for another
+    // instance's span.
+    const segmentPlans = new Map<string, TitleTextAnimationSegment[]>();
+    for (const [clipId, instances] of titlesById) {
+      const plans = instances.map((c) => titleTextAnimationExportSegments(c));
+      const first = plans[0];
+      if (first && plans.every((plan, instanceIndex) => plan
+        && instances[instanceIndex]!.startFrame === instances[0]!.startFrame
+        && plan.length === first.length
+        && plan.every((seg, i) => seg.startFrame === first[i]!.startFrame && seg.endFrame === first[i]!.endFrame))) {
+        segmentPlans.set(clipId, first);
+      }
+    }
+    // Total bake-file budget, mirroring main's export:bake-titles cap.
+    // Over budget, the largest segment plans fall back first (single
+    // bake for advanced titles, no bake for plain preset titles); the
+    // graph then reports those presets instead of main rejecting the
+    // whole bake and losing every advanced layer with it.
+    const MAX_BAKE_FILES = 256;
+    let plannedFiles = shapes.length;
+    for (const clipId of titlesById.keys()) plannedFiles += segmentPlans.get(clipId)?.length ?? 1;
+    if (plannedFiles > MAX_BAKE_FILES) {
+      const bySize = [...segmentPlans.entries()].sort((a, b) => b[1].length - a[1].length);
+      for (const [clipId, plan] of bySize) {
+        if (plannedFiles <= MAX_BAKE_FILES) break;
+        segmentPlans.delete(clipId);
+        const fallbackFiles = titlesById.get(clipId)!.some(isAdvancedTitle) ? 1 : 0;
+        plannedFiles -= plan.length - fallbackFiles;
+      }
     }
     for (const [clipId, instances] of titlesById) {
       const peaks = instances.map((c) => (hasAnimatedTitleSize(c) ? peakTitleTextScale(c) : undefined));
@@ -278,6 +324,28 @@ export async function bakeExportLayers(
         width: clip.width * geomScaleX,
         height: clip.height * geomScaleY,
       };
+      const segmentPlan = segmentPlans.get(clipId);
+      if (segmentPlan) {
+        // Segment bake: one full-canvas PNG per constant-state segment,
+        // drawn at the segment sample frame's true size and preset
+        // state -- no peak-bake warp meta, so export never composes the
+        // animated-size perspective warp on top of a preset raster.
+        for (const segment of segmentPlan) {
+          ctx.clearRect(0, 0, width, height);
+          drawTitle(ctx, bakeClip, { width, height }, clip.startFrame + segment.sampleFrame);
+          const blob = await canvas.convertToBlob({ type: 'image/png' });
+          files.push({ clipId, bytes: await blob.arrayBuffer() });
+          fileBakeMeta.push({
+            segmentStartFrame: clip.startFrame + segment.startFrame,
+            segmentEndFrame: clip.startFrame + segment.endFrame,
+          });
+        }
+        continue;
+      }
+      // A plain preset title whose plan was dropped over budget bakes
+      // nothing (drawtext route + export warning); only advanced titles
+      // take the single static bake below.
+      if (!instances.some(isAdvancedTitle)) continue;
       const floorScale = Math.min(...floors);
       let bakeW = width;
       let bakeH = height;
@@ -334,8 +402,10 @@ export async function bakeExportLayers(
         offsetY: padTop,
         logicalWidth: width,
         logicalHeight: height,
-        // The frame above only samples animated font size; export never
-        // bakes a preset, so the PNG must hold the complete title.
+        // The frame above only samples animated font size; this single
+        // bake is the fallback for titles with no segment plan (advanced
+        // titles whose preset the planner declined), so the PNG must
+        // hold the complete title and export reports the preset loss.
         textAnimation: false,
       });
       const blob = await targetCanvas.convertToBlob({ type: 'image/png' });
