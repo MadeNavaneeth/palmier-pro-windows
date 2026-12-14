@@ -687,5 +687,17 @@ describe('export bake sweep for text animation presets', () => {
     expect(graph).not.toContain('perspective=');
     expect(warnings).toEqual([]);
   });
+
+  it('aborts before persisting when cancelled during segment baking', async () => {
+    const project = baseProject();
+    project.timeline.clips.push(plainTitle('cancel-title', 'Cancel', { textAnimationPreset: 'popIn' }));
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT, {
+      isCancelled: () => true,
+    });
+    // No bake IPC call, so no temp dir exists for a cancelled export to
+    // clean up and handleExport never starts the render.
+    expect(result).toBeUndefined();
+    expect(bakeCalls).toEqual([]);
+  });
 });
 

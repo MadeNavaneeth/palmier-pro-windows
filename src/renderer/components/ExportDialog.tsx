@@ -5,7 +5,7 @@
  * runs. Formerly a modal dialog; Ctrl+M / the title-bar button toggle it.
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useTimelineStore } from '../store/timeline';
 import { drawTitle } from '../engine/title-render';
 import { drawShapeBox } from '../engine/shape-render';
@@ -223,7 +223,13 @@ export async function bakeExportLayers(
   project: Project,
   width: number,
   height: number,
+  options?: { isCancelled?: () => boolean },
 ): Promise<{ bakedTitles: BakedLayer[]; bakedTempDir: string } | undefined> {
+  // Cancellation during rasterization: no export job exists in main
+  // yet, so the renderer token is the only signal. Checked between
+  // segments and again before persisting -- cancelled bakes return
+  // undefined and no temp dir is created.
+  const isCancelled = () => options?.isCancelled?.() === true;
   const { titles, shapes } = collectBakeCandidates(project);
   if (titles.length === 0 && shapes.length === 0) return undefined;
   try {
@@ -331,8 +337,14 @@ export async function bakeExportLayers(
         // state -- no peak-bake warp meta, so export never composes the
         // animated-size perspective warp on top of a preset raster.
         for (const segment of segmentPlan) {
+          if (isCancelled()) return undefined;
           ctx.clearRect(0, 0, width, height);
-          drawTitle(ctx, bakeClip, { width, height }, clip.startFrame + segment.sampleFrame);
+          // Neutral clip opacity: drawTitle multiplies glyph alpha by
+          // clip.opacity, and the export graph applies it once via
+          // colorchannelmixer -- baking it in would square it. Preset
+          // entrance opacity is a separate multiplier inside drawTitle
+          // and is preserved.
+          drawTitle(ctx, { ...bakeClip, opacity: 1 }, { width, height }, clip.startFrame + segment.sampleFrame);
           const blob = await canvas.convertToBlob({ type: 'image/png' });
           files.push({ clipId, bytes: await blob.arrayBuffer() });
           fileBakeMeta.push({
@@ -423,6 +435,7 @@ export async function bakeExportLayers(
       files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
       fileBakeMeta.push(undefined);
     }
+    if (isCancelled()) return undefined;
     const res = await window.palmier.export.bakeTitles(files) as {
       success: boolean; dir?: string; paths?: string[]; error?: string;
     };
@@ -620,11 +633,16 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     void window.palmier.media.setPresets(next);
   }, [presets, selectedPresetId]);
 
+  // Set by handleCancel; covers the bake await, during which no
+  // main-process export job exists for the cancel IPC to reach.
+  const exportCancelledRef = useRef(false);
+
   const handleExport = useCallback(async () => {
     setError(null);
     setOutputPath(null);
     setProgress(null);
     setIsExporting(true);
+    exportCancelledRef.current = false;
 
     const ext =
       format === 'audio' ? 'm4a' : format === 'mov' ? 'mov' : format === 'webm' ? 'webm' : 'mp4';
@@ -638,7 +656,18 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     // graph looks up. A bake failure degrades those clips to solid styling
     // (titles) or skips them (shapes) rather than blocking the export.
     const project = useTimelineStore.getState().project;
-    const baked = await bakeExportLayers(project, width, height);
+    const baked = await bakeExportLayers(project, width, height, {
+      isCancelled: () => exportCancelledRef.current,
+    });
+    if (exportCancelledRef.current) {
+      // Cancel won during the bake: never start the export, and remove
+      // the completed bake dir main persisted for it.
+      if (baked?.bakedTempDir) {
+        void window.palmier.export.discardBaked(baked.bakedTempDir);
+      }
+      setIsExporting(false);
+      return;
+    }
 
     const startRes = await window.palmier.export.start({
       outputPath: `output.${ext}`, // resolved by a save dialog in the main process
@@ -661,6 +690,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
   }, [format, quality, hw, hdr, resIdx, projectWidth, projectHeight, projectFps, useRange, hasRange, rangeStart, rangeEnd]);
 
   const handleCancel = useCallback(async () => {
+    exportCancelledRef.current = true;
     await window.palmier.export.cancel();
     setIsExporting(false);
   }, []);

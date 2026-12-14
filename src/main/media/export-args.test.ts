@@ -803,9 +803,12 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     const graph = args[args.indexOf('-filter_complex') + 1]!;
     expect(graph.split('overlay=eof_action=pass')).toHaveLength(8); // 7 overlays
     // Clip starts at frame 30 (1s @30fps): segment windows ride that clock.
-    expect(graph).toContain(":enable='between(t,1.0000,1.0333)'");
-    expect(graph).toContain(":enable='between(t,1.1667,1.2000)'");
-    expect(graph).toContain(":enable='between(t,1.2000,2.0000)'");
+    // Bounds are half-frame-shifted so the inclusive between() implements
+    // [start, end) exactly on frame timestamps: segment [30,31) enables
+    // frame 30 (t=1.0) but not frame 31 (t=1.0333...).
+    expect(graph).toContain(":enable='between(t,0.983333,1.016667)'");
+    expect(graph).toContain(":enable='between(t,1.150000,1.183333)'");
+    expect(graph).toContain(":enable='between(t,1.183333,1.983333)'");
     // Every segment PNG is its own looping still input.
     for (let i = 0; i < windows.length; i += 1) {
       const at = args.indexOf(`C:/baked/seg${i}.png`);
@@ -847,7 +850,7 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     const graph = args[args.indexOf('-filter_complex') + 1]!;
     expect(graph.split('overlay=eof_action=pass')).toHaveLength(segments.length + 1);
     for (const seg of segments) {
-      const win = `between(t,${((clip.startFrame + seg.startFrame) / 30).toFixed(4)},${((clip.startFrame + seg.endFrame) / 30).toFixed(4)})`;
+      const win = `between(t,${((clip.startFrame + seg.startFrame - 0.5) / 30).toFixed(6)},${((clip.startFrame + seg.endFrame - 0.5) / 30).toFixed(6)})`;
       expect(graph).toContain(win);
     }
     expect(graph).not.toContain('drawtext');
@@ -1020,10 +1023,111 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     const graph = args[args.indexOf('-filter_complex') + 1]!;
     // Absolute frame 35 is output t=0; the segment starting there shows
     // first, and the settled segment ([36, 90) absolute) starts at 1/30.
-    expect(graph).toContain(":enable='between(t,0.0000,0.0333)'");
-    expect(graph).toContain(":enable='between(t,0.0333,1.8333)'");
+    // Bounds are half-frame-shifted (see the popIn segment test).
+    expect(graph).toContain(":enable='between(t,-0.016667,0.016667)'");
+    expect(graph).toContain(":enable='between(t,0.016667,1.816667)'");
     // Pre-range segments map to negative windows and can never show.
-    expect(graph).toContain(":enable='between(t,-0.1667,-0.1333)'");
+    expect(graph).toContain(":enable='between(t,-0.183333,-0.150000)'");
+  });
+
+  it('keeps original fade endpoints in ranged segment chains (partial fade shifts pts)', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Ranged fades',
+        startFrame: 30,
+        durationFrames: 60,
+        text: 'Fades',
+        fadeInFrames: 30,
+        fadeOutFrames: 30,
+        textAnimationPreset: 'popIn',
+      }],
+    );
+    const warnings: string[] = [];
+    // Range [35, 75) cuts both fades' original intervals: fade-in
+    // [30,60) is 5 frames elapsed at output t=0; fade-out starts at
+    // absolute 60, i.e. output frame 25.
+    const args = buildFfmpegArgs(
+      project,
+      {
+        outputPath: 'out.mp4',
+        format: 'mp4',
+        quality: 'normal',
+        range: { start: 35, end: 75 },
+        bakedTitles: [
+          { clipId: 'clip-0', path: 'C:/baked/fade0.png', segmentStartFrame: 30, segmentEndFrame: 60 },
+          { clipId: 'clip-0', path: 'C:/baked/fade1.png', segmentStartFrame: 60, segmentEndFrame: 90 },
+        ],
+      },
+      1920,
+      1080,
+      30,
+      40,
+      warnings,
+    );
+    expect(warnings).toEqual([]);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    // Partial fade-in: FFmpeg rejects negative st, so pts shift by the
+    // elapsed 5 frames (0.166667s), fade from 0, shift back -- present
+    // once per segment chain, never restarted plain at output zero.
+    const shiftedIn = 'setpts=PTS+0.166667/TB,fade=t=in:st=0:d=1.0000:alpha=1,setpts=PTS-0.166667/TB';
+    expect(graph.split(shiftedIn)).toHaveLength(3);
+    expect(graph).toContain('fade=t=out:st=0.8333:d=1.0000:alpha=1');
+    expect(graph).not.toContain('fade=t=in:st=0.0000');
+  });
+
+  it('drops segment bakes over the Windows argv budget instead of overflowing the command line', () => {
+    const longPath = (clip: string, i: number): string =>
+      `C:/Users/VideoEditor/AppData/Roaming/palmier-pro-windows/baked-titles/1720000000000-abcdef/${clip}-segment-${i}-padding-padding.png`;
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'First card',
+        startFrame: 0,
+        durationFrames: 100,
+        text: 'First',
+        textAnimationPreset: 'popIn',
+      }, {
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-1',
+        label: 'Second card',
+        startFrame: 200,
+        durationFrames: 100,
+        text: 'Second',
+        textAnimationPreset: 'popIn',
+      }],
+    );
+    const segmentEntries = (clipId: string, start: number) => Array.from({ length: 100 }, (_, i) => ({
+      clipId,
+      path: longPath(clipId, i),
+      segmentStartFrame: start + i,
+      segmentEndFrame: start + i + 1,
+    }));
+    const warnings: string[] = [];
+    const args = build(project, {
+      bakedTitles: [...segmentEntries('clip-0', 0), ...segmentEntries('clip-1', 200)],
+    }, warnings);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    // First clip's segments fit the budget and play with windows...
+    expect(graph).toContain(":enable='between(t,-0.016667,0.016667)'");
+    expect(args).toContain(longPath('clip-0', 99));
+    // ...the second clip exceeds the cumulative argv budget, so only
+    // its single static bake is registered (later segment paths never
+    // become inputs) and the preset loss is reported by name.
+    expect(args).toContain(longPath('clip-1', 0));
+    expect(args).not.toContain(longPath('clip-1', 50));
+    // Single-bake window for the dropped clip: its full rebased span.
+    expect(graph).toContain(":enable='between(t,6.6667,10.0000)'");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/Second card/);
+    expect(warnings[0]).toMatch(/"popIn" text animation preset/);
   });
   it('schedules baked title fades on the timeline clock, not the still clock (#330 review)', () => {
     // A delayed tracking title takes the bake path; its looped PNG keeps
@@ -1394,6 +1498,18 @@ describe('preset segment baked title export end to end (real ffmpeg)', { timeout
     const green = await centerPixel(outputPath, 75);
     expect(green[1]).toBeGreaterThan(110);
     expect(green[0]).toBeLessThan(110);
+    // Half-open boundaries: frame 29 is still before segment 0, frame 30
+    // is its first frame; frame 59 is segment 0's last, frame 60 flips
+    // to segment 1 (no shared-boundary double-show).
+    const at29 = await centerPixel(outputPath, 29);
+    expect(at29.every((v) => v < 40)).toBe(true);
+    const at30 = await centerPixel(outputPath, 30);
+    expect(at30[0]).toBeGreaterThan(180);
+    const at59 = await centerPixel(outputPath, 59);
+    expect(at59[0]).toBeGreaterThan(180);
+    const at60 = await centerPixel(outputPath, 60);
+    expect(at60[1]).toBeGreaterThan(110);
+    expect(at60[0]).toBeLessThan(110);
   }, REAL_PROCESS_TIMEOUT_MS);
 });
 

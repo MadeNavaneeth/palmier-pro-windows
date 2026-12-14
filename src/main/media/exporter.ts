@@ -524,6 +524,7 @@ export function registerExportHandlers(
       await fs.mkdir(dir, { recursive: true });
       const paths: string[] = [];
       const usedNames = new Map<string, number>();
+      const usedFileNames = new Set<string>();
       for (const file of files as Array<{ clipId?: unknown; bytes?: unknown }>) {
         if (typeof file.clipId !== 'string' || !(file.bytes instanceof ArrayBuffer)) {
           return { success: false, error: 'Invalid bake entry.' };
@@ -533,14 +534,44 @@ export function registerExportHandlers(
         // files for the same id are suffixed instead of overwriting the
         // first segment's PNG.
         const safeName = file.clipId.replace(/[^A-Za-z0-9_-]/g, '_');
-        const seen = (usedNames.get(safeName) ?? 0) + 1;
+        // Reserve the filename before writing and skip taken names: a
+        // suffixed segment name (A-2.png) must not collide with another
+        // clip literally id'd "A-2" in a hand-authored project file.
+        let seen = usedNames.get(safeName) ?? 0;
+        let fileName: string;
+        do {
+          seen += 1;
+          fileName = seen === 1 ? `${safeName}.png` : `${safeName}-${seen}.png`;
+        } while (usedFileNames.has(fileName));
         usedNames.set(safeName, seen);
-        const fileName = seen === 1 ? `${safeName}.png` : `${safeName}-${seen}.png`;
+        usedFileNames.add(fileName);
         const filePath = path.join(dir, fileName);
         await fs.writeFile(filePath, Buffer.from(file.bytes));
         paths.push(filePath);
       }
       return { success: true, dir, paths };
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  // Discard a completed bake whose export was cancelled before it
+  // started: the renderer owns cancellation during rasterization (no
+  // export job exists yet), so it asks main to remove the temp dir it
+  // no longer needs. The path must stay inside the bake-titles root.
+  ipcMain.handle('export:discard-baked', async (_event, payload: unknown) => {
+    const dir = (payload as { dir?: unknown } | null)?.dir;
+    if (typeof dir !== 'string' || dir.length === 0) {
+      return { success: false, error: 'Invalid bake directory.' };
+    }
+    const root = path.resolve(app.getPath('userData'), 'baked-titles');
+    const resolved = path.resolve(dir);
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+      return { success: false, error: 'Invalid bake directory.' };
+    }
+    try {
+      await fs.rm(resolved, { recursive: true, force: true });
+      return { success: true };
     } catch (err: unknown) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }

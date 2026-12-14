@@ -407,7 +407,7 @@ export function buildFfmpegArgs(
   // Valid segment entries for a clip, in supply order. Inverted fill is
   // excluded: its difference blend has no per-segment enable window, so
   // chained segment silhouettes would difference-blend more than once.
-  const segmentEntriesOf = (clip: Clip): Array<{ path: string; segmentStartFrame: number; segmentEndFrame: number }> => {
+  const validSegmentEntriesOf = (clip: Clip): Array<{ path: string; segmentStartFrame: number; segmentEndFrame: number }> => {
     if (clip.type !== 'title' || clip.titleFillMode === 'inverted') return [];
     return (bakedEntriesByClipId.get(clip.id) ?? []).flatMap((entry) => (
       typeof entry.segmentStartFrame === 'number' && Number.isFinite(entry.segmentStartFrame)
@@ -417,6 +417,31 @@ export function buildFfmpegArgs(
         : []
     ));
   };
+
+  // Windows argv budget for segment inputs. The spawn prep moves only
+  // the filter graph to a file (ffmpeg-spawn-args.ts, 30,000-char
+  // budget under the 32,767 CreateProcess cap); every input path still
+  // rides argv, and a few hundred segment PNGs at user-profile path
+  // lengths can exceed the cap before FFmpeg starts. Accept a clip's
+  // segments all-or-nothing while the cumulative serialized input cost
+  // (path plus its -loop/-i/quoting allowance) fits this budget,
+  // leaving headroom for the program, codec args, output path, and
+  // non-segment inputs. Clips over budget fall back to the single
+  // static bake below, with the preset loss report.
+  const MAX_SEGMENT_INPUT_CHARS = 24000;
+  type SegmentEntry = ReturnType<typeof validSegmentEntriesOf>[number];
+  const budgetedSegmentEntriesByClipId = new Map<string, SegmentEntry[]>();
+  let segmentInputChars = 0;
+  for (const clip of videoClips) {
+    const segments = validSegmentEntriesOf(clip);
+    if (segments.length === 0) continue;
+    const cost = segments.reduce((sum, entry) => sum + entry.path.length + 16, 0);
+    if (segmentInputChars + cost <= MAX_SEGMENT_INPUT_CHARS) {
+      budgetedSegmentEntriesByClipId.set(clip.id, segments);
+      segmentInputChars += cost;
+    }
+  }
+  const segmentEntriesOf = (clip: Clip): SegmentEntry[] => budgetedSegmentEntriesByClipId.get(clip.id) ?? [];
 
   const args: string[] = ['-y']; // overwrite output
 
@@ -684,21 +709,44 @@ export function buildFfmpegArgs(
         // Opacity and fades ride every segment chain on the timeline
         // clock, exactly as on the single bake below, so the visible
         // segment at time t carries the correct fade/opacity at t.
+        // Fades keep their ORIGINAL endpoints (absolute coverage from
+        // the segment windows, which tile the clip) minus the range
+        // start, so a ranged export never restarts a fade that the
+        // range trimmed into. A fade partially elapsed at the range
+        // start cannot use a negative st (FFmpeg rejects it), so its
+        // timestamps shift by the elapsed span, the fade runs from 0,
+        // and they shift back for overlay sync.
+        const coverageStart = Math.min(...segmentEntries.map((entry) => entry.segmentStartFrame));
+        const coverageEnd = Math.max(...segmentEntries.map((entry) => entry.segmentEndFrame));
+        const segmentFade = (kind: 'in' | 'out', fadeStartAbs: number, fadeFrames: number): string => {
+          const fadeEndAbs = fadeStartAbs + fadeFrames;
+          if (fadeEndAbs <= rangeStart || fadeStartAbs >= rangeStart + total) return '';
+          if (fadeStartAbs >= rangeStart) {
+            return `,fade=t=${kind}:st=${((fadeStartAbs - rangeStart) / fps).toFixed(4)}:d=${(fadeFrames / fps).toFixed(4)}:alpha=1`;
+          }
+          const elapsedSec = ((rangeStart - fadeStartAbs) / fps).toFixed(6);
+          return `,setpts=PTS+${elapsedSec}/TB,fade=t=${kind}:st=0:d=${(fadeFrames / fps).toFixed(4)}:alpha=1,setpts=PTS-${elapsedSec}/TB`;
+        };
         for (const entry of segmentEntries) {
           const segmentOut = `[vt${titleIndex}]`;
-          const segStartSec = ((entry.segmentStartFrame - rangeStart) / fps).toFixed(4);
-          const segEndSec = ((entry.segmentEndFrame - rangeStart) / fps).toFixed(4);
+          // Half-frame-shifted window: between() includes both ends and
+          // rounded bounds can move past their frame, so adjacent
+          // segments could double-show or gap at a boundary. Shifting
+          // both bounds by half a frame makes the predicate implement
+          // [segmentStartFrame, segmentEndFrame) exactly on frame
+          // timestamps, with margin far above the 6-decimal rounding.
+          const segStartSec = ((entry.segmentStartFrame - rangeStart - 0.5) / fps).toFixed(6);
+          const segEndSec = ((entry.segmentEndFrame - rangeStart - 0.5) / fps).toFixed(6);
           const segmentInputIdx = inputIndexByPath.get(entry.path)!;
           let segmentChain = `[${segmentInputIdx}:v]format=rgba`;
           if (clip.opacity !== undefined && clip.opacity !== 1) {
             segmentChain += `,colorchannelmixer=aa=${Math.min(1, Math.max(0, clip.opacity)).toFixed(4)}`;
           }
           if (clip.fadeInFrames && clip.fadeInFrames > 0) {
-            segmentChain += `,fade=t=in:st=${(clip.startFrame / fps).toFixed(4)}:d=${(clip.fadeInFrames / fps).toFixed(4)}:alpha=1`;
+            segmentChain += segmentFade('in', coverageStart, clip.fadeInFrames);
           }
           if (clip.fadeOutFrames && clip.fadeOutFrames > 0) {
-            const fadeOutStart = Math.max(0, (clip.startFrame + clip.durationFrames - clip.fadeOutFrames) / fps);
-            segmentChain += `,fade=t=out:st=${fadeOutStart.toFixed(4)}:d=${(clip.fadeOutFrames / fps).toFixed(4)}:alpha=1`;
+            segmentChain += segmentFade('out', coverageEnd - clip.fadeOutFrames, clip.fadeOutFrames);
           }
           const segmentLabel = `[bk${titleIndex}]`;
           filters.push(`${segmentChain}${segmentLabel}`);
