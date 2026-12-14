@@ -15,9 +15,12 @@ import { MARKER_DEFAULT_COLOR, type MarkerStatus } from '../../../shared/editor/
 import { frameToTimecode } from '../../../shared/utils/time';
 import { useTimelineStore } from '../../store/timeline';
 import { parseMarkerFrameInput } from './marker-frame-input';
+import { useActiveLocale, useTranslation } from '../../lib/localization';
+import { MESSAGES, type MessageKey } from '../../../shared/localization/messages';
+import { resolveMessageLocale } from '../../../shared/localization/localization';
 
 /** Same hues as the clip label picker, so marker and clip tags match. */
-export const MARKER_COLOR_SWATCHES = [
+export const MARKER_COLOR_SWATCHES: readonly { color: string; label: MessageKey }[] = [
   { color: MARKER_DEFAULT_COLOR, label: 'Default blue' },
   { color: '#ef4444', label: 'Red' },
   { color: '#f97316', label: 'Orange' },
@@ -39,7 +42,27 @@ interface MarkerEditorPopoverProps {
   onClose: () => void;
 }
 
+/**
+ * The validation failure for a Done attempt, as an untranslated key.
+ *
+ * The popover stores this key in state and renders t(error), so an error
+ * raised in one language re-renders in the newly selected language
+ * instead of keeping the language active when Done was pressed.
+ */
+export function markerErrorKeyFor(
+  startFrame: number | null,
+  durationFrames: number | null,
+  updateOk: boolean,
+): MessageKey | null {
+  if (startFrame === null || durationFrames === null) {
+    return 'Enter frames or HH:MM:SS:FF for start and duration.';
+  }
+  return updateOk ? null : 'Check the marker name, position, and duration.';
+}
 export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEditorPopoverProps) {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const marker = useTimelineStore((s) => s.getScopeTimeline().markers?.find((m) => m.id === markerId));
   const fps = useTimelineStore((s) => s.getProjectFps());
   const updateMarker = useTimelineStore((s) => s.updateMarker);
@@ -52,7 +75,7 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
   const [comment, setComment] = useState(marker?.comment ?? '');
   const [color, setColor] = useState(marker?.color ?? MARKER_DEFAULT_COLOR);
   const [status, setStatus] = useState<MarkerStatus>(marker?.status ?? 'open');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<MessageKey | null>(null);
 
   // The marker vanished underneath (deleted via keyboard while open).
   if (!marker) return null;
@@ -60,13 +83,11 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
   const done = () => {
     const startFrame = parseMarkerFrameInput(start, fps);
     const durationFrames = parseMarkerFrameInput(duration, fps);
-    if (startFrame === null || durationFrames === null) {
-      setError('Enter frames or HH:MM:SS:FF for start and duration.');
-      return;
-    }
-    const ok = updateMarker(marker.id, { name, startFrame, durationFrames, color, comment, status });
-    if (!ok) {
-      setError('Check the marker name, position, and duration.');
+    const ok = startFrame !== null && durationFrames !== null
+      && updateMarker(marker.id, { name, startFrame, durationFrames, color, comment, status });
+    const errorKey = markerErrorKeyFor(startFrame, durationFrames, ok);
+    if (errorKey) {
+      setError(errorKey);
       return;
     }
     clearMarkerSelection();
@@ -81,7 +102,7 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
   return (
     <div
       role="dialog"
-      aria-label={`Edit marker ${marker.name}`}
+      aria-label={t('Edit marker {name}', { name: marker.name })}
       className="absolute top-7 z-30 w-64 rounded-md border border-white/10 bg-surface-1 p-3 shadow-2xl"
       style={{ left: Math.min(Math.max(0, x - 8), Math.max(0, width - 264)) }}
       onMouseDown={(event) => event.stopPropagation()}
@@ -93,8 +114,8 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
         }
       }}
     >
-      <label className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-name">
-        Name
+      <label lang={messageLang('Name')} className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-name">
+        {t('Name')}
       </label>
       <input
         id="marker-editor-name"
@@ -105,8 +126,8 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
       />
       <div className="mb-2 grid grid-cols-2 gap-2">
         <div>
-          <label className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-start">
-            Start
+          <label lang={messageLang('Start')} className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-start">
+            {t('Start')}
           </label>
           <input
             id="marker-editor-start"
@@ -116,8 +137,8 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
           />
         </div>
         <div>
-          <label className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-duration">
-            Duration
+          <label lang={messageLang('Duration')} className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-duration">
+            {t('Duration')}
           </label>
           <input
             id="marker-editor-duration"
@@ -127,8 +148,8 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
           />
         </div>
       </div>
-      <label className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-notes">
-        Notes
+      <label lang={messageLang('Notes')} className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-notes">
+        {t('Notes')}
       </label>
       <textarea
         id="marker-editor-notes"
@@ -137,16 +158,17 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
         rows={3}
         className="mb-2 w-full resize-none rounded-sm border border-white/10 bg-surface-0 px-1.5 py-1 text-xs text-text-primary outline-none focus:border-accent/70"
       />
-      <span className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" id="marker-editor-color-label">
-        Color
+      <span lang={messageLang('Color')} className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" id="marker-editor-color-label">
+        {t('Color')}
       </span>
       <div className="mb-2 flex flex-wrap gap-1" role="group" aria-labelledby="marker-editor-color-label">
         {MARKER_COLOR_SWATCHES.map(({ color: swatch, label }) => (
           <button
             key={label}
             type="button"
-            title={label}
-            aria-label={label}
+            lang={messageLang(label)}
+            title={t(label)}
+            aria-label={t(label)}
             aria-pressed={color === swatch}
             onClick={() => setColor(swatch)}
             className={`h-5 w-5 rounded-full border-2 transition ${
@@ -156,8 +178,8 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
           />
         ))}
       </div>
-      <label className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-status">
-        Status
+      <label lang={messageLang('Status')} className="mb-1 block text-2xs uppercase tracking-wide text-text-muted" htmlFor="marker-editor-status">
+        {t('Status')}
       </label>
       <select
         id="marker-editor-status"
@@ -165,29 +187,31 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
         onChange={(event) => setStatus(event.target.value as MarkerStatus)}
         className="mb-2 w-full rounded-sm border border-white/10 bg-surface-0 px-1.5 py-1 text-xs text-text-primary outline-none focus:border-accent/70"
       >
-        <option value="open">Open</option>
-        <option value="review">Review</option>
-        <option value="resolved">Resolved</option>
+        <option value="open" lang={messageLang('Open')}>{t('Open')}</option>
+        <option value="review" lang={messageLang('Review')}>{t('Review')}</option>
+        <option value="resolved" lang={messageLang('Resolved')}>{t('Resolved')}</option>
       </select>
       {error && (
-        <p role="alert" className="mb-2 text-xs text-red-400">
-          {error}
+        <p role="alert" lang={messageLang(error)} className="mb-2 text-xs text-red-400">
+          {t(error)}
         </p>
       )}
       <div className="flex items-center justify-between">
         <button
           type="button"
+          lang={messageLang('Remove marker')}
           onClick={remove}
           className="rounded px-2 py-1 text-xs text-red-400 transition hover:bg-red-500/10"
         >
-          Remove marker
+          {t('Remove marker')}
         </button>
         <button
           type="button"
+          lang={messageLang('Done')}
           onClick={done}
           className="rounded bg-accent px-3 py-1 text-xs font-medium text-surface-0 transition hover:bg-accent-hover"
         >
-          Done
+          {t('Done')}
         </button>
       </div>
     </div>

@@ -14,6 +14,7 @@ import { useTimelineStore } from '../../store/timeline';
 import { frameToTimecode } from '../../../shared/utils/time';
 import { MAX_FRAME } from '../../../shared/utils/safe-number';
 import { MarkerEditorPopover } from './MarkerEditorPopover';
+import { useTranslation } from '../../lib/localization';
 
 interface TimelineRulerProps {
   width: number;
@@ -33,6 +34,7 @@ interface MarkerDragState {
 }
 
 export function TimelineRuler({ width }: TimelineRulerProps) {
+  const t = useTranslation();
   const viewport = useTimelineStore((s) => s.viewport);
   const fps = useTimelineStore((s) => s.getProjectFps());
   const setPlayhead = useTimelineStore((s) => s.setPlayhead);
@@ -332,7 +334,7 @@ export function TimelineRuler({ width }: TimelineRulerProps) {
               onMouseDown={(event) => beginMarkerDrag(event, marker)}
               onDoubleClick={(event) => openEditor(event, marker.id)}
             >
-              <title>Drag to move · Alt-drag to stretch duration{(marker.status !== 'open' ? ` · ${marker.status}` : '') + (marker.comment ? ` — ${marker.comment.slice(0, 80)}` : '')}</title>
+              <title>{t('Drag to move · Alt-drag to stretch duration') + (marker.status !== 'open' ? ` · ${marker.status}` : '') + (marker.comment ? ` — ${marker.comment.slice(0, 80)}` : '')}</title>
             </rect>
           </g>
         );

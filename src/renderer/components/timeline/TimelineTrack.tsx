@@ -16,6 +16,14 @@ import {
 } from '../../lib/dnd';
 import { formatImportErrors } from '../../../shared/media/import-summary';
 import { useProjectStore } from '../../store/project';
+import { useActiveLocale, useTranslation } from '../../lib/localization';
+import { MESSAGES, type MessageKey } from '../../../shared/localization/messages';
+import { resolveMessageLocale, type MessageParams } from '../../../shared/localization/localization';
+
+/** A drop failure: a catalog key (re-rendered in the active locale) or a verbatim main-process error string. */
+type DropError =
+  | { kind: 'message'; key: MessageKey; params?: MessageParams }
+  | { kind: 'text'; text: string };
 
 interface TimelineTrackProps {
   track: Track;
@@ -29,6 +37,9 @@ interface TimelineTrackProps {
 }
 
 export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackProps) {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const viewport = useTimelineStore((s) => s.viewport);
   const setPlayhead = useTimelineStore((s) => s.setPlayhead);
   const deselectAll = useTimelineStore((s) => s.deselectAll);
@@ -44,7 +55,7 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
 
   // Frame where a dragged asset would land (null when not dragging over).
   const [dropFrame, setDropFrame] = useState<number | null>(null);
-  const [dropError, setDropError] = useState('');
+  const [dropError, setDropError] = useState<DropError | null>(null);
 
   const frameFromClientX = useCallback(
     (clientX: number, rect: DOMRect) => {
@@ -103,7 +114,7 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
     async (e: React.DragEvent<HTMLDivElement>) => {
       e.preventDefault();
       setDropFrame(null);
-      setDropError('');
+      setDropError(null);
 
       const rect = e.currentTarget.getBoundingClientRect();
       const frame = snapFrame(frameFromClientX(e.clientX, rect));
@@ -114,7 +125,7 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
           .filter((filePath): filePath is string => Boolean(filePath));
 
         if (paths.length === 0) {
-          setDropError('Windows did not provide a readable file path.');
+          setDropError({ kind: 'message', key: 'Windows did not provide a readable file path.' });
           return;
         }
 
@@ -123,7 +134,7 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
         const mediaPaths = paths.filter((p) => !/\.(srt|vtt)$/i.test(p));
         for (const subPath of srtPaths) {
           if (track.type !== 'video') {
-            setDropError('Subtitles drop on a video track.');
+            setDropError({ kind: 'message', key: 'Subtitles drop on a video track.' });
             continue;
           }
           try {
@@ -137,16 +148,19 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
               useTimelineStore.setState({ selectedClipIds: new Set(ids) });
               useProjectStore.getState().markDirty();
             } else {
-              setDropError('No usable subtitles found in that file.');
+              setDropError({ kind: 'message', key: 'No usable subtitles found in that file.' });
             }
           } catch {
-            setDropError(`Could not read ${subPath.split(/[\\/]/).pop()}.`);
+            setDropError({ kind: 'message', key: 'Could not read {name}.', params: { name: subPath.split(/[\\/]/).pop() ?? '' } });
           }
         }
         if (mediaPaths.length === 0) return;
         const imported = await window.palmier.media.importPaths(mediaPaths);
         if (imported.files.length === 0) {
-          setDropError(formatImportErrors(imported.errors) || 'No supported media files found.');
+          {
+            const importedError = formatImportErrors(imported.errors);
+            setDropError(importedError ? { kind: 'text', text: importedError } : { kind: 'message', key: 'No supported media files found.' });
+          }
           return;
         }
 
@@ -155,7 +169,10 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
           useTimelineStore.setState({ selectedClipIds: new Set(placed.clipIds) });
           setPlayhead(frame);
         }
-        if (imported.errors?.length) setDropError(formatImportErrors(imported.errors));
+        if (imported.errors?.length) {
+          const importedError = formatImportErrors(imported.errors);
+          if (importedError) setDropError({ kind: 'text', text: importedError });
+        }
         useProjectStore.getState().markDirty();
         return;
       }
@@ -253,11 +270,12 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
       {dropError && (
         <button
           type="button"
-          onClick={() => setDropError('')}
+          lang={dropError.kind === 'message' ? messageLang(dropError.key) : 'en'}
+          onClick={() => setDropError(null)}
           className="absolute bottom-1 right-2 z-30 max-w-72 truncate rounded border border-red-500/40 bg-red-950/90 px-2 py-1 text-[9px] text-red-200"
-          title="Dismiss import error"
+          title={t('Dismiss import error')}
         >
-          {dropError}
+          {dropError.kind === 'message' ? t(dropError.key, dropError.params) : dropError.text}
         </button>
       )}
 
@@ -265,7 +283,7 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
       {!track.visible && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
           <span className="text-2xs text-text-muted opacity-50">
-            {track.type === 'audio' ? 'Muted' : 'Hidden'}
+            {track.type === 'audio' ? t('Muted') : t('Hidden')}
           </span>
         </div>
       )}
