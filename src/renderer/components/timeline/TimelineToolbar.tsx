@@ -29,8 +29,14 @@ import { useTimelineStore } from '../../store/timeline';
 import { useUiStore } from '../../store/ui';
 import { primaryShortcutLabel, shortcutsForPreset } from '../../../shared/editor/shortcuts';
 import { SHAPE_KINDS, type ShapeKind } from '../../../shared/editor/shape';
+import { useActiveLocale, useTranslation } from '../../lib/localization';
+import { MESSAGES, type MessageKey } from '../../../shared/localization/messages';
+import { resolveMessageLocale } from '../../../shared/localization/localization';
 
 export function TimelineToolbar() {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const viewport = useTimelineStore((state) => state.viewport);
   const zoomIn = useTimelineStore((state) => state.zoomIn);
   const zoomOut = useTimelineStore((state) => state.zoomOut);
@@ -111,7 +117,7 @@ export function TimelineToolbar() {
           Ancestors navigate up; the leaf is the current scope. */}
       {timelinePath.length > 1 && (
         <>
-          <nav aria-label="Nested timeline" className="flex min-w-0 items-center gap-0.5">
+          <nav aria-label={t('Nested timeline')} className="flex min-w-0 items-center gap-0.5">
             {timelinePath.map((crumb, index) => {
               const last = index === timelinePath.length - 1;
               return (
@@ -124,7 +130,7 @@ export function TimelineToolbar() {
                   ) : (
                     <button
                       onClick={() => navigateScopeTo(crumb.id)}
-                      title={`Back to ${crumb.name}`}
+                      title={t('Back to {name}', { name: crumb.name })}
                       className="max-w-28 truncate text-[10px] text-text-secondary hover:text-text-primary hover:underline"
                     >
                       {crumb.name}
@@ -138,33 +144,34 @@ export function TimelineToolbar() {
         </>
       )}
       <ToolButton
-        label={canUndo && lastOp ? `Undo: ${lastOp}` : withChord('Undo', 'undo')}
+        label={canUndo && lastOp ? t('Undo: {op}', { op: lastOp }) : withChord(t('Undo'), 'undo')}
+        lang={canUndo && lastOp ? messageLang('Undo: {op}') : messageLang('Undo')}
         onClick={undo}
         disabled={!canUndo}
       >
         <Undo2 size={14} />
       </ToolButton>
-      <ToolButton label={withChord('Redo', 'redo')} onClick={redo} disabled={!canRedo}>
+      <ToolButton lang={messageLang('Redo')} label={withChord(t('Redo'), 'redo')} onClick={redo} disabled={!canRedo}>
         <Redo2 size={14} />
       </ToolButton>
 
       <Divider />
 
-      <ToolButton label={withChord('Mark In at playhead', 'setInPoint')} onClick={setInFrame}>
+      <ToolButton label={withChord(t('Mark In at playhead'), 'setInPoint')} onClick={setInFrame}>
         <MoveRight size={14} />
       </ToolButton>
-      <ToolButton label={withChord('Mark Out at playhead', 'setOutPoint')} onClick={setOutFrame}>
+      <ToolButton label={withChord(t('Mark Out at playhead'), 'setOutPoint')} onClick={setOutFrame}>
         <MoveLeft size={14} />
       </ToolButton>
       <ToolButton
-        label={withChord('Extract marked range', 'extractMarkedRange')}
+        label={withChord(t('Extract marked range'), 'extractMarkedRange')}
         onClick={extractMarkedRange}
         disabled={inFrame === undefined || outFrame === undefined || outFrame <= inFrame}
       >
         <Minimize2 size={14} />
       </ToolButton>
       <ToolButton
-        label={withChord('Clear In and Out marks', 'clearMarkedRange')}
+        label={withChord(t('Clear In and Out marks'), 'clearMarkedRange')}
         onClick={clearMarkedRange}
         disabled={inFrame === undefined && outFrame === undefined}
       >
@@ -173,42 +180,42 @@ export function TimelineToolbar() {
 
       <Divider />
 
-      <ToolButton label="Pointer" onClick={deselectAll} active>
+      <ToolButton label={t('Pointer')} onClick={deselectAll} active>
         <MousePointer2 size={14} />
       </ToolButton>
-      <ToolButton label={withChord('Split at playhead', 'splitAtPlayhead')} onClick={splitAtPlayhead}>
+      <ToolButton label={withChord(t('Split at playhead'), 'splitAtPlayhead')} onClick={splitAtPlayhead}>
         <Scissors size={14} />
       </ToolButton>
       <ToolButton
-        label="Add title at the playhead (double-click the clip to edit)"
+        label={t('Add title at the playhead (double-click the clip to edit)')}
         onClick={() => addTitleAtPlayhead()}
       >
         <Type size={14} />
       </ToolButton>
       <ShapePicker />
       <ToolButton
-        label={withChord('Duplicate selected clips', 'duplicateSelected')}
+        label={withChord(t('Duplicate selected clips'), 'duplicateSelected')}
         onClick={duplicateSelected}
         disabled={selectedClipIds.size === 0}
       >
         <Copy size={14} />
       </ToolButton>
       <ToolButton
-        label={withChord('Delete selected clips', 'deleteSelected')}
+        label={withChord(t('Delete selected clips'), 'deleteSelected')}
         onClick={removeSelectedClips}
         disabled={selectedClipIds.size === 0}
       >
         <Trash2 size={14} />
       </ToolButton>
       <ToolButton
-        label={withChord('Ripple delete selection', 'rippleDeleteSelected')}
+        label={withChord(t('Ripple delete selection'), 'rippleDeleteSelected')}
         onClick={rippleDelete}
         disabled={selectedClipIds.size === 0 && !selectedGap}
       >
         <ListCollapse size={14} />
       </ToolButton>
       <ToolButton
-        label={rippleMarkers ? 'Ripple markers with edits (on)' : 'Ripple markers with edits (off)'}
+        label={rippleMarkers ? t('Ripple markers with edits (on)') : t('Ripple markers with edits (off)')}
         onClick={() => setRippleMarkers(!rippleMarkers)}
         active={rippleMarkers}
         pressed={rippleMarkers}
@@ -219,7 +226,7 @@ export function TimelineToolbar() {
       <Divider />
 
       <ToolButton
-        label={withChord(`Snapping ${snapEnabled ? 'on' : 'off'}`, 'toggleSnap')}
+        label={withChord(snapEnabled ? t('Snapping on') : t('Snapping off'), 'toggleSnap')}
         onClick={toggleSnap}
         active={snapEnabled}
         pressed={snapEnabled}
@@ -228,10 +235,10 @@ export function TimelineToolbar() {
       </ToolButton>
 
       <div className="ml-auto flex items-center gap-1">
-        <ToolButton label={withChord('Fit timeline to window', 'fitToWindow')} onClick={fitToViewport}>
+        <ToolButton label={withChord(t('Fit timeline to window'), 'fitToWindow')} onClick={fitToViewport}>
           <Maximize2 size={14} />
         </ToolButton>
-        <ToolButton label={withChord('Zoom out', 'zoomOut')} onClick={zoomOut}>
+        <ToolButton label={withChord(t('Zoom out'), 'zoomOut')} onClick={zoomOut}>
           <ZoomOut size={14} />
         </ToolButton>
         {/* Hidden once the row itself is under 36rem: the zoom buttons either
@@ -245,21 +252,21 @@ export function TimelineToolbar() {
           value={viewport.pixelsPerFrame}
           onChange={(event) => setZoom(Number(event.target.value))}
           className="h-1 w-24 accent-accent @max-xl:hidden"
-          aria-label="Timeline zoom"
+          aria-label={t('Timeline zoom')}
         />
-        <ToolButton label={withChord('Zoom in', 'zoomIn')} onClick={zoomIn}>
+        <ToolButton label={withChord(t('Zoom in'), 'zoomIn')} onClick={zoomIn}>
           <ZoomIn size={14} />
         </ToolButton>
 
         <Divider />
 
         <ToolButton
-          label={withChord('Keyboard shortcuts', 'showShortcuts')}
+          label={withChord(t('Keyboard shortcuts'), 'showShortcuts')}
           onClick={openShortcutHelp}
         >
           <Keyboard size={14} />
         </ToolButton>
-        <ToolButton label={withChord('Command palette', 'showCommandPalette')} onClick={openPalette}>
+        <ToolButton label={withChord(t('Command palette'), 'showCommandPalette')} onClick={openPalette}>
           <Search size={14} />
         </ToolButton>
       </div>
@@ -288,7 +295,7 @@ const SHAPE_ICONS: Readonly<Record<ShapeKind, React.ReactNode>> = {
   arrow: <ArrowRight size={12} />,
 };
 
-const SHAPE_LABELS: Readonly<Record<ShapeKind, string>> = {
+const SHAPE_LABELS: Readonly<Record<ShapeKind, MessageKey>> = {
   rect: 'Rectangle',
   ellipse: 'Ellipse',
   line: 'Line',
@@ -301,6 +308,7 @@ const SHAPE_LABELS: Readonly<Record<ShapeKind, string>> = {
  * downward because this row sits above the tracks.
  */
 function ShapePicker() {
+  const t = useTranslation();
   const addShapeAtPlayhead = useTimelineStore((state) => state.addShapeAtPlayhead);
   const [open, setOpen] = React.useState(false);
   const rootRef = React.useRef<HTMLDivElement>(null);
@@ -327,8 +335,8 @@ function ShapePicker() {
           }
         }}
         className="icon-button disabled:cursor-not-allowed disabled:opacity-25"
-        title="Add a shape at the playhead"
-        aria-label="Add a shape at the playhead"
+        title={t('Add a shape at the playhead')}
+        aria-label={t('Add a shape at the playhead')}
         aria-haspopup="true"
         aria-expanded={open}
       >
@@ -337,7 +345,7 @@ function ShapePicker() {
       {open && (
         <div
           role="menu"
-          aria-label="Add shape"
+          aria-label={t('Add shape')}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.stopPropagation();
@@ -357,7 +365,7 @@ function ShapePicker() {
               className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-[11px] text-text-secondary transition hover:bg-white/[0.06] hover:text-text-primary"
             >
               {SHAPE_ICONS[kind]}
-              {SHAPE_LABELS[kind]}
+              {t(SHAPE_LABELS[kind])}
             </button>
           ))}
         </div>
@@ -368,6 +376,7 @@ function ShapePicker() {
 
 function ToolButton({
   label,
+  lang,
   onClick,
   children,
   disabled = false,
@@ -378,6 +387,8 @@ function ToolButton({
   onClick: () => void;
   children: React.ReactNode;
   disabled?: boolean;
+  /** Resolved locale of the translated label, for screen readers. */
+  lang?: string;
   /** Visual emphasis only. */
   active?: boolean;
   /**
@@ -388,6 +399,7 @@ function ToolButton({
 }) {
   return (
     <button
+      lang={lang}
       onClick={onClick}
       disabled={disabled}
       data-active={active}

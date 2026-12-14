@@ -48,6 +48,21 @@ describe('importSrt (R3)', () => {
     expect(ctrl.getClips()).toHaveLength(2);
   });
 
+  // Upstream CaptionSpecBuilder.build(cues:) stamps one caption group id
+  // on the whole import; a second import into the same track is a new group.
+  it('stamps one shared captionGroupId per import, distinct across imports', () => {
+    const ctrl = new EditorController();
+    const first = ctrl.importSrt('v1', SRT, 0);
+    const second = ctrl.importSrt('v1', SRT, 300);
+    const groupsOf = (ids: string[]) => [...new Set(
+      ids.map((id) => ctrl.getClips().find((c) => c.id === id)!.captionGroupId),
+    )];
+    expect(groupsOf(first)).toHaveLength(1);
+    expect(groupsOf(first)[0]).toBeTruthy();
+    expect(groupsOf(second)).toHaveLength(1);
+    expect(groupsOf(second)[0]).not.toBe(groupsOf(first)[0]);
+  });
+
   it('refuses locked/audio tracks and returns [] with no history on empty import', () => {
     const ctrl = new EditorController();
     ctrl.setTrackLocked('v1', true);

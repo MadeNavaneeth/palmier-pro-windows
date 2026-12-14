@@ -55,6 +55,9 @@ const {
   loadDominantForRevision,
   flushAndResolveIndexTranscribeTrack,
   pickTranscriptSourceDocument,
+  transcriptDocumentSourceKey,
+  legacyTrackSourceKey,
+  captionGroupSourceKey,
   transcriptDurationLabel,
   transcriptIndexDocumentFromResult,
   pickIndexTranscribeTrackIndex,
@@ -125,6 +128,91 @@ describe('buildTranscriptDocuments (#504 grouping)', () => {
 
   it('returns no documents when the timeline has no caption clips', () => {
     expect(buildTranscriptDocuments({ tracks: [track('t-1', 'Video 1')], clips: [] })).toEqual([]);
+  });
+
+  // Upstream #557/#504 caption-group sources: one document per
+  // (track, captionGroupId) in first-seen clip order, with the legacy
+  // ungrouped per-track document as a fallback segment on the same track.
+  it('splits one track into caption-group documents plus the legacy ungrouped segment', () => {
+    const timeline = {
+      tracks: [track('t-1', 'Video 1')],
+      clips: [
+        clip({ id: 'late', trackId: 't-1', startFrame: 90, text: 'Translated late', captionGroupId: 'translated' }),
+        clip({ id: 'manual', trackId: 't-1', startFrame: 0, text: 'Manual title' }),
+        clip({ id: 'one-b', trackId: 't-1', startFrame: 60, text: 'Batch cue two', captionGroupId: 'batch-1' }),
+        clip({ id: 'one-a', trackId: 't-1', startFrame: 30, text: 'Batch cue one', captionGroupId: 'batch-1' }),
+        clip({ id: 'early', trackId: 't-1', startFrame: 10, text: 'Translated early', captionGroupId: 'translated' }),
+      ],
+    } as Pick<Timeline, 'tracks' | 'clips'>;
+    const documents = buildTranscriptDocuments(timeline);
+    expect(documents.map((entry) => entry.captionGroupId)).toEqual(['translated', undefined, 'batch-1']);
+    expect(documents.map((entry) => transcriptDocumentSourceKey(entry)))
+      .toEqual(['caption:3:t-110:translated', 'track:3:t-1', 'caption:3:t-17:batch-1']);
+    // One track, three segments: labels are numbered so the switcher
+    // options are distinguishable, while trackName stays the track name.
+    expect(documents.map((entry) => entry.sourceLabel))
+      .toEqual(['Video 1 captions 1', 'Video 1 captions 2', 'Video 1 captions 3']);
+    expect(documents[0].rows.map((entry) => entry.text)).toEqual(['Translated early', 'Translated late']);
+    expect(documents[1].rows.map((entry) => entry.text)).toEqual(['Manual title']);
+    expect(documents[2].rows.map((entry) => entry.text)).toEqual(['Batch cue one', 'Batch cue two']);
+    expect(documents.every((entry) => entry.trackId === 't-1' && entry.trackName === 'Video 1')).toBe(true);
+  });
+
+  it('reads a hostile caption group id as ungrouped', () => {
+    const timeline = {
+      tracks: [track('t-1', 'Video 1')],
+      clips: [
+        clip({ id: 'bad', trackId: 't-1', startFrame: 0, text: 'Bad group', captionGroupId: 42 as unknown as string }),
+        clip({ id: 'good', trackId: 't-1', startFrame: 30, text: 'Good group', captionGroupId: 'batch-1' }),
+      ],
+    } as Pick<Timeline, 'tracks' | 'clips'>;
+    const documents = buildTranscriptDocuments(timeline);
+    expect(documents.map((entry) => entry.captionGroupId)).toEqual([undefined, 'batch-1']);
+    expect(documents[0].rows.map((entry) => entry.text)).toEqual(['Bad group']);
+  });
+
+  it('picks a group document by composite key, bare group id, and legacy track id', () => {
+    const captions = buildTranscriptDocuments({
+      tracks: [track('t-1', 'Video 1')],
+      clips: [
+        clip({ id: 'manual', trackId: 't-1', startFrame: 0, text: 'Manual title' }),
+        clip({ id: 'one-a', trackId: 't-1', startFrame: 30, text: 'Batch cue', captionGroupId: 'batch-1' }),
+      ],
+    } as Pick<Timeline, 'tracks' | 'clips'>);
+    expect(pickTranscriptSourceDocument(null, captions, 'caption:3:t-17:batch-1')?.rows[0].text).toBe('Batch cue');
+    expect(pickTranscriptSourceDocument(null, captions, 'batch-1')?.rows[0].text).toBe('Batch cue');
+    expect(pickTranscriptSourceDocument(null, captions, 't-1')?.rows[0].text).toBe('Manual title');
+    // A stale key degrades to the automatic first caption document.
+    expect(pickTranscriptSourceDocument(null, captions, 'caption:3:t-14:gone')?.rows[0].text).toBe('Manual title');
+    // Each component length-prefixed: (track, group) pairs cannot collide
+    // whatever punctuation the ids carry.
+    expect(captionGroupSourceKey('t:1', '2')).toBe('caption:3:t:11:2');
+    expect(captionGroupSourceKey('t', '1:2')).toBe('caption:1:t3:1:2');
+    const colliding = buildTranscriptDocuments({
+      tracks: [track('t:1', 'Video 1'), track('t', 'Video 2')],
+      clips: [
+        clip({ id: 'a', trackId: 't:1', startFrame: 0, text: 'First pair', captionGroupId: '2' }),
+        clip({ id: 'b', trackId: 't', startFrame: 0, text: 'Second pair', captionGroupId: '1:2' }),
+      ],
+    } as Pick<Timeline, 'tracks' | 'clips'>);
+    expect(colliding.map((entry) => transcriptDocumentSourceKey(entry)))
+      .toEqual(['caption:3:t:11:2', 'caption:1:t3:1:2']);
+    expect(pickTranscriptSourceDocument(null, colliding, 'caption:3:t:11:2')?.rows[0].text).toBe('First pair');
+    expect(pickTranscriptSourceDocument(null, colliding, 'caption:1:t3:1:2')?.rows[0].text).toBe('Second pair');
+    // Legacy keys live in their own namespace: a track whose stored id
+    // literally spells a grouped key stays a distinct document.
+    expect(legacyTrackSourceKey('caption:1:t:2')).toBe('track:13:caption:1:t:2');
+    const hostile = buildTranscriptDocuments({
+      tracks: [track('caption:1:t:2', 'Video 9'), track('t', 'Video 1')],
+      clips: [
+        clip({ id: 'legacy', trackId: 'caption:1:t:2', startFrame: 0, text: 'Legacy row' }),
+        clip({ id: 'grouped', trackId: 't', startFrame: 0, text: 'Grouped row', captionGroupId: '2' }),
+      ],
+    } as Pick<Timeline, 'tracks' | 'clips'>);
+    expect(hostile.map((entry) => transcriptDocumentSourceKey(entry)))
+      .toEqual(['track:13:caption:1:t:2', 'caption:1:t1:2']);
+    expect(pickTranscriptSourceDocument(null, hostile, 'track:13:caption:1:t:2')?.rows[0].text).toBe('Legacy row');
+    expect(pickTranscriptSourceDocument(null, hostile, 'caption:1:t1:2')?.rows[0].text).toBe('Grouped row');
   });
 });
 

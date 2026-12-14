@@ -55,6 +55,24 @@ import {
   timelineLaneRowKey,
   type TimelineLaneRow,
 } from '../../lib/timeline-lanes';
+import { useTranslation, type TranslateFn } from '../../lib/localization';
+import type { MessageKey } from '../../../shared/localization/messages';
+
+/** Lane axis labels owned by the lane planner; resolve at the UI boundary. */
+const LANE_LABEL_KEYS: Readonly<Record<string, MessageKey>> = {
+  X: 'X',
+  Y: 'Y',
+  Rotation: 'Rotation',
+  'Scale X': 'Scale X',
+  'Scale Y': 'Scale Y',
+  Opacity: 'Opacity',
+  Volume: 'Volume',
+};
+
+function laneLabelText(label: string, t: TranslateFn): string {
+  const key = LANE_LABEL_KEYS[label];
+  return key ? t(key) : label;
+}
 
 /** The timeline viewport slice the lane x mapping needs. */
 export interface TimelineLaneViewport {
@@ -89,6 +107,7 @@ export function TimelineKeyframeLanes({
   /** The owning track is locked: the lanes stay readable but no gesture writes. */
   locked?: boolean;
 }) {
+  const t = useTranslation();
   const controller = useTimelineStore((s) => s.controller);
   const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
   const [selected, setSelected] = useState<{ rowKey: string; frame: number } | null>(null);
@@ -370,8 +389,8 @@ export function TimelineKeyframeLanes({
           <div
             key={key}
             role="group"
-            aria-label={`${row.lane.label} keyframe lane for ${row.clipLabel}`}
-            aria-description="Click a keyframe dot to select it; drag moves it; double-click empty lane space adds a keyframe; Alt+click or Delete removes it; Insert on a selected dot adds a keyframe at the playhead."
+            aria-label={t('{lane} keyframe lane for {clip}', { lane: laneLabelText(row.lane.label, t), clip: row.clipLabel })}
+            aria-description={t('Click a keyframe dot to select it; drag moves it; double-click empty lane space adds a keyframe; Alt+click or Delete removes it; Insert on a selected dot adds a keyframe at the playhead.')}
             data-timeline-lane={key}
             className={`relative h-5 overflow-hidden bg-surface-0/40 ${locked ? 'opacity-50' : ''}`}
           >
@@ -381,7 +400,7 @@ export function TimelineKeyframeLanes({
                 else laneRefs.current.delete(key);
               }}
               data-lane-add-hint
-              title={locked ? 'Track locked' : 'Double-click to add a keyframe at the clicked frame; Insert on a selected dot adds at the playhead'}
+              title={locked ? t('Track locked') : t('Double-click to add a keyframe at the clicked frame; Insert on a selected dot adds at the playhead')}
               className={`absolute inset-y-0 select-none rounded-sm bg-surface-1 ${locked ? 'cursor-not-allowed' : 'cursor-pointer'}`}
               style={{ left: `${rect.left}px`, width: `${rect.width}px` }}
               onClick={(event) => onLaneClick(event, row)}
@@ -441,12 +460,12 @@ export function TimelineKeyframeLanes({
                       if (current && current.pointerId === event.pointerId) setDragState(null);
                     }}
                     onKeyDown={(event) => onDotKeyDown(event, row, point.frame)}
-                    aria-label={`${row.lane.label} keyframe at frame ${point.frame}, ${value}`}
+                    aria-label={t('{lane} keyframe at frame {frame}, {value}', { lane: laneLabelText(row.lane.label, t), frame: point.frame, value })}
                     aria-pressed={isSelected}
                     aria-disabled={locked ? 'true' : undefined}
                     aria-keyshortcuts="Delete Backspace Insert"
-                    aria-description="Alt+click or press Delete to remove this keyframe; press Insert to add a keyframe at the playhead."
-                    title={`Frame ${displayFrame}: ${row.lane.formatValue(point.value)} - Alt+click or Delete to remove; Insert adds at the playhead`}
+                    aria-description={t('Alt+click or press Delete to remove this keyframe; press Insert to add a keyframe at the playhead.')}
+                    title={t('Frame {frame}: {value} - Alt+click or Delete to remove; Insert adds at the playhead', { frame: displayFrame, value: row.lane.formatValue(point.value) })}
                     data-timeline-lane-dot={`${row.lane.id}:${point.frame}`}
                     data-dragging={dragged ? 'true' : undefined}
                     className={`absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 touch-none rounded-full border transition focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
@@ -476,6 +495,7 @@ export function TimelineKeyframeLanes({
  * track header's 116 px; the title carries the full clip and axis.
  */
 export function TimelineLaneLabels({ rows }: { rows: readonly TimelineLaneRow[] }) {
+  const t = useTranslation();
   if (rows.length === 0) return null;
 
   return (
@@ -483,11 +503,11 @@ export function TimelineLaneLabels({ rows }: { rows: readonly TimelineLaneRow[] 
       {rows.map((row) => (
         <div
           key={timelineLaneRowKey(row)}
-          title={`${row.clipLabel} · ${row.lane.label}`}
+          title={t('{clip} · {lane}', { clip: row.clipLabel, lane: laneLabelText(row.lane.label, t) })}
           data-timeline-lane-label={timelineLaneRowKey(row)}
           className="flex h-5 items-center bg-surface-2 px-1.5"
         >
-          <span className="w-full truncate text-[9px] text-text-muted">{row.lane.label}</span>
+          <span className="w-full truncate text-[9px] text-text-muted">{laneLabelText(row.lane.label, t)}</span>
         </div>
       ))}
     </div>
