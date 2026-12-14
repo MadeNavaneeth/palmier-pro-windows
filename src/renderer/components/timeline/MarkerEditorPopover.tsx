@@ -42,6 +42,23 @@ interface MarkerEditorPopoverProps {
   onClose: () => void;
 }
 
+/**
+ * The validation failure for a Done attempt, as an untranslated key.
+ *
+ * The popover stores this key in state and renders t(error), so an error
+ * raised in one language re-renders in the newly selected language
+ * instead of keeping the language active when Done was pressed.
+ */
+export function markerErrorKeyFor(
+  startFrame: number | null,
+  durationFrames: number | null,
+  updateOk: boolean,
+): MessageKey | null {
+  if (startFrame === null || durationFrames === null) {
+    return 'Enter frames or HH:MM:SS:FF for start and duration.';
+  }
+  return updateOk ? null : 'Check the marker name, position, and duration.';
+}
 export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEditorPopoverProps) {
   const t = useTranslation();
   const activeLocale = useActiveLocale();
@@ -66,13 +83,11 @@ export function MarkerEditorPopover({ markerId, x, width, onClose }: MarkerEdito
   const done = () => {
     const startFrame = parseMarkerFrameInput(start, fps);
     const durationFrames = parseMarkerFrameInput(duration, fps);
-    if (startFrame === null || durationFrames === null) {
-      setError('Enter frames or HH:MM:SS:FF for start and duration.');
-      return;
-    }
-    const ok = updateMarker(marker.id, { name, startFrame, durationFrames, color, comment, status });
-    if (!ok) {
-      setError('Check the marker name, position, and duration.');
+    const ok = startFrame !== null && durationFrames !== null
+      && updateMarker(marker.id, { name, startFrame, durationFrames, color, comment, status });
+    const errorKey = markerErrorKeyFor(startFrame, durationFrames, ok);
+    if (errorKey) {
+      setError(errorKey);
       return;
     }
     clearMarkerSelection();

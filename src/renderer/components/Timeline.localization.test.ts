@@ -82,7 +82,7 @@ vi.mock('../store/timeline', () => {
 
 const { TrackHeader } = await import('./timeline/TrackHeader');
 const { TimelineToolbar } = await import('./timeline/TimelineToolbar');
-const { MarkerEditorPopover } = await import('./timeline/MarkerEditorPopover');
+const { MarkerEditorPopover, markerErrorKeyFor } = await import('./timeline/MarkerEditorPopover');
 const { TimelineLaneLabels } = await import('./timeline/TimelineKeyframeLanes');
 const { timelineLaneRowsForTrack } = await import('../lib/timeline-lanes');
 
@@ -159,13 +159,16 @@ describe('Timeline pieces in English (golden)', () => {
     expect(html).toContain('<label lang="en" class=');
     expect(html).toContain('>Name</label>');
     expect(html).toContain('>Start</label>');
+    expect(html).toMatch(/<label lang="en"[^>]*>Start<\/label>/);
     expect(html).toContain('>Duration</label>');
     expect(html).toContain('>Notes</label>');
     expect(html).toContain('>Color</span>');
     expect(html).toContain('>Status</label>');
     expect(html).toContain('>Open</option>');
+    expect(html).toMatch(/<option value="open" lang="en"[^>]*>Open<\/option>/);
     expect(html).toContain('>Review</option>');
     expect(html).toContain('>Resolved</option>');
+    expect(html).toMatch(/<button[^>]*lang="en"[^>]*>Done<\/button>/);
     expect(html).toContain('title="Default blue"');
     expect(html).toContain('title="Red"');
     expect(html).toContain('Remove marker');
@@ -185,6 +188,8 @@ describe('Timeline pieces in an explicit locale', () => {
   it('localizes Undo and Redo in the toolbar, keeps en-only titles English', () => {
     const html = renderToolbar();
     expect(html).toContain('lang="fr"');
+    expect(html).toMatch(/<button[^>]*lang="fr"[^>]*title="Annuler \(/);
+    expect(html).toMatch(/<button[^>]*lang="fr"[^>]*title="Rétablir \(/);
     expect(html).toContain('title="Annuler (');
     expect(html).toContain('title="Rétablir (');
     expect(html).toContain('title="Zoom in');
@@ -201,20 +206,51 @@ describe('Timeline pieces in an explicit locale', () => {
 
   it('localizes the marker editor imported keys and falls back for en-only copy', () => {
     const html = renderMarkerEditor();
-    expect(html).toContain('<label lang="fr" class=');
-    expect(html).toContain('>Nom</label>');
-    expect(html).toContain('<span lang="fr" class=');
-    expect(html).toContain('>Couleur</span>');
+    // Translated labels declare the locale that supplied them; en-only
+    // fallback fields on the same render stay declared English.
+    expect(html).toMatch(/<label lang="fr"[^>]*>Nom<\/label>/);
+    expect(html).toMatch(/<label lang="fr"[^>]*>Durée<\/label>/);
+    expect(html).toMatch(/<span lang="fr"[^>]*>Couleur<\/span>/);
+    expect(html).toMatch(/<option value="open" lang="fr"[^>]*>Ouvrir<\/option>/);
+    expect(html).toMatch(/<option value="resolved" lang="fr"[^>]*>Résolu<\/option>/);
+    expect(html).toMatch(/<button[^>]*lang="fr"[^>]*>Terminé<\/button>/);
     expect(html).toContain('>Ouvrir</option>');
     expect(html).toContain('>Résolu</option>');
-    // No upstream entry: English fallback, byte-identical. The clip-color
-    // names arrived en-only with the Inspector slice, so Red stays Red.
+    // No upstream entry: English fallback, byte-identical, declared en.
+    // The clip-color names arrived en-only with the Inspector slice, so
+    // Red stays Red.
+    expect(html).toMatch(/<label lang="en"[^>]*>Start<\/label>/);
+    expect(html).toMatch(/<label lang="en"[^>]*>Status<\/label>/);
+    expect(html).toMatch(/<button[^>]*lang="en"[^>]*title="Default blue"/);
     expect(html).toContain('title="Red"');
     expect(html).toContain('>Start</label>');
     expect(html).toContain('>Status</label>');
     expect(html).toContain('title="Default blue"');
     expect(html).toContain('Remove marker');
+    expect(html).toMatch(/<button[^>]*lang="en"[^>]*>Remove marker<\/button>/);
     expect(html).toContain('aria-label="Edit marker Intro"');
+  });
+
+  it('re-renders a stored marker validation error in the newly selected language', () => {
+    // The popover stores the error as a MessageKey in state and renders
+    // t(error), so the same mounted editor shows the error in whichever
+    // language is active on re-render. This suite has no DOM renderer to
+    // click Done with, so the switch is pinned at the seam the component
+    // renders through: the key markerErrorKeyFor returns for a failed
+    // update resolves differently per locale, while the en-only parse
+    // error falls back to the same English in both.
+    const updateErrorKey = markerErrorKeyFor(30, 60, false);
+    expect(updateErrorKey).toBe('Check the marker name, position, and duration.');
+    if (!updateErrorKey) throw new Error('expected a validation error key');
+    expect(translate(MESSAGES, 'en', updateErrorKey)).toBe('Check the marker name, position, and duration.');
+    expect(translate(MESSAGES, 'fr', updateErrorKey)).toBe('Vérifiez le nom, la position et la durée du marqueur.');
+
+    const parseErrorKey = markerErrorKeyFor(null, 60, false);
+    expect(parseErrorKey).toBe('Enter frames or HH:MM:SS:FF for start and duration.');
+    if (!parseErrorKey) throw new Error('expected a validation error key');
+    expect(translate(MESSAGES, 'fr', parseErrorKey)).toBe(translate(MESSAGES, 'en', parseErrorKey));
+
+    expect(markerErrorKeyFor(30, 60, true)).toBeNull();
   });
 
   it('keeps the en-only lane label English in French', () => {
