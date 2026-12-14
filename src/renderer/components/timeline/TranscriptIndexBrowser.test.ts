@@ -145,7 +145,11 @@ describe('buildTranscriptDocuments (#504 grouping)', () => {
     const documents = buildTranscriptDocuments(timeline);
     expect(documents.map((entry) => entry.captionGroupId)).toEqual(['translated', undefined, 'batch-1']);
     expect(documents.map((entry) => transcriptDocumentSourceKey(entry)))
-      .toEqual(['t-1:translated', 't-1', 't-1:batch-1']);
+      .toEqual(['caption:3:t-1:translated', 't-1', 'caption:3:t-1:batch-1']);
+    // One track, three segments: labels are numbered so the switcher
+    // options are distinguishable, while trackName stays the track name.
+    expect(documents.map((entry) => entry.sourceLabel))
+      .toEqual(['Video 1 captions 1', 'Video 1 captions 2', 'Video 1 captions 3']);
     expect(documents[0].rows.map((entry) => entry.text)).toEqual(['Translated early', 'Translated late']);
     expect(documents[1].rows.map((entry) => entry.text)).toEqual(['Manual title']);
     expect(documents[2].rows.map((entry) => entry.text)).toEqual(['Batch cue one', 'Batch cue two']);
@@ -173,11 +177,23 @@ describe('buildTranscriptDocuments (#504 grouping)', () => {
         clip({ id: 'one-a', trackId: 't-1', startFrame: 30, text: 'Batch cue', captionGroupId: 'batch-1' }),
       ],
     } as Pick<Timeline, 'tracks' | 'clips'>);
-    expect(pickTranscriptSourceDocument(null, captions, 't-1:batch-1')?.rows[0].text).toBe('Batch cue');
+    expect(pickTranscriptSourceDocument(null, captions, 'caption:3:t-1:batch-1')?.rows[0].text).toBe('Batch cue');
     expect(pickTranscriptSourceDocument(null, captions, 'batch-1')?.rows[0].text).toBe('Batch cue');
     expect(pickTranscriptSourceDocument(null, captions, 't-1')?.rows[0].text).toBe('Manual title');
     // A stale key degrades to the automatic first caption document.
-    expect(pickTranscriptSourceDocument(null, captions, 't-1:gone')?.rows[0].text).toBe('Manual title');
+    expect(pickTranscriptSourceDocument(null, captions, 'caption:3:t-1:gone')?.rows[0].text).toBe('Manual title');
+    // Length-prefixed keys cannot collide across (track, group) pairs:
+    // track 't:1'/group '2' and track 't'/group '1:2' stay distinct.
+    const colliding = buildTranscriptDocuments({
+      tracks: [track('t:1', 'Video 1'), track('t', 'Video 2')],
+      clips: [
+        clip({ id: 'a', trackId: 't:1', startFrame: 0, text: 'First pair', captionGroupId: '2' }),
+        clip({ id: 'b', trackId: 't', startFrame: 0, text: 'Second pair', captionGroupId: '1:2' }),
+      ],
+    } as Pick<Timeline, 'tracks' | 'clips'>);
+    expect(colliding.map((entry) => transcriptDocumentSourceKey(entry)))
+      .toEqual(['caption:3:t:1:2', 'caption:1:t:1:2']);
+    expect(pickTranscriptSourceDocument(null, colliding, 'caption:1:t:1:2')?.rows[0].text).toBe('Second pair');
   });
 });
 

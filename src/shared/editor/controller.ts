@@ -666,14 +666,35 @@ function narrowCaptionGroupClip(clip: Clip): Clip {
   return copy;
 }
 
-function withNarrowedCaptionGroups(project: Project): Project {
+function narrowTimelineCaptionGroups(timeline: Timeline): Timeline {
   let changed = false;
-  const clips = project.timeline.clips.map((clip) => {
+  const clips = timeline.clips.map((clip) => {
     const narrowed = narrowCaptionGroupClip(clip);
     if (narrowed !== clip) changed = true;
     return narrowed;
   });
-  return changed ? { ...project, timeline: { ...project.timeline, clips } } : project;
+  return changed ? { ...timeline, clips } : timeline;
+}
+
+function withNarrowedCaptionGroups(project: Project): Project {
+  const timeline = narrowTimelineCaptionGroups(project.timeline);
+  let timelines = project.timelines;
+  if (timelines) {
+    let nestedChanged = false;
+    const nextTimelines: Record<string, Timeline> = {};
+    for (const [id, nested] of Object.entries(timelines)) {
+      const narrowed = narrowTimelineCaptionGroups(nested);
+      nextTimelines[id] = narrowed;
+      if (narrowed !== nested) nestedChanged = true;
+    }
+    if (nestedChanged) timelines = nextTimelines;
+  }
+  if (timeline === project.timeline && timelines === project.timelines) return project;
+  return {
+    ...project,
+    timeline,
+    ...(timelines === project.timelines ? {} : { timelines }),
+  };
 }
 
 /**

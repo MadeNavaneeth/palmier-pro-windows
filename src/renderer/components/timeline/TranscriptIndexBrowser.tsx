@@ -108,6 +108,15 @@ export interface TranscriptIndexDocument {
    * dominant documents key on trackId alone, as before.
    */
   sourceKey?: string;
+  /**
+   * Switcher label when the track's name alone would repeat across its
+   * documents (several groups and/or the legacy segment on one track):
+   * the track name plus the segment's 1-based position on that track.
+   * Absent when the track yields a single document, where the track
+   * name already identifies the source. trackName stays the pure track
+   * name either way.
+   */
+  sourceLabel?: string;
 }
 
 /** The switcher key identifying one document (legacy docs key on trackId). */
@@ -249,7 +258,7 @@ export function buildTranscriptDocuments(timeline: Pick<Timeline, 'tracks' | 'cl
         : null;
       if (!segmentIds.includes(groupId)) segmentIds.push(groupId);
     }
-    for (const groupId of segmentIds) {
+    for (const [segmentIndex, groupId] of segmentIds.entries()) {
       const rows = trackClips
         .filter((clip) => {
           const clipGroupId = typeof clip.captionGroupId === 'string' && clip.captionGroupId.length > 0
@@ -269,14 +278,21 @@ export function buildTranscriptDocuments(timeline: Pick<Timeline, 'tracks' | 'cl
         .filter((row) => row.text.length > 0)
         .sort(compareRows);
       if (rows.length > 0) {
+        const sourceLabel = segmentIds.length > 1
+          ? `${track.name} captions ${segmentIndex + 1}`
+          : undefined;
         documents.push(groupId === null
-          ? { trackId: track.id, trackName: track.name, rows }
+          ? { trackId: track.id, trackName: track.name, rows, sourceLabel }
           : {
             trackId: track.id,
             trackName: track.name,
             rows,
             captionGroupId: groupId,
-            sourceKey: `${track.id}:${groupId}`,
+            // Length-prefixed so (track, group) pairs encode unambiguously
+            // whatever punctuation the ids carry, and namespaced so a
+            // grouped key can never collide with a legacy track-only key.
+            sourceKey: `caption:${track.id.length}:${track.id}:${groupId}`,
+            sourceLabel,
           });
       }
     }
@@ -866,7 +882,7 @@ export function TranscriptIndexBrowser({
           >
             {sources.map((entry) => (
               <option key={transcriptDocumentSourceKey(entry)} value={transcriptDocumentSourceKey(entry)}>
-                {entry.trackName || 'Transcript'}
+                {entry.sourceLabel ?? entry.trackName ?? 'Transcript'}
               </option>
             ))}
           </select>

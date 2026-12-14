@@ -128,6 +128,22 @@ describe('batch title placement (upstream #372)', () => {
     expect(byId.get(clipIds[1])!.captionGroupId).toBeTruthy();
   });
 
+  it('narrows hostile caption group ids in nested timelines on load too', () => {
+    const ctrl = new EditorController();
+    const { clipIds } = ctrl.addTitleClipsOnNewTrack([
+      { text: 'One', startFrame: 0, durationFrames: 30 },
+      { text: 'Two', startFrame: 45, durationFrames: 15 },
+    ]);
+    const project = JSON.parse(JSON.stringify(ctrl.getProject())) as ReturnType<EditorController['getProject']>;
+    const nested = JSON.parse(JSON.stringify(project.timeline)) as typeof project.timeline;
+    (nested.clips.find((c) => c.id === clipIds[0])! as { captionGroupId?: unknown }).captionGroupId = 42;
+    project.timelines = { nested };
+    const reloaded = new EditorController(project);
+    const nestedClips = reloaded.getProject().timelines!.nested.clips;
+    expect(nestedClips.find((c) => c.id === clipIds[0])!.captionGroupId).toBeUndefined();
+    expect(nestedClips.find((c) => c.id === clipIds[1])!.captionGroupId).toBeTruthy();
+  });
+
   it('creates no track or history entry when no entry survives validation', () => {
     const ctrl = new EditorController();
     const tracksBefore = ctrl.getTracks().length;
