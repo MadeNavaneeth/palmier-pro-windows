@@ -107,6 +107,17 @@ export interface Clip {
    * saved before linked placement existed.
    */
   linkGroupId?: string;
+  /**
+   * Caption-batch identity for title clips (upstream Clip.captionGroupId).
+   * One fresh id per generated-caption batch and per SRT/VTT import, shared
+   * by every clip that batch lands on its fresh track, so the Index can
+   * browse one batch as one transcript document even when later edits move
+   * or merge tracks. Absent on manual titles and on projects saved before
+   * caption batches recorded a group; those fall back to the per-track
+   * document. Title clips only in practice, but stored unconditionally like
+   * linkGroupId so clip spreads and undo snapshots carry it untouched.
+   */
+  captionGroupId?: string;
 
   // Position on timeline (frames)
   startFrame: Frame; // where clip begins on timeline

@@ -89,6 +89,32 @@ describe('clipboard copy/paste (R1)', () => {
     expect(pastedVideo.linkGroupId).not.toBe(videoClip.linkGroupId);
   });
 
+  // Upstream freshenIds remaps captionGroupId with linkGroupId: a pasted
+  // caption batch shares one FRESH group, so the Index shows it as its own
+  // document instead of extending the copied batch.
+  it('remaps a pasted caption batch to one fresh caption group', () => {
+    const ctrl = controllerWithMaterial();
+    const { clipIds } = ctrl.addTitleClipsOnNewTrack([
+      { text: 'One', startFrame: 0, durationFrames: 30 },
+      { text: 'Two', startFrame: 45, durationFrames: 15 },
+    ]);
+    const sourceGroup = ctrl.getClips().find((c) => c.id === clipIds[0])!.captionGroupId;
+    expect(sourceGroup).toBeTruthy();
+
+    ctrl.copyClips(clipIds);
+    ctrl.setPlayhead(10000);
+    const newIds = ctrl.pasteClips();
+
+    expect(newIds).toHaveLength(2);
+    const pastedGroups = [...new Set(
+      newIds.map((id) => ctrl.getClips().find((c) => c.id === id)!.captionGroupId),
+    )];
+    expect(pastedGroups).toHaveLength(1);
+    expect(pastedGroups[0]).toBeTruthy();
+    expect(pastedGroups[0]).not.toBe(sourceGroup);
+    expect(ctrl.getClips().find((c) => c.id === clipIds[0])!.captionGroupId).toBe(sourceGroup);
+  });
+
   it('overwrites the destination span by splitting intersecting clips', () => {
     const ctrl = controllerWithMaterial();
     const sourceId = ctrl.addClip({

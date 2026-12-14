@@ -84,6 +84,66 @@ describe('batch title placement (upstream #372)', () => {
     expect(ctrl.getClips().filter((c) => c.trackId === trackId)).toHaveLength(2);
   });
 
+  // Upstream CaptionSpecBuilder mints one caption group id per batch;
+  // the Index documents key on it, so it must survive undo/redo with the
+  // clips and never appear on a manual title.
+  it('stamps one shared captionGroupId on the batch, a fresh one per batch', () => {
+    const ctrl = new EditorController();
+    const first = ctrl.addTitleClipsOnNewTrack([
+      { text: 'One', startFrame: 0, durationFrames: 30 },
+      { text: 'Two', startFrame: 45, durationFrames: 15 },
+    ]);
+    const second = ctrl.addTitleClipsOnNewTrack([
+      { text: 'Three', startFrame: 0, durationFrames: 30 },
+    ]);
+    const groupOf = (ids: string[]) => [...new Set(
+      ids.map((id) => ctrl.getClips().find((c) => c.id === id)!.captionGroupId),
+    )];
+    const firstGroups = groupOf(first.clipIds);
+    expect(firstGroups).toHaveLength(1);
+    expect(firstGroups[0]).toBeTruthy();
+    expect(groupOf(second.clipIds)).toHaveLength(1);
+    expect(groupOf(second.clipIds)[0]).not.toBe(firstGroups[0]);
+
+    const manualId = ctrl.addTitleClip({ trackId: 'v1', text: 'Manual' });
+    expect(ctrl.getClips().find((c) => c.id === manualId)!.captionGroupId).toBeUndefined();
+
+    ctrl.undo();
+    ctrl.redo();
+    expect(groupOf(first.clipIds)).toEqual(firstGroups);
+  });
+
+  it('narrows a hostile stored captionGroupId away on load, keeping valid ones', () => {
+    const ctrl = new EditorController();
+    const { clipIds } = ctrl.addTitleClipsOnNewTrack([
+      { text: 'One', startFrame: 0, durationFrames: 30 },
+      { text: 'Two', startFrame: 45, durationFrames: 15 },
+    ]);
+    const project = JSON.parse(JSON.stringify(ctrl.getProject())) as ReturnType<EditorController['getProject']>;
+    const tampered = project.timeline.clips.find((c) => c.id === clipIds[0])!;
+    (tampered as { captionGroupId?: unknown }).captionGroupId = 42;
+    const reloaded = new EditorController(project);
+    const byId = new Map(reloaded.getClips().map((c) => [c.id, c]));
+    expect(byId.get(clipIds[0])!.captionGroupId).toBeUndefined();
+    expect(byId.get(clipIds[1])!.captionGroupId).toBeTruthy();
+  });
+
+  it('narrows hostile caption group ids in nested timelines on load too', () => {
+    const ctrl = new EditorController();
+    const { clipIds } = ctrl.addTitleClipsOnNewTrack([
+      { text: 'One', startFrame: 0, durationFrames: 30 },
+      { text: 'Two', startFrame: 45, durationFrames: 15 },
+    ]);
+    const project = JSON.parse(JSON.stringify(ctrl.getProject())) as ReturnType<EditorController['getProject']>;
+    const nested = JSON.parse(JSON.stringify(project.timeline)) as typeof project.timeline;
+    (nested.clips.find((c) => c.id === clipIds[0])! as { captionGroupId?: unknown }).captionGroupId = 42;
+    project.timelines = { nested };
+    const reloaded = new EditorController(project);
+    const nestedClips = reloaded.getProject().timelines!.nested.clips;
+    expect(nestedClips.find((c) => c.id === clipIds[0])!.captionGroupId).toBeUndefined();
+    expect(nestedClips.find((c) => c.id === clipIds[1])!.captionGroupId).toBeTruthy();
+  });
+
   it('creates no track or history entry when no entry survives validation', () => {
     const ctrl = new EditorController();
     const tracksBefore = ctrl.getTracks().length;

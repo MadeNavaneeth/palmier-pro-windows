@@ -652,6 +652,52 @@ function withNarrowedShapes(project: Project): Project {
 }
 
 /**
+ * Narrow every clip's stored captionGroupId on load (upstream
+ * Clip.captionGroupId). Only a non-empty string survives; anything else
+ * (absent stays absent) degrades to the ungrouped legacy fallback instead
+ * of throwing or grouping under a hostile key.
+ */
+function narrowCaptionGroupClip(clip: Clip): Clip {
+  const raw = (clip as Clip & { captionGroupId?: unknown }).captionGroupId;
+  if (raw === undefined) return clip;
+  if (typeof raw === 'string' && raw.length > 0) return clip;
+  const copy = { ...clip };
+  delete copy.captionGroupId;
+  return copy;
+}
+
+function narrowTimelineCaptionGroups(timeline: Timeline): Timeline {
+  let changed = false;
+  const clips = timeline.clips.map((clip) => {
+    const narrowed = narrowCaptionGroupClip(clip);
+    if (narrowed !== clip) changed = true;
+    return narrowed;
+  });
+  return changed ? { ...timeline, clips } : timeline;
+}
+
+function withNarrowedCaptionGroups(project: Project): Project {
+  const timeline = narrowTimelineCaptionGroups(project.timeline);
+  let timelines = project.timelines;
+  if (timelines) {
+    let nestedChanged = false;
+    const nextTimelines: Record<string, Timeline> = {};
+    for (const [id, nested] of Object.entries(timelines)) {
+      const narrowed = narrowTimelineCaptionGroups(nested);
+      nextTimelines[id] = narrowed;
+      if (narrowed !== nested) nestedChanged = true;
+    }
+    if (nestedChanged) timelines = nextTimelines;
+  }
+  if (timeline === project.timeline && timelines === project.timelines) return project;
+  return {
+    ...project,
+    timeline,
+    ...(timelines === project.timelines ? {} : { timelines }),
+  };
+}
+
+/**
  * Normalize opacity automation through the shared motion engine. Opacity is
  * range-limited by dropping invalid points rather than clamping them, so a
  * hostile project cannot create an out-of-range alpha animation.
@@ -954,8 +1000,8 @@ export class EditorController {  private project: Project;
       ? withNarrowedOpacityTracks(narrowProjectGradePresetLinks(narrowMediaFolders(withNarrowedDescriptions(project))))
       : createEmptyProject();
     this.project = clearSoloState(
-      withNarrowedCompounds(withNarrowedTitleTrackingShadow(withNarrowedTitleVariations(withNarrowedShapes(narrowed)))),
-    );
+      withNarrowedCaptionGroups(withNarrowedCompounds(withNarrowedTitleTrackingShadow(withNarrowedTitleVariations(withNarrowedShapes(narrowed)))),
+    ));
     this.history = new CommandHistory();
   }
 
@@ -3080,6 +3126,16 @@ export class EditorController {  private project: Project;
     }
     const newGroupId = new Map<string, string>();
     for (const groupId of groupCounts.keys()) newGroupId.set(groupId, nanoid());
+    // Caption groups remap the same way (upstream freshenIds remaps
+    // captionGroupId alongside linkGroupId): a pasted batch is its own
+    // Index document, not a silent extension of the copied one.
+    const newCaptionGroupId = new Map<string, string>();
+    for (const placement of placements) {
+      const groupId = placement.clip.captionGroupId;
+      if (groupId && !newCaptionGroupId.has(groupId)) {
+        newCaptionGroupId.set(groupId, nanoid());
+      }
+    }
 
     // Overwrite: split every destination-track clip intersecting a pasted
     // span and drop the covered middle  clearRegion without ripple shift.
@@ -3107,6 +3163,9 @@ export class EditorController {  private project: Project;
         startFrame: placement.dstStart,
         ...(placement.clip.linkGroupId
           ? { linkGroupId: newGroupId.get(placement.clip.linkGroupId) }
+          : {}),
+        ...(placement.clip.captionGroupId
+          ? { captionGroupId: newCaptionGroupId.get(placement.clip.captionGroupId) }
           : {}),
       });
     }
@@ -3581,7 +3640,13 @@ export class EditorController {  private project: Project;
     return clip.id;
   }
 
-  private createTitleClip(trackId: string, text: string, start: Frame, durationFrames: Frame): Clip {
+  private createTitleClip(
+    trackId: string,
+    text: string,
+    start: Frame,
+    durationFrames: Frame,
+    captionGroupId?: string,
+  ): Clip {
     return {
       ...this.createPlacedClip(
         {
@@ -3593,6 +3658,7 @@ export class EditorController {  private project: Project;
         start,
         durationFrames,
       ),
+      ...(captionGroupId ? { captionGroupId } : {}),
       label: text,
       text,
       titleSizeRatio: DEFAULT_TITLE_STYLE.sizeRatio,
@@ -3629,6 +3695,11 @@ export class EditorController {  private project: Project;
       order: tracks.length,
     };
 
+    // One caption group per batch (upstream CaptionSpecBuilder mints one
+    // UUID per generation/import and stamps it on every spec). The fresh
+    // track is still the placement boundary; the group id is what survives
+    // later track edits as the Index document identity.
+    const captionGroupId = nanoid();
     const clips: Clip[] = [];
     for (const entry of entries) {
       const text = sanitizeTitleText(entry.text);
@@ -3638,6 +3709,7 @@ export class EditorController {  private project: Project;
         text,
         clampFrame(entry.startFrame),
         clampFrame(entry.durationFrames, 1),
+        captionGroupId,
       ));
     }
     if (clips.length === 0) return { trackId: '', clipIds: [] };
@@ -3948,6 +4020,10 @@ export class EditorController {  private project: Project;
     }
     if (placements.length === 0) return [];
 
+    // One caption group per import (upstream CaptionSpecBuilder.build(cues:)
+    // mints one UUID for the whole file), even though imported clips land
+    // on the chosen existing track rather than a fresh one.
+    const captionGroupId = nanoid();
     const newIds: string[] = [];
     const created: Clip[] = [];
     for (const { text, startFrame: start, durationFrames: duration } of resolveImportedCaptionPlacements(placements, fps)) {
@@ -3961,6 +4037,7 @@ export class EditorController {  private project: Project;
           },
           'title', trackId, start, duration,
         ),
+        captionGroupId,
         id,
         label: text,
         text,
@@ -5279,11 +5356,11 @@ export class EditorController {  private project: Project;
   //  Project lifecycle
 
   loadProject(project: Project): void {
-    this.project = clearSoloState(withNarrowedCompounds(
+    this.project = clearSoloState(withNarrowedCaptionGroups(withNarrowedCompounds(
       withNarrowedTitleTrackingShadow(withNarrowedTitleVariations(withNarrowedShapes(
         withNarrowedOpacityTracks(narrowProjectGradePresetLinks(narrowMediaFolders(withNarrowedDescriptions(project)))),
       ))),
-    ));
+    )));
     this.history.clear();
     this.lastRippleRefusal = null;
     this.unhistoryedWrites = 0;

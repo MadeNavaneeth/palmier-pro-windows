@@ -29,9 +29,14 @@
  * and the rest of the app already treats title clips as the caption layer
  * (the .vtt/.srt sidecars serialize them, the export captions toggle keys
  * off them). Generated caption batches each land on one fresh track
- * (addTitleClipsOnNewTrack), so the track is the batch boundary the
- * caption group id plays upstream: one document per track holding title
- * clips, visible tracks first like upstream's fallback ordering. Manually
+ * (addTitleClipsOnNewTrack) AND carry one shared captionGroupId minted
+ * for the batch (upstream CaptionSpecBuilder: one UUID per generation or
+ * subtitle import, stamped on every clip), so documents are grouped per
+ * (track, captionGroupId) like upstream's captionFallbacks, visible
+ * tracks first and groups in first-seen clip order. Clips with no group
+ * id (manual titles, projects saved before batches recorded one) keep
+ * the earlier per-track document as the legacy fallback segment on
+ * their track. Manually
  * added titles on a track therefore appear too - the same all-title-clips
  * contract the sidecar export already uses, since nothing in the saved
  * project distinguishes a caption title from a manual one. A dominant
@@ -90,6 +95,58 @@ export interface TranscriptIndexDocument {
   trackId: string;
   trackName: string;
   rows: TranscriptIndexRow[];
+  /**
+   * The caption group this document browses (upstream
+   * sourceCaptionGroupId), or undefined for the dominant-speech document
+   * and for the legacy ungrouped per-track fallback.
+   */
+  captionGroupId?: string;
+  /**
+   * Unique switcher key for this document. Built documents always carry
+   * one, in a disjoint namespace per document kind (see
+   * legacyTrackSourceKey / captionGroupSourceKey), because one track can
+   * hold several groups, one group can be split across tracks by later
+   * edits, and stored track ids are arbitrary strings a hand-edited
+   * project could craft to equal another document's key. Documents
+   * constructed without one (the dominant-speech document, test
+   * fixtures) fall back to trackId in transcriptDocumentSourceKey.
+   */
+  sourceKey?: string;
+  /**
+   * Switcher label when the track's name alone would repeat across its
+   * documents (several groups and/or the legacy segment on one track):
+   * the track name plus the segment's 1-based position on that track.
+   * Absent when the track yields a single document, where the track
+   * name already identifies the source. trackName stays the pure track
+   * name either way.
+   */
+  sourceLabel?: string;
+}
+
+/** The switcher key identifying one document (legacy docs key on trackId). */
+export function transcriptDocumentSourceKey(document: TranscriptIndexDocument): string {
+  return document.sourceKey ?? document.trackId;
+}
+
+/**
+ * Switcher key for a legacy ungrouped per-track document. The 'track:'
+ * namespace plus the length prefix keep it disjoint from grouped keys
+ * and from the dominant key whatever punctuation the stored track id
+ * carries: a track literally named 'caption:1:t:2' keys as
+ * 'track:13:caption:1:t:2', never as a grouped document's key.
+ */
+export function legacyTrackSourceKey(trackId: string): string {
+  return 'track:' + trackId.length + ':' + trackId;
+}
+
+/**
+ * Switcher key for one (track, captionGroupId) document, with EACH
+ * component length-prefixed so the tuple encodes unambiguously without
+ * relying on separator positions: track 't:1' + group '2' keys as
+ * 'caption:3:t:11:2', track 't' + group '1:2' as 'caption:1:t3:1:2'.
+ */
+export function captionGroupSourceKey(trackId: string, groupId: string): string {
+  return 'caption:' + trackId.length + ':' + trackId + groupId.length + ':' + groupId;
 }
 
 /** Source key for the dominant-speech document (upstream sourceTrackId nil). */
@@ -133,7 +190,15 @@ export function pickTranscriptSourceDocument(
   const usableDominant = dominant !== null && dominant.rows.length > 0 ? dominant : null;
   if (selectedKey === DOMINANT_TRANSCRIPT_SOURCE_KEY) return usableDominant ?? captions[0];
   if (selectedKey !== null) {
-    return captions.find((entry) => entry.trackId === selectedKey) ?? usableDominant ?? captions[0];
+    // Grouped documents match on their composite source key; a bare
+    // captionGroupId (upstream's .captions(groupId) selection) and a bare
+    // trackId (a selection made before groups existed) still match, in
+    // that order, so a stale key degrades to the same document it named.
+    return captions.find((entry) => transcriptDocumentSourceKey(entry) === selectedKey)
+      ?? captions.find((entry) => entry.captionGroupId !== undefined && entry.captionGroupId === selectedKey)
+      ?? captions.find((entry) => entry.trackId === selectedKey)
+      ?? usableDominant
+      ?? captions[0];
   }
   return usableDominant ?? captions[0];
 }
@@ -190,9 +255,15 @@ function compareRows(a: TranscriptIndexRow, b: TranscriptIndexRow): number {
 }
 
 /**
- * Group a timeline's title clips into one document per track, visible
- * tracks first (upstream's captionFallbacks ordering), rows in canonical
- * (startFrame, id) order with blank-text clips dropped.
+ * Group a timeline's title clips into caption documents, visible tracks
+ * first (upstream's captionFallbacks ordering). Within a track, clips
+ * split into one document per captionGroupId in first-seen clip order
+ * (upstream collects distinct group ids in track clip order), rows in
+ * canonical (startFrame, id) order with blank-text clips dropped.
+ * Ungrouped clips (manual titles, pre-group projects) form the track's
+ * legacy fallback segment at their first-seen position, keeping the
+ * per-track document those projects always had; a hostile non-string or
+ * empty group id reads as ungrouped, matching the load narrowing.
  */
 export function buildTranscriptDocuments(timeline: Pick<Timeline, 'tracks' | 'clips'>): TranscriptIndexDocument[] {
   const orderedTracks = [
@@ -201,22 +272,57 @@ export function buildTranscriptDocuments(timeline: Pick<Timeline, 'tracks' | 'cl
   ];
   const documents: TranscriptIndexDocument[] = [];
   for (const track of orderedTracks) {
-    const rows = timeline.clips
-      .filter((clip): clip is Clip & { text: string } =>
-        clip.trackId === track.id && clip.type === 'title' && (clip.text?.trim().length ?? 0) > 0)
-      .map((clip) => ({
-        id: clip.id,
-        clipId: clip.id,
-        // Cue text carries planner line breaks; a browser row reads as one
-        // flowing line, so runs of whitespace collapse to single spaces.
-        text: clip.text.replace(/\s+/g, ' ').trim(),
-        startFrame: clip.startFrame,
-        endFrame: clip.startFrame + clip.durationFrames,
-      }))
-      .filter((row) => row.text.length > 0)
-      .sort(compareRows);
-    if (rows.length > 0) {
-      documents.push({ trackId: track.id, trackName: track.name, rows });
+    const trackClips = timeline.clips.filter((clip): clip is Clip & { text: string } =>
+      clip.trackId === track.id && clip.type === 'title' && (clip.text?.trim().length ?? 0) > 0);
+    // Segments in first-seen order: a caption group id, or null for the
+    // legacy ungrouped segment.
+    const segmentIds: Array<string | null> = [];
+    for (const clip of trackClips) {
+      const groupId = typeof clip.captionGroupId === 'string' && clip.captionGroupId.length > 0
+        ? clip.captionGroupId
+        : null;
+      if (!segmentIds.includes(groupId)) segmentIds.push(groupId);
+    }
+    for (const [segmentIndex, groupId] of segmentIds.entries()) {
+      const rows = trackClips
+        .filter((clip) => {
+          const clipGroupId = typeof clip.captionGroupId === 'string' && clip.captionGroupId.length > 0
+            ? clip.captionGroupId
+            : null;
+          return clipGroupId === groupId;
+        })
+        .map((clip) => ({
+          id: clip.id,
+          clipId: clip.id,
+          // Cue text carries planner line breaks; a browser row reads as one
+          // flowing line, so runs of whitespace collapse to single spaces.
+          text: clip.text.replace(/\s+/g, ' ').trim(),
+          startFrame: clip.startFrame,
+          endFrame: clip.startFrame + clip.durationFrames,
+        }))
+        .filter((row) => row.text.length > 0)
+        .sort(compareRows);
+      if (rows.length > 0) {
+        const sourceLabel = segmentIds.length > 1
+          ? `${track.name} captions ${segmentIndex + 1}`
+          : undefined;
+        documents.push(groupId === null
+          ? {
+            trackId: track.id,
+            trackName: track.name,
+            rows,
+            sourceKey: legacyTrackSourceKey(track.id),
+            sourceLabel,
+          }
+          : {
+            trackId: track.id,
+            trackName: track.name,
+            rows,
+            captionGroupId: groupId,
+            sourceKey: captionGroupSourceKey(track.id, groupId),
+            sourceLabel,
+          });
+      }
     }
   }
   return documents;
@@ -796,15 +902,15 @@ export function TranscriptIndexBrowser({
         </div>
         {sources.length > 1 && (
           <select
-            value={sourceDocument.trackId}
+            value={transcriptDocumentSourceKey(sourceDocument)}
             onChange={(event) => setSourceKey(event.target.value)}
             className="max-w-28 rounded-sm border border-white/10 bg-surface-0 px-1 py-1 text-xs text-text-primary outline-none"
             aria-label="Transcript source"
             title="Transcript source"
           >
             {sources.map((entry) => (
-              <option key={entry.trackId} value={entry.trackId}>
-                {entry.trackName || 'Transcript'}
+              <option key={transcriptDocumentSourceKey(entry)} value={transcriptDocumentSourceKey(entry)}>
+                {entry.sourceLabel ?? entry.trackName ?? 'Transcript'}
               </option>
             ))}
           </select>
