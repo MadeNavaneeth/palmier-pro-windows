@@ -29,6 +29,9 @@ import { titleEditStartStyle, titleStyleWrites } from './title-edit';
 import type { TitleEditStartStyle } from './title-edit';
 import type { RippleRange } from '../../../shared/editor/ripple';
 import type { SilentRange } from '../../../shared/audio/silence-detector';
+import { useActiveLocale, useTranslation } from '../../lib/localization';
+import { MESSAGES, type MessageKey } from '../../../shared/localization/messages';
+import { resolveMessageLocale } from '../../../shared/localization/localization';
 
 interface TimelineClipProps {
   clip: Clip;
@@ -43,6 +46,9 @@ const CLIP_COLORS: Record<string, string> = {
 };
 
 export function TimelineClip({ clip }: TimelineClipProps) {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const viewport = useTimelineStore((s) => s.viewport);
   const selectedClipIds = useTimelineStore((s) => s.selectedClipIds);
   const hoveredClipId = useTimelineStore((s) => s.hoveredClipId);
@@ -276,13 +282,13 @@ export function TimelineClip({ clip }: TimelineClipProps) {
         // no-change spans refuse too), and the guess used to claim it always.
         useMediaPanelStore.getState().setNotice(
           controller.getLastRippleRefusal()?.message
-            ?? 'That span cannot be removed — a locked track blocks the ripple.',
+            ?? t('That span cannot be removed — a locked track blocks the ripple.'),
         );
         return;
       }
       useProjectStore.getState().markDirty();
     },
-    [controller, clip.trackId],
+    [controller, clip.trackId, t],
   );
 
 
@@ -514,7 +520,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       {showsTrimHandles(width) && (
         <div
           className="absolute left-0 top-0 bottom-0 w-1.5 cursor-col-resize bg-white/20 opacity-0 hover:opacity-100 transition-opacity"
-          title="Trim start (Shift ripple, Alt this half only)"
+          title={t('Trim start (Shift ripple, Alt this half only)')}
         />
       )}
 
@@ -568,7 +574,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
         >
           {width > 60 && (
             <span className="rounded-sm bg-red-950/80 px-1 text-[9px] font-medium text-red-200">
-              Offline
+              {t('Offline')}
             </span>
           )}
         </div>
@@ -598,7 +604,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
         <div
           className="absolute top-0 left-0 right-0 z-10 h-1 pointer-events-none"
           style={{ backgroundColor: clip.color }}
-          title={`Color: ${clip.color}`}
+          title={t('Color: {color}', { color: clip.color })}
         />
       )}
 
@@ -620,7 +626,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
         <div
           key={`${rect.left}-${index}`}
           role="button"
-          title="Silent span — click to remove it"
+          title={t('Silent span — click to remove it')}
           data-silence-span=""
           onMouseDown={(event) => event.stopPropagation()}
           onClick={(event) => {
@@ -639,12 +645,12 @@ export function TimelineClip({ clip }: TimelineClipProps) {
         || clip.saturation !== undefined || clip.hueRotation !== undefined) && (
         <div className="absolute bottom-0.5 left-1 z-10 flex items-center gap-0.5 pointer-events-none">
           {clip.speed !== undefined && clip.speed !== 1 && (
-            <span className="rounded-sm bg-indigo-900/80 px-0.5 font-mono text-[7px] text-indigo-200" title={`Speed ${clip.speed}×`}>
+            <span className="rounded-sm bg-indigo-900/80 px-0.5 font-mono text-[7px] text-indigo-200" title={t('Speed {speed}×', { speed: String(clip.speed) })}>
               {clip.speed}×
             </span>
           )}
           {clip.pan !== undefined && clip.pan !== 0 && (
-            <span className="rounded-sm bg-sky-900/80 px-0.5 text-[7px] text-sky-200" title={`Pan ${clip.pan > 0 ? 'R' : 'L'}${Math.abs(clip.pan).toFixed(1)}`}>
+            <span className="rounded-sm bg-sky-900/80 px-0.5 text-[7px] text-sky-200" title={t('Pan {value}', { value: `${clip.pan > 0 ? 'R' : 'L'}${Math.abs(clip.pan ?? 0).toFixed(1)}` })}>
               {clip.pan > 0 ? '▶' : '◀'}
             </span>
           )}
@@ -654,7 +660,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
             <span className="h-2 w-2 rounded-full border border-white/30" style={{
               background: `conic-gradient(from 0deg, #ef4444, #eab308, #22c55e, #3b82f6, #ef4444)`,
               opacity: 0.8,
-            }} title="Color graded" />
+            }} title={t('Color graded')} />
           )}
         </div>
       )}
@@ -678,7 +684,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
             onClick={(event) => event.stopPropagation()}
             onDoubleClick={(event) => event.stopPropagation()}
             className="w-full rounded-sm border border-accent/60 bg-surface-0 px-1 text-2xs text-text-primary outline-none"
-            aria-label="Title text"
+            aria-label={t('Title text')}
           />
         ) : clip.type === 'title' ? (
           // Titles show wrapped paragraph text filling the clip (#482):
@@ -728,7 +734,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       {showsTrimHandles(width) && (
         <div
           className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize bg-white/20 opacity-0 hover:opacity-100 transition-opacity"
-          title="Trim end (Shift ripple, Alt this half only)"
+          title={t('Trim end (Shift ripple, Alt this half only)')}
         />
       )}
 
@@ -749,13 +755,14 @@ export function TimelineClip({ clip }: TimelineClipProps) {
           >
             <button
               role="menuitem"
+              lang={messageLang('Duplicate')}
               onClick={() => {
                 setMenuPos(null);
                 duplicateSelected();
               }}
               className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
             >
-              Duplicate
+              {t('Duplicate')}
             </button>
             {clip.type === 'compound' && (
               <button
@@ -763,7 +770,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 onClick={handleOpenNested}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Open nested timeline
+                {t('Open nested timeline')}
               </button>
             )}
             {selectedCount > 0 && (
@@ -772,7 +779,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 onClick={handleNestSelected}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Nest selected into sequence
+                {t('Nest selected into sequence')}
               </button>
             )}
             {clip.type === 'compound' && (
@@ -781,7 +788,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 onClick={handleFlattenCompound}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Flatten compound clip
+                {t('Flatten compound clip')}
               </button>
             )}
             {canSaveAudio && (
@@ -790,7 +797,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 onClick={handleSaveAudio}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Save as audio
+                {t('Save as audio')}
               </button>
             )}
             {canDetach && (
@@ -799,7 +806,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 onClick={handleDetachAudio}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Detach audio (unlink)
+                {t('Detach audio (unlink)')}
               </button>
             )}
             {canRelink && (
@@ -808,7 +815,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 onClick={handleLinkSelected}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                Link selected clips
+                {t('Link selected clips')}
               </button>
             )}
             {canArmSwap && (
@@ -821,14 +828,14 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 }}
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
-                {isArmedForSwap ? 'Cancel media swap' : 'Swap media…'}
+                {isArmedForSwap ? t('Cancel media swap') : t('Swap media…')}
               </button>
             )}
             {(clip.type === 'video' || clip.type === 'image') && (
               <>
                 <div className="my-0.5 h-px bg-white/10" />
-                <div className="px-2 py-0.5 text-[8px] font-semibold uppercase tracking-wide text-text-muted">
-                  Speed
+                <div lang={messageLang('Speed')} className="px-2 py-0.5 text-[8px] font-semibold uppercase tracking-wide text-text-muted">
+                  {t('Speed')}
                 </div>
                 {[0.5, 1, 2].map((rate) => (
                   <button
@@ -842,7 +849,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                       (clip.speed ?? 1) === rate ? 'text-accent' : 'text-text-secondary'
                     }`}
                   >
-                    {rate}× speed{rate === 1 ? ' (normal)' : ''}
+                    {rate === 1 ? t('{rate}× speed (normal)', { rate }) : t('{rate}× speed', { rate })}
                   </button>
                 ))}
               </>
@@ -852,7 +859,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
               onClick={handleCopySettings}
               className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
             >
-              Copy settings
+              {t('Copy settings')}
             </button>
             {snapshotMatches && (
               <>
@@ -861,7 +868,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                   onClick={() => pasteWith()}
                   className="block w-full px-2 py-1 text-left text-[10px] text-text-primary hover:bg-white/10"
                 >
-                  Paste settings
+                  {t('Paste settings')}
                 </button>
                 {clip.type === 'audio' ? (
                   <>
@@ -870,25 +877,29 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                       onClick={() => pasteWith(['volume'])}
                       className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
                     >
-                      Paste volume only
+                      {t('Paste volume only')}
                     </button>
                     <div className="my-0.5 h-px bg-white/10" />
                     <div className="px-2 py-0.5 text-[8px] font-semibold uppercase tracking-wide text-text-muted">
-                      Pan
+                      {t('Pan')}
                     </div>
-                    {[[-1, 'Left'], [0, 'Center'], [1, 'Right']].map(([v, label]) => (
+                    {([
+                      { v: -1, label: 'Left' },
+                      { v: 0, label: 'Center' },
+                      { v: 1, label: 'Right' },
+                    ] as const satisfies readonly { v: number; label: MessageKey }[]).map(({ v, label }) => (
                       <button
                         key={label}
                         role="menuitem"
                         onClick={() => {
                           setMenuPos(null);
-                          setClipPan(clip.id, v as number);
+                          setClipPan(clip.id, v);
                         }}
                         className={`block w-full px-2 py-1 text-left text-[10px] hover:bg-white/10 ${
                           (clip.pan ?? 0) === v ? 'text-accent' : 'text-text-secondary'
                         }`}
                       >
-                        Pan {label}
+                        {t('Pan {label}', { label: t(label) })}
                       </button>
                     ))}
                     <div className="my-0.5 h-px bg-white/10" />
@@ -898,7 +909,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                       onClick={handleNormalize}
                       className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10 disabled:text-text-muted"
                     >
-                      {normalizing ? 'Normalizing…' : 'Normalize volume'}
+                      {normalizing ? t('Normalizing…') : t('Normalize volume')}
                     </button>
                   </>
                 ) : (
@@ -908,21 +919,21 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                       onClick={() => pasteWith(['transform'])}
                       className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
                     >
-                      Paste position &amp; scale
+                      {t('Paste position & scale')}
                     </button>
                     <button
                       role="menuitem"
                       onClick={() => pasteWith(['opacity'])}
                       className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
                     >
-                      Paste opacity only
+                      {t('Paste opacity only')}
                     </button>
                     <button
                       role="menuitem"
                       onClick={() => pasteWith(['blendMode'])}
                       className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
                     >
-                      Paste blend mode only
+                      {t('Paste blend mode only')}
                     </button>
                   </>
                 )}
