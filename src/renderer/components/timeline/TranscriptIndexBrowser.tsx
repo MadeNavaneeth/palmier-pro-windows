@@ -102,10 +102,14 @@ export interface TranscriptIndexDocument {
    */
   captionGroupId?: string;
   /**
-   * Unique switcher key for this document. Grouped documents key on
-   * (trackId, captionGroupId) because one track can hold several groups
-   * and one group can be split across tracks by later edits; legacy and
-   * dominant documents key on trackId alone, as before.
+   * Unique switcher key for this document. Built documents always carry
+   * one, in a disjoint namespace per document kind (see
+   * legacyTrackSourceKey / captionGroupSourceKey), because one track can
+   * hold several groups, one group can be split across tracks by later
+   * edits, and stored track ids are arbitrary strings a hand-edited
+   * project could craft to equal another document's key. Documents
+   * constructed without one (the dominant-speech document, test
+   * fixtures) fall back to trackId in transcriptDocumentSourceKey.
    */
   sourceKey?: string;
   /**
@@ -122,6 +126,27 @@ export interface TranscriptIndexDocument {
 /** The switcher key identifying one document (legacy docs key on trackId). */
 export function transcriptDocumentSourceKey(document: TranscriptIndexDocument): string {
   return document.sourceKey ?? document.trackId;
+}
+
+/**
+ * Switcher key for a legacy ungrouped per-track document. The 'track:'
+ * namespace plus the length prefix keep it disjoint from grouped keys
+ * and from the dominant key whatever punctuation the stored track id
+ * carries: a track literally named 'caption:1:t:2' keys as
+ * 'track:13:caption:1:t:2', never as a grouped document's key.
+ */
+export function legacyTrackSourceKey(trackId: string): string {
+  return 'track:' + trackId.length + ':' + trackId;
+}
+
+/**
+ * Switcher key for one (track, captionGroupId) document, with EACH
+ * component length-prefixed so the tuple encodes unambiguously without
+ * relying on separator positions: track 't:1' + group '2' keys as
+ * 'caption:3:t:11:2', track 't' + group '1:2' as 'caption:1:t3:1:2'.
+ */
+export function captionGroupSourceKey(trackId: string, groupId: string): string {
+  return 'caption:' + trackId.length + ':' + trackId + groupId.length + ':' + groupId;
 }
 
 /** Source key for the dominant-speech document (upstream sourceTrackId nil). */
@@ -282,16 +307,19 @@ export function buildTranscriptDocuments(timeline: Pick<Timeline, 'tracks' | 'cl
           ? `${track.name} captions ${segmentIndex + 1}`
           : undefined;
         documents.push(groupId === null
-          ? { trackId: track.id, trackName: track.name, rows, sourceLabel }
+          ? {
+            trackId: track.id,
+            trackName: track.name,
+            rows,
+            sourceKey: legacyTrackSourceKey(track.id),
+            sourceLabel,
+          }
           : {
             trackId: track.id,
             trackName: track.name,
             rows,
             captionGroupId: groupId,
-            // Length-prefixed so (track, group) pairs encode unambiguously
-            // whatever punctuation the ids carry, and namespaced so a
-            // grouped key can never collide with a legacy track-only key.
-            sourceKey: `caption:${track.id.length}:${track.id}:${groupId}`,
+            sourceKey: captionGroupSourceKey(track.id, groupId),
             sourceLabel,
           });
       }
