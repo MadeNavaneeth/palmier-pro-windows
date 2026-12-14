@@ -191,13 +191,31 @@ export type MessageCatalogs = Readonly<
  * English source, then the key itself (the English source string), with
  * params substituted on whichever template won.
  */
+/**
+ * A catalog's own entry for `key`, or undefined. Indexing a plain catalog
+ * object walks its prototype, so a missing key like `toString` would
+ * otherwise resolve to the inherited function instead of falling through
+ * to English and then the key. Only an own string entry counts; an
+ * explicitly present string (even under a prototype name) stays eligible.
+ */
+function ownCatalogEntry(
+  catalogs: MessageCatalogs,
+  locale: SupportedLocale,
+  key: string,
+): string | undefined {
+  const catalog = catalogs[locale];
+  if (!catalog || !Object.prototype.hasOwnProperty.call(catalog, key)) return undefined;
+  const value = catalog[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
 export function translate(
   catalogs: MessageCatalogs,
   locale: SupportedLocale,
   key: string,
   params?: MessageParams,
 ): string {
-  const template = catalogs[locale]?.[key] ?? catalogs.en?.[key] ?? key;
+  const template = ownCatalogEntry(catalogs, locale, key) ?? ownCatalogEntry(catalogs, 'en', key) ?? key;
   return formatMessage(template, params);
 }
 
@@ -212,7 +230,7 @@ export function resolveMessageLocale(
   locale: SupportedLocale,
   key: string,
 ): SupportedLocale {
-  return catalogs[locale]?.[key] !== undefined ? locale : DEFAULT_LOCALE;
+  return ownCatalogEntry(catalogs, locale, key) !== undefined ? locale : DEFAULT_LOCALE;
 }
 
 /**

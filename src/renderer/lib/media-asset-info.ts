@@ -18,10 +18,12 @@
  */
 
 import type { MediaAsset } from '../../shared/types/project';
+import type { MessageKey } from '../../shared/localization/messages';
 import { formatDuration } from '../../shared/utils/time';
 
 export interface MediaAssetInfoRow {
-  label: string;
+  /** Catalog key (the English source string); resolved through t() at render. */
+  label: MessageKey;
   value: string;
 }
 

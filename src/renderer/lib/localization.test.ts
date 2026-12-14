@@ -10,7 +10,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocalePreference } from '../../shared/localization/localization';
-import type { Clip } from '../../shared/types/project';
+import type { Clip, MediaAsset } from '../../shared/types/project';
 import type { EditorController } from '../../shared/editor/controller';
 import { MESSAGES } from '../../shared/localization/messages';
 
@@ -174,6 +174,41 @@ describe('language preference persistence', () => {
     expect(MESSAGES.fr['Title alignment']).toBeUndefined();
     expect(html).toContain('Title alignment');
     expect(html).toContain('Solid');
+  });
+  it('renders Inspector media-asset rows in the stored locale, falling back to English', async () => {
+    backing.set(LANGUAGE_STORAGE_KEY, 'fr');
+    vi.resetModules();
+    const React = (await import('react')).default;
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { MediaAssetInfo } = await import('../components/Inspector');
+    const asset = {
+      id: 'asset-1',
+      path: 'C:/library/clips/harbour.mp4',
+      filename: 'harbour.mp4',
+      type: 'video',
+      duration: 2750,
+      width: 1920,
+      height: 1080,
+      fps: 29.97,
+      codec: 'h264',
+      fileSize: 1572864,
+      addedAt: '2026-01-01T00:00:00.000Z',
+    } as MediaAsset;
+    const html = renderToStaticMarkup(
+      React.createElement(MediaAssetInfo, { asset, fps: 30 }),
+    );
+    // Imported row labels render in French; Windows-authored ones (FPS,
+    // Video codec) fall back to English.
+    expect(html).toContain(MESSAGES.fr['File']);
+    expect(html).toContain(MESSAGES.fr['Type']);
+    expect(MESSAGES.fr['Video codec']).toBeUndefined();
+    expect(html).toContain('Video codec');
+    expect(html).toContain('FPS');
+    // Lang metadata follows the catalog that supplied each label.
+    expect(html).toMatch(/lang="fr"[^>]*>Fichier<|lang="fr"[^>]*>File</);
+    expect(html).toMatch(/lang="fr"[^>]*>Type</);
+    expect(html).toMatch(/lang="en"[^>]*>Video codec</);
+    expect(html).toMatch(/lang="en"[^>]*>FPS</);
   });
   it('treats unavailable storage as following the system instead of throwing', async () => {
     removeWindow();
