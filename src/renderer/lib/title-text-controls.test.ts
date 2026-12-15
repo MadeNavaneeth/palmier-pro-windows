@@ -1,6 +1,7 @@
 /**
  * Inspector writes for title text style (fill mode, blur, tilt, line
- * spacing, tracking, font case, alignment, drop shadow).
+ * spacing, tracking, font case, alignment, drop shadow) and text
+ * animation presets (gallery selection plus per-word highlight color).
  *
  * The rule under test: every control gesture is exactly ONE
  * `applyClipProperties` call carrying one field patch, with the Agent
@@ -27,6 +28,8 @@ import {
   writeTitleShadowEnabled,
   writeTitleShadowOffset,
   writeTitleShadowOpacity,
+  writeTitleTextAnimation,
+  writeTitleTextAnimationHighlightColor,
   writeTitleTilt,
   writeTitleTracking,
 } from './title-text-controls';
@@ -399,6 +402,78 @@ describe('title drop shadow writes', () => {
 });
 
 
+describe('title text animation writes', () => {
+  it('storing a preset is one call and preserves highlight and per-word frames', () => {
+    const { calls, controller } = harness({
+      textAnimationPerWordFrames: 12,
+      textAnimationHighlightColor: '#ff0000ff',
+    });
+    writeTitleTextAnimation(controller, 'clip-1', 'wordReveal');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.ids).toEqual(['clip-1']);
+    expect(calls[0]!.label).toBe('Title animation');
+    expect(calls[0]!.draft.textAnimationPreset).toBe('wordReveal');
+    expect(calls[0]!.draft.textAnimationPerWordFrames).toBe(12);
+    expect(calls[0]!.draft.textAnimationHighlightColor).toBe('#ff0000ff');
+  });
+
+  it('off clears every animation field, including a stored highlight alone', () => {
+    const { calls, controller } = harness({
+      textAnimationPreset: 'highlightPop',
+      textAnimationPerWordFrames: 12,
+      textAnimationHighlightColor: '#ff0000ff',
+    });
+    writeTitleTextAnimation(controller, 'clip-1', 'off');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.draft.textAnimationPreset).toBeUndefined();
+    expect(calls[0]!.draft.textAnimationPerWordFrames).toBeUndefined();
+    expect(calls[0]!.draft.textAnimationHighlightColor).toBeUndefined();
+    const highlightOnly = harness({ textAnimationHighlightColor: '#ff0000ff' });
+    writeTitleTextAnimation(highlightOnly.controller, 'clip-1', 'off');
+    expect(highlightOnly.calls).toHaveLength(1);
+    expect(highlightOnly.calls[0]!.draft.textAnimationHighlightColor).toBeUndefined();
+  });
+
+  it('re-picking the active preset or Off with nothing stored makes no call', () => {
+    const active = harness({ textAnimationPreset: 'popIn' });
+    writeTitleTextAnimation(active.controller, 'clip-1', 'popIn');
+    expect(active.calls).toHaveLength(0);
+    const off = harness({});
+    writeTitleTextAnimation(off.controller, 'clip-1', 'off');
+    expect(off.calls).toHaveLength(0);
+  });
+
+  it('stores a six-digit highlight with opaque alpha and keeps a stored alpha byte', () => {
+    const absent = harness({ textAnimationPreset: 'wordReveal' });
+    writeTitleTextAnimationHighlightColor(absent.controller, 'clip-1', '#00FF00');
+    expect(absent.calls).toHaveLength(1);
+    expect(absent.calls[0]!.label).toBe('Title highlight color');
+    expect(absent.calls[0]!.draft.textAnimationHighlightColor).toBe('#00ff00ff');
+    expect(absent.calls[0]!.draft.textAnimationPreset).toBe('wordReveal');
+    const translucent = harness({
+      textAnimationPreset: 'highlightPop',
+      textAnimationHighlightColor: '#ff000080',
+    });
+    writeTitleTextAnimationHighlightColor(translucent.controller, 'clip-1', '#0000ff');
+    expect(translucent.calls).toHaveLength(1);
+    expect(translucent.calls[0]!.draft.textAnimationHighlightColor).toBe('#0000ff80');
+  });
+
+  it('stores the explicit default yellow on an absent highlight and skips repeats or invalid input', () => {
+    const absent = harness({ textAnimationPreset: 'wordReveal' });
+    writeTitleTextAnimationHighlightColor(absent.controller, 'clip-1', '#ffd900');
+    expect(absent.calls).toHaveLength(1);
+    expect(absent.calls[0]!.draft.textAnimationHighlightColor).toBe('#ffd900ff');
+    const stored = harness({ textAnimationHighlightColor: '#ffd90080' });
+    writeTitleTextAnimationHighlightColor(stored.controller, 'clip-1', '#FFD900');
+    expect(stored.calls).toHaveLength(0);
+    const invalid = harness({});
+    writeTitleTextAnimationHighlightColor(invalid.controller, 'clip-1', 'red');
+    writeTitleTextAnimationHighlightColor(invalid.controller, 'clip-1', '#ff00');
+    expect(invalid.calls).toHaveLength(0);
+  });
+});
+
 describe('title text writes on a non-title clip', () => {
   it('refuses every write without touching the controller', () => {
     const { calls, controller } = harness({ type: 'video' });
@@ -414,6 +489,8 @@ describe('title text writes on a non-title clip', () => {
     writeTitleShadowOpacity(controller, 'clip-1', 0.5);
     writeTitleShadowOffset(controller, 'clip-1', 'x', 10);
     writeTitleShadowBlur(controller, 'clip-1', 12);
+    writeTitleTextAnimation(controller, 'clip-1', 'popIn');
+    writeTitleTextAnimationHighlightColor(controller, 'clip-1', '#00ff00');
     expect(calls).toHaveLength(0);
   });
 });
