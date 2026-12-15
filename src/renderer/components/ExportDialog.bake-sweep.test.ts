@@ -636,13 +636,35 @@ describe('export bake sweep for text animation presets', () => {
 
   it('neutralizes clip opacity in the single static bake (the graph applies it once)', async () => {
     const project = baseProject();
-    project.timeline.clips.push(advancedTitle('faded', 'Faded', { opacity: 0.5 }));
+    // Solid draw (not footage): the footage branch forces glyph-erasure
+    // alpha to 1 regardless of clip.opacity, so it would not catch the
+    // neutralized-opacity regression; tracking keeps the title advanced.
+    project.timeline.clips.push(advancedTitle('faded', 'Faded', { titleFillMode: undefined, titleTracking: 1, opacity: 0.5 }));
     const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
     expect(result!.bakedTitles).toHaveLength(1);
     // drawTitle receives opacity 1: baking clip.opacity into the PNG alpha
     // and then applying colorchannelmixer in the graph would square it.
     expect(drawnText.length).toBeGreaterThan(0);
     expect(drawnText.every((entry) => entry.alpha === 1)).toBe(true);
+  });
+
+  it('rejects a shared segment plan when another occurrence of the same id cannot be planned', async () => {
+    const project = baseProject();
+    // Same leaf id resolves twice: A is plannable, B exceeds the segment cap.
+    project.timeline.clips.push(
+      plainTitle('shared-id', 'Short', { startFrame: 0, textAnimationPreset: 'popIn', durationFrames: 30, outPoint: 30 }),
+      plainTitle('shared-id', 'Long', {
+        startFrame: 100,
+        textAnimationPreset: 'popIn',
+        textAnimationPerWordFrames: 500,
+        durationFrames: 600,
+        outPoint: 600,
+      }),
+    );
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    // No shared plan: the plannable occurrence is not segment-baked with
+    // windows that would be stamped onto the unplannable occurrence too.
+    expect(result!.bakedTitles).toEqual([]);
   });
 
   it('does not candidate a preset title whose segment plan exceeds the cap', async () => {

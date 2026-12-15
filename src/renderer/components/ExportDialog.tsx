@@ -269,6 +269,19 @@ export async function bakeExportLayers(
       if (group) group.push(clip);
       else titlesById.set(clip.id, [clip]);
     }
+    // Every resolved title occurrence by id -- including plain preset
+    // occurrences that collectBakeCandidates filtered out. The shared
+    // segment-plan check below must see all of them: one id with a
+    // plannable occurrence and an unplannable one (over the scan cap,
+    // more segments than allowed, different trim) must reject the shared
+    // plan so the unplannable occurrence keeps its own title.
+    const allTitlesById = new Map<string, Clip[]>();
+    for (const clip of resolveRenderTimeline(project).clips) {
+      if (clip.type !== 'title' || !clip.text) continue;
+      const group = allTitlesById.get(clip.id);
+      if (group) group.push(clip);
+      else allTitlesById.set(clip.id, [clip]);
+    }
     // Segment plans per clip id: instances sharing an id segment-bake
     // only when every instance plans identical relative segments AND
     // starts at the same frame (the stamped windows are absolute).
@@ -277,7 +290,8 @@ export async function bakeExportLayers(
     // instead of showing segment windows computed for another
     // instance's span.
     const segmentPlans = new Map<string, TitleTextAnimationSegment[]>();
-    for (const [clipId, instances] of titlesById) {
+    for (const [clipId] of titlesById) {
+      const instances = allTitlesById.get(clipId) ?? titlesById.get(clipId)!;
       const plans = instances.map((c) => titleTextAnimationExportSegments(c));
       const first = plans[0];
       if (first && plans.every((plan, instanceIndex) => plan
@@ -294,7 +308,10 @@ export async function bakeExportLayers(
     // whole bake and losing every advanced layer with it.
     const MAX_BAKE_FILES = 256;
     let plannedFiles = shapes.length;
-    for (const clipId of titlesById.keys()) plannedFiles += segmentPlans.get(clipId)?.length ?? 1;
+    for (const [clipId, instances] of titlesById) {
+      const plan = segmentPlans.get(clipId);
+      plannedFiles += plan ? plan.length : (instances.some(isAdvancedTitle) ? 1 : 0);
+    }
     if (plannedFiles > MAX_BAKE_FILES) {
       const bySize = [...segmentPlans.entries()].sort((a, b) => b[1].length - a[1].length);
       for (const [clipId, plan] of bySize) {
