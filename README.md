@@ -16,9 +16,9 @@
 - **Titles & text** — styled titles with fill modes (solid / footage / inverted), blur, perspective tilt, letter tracking, drop shadow, variable-font axes, animated size, text animation presets (entrance, typewriter, per-word), baked-title export with animated size.
 - **Captions & transcripts** — local whisper.cpp or cloud BYOK transcription, caption planning (words/chars/lines, close-gaps, overlap resolution), SRT/VTT import, caption groups, transcript-first Index with dominant-speech documents and transcript cache, `remove_words` sessions.
 - **AI agent (BYOK)** — in-app agent over the same validated command surface as the UI (50+ editor tools), Anthropic, OpenAI, OpenRouter, Groq, Together, Gemini, Mistral, Cerebras, Ollama, LM Studio and OpenAI-compatible endpoints; generation providers (image/video) with cost display.
-- **MCP** — stdio and stateless HTTP MCP endpoints so Claude, Codex, Cursor (etc.) can inspect and edit the timeline.
+- **MCP** — a loopback HTTP MCP endpoint (no stdio transport on Windows) lets Claude, Codex, Cursor and other MCP clients inspect and edit the timeline; a windowless `--mcp-server` mode runs the same endpoint for CI/batch harnesses.
 - **Workspace** — panel layouts (incl. three-stack and nested layouts), detached panels with shared editor sync, light/dark appearance, 28-locale localization foundation (English, العربية, বাংলা, čeština, dansk, Deutsch, español, suomi, français, עברית, हिन्दी, Indonesia, italiano, 日本語, 한국어, norsk bokmål, Nederlands, polski, português (Brasil), português europeu, русский, svenska, ไทย, Türkçe, українська, Tiếng Việt, 简体中文, 繁體中文).
-- **Projects** — atomic `.vproj` save/autosave with serialized writes and crash-recovery autosave.
+- **Projects** — atomic `.vproj` save with serialized writes; autosave writes a separate crash-recovery snapshot (not the project file itself), applied on recovery.
 
 ---
 
@@ -28,11 +28,11 @@ Measured on the current `main` build (Windows 11, RTX 3070 Ti Laptop, wgpu 31, r
 
 | Workload | Result |
 |---|---|
-| GPU compositor, 1920×1080 — 1 layer | **median 5.6–5.8 ms / frame** |
-| GPU compositor, 1920×1080 — 6 layers | **median 13.7–14.1 ms / frame** |
+| GPU compositor, 1920×1080 — 1 layer | **median 5.61 ms and 5.79 ms / frame** (two runs) |
+| GPU compositor, 1920×1080 — 6 layers | **median 13.69 ms and 14.08 ms / frame** (two runs) |
 | 60 fps frame budget | 16.7 ms — both fit |
 
-The whole-frame numbers are medians over the built-in benchmark's frame loop (two consecutive runs, ranges across p25–p75 shown by the harness). Compositing runs off the main thread with async readback, so the UI event loop stays free during a composite.
+Each number is a run median from the built-in benchmark (which also reports its own per-run p25/p75 over 12 batch medians); the two values per row are two consecutive runs. Compositing runs off the main thread with async readback, so the UI event loop stays free during a composite.
 
 Reproduce the compositor benchmark:
 
@@ -54,9 +54,9 @@ Code quality gates: **4,537 tests across 365 Vitest files** (`npm test`), TypeSc
 | GPU compositor | Rust + wgpu 31 (napi-rs native addon) |
 | Video decode/encode | FFmpeg (external process) |
 | AI agent (BYOK) | Provider-agnostic agent layer over the command surface |
-| MCP server | @modelcontextprotocol/sdk — stdio + stateless HTTP |
+| MCP server | @modelcontextprotocol/sdk — loopback HTTP endpoint (stateless) |
 | State | Zustand (renderer), shared `EditorController` (renderer + main) |
-| Persistence | `.vproj` project files (atomic writes, autosave) |
+| Persistence | `.vproj` project files (atomic writes); autosave writes a separate recovery snapshot |
 
 ### Why Electron + Rust/wgpu
 
