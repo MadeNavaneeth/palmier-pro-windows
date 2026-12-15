@@ -42,7 +42,7 @@ const PROJECT_HEIGHT = 240;
 // ─── Stubs ───────────────────────────────────────────────────────────────────
 
 /** One `fillText` call: the baked title's drawn position on the canvas. */
-let drawnText: Array<{ text: string; x: number; y: number }> = [];
+let drawnText: Array<{ text: string; x: number; y: number; alpha: number }> = [];
 /** Font strings in force at each fillText (the baked size). */
 let drawnFonts: string[] = [];
 
@@ -63,7 +63,7 @@ class FakeContext {
   clearRect(): void {}
   fillRect(): void {}
   fillText(text: string, x: number, y: number): void {
-    drawnText.push({ text, x, y });
+    drawnText.push({ text, x, y, alpha: this.globalAlpha });
     drawnFonts.push(this.font);
   }
   strokeText(): void {}
@@ -634,22 +634,15 @@ describe('export bake sweep for text animation presets', () => {
     ]);
   });
 
-  it('falls back to one complete static bake when the segment plan drops over budget', async () => {
+  it('neutralizes clip opacity in the single static bake (the graph applies it once)', async () => {
     const project = baseProject();
-    project.timeline.clips.push(plainTitle('over-title', 'Over', {
-      textAnimationPreset: 'popIn',
-      textAnimationPerWordFrames: 500,
-      durationFrames: 600,
-      outPoint: 600,
-    }));
+    project.timeline.clips.push(advancedTitle('faded', 'Faded', { opacity: 0.5 }));
     const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
-    // Not undefined: a complete static (preset-off) bake entry exists, with
-    // no segment window, so export can never reuse an entrance-state
-    // segment raster as the whole-clip fallback.
-    expect(result).toBeDefined();
     expect(result!.bakedTitles).toHaveLength(1);
-    expect(result!.bakedTitles[0]!.segmentStartFrame).toBeUndefined();
-    expect(result!.bakedTitles[0]!.segmentEndFrame).toBeUndefined();
+    // drawTitle receives opacity 1: baking clip.opacity into the PNG alpha
+    // and then applying colorchannelmixer in the graph would square it.
+    expect(drawnText.length).toBeGreaterThan(0);
+    expect(drawnText.every((entry) => entry.alpha === 1)).toBe(true);
   });
 
   it('does not candidate a preset title whose segment plan exceeds the cap', async () => {
@@ -660,14 +653,10 @@ describe('export bake sweep for text animation presets', () => {
       durationFrames: 600,
       outPoint: 600,
     }));
-    // Over the segment cap the title still candidates for ONE complete
-    // static bake (preset-off draw): the segment raster must never be
-    // reused as the whole-clip fallback (entrance frame 0 is invisible).
-    expect(ids(collectBakeCandidates(project).titles)).toEqual(['huge-title']);
+    expect(collectBakeCandidates(project).titles).toEqual([]);
     const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
-    expect(result).toBeDefined();
-    expect(result!.bakedTitles).toHaveLength(1);
-    expect(result!.bakedTitles[0]!.segmentStartFrame).toBeUndefined();
+    expect(result).toBeUndefined();
+    expect(bakeCalls).toEqual([]);
   });
 
   it('bakes preset + animated size at true per-segment sizes, with no peak warp meta', async () => {

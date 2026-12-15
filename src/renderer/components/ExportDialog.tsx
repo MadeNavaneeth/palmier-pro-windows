@@ -10,7 +10,7 @@ import { useTimelineStore } from '../store/timeline';
 import { drawTitle } from '../engine/title-render';
 import { drawShapeBox } from '../engine/shape-render';
 import { hasShapeContent } from '../../shared/editor/shape';
-import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale, titleAnchorXPx, titleTextAnimationExportSegments, titleTextAnimationOf, type TitleTextAnimationSegment } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale, titleAnchorXPx, titleTextAnimationExportSegments, type TitleTextAnimationSegment } from '../../shared/editor/title';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
@@ -188,7 +188,7 @@ export function collectBakeCandidates(project: Project): BakeCandidates {
     // isAdvancedTitle alone stays the single-static-bake gate (#182):
     // preset titles join only through the segment planner, so a preset
     // never routes into the one-raster bake that would flatten it.
-    titles: resolved.filter((clip) => isAdvancedTitle(clip) || titleTextAnimationOf(clip).preset !== null),
+    titles: resolved.filter((clip) => isAdvancedTitle(clip) || titleTextAnimationExportSegments(clip) !== null),
     shapes: resolved.filter((clip) => clip.type === 'shape' && hasShapeContent(clip)),
   };
 }
@@ -300,7 +300,7 @@ export async function bakeExportLayers(
       for (const [clipId, plan] of bySize) {
         if (plannedFiles <= MAX_BAKE_FILES) break;
         segmentPlans.delete(clipId);
-        const fallbackFiles = 1;
+        const fallbackFiles = titlesById.get(clipId)!.some(isAdvancedTitle) ? 1 : 0;
         plannedFiles -= plan.length - fallbackFiles;
       }
     }
@@ -354,11 +354,12 @@ export async function bakeExportLayers(
         }
         continue;
       }
-      // A plain preset title whose plan was dropped over budget still
-      // takes the single static bake below: drawtext cannot carry the
-      // preset, and a segment raster must never be reused as the
-      // whole-clip fallback (its entrance state can be invisible).
-      // (Advanced titles already took this path.)
+      // A plain preset title whose plan was dropped over budget (or
+      // declined by the planner) bakes nothing here: drawtext renders the
+      // complete static title and export reports the preset loss. Never
+      // reuse a segment raster as the whole-clip fallback -- its entrance
+      // state can be invisible.
+      if (!instances.some(isAdvancedTitle)) continue;
       const floorScale = Math.min(...floors);
       let bakeW = width;
       let bakeH = height;
@@ -410,7 +411,7 @@ export async function bakeExportLayers(
       // coords (including out-of-frame ones, on BOTH the solid and the
       // layered paths) land at +pad in the oversize raster, while font
       // sizing and tilt projection keep using the logical export size.
-      drawTitle(targetCtx, bakeClip, { width: bakeW, height: bakeH }, peak?.frame, {
+      drawTitle(targetCtx, { ...bakeClip, opacity: 1 }, { width: bakeW, height: bakeH }, peak?.frame, {
         offsetX: padLeft,
         offsetY: padTop,
         logicalWidth: width,
