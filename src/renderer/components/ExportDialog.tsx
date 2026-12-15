@@ -5,12 +5,12 @@
  * runs. Formerly a modal dialog; Ctrl+M / the title-bar button toggle it.
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useTimelineStore } from '../store/timeline';
 import { drawTitle } from '../engine/title-render';
 import { drawShapeBox } from '../engine/shape-render';
 import { hasShapeContent } from '../../shared/editor/shape';
-import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale, titleAnchorXPx } from '../../shared/editor/title';
+import { hasAnimatedTitleSize, isAdvancedTitle, minTitleTextScale, peakTitleTextScale, titleAnchorXPx, titleTextAnimationExportSegments, type TitleTextAnimationSegment } from '../../shared/editor/title';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { exportFcpxmlWithReport } from '../../shared/fcpxml/exporter';
 import type { Clip, Project } from '../../shared/types/project';
@@ -148,7 +148,10 @@ export function hasCaptionTitles(project: Project): boolean {
 
 /** The layers an export must rasterize before FFmpeg can composite them. */
 export interface BakeCandidates {
-  /** Advanced titles, in render order — baked full-canvas. */
+  /**
+   * Advanced titles plus segment-eligible preset titles, in render order
+   * — baked full-canvas (one PNG per preset segment when planned).
+   */
   titles: Clip[];
   /** Shapes with drawable content, in render order — baked box-sized. */
   shapes: Clip[];
@@ -182,7 +185,10 @@ export interface BakeCandidates {
 export function collectBakeCandidates(project: Project): BakeCandidates {
   const resolved = resolveRenderTimeline(project).clips;
   return {
-    titles: resolved.filter(isAdvancedTitle),
+    // isAdvancedTitle alone stays the single-static-bake gate (#182):
+    // preset titles join only through the segment planner, so a preset
+    // never routes into the one-raster bake that would flatten it.
+    titles: resolved.filter((clip) => isAdvancedTitle(clip) || titleTextAnimationExportSegments(clip) !== null),
     shapes: resolved.filter((clip) => clip.type === 'shape' && hasShapeContent(clip)),
   };
 }
@@ -198,6 +204,9 @@ export interface BakedLayer {
   bakeHeight?: number;
   bakePadLeft?: number;
   bakePadTop?: number;
+  /** Segment bake window, absolute timeline [start, end) frames; see export-args. */
+  segmentStartFrame?: number;
+  segmentEndFrame?: number;
 }
 
 /**
@@ -214,7 +223,13 @@ export async function bakeExportLayers(
   project: Project,
   width: number,
   height: number,
+  options?: { isCancelled?: () => boolean },
 ): Promise<{ bakedTitles: BakedLayer[]; bakedTempDir: string } | undefined> {
+  // Cancellation during rasterization: no export job exists in main
+  // yet, so the renderer token is the only signal. Checked between
+  // segments and again before persisting -- cancelled bakes return
+  // undefined and no temp dir is created.
+  const isCancelled = () => options?.isCancelled?.() === true;
   const { titles, shapes } = collectBakeCandidates(project);
   if (titles.length === 0 && shapes.length === 0) return undefined;
   try {
@@ -228,11 +243,13 @@ export async function bakeExportLayers(
     // no per-frame bake service is needed. Static titles record nothing,
     // keeping their bakedTitles entries byte-identical to before.
     const fileBakeMeta: Array<{
-      bakeTextScale: number;
+      bakeTextScale?: number;
       bakeWidth?: number;
       bakeHeight?: number;
       bakePadLeft?: number;
       bakePadTop?: number;
+      segmentStartFrame?: number;
+      segmentEndFrame?: number;
     } | undefined> = [];
     // One resolved timeline can emit the same clip id more than once
     // (a shared nested timeline under several compounds). Baking per
@@ -251,6 +268,58 @@ export async function bakeExportLayers(
       const group = titlesById.get(clip.id);
       if (group) group.push(clip);
       else titlesById.set(clip.id, [clip]);
+    }
+    // Every resolved title occurrence by id -- including plain preset
+    // occurrences that collectBakeCandidates filtered out. The shared
+    // segment-plan check below must see all of them: one id with a
+    // plannable occurrence and an unplannable one (over the scan cap,
+    // more segments than allowed, different trim) must reject the shared
+    // plan so the unplannable occurrence keeps its own title.
+    const allTitlesById = new Map<string, Clip[]>();
+    for (const clip of resolveRenderTimeline(project).clips) {
+      if (clip.type !== 'title' || !clip.text) continue;
+      const group = allTitlesById.get(clip.id);
+      if (group) group.push(clip);
+      else allTitlesById.set(clip.id, [clip]);
+    }
+    // Segment plans per clip id: instances sharing an id segment-bake
+    // only when every instance plans identical relative segments AND
+    // starts at the same frame (the stamped windows are absolute).
+    // Divergent instances (e.g. the same nested timeline placed twice)
+    // keep the single-bake path, where export reports the preset
+    // instead of showing segment windows computed for another
+    // instance's span.
+    const segmentPlans = new Map<string, TitleTextAnimationSegment[]>();
+    for (const [clipId] of titlesById) {
+      const instances = allTitlesById.get(clipId) ?? titlesById.get(clipId)!;
+      const plans = instances.map((c) => titleTextAnimationExportSegments(c));
+      const first = plans[0];
+      if (first && plans.every((plan, instanceIndex) => plan
+        && instances[instanceIndex]!.startFrame === instances[0]!.startFrame
+        && plan.length === first.length
+        && plan.every((seg, i) => seg.startFrame === first[i]!.startFrame && seg.endFrame === first[i]!.endFrame))) {
+        segmentPlans.set(clipId, first);
+      }
+    }
+    // Total bake-file budget, mirroring main's export:bake-titles cap.
+    // Over budget, the largest segment plans fall back first (one
+    // complete static bake each); the
+    // graph then reports those presets instead of main rejecting the
+    // whole bake and losing every advanced layer with it.
+    const MAX_BAKE_FILES = 256;
+    let plannedFiles = shapes.length;
+    for (const [clipId, instances] of titlesById) {
+      const plan = segmentPlans.get(clipId);
+      plannedFiles += plan ? plan.length : (instances.some(isAdvancedTitle) ? 1 : 0);
+    }
+    if (plannedFiles > MAX_BAKE_FILES) {
+      const bySize = [...segmentPlans.entries()].sort((a, b) => b[1].length - a[1].length);
+      for (const [clipId, plan] of bySize) {
+        if (plannedFiles <= MAX_BAKE_FILES) break;
+        segmentPlans.delete(clipId);
+        const fallbackFiles = titlesById.get(clipId)!.some(isAdvancedTitle) ? 1 : 0;
+        plannedFiles -= plan.length - fallbackFiles;
+      }
     }
     for (const [clipId, instances] of titlesById) {
       const peaks = instances.map((c) => (hasAnimatedTitleSize(c) ? peakTitleTextScale(c) : undefined));
@@ -278,6 +347,36 @@ export async function bakeExportLayers(
         width: clip.width * geomScaleX,
         height: clip.height * geomScaleY,
       };
+      const segmentPlan = segmentPlans.get(clipId);
+      if (segmentPlan) {
+        // Segment bake: one full-canvas PNG per constant-state segment,
+        // drawn at the segment sample frame's true size and preset
+        // state -- no peak-bake warp meta, so export never composes the
+        // animated-size perspective warp on top of a preset raster.
+        for (const segment of segmentPlan) {
+          if (isCancelled()) return undefined;
+          ctx.clearRect(0, 0, width, height);
+          // Neutral clip opacity: drawTitle multiplies glyph alpha by
+          // clip.opacity, and the export graph applies it once via
+          // colorchannelmixer -- baking it in would square it. Preset
+          // entrance opacity is a separate multiplier inside drawTitle
+          // and is preserved.
+          drawTitle(ctx, { ...bakeClip, opacity: 1 }, { width, height }, clip.startFrame + segment.sampleFrame);
+          const blob = await canvas.convertToBlob({ type: 'image/png' });
+          files.push({ clipId, bytes: await blob.arrayBuffer() });
+          fileBakeMeta.push({
+            segmentStartFrame: clip.startFrame + segment.startFrame,
+            segmentEndFrame: clip.startFrame + segment.endFrame,
+          });
+        }
+        continue;
+      }
+      // A plain preset title whose plan was dropped over budget (or
+      // declined by the planner) bakes nothing here: drawtext renders the
+      // complete static title and export reports the preset loss. Never
+      // reuse a segment raster as the whole-clip fallback -- its entrance
+      // state can be invisible.
+      if (!instances.some(isAdvancedTitle)) continue;
       const floorScale = Math.min(...floors);
       let bakeW = width;
       let bakeH = height;
@@ -329,13 +428,15 @@ export async function bakeExportLayers(
       // coords (including out-of-frame ones, on BOTH the solid and the
       // layered paths) land at +pad in the oversize raster, while font
       // sizing and tilt projection keep using the logical export size.
-      drawTitle(targetCtx, bakeClip, { width: bakeW, height: bakeH }, peak?.frame, {
+      drawTitle(targetCtx, { ...bakeClip, opacity: 1 }, { width: bakeW, height: bakeH }, peak?.frame, {
         offsetX: padLeft,
         offsetY: padTop,
         logicalWidth: width,
         logicalHeight: height,
-        // The frame above only samples animated font size; export never
-        // bakes a preset, so the PNG must hold the complete title.
+        // The frame above only samples animated font size; this single
+        // bake is the fallback for titles with no segment plan (advanced
+        // titles whose preset the planner declined), so the PNG must
+        // hold the complete title and export reports the preset loss.
         textAnimation: false,
       });
       const blob = await targetCanvas.convertToBlob({ type: 'image/png' });
@@ -353,6 +454,7 @@ export async function bakeExportLayers(
       files.push({ clipId: clip.id, bytes: await blob.arrayBuffer() });
       fileBakeMeta.push(undefined);
     }
+    if (isCancelled()) return undefined;
     const res = await window.palmier.export.bakeTitles(files) as {
       success: boolean; dir?: string; paths?: string[]; error?: string;
     };
@@ -550,11 +652,16 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     void window.palmier.media.setPresets(next);
   }, [presets, selectedPresetId]);
 
+  // Set by handleCancel; covers the bake await, during which no
+  // main-process export job exists for the cancel IPC to reach.
+  const exportCancelledRef = useRef(false);
+
   const handleExport = useCallback(async () => {
     setError(null);
     setOutputPath(null);
     setProgress(null);
     setIsExporting(true);
+    exportCancelledRef.current = false;
 
     const ext =
       format === 'audio' ? 'm4a' : format === 'mov' ? 'mov' : format === 'webm' ? 'webm' : 'mp4';
@@ -568,7 +675,18 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     // graph looks up. A bake failure degrades those clips to solid styling
     // (titles) or skips them (shapes) rather than blocking the export.
     const project = useTimelineStore.getState().project;
-    const baked = await bakeExportLayers(project, width, height);
+    const baked = await bakeExportLayers(project, width, height, {
+      isCancelled: () => exportCancelledRef.current,
+    });
+    if (exportCancelledRef.current) {
+      // Cancel won during the bake: never start the export, and remove
+      // the completed bake dir main persisted for it.
+      if (baked?.bakedTempDir) {
+        void window.palmier.export.discardBaked(baked.bakedTempDir);
+      }
+      setIsExporting(false);
+      return;
+    }
 
     const startRes = await window.palmier.export.start({
       outputPath: `output.${ext}`, // resolved by a save dialog in the main process
@@ -591,6 +709,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
   }, [format, quality, hw, hdr, resIdx, projectWidth, projectHeight, projectFps, useRange, hasRange, rangeStart, rangeEnd]);
 
   const handleCancel = useCallback(async () => {
+    exportCancelledRef.current = true;
     await window.palmier.export.cancel();
     setIsExporting(false);
   }, []);

@@ -307,6 +307,9 @@ const api = {
      */
     bakeTitles: (files: Array<{ clipId: string; bytes: ArrayBuffer }>) =>
       ipcRenderer.invoke('export:bake-titles', { files }),
+    /** Remove a completed bake temp dir whose export was cancelled pre-start. */
+    discardBaked: (dir: string) =>
+      ipcRenderer.invoke('export:discard-baked', { dir }),
   },
 
   // ── Generation (BYOK media providers, upstream PR #406 family) ─────────────

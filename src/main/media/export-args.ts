@@ -63,12 +63,15 @@ import { noiseReductionOf, buildDenoiseFilter } from '../../shared/audio/denoise
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 
 /**
- * Text animation presets cannot play in either export route: drawtext
- * carries one static text and the bake is one static raster sampled at
- * a single frame, so a preset title exports as one static frame.
- * Report the loss instead of silently flattening it (per-frame title
- * export is a follow-up; presets deliberately stay out of
- * isAdvancedTitle so the bake gate never implies they animate).
+ * Text animation presets play through segment bakes (one PNG per
+ * constant-state segment, composited below with enable windows).
+ * This warning fires only on routes that reach a title WITHOUT
+ * segment entries -- drawtext, the single static bake, and callers
+ * that cannot bake at all (the agent/main export path): a preset
+ * title there exports as one static frame, so report the loss
+ * instead of silently flattening it. Presets deliberately stay out
+ * of isAdvancedTitle so the single-bake gate never implies they
+ * animate; the segment planner is the separate eligibility path.
  */
 function pushTextAnimationWarning(warnings: string[] | undefined, clip: Clip): void {
   if (!hasTitleTextAnimation(clip)) return;
@@ -76,7 +79,7 @@ function pushTextAnimationWarning(warnings: string[] | undefined, clip: Clip): v
   warnings?.push(
     `Title clip "${clip.label ?? clip.id}" carries the "${preset}" text animation preset; `
     + 'this export renders the title as one static frame, so the animation does not play. '
-    + 'Per-frame animated title export is not supported yet.',
+    + 'Export it from the delivery panel, which segment-bakes animated presets.',
   );
 }
 
@@ -117,6 +120,18 @@ export interface ExportArgOptions {
     bakeHeight?: number;
     bakePadLeft?: number;
     bakePadTop?: number;
+    /**
+     * Segment bake window, absolute timeline frames [start, end): one
+     * PNG per constant-state preset segment (the delivery panel plans
+     * relative segments via titleTextAnimationExportSegments, then
+     * stamps absolute windows). Absolute frames keep ranged exports
+     * aligned -- the graph subtracts the range start, like the motion
+     * tracks -- including ranges that trim a clip's head. Multiple
+     * entries may share a clipId when segmented; absent fields keep
+     * the single-bake entry.
+     */
+    segmentStartFrame?: number;
+    segmentEndFrame?: number;
   }>;
   /**
    * HDR delivery profile (upstream #59): absent/'sdr' keeps the Rec.709
@@ -380,9 +395,64 @@ export function buildFfmpegArgs(
   };
   const assetOf = (clip: Clip) => project.media.find((m) => m.id === clip.assetId);
 
-  const bakedByClipId = new Map(
-    (options.bakedTitles ?? []).map((entry) => [entry.clipId, entry] as const),
-  );
+  // Baked layers keyed by clip id. A clip normally has one entry (the
+  // single static bake); a segment-baked preset title has one entry per
+  // constant-state segment, all sharing the clip id.
+  const bakedEntriesByClipId = new Map<string, NonNullable<ExportArgOptions['bakedTitles']>[number][]>();
+  for (const entry of options.bakedTitles ?? []) {
+    const list = bakedEntriesByClipId.get(entry.clipId);
+    if (list) list.push(entry);
+    else bakedEntriesByClipId.set(entry.clipId, [entry]);
+  }
+  // Valid segment entries for a clip, in supply order. Inverted fill is
+  // excluded: its difference blend has no per-segment enable window, so
+  // chained segment silhouettes would difference-blend more than once.
+  const validSegmentEntriesOf = (clip: Clip): Array<{ path: string; segmentStartFrame: number; segmentEndFrame: number }> => {
+    if (clip.type !== 'title' || clip.titleFillMode === 'inverted') return [];
+    return (bakedEntriesByClipId.get(clip.id) ?? []).flatMap((entry) => (
+      typeof entry.segmentStartFrame === 'number' && Number.isFinite(entry.segmentStartFrame)
+      && typeof entry.segmentEndFrame === 'number' && Number.isFinite(entry.segmentEndFrame)
+      && entry.segmentStartFrame >= 0 && entry.segmentEndFrame > entry.segmentStartFrame
+        ? [{ path: entry.path, segmentStartFrame: entry.segmentStartFrame, segmentEndFrame: entry.segmentEndFrame }]
+        : []
+    ));
+  };
+
+  // Windows argv budget for segment inputs. The spawn prep moves only
+  // the filter graph to a file (ffmpeg-spawn-args.ts, 30,000-char
+  // budget under the 32,767 CreateProcess cap); every input path still
+  // rides argv, and a few hundred segment PNGs at user-profile path
+  // lengths can exceed the cap before FFmpeg starts. Accept a clip's
+  // segments all-or-nothing while the cumulative serialized input cost
+  // (path plus its -loop/-i/quoting allowance) fits this budget,
+  // leaving headroom for the program, codec args, output path, and
+  // non-segment inputs. Clips over budget fall back to the single
+  // static bake below, with the preset loss report.
+  const MAX_SEGMENT_INPUT_CHARS = 24000;
+  type SegmentEntry = ReturnType<typeof validSegmentEntriesOf>[number];
+  const budgetedSegmentEntriesByClipId = new Map<string, SegmentEntry[]>();
+  let segmentInputChars = 0;
+  for (const clip of videoClips) {
+    const segments = validSegmentEntriesOf(clip);
+    if (segments.length === 0) continue;
+    const cost = segments.reduce((sum, entry) => sum + entry.path.length + 16, 0);
+    if (segmentInputChars + cost <= MAX_SEGMENT_INPUT_CHARS) {
+      budgetedSegmentEntriesByClipId.set(clip.id, segments);
+      segmentInputChars += cost;
+    }
+  }
+  const segmentEntriesOf = (clip: Clip): SegmentEntry[] => budgetedSegmentEntriesByClipId.get(clip.id) ?? [];
+  // The entry the static fallback branch consumes (see below): inverted
+  // titles take their first entry; others take the first entry that is
+  // not a valid segment window, so registration never consumes a
+  // segment raster the graph then resolves to drawtext.
+  const staticBakedEntryOf = (clip: Clip) => (clip.titleFillMode === 'inverted'
+    ? bakedEntriesByClipId.get(clip.id)?.[0]
+    : (bakedEntriesByClipId.get(clip.id) ?? []).find(
+      (entry) => !(typeof entry.segmentStartFrame === 'number' && Number.isFinite(entry.segmentStartFrame)
+        && typeof entry.segmentEndFrame === 'number' && Number.isFinite(entry.segmentEndFrame)
+        && entry.segmentStartFrame >= 0 && entry.segmentEndFrame > entry.segmentStartFrame),
+    ));
 
   const args: string[] = ['-y']; // overwrite output
 
@@ -415,7 +485,15 @@ export function buildFfmpegArgs(
 
   // Register inputs in clip order so indices are deterministic.
   for (const clip of videoClips) {
-    const bakedEntry = bakedByClipId.get(clip.id);
+    // Register exactly the stills the graph will consume: every valid
+    // segment still, or the single bake otherwise -- never orphan
+    // inputs for entries the title branch will not use.
+    const segmentEntries = segmentEntriesOf(clip);
+    if (segmentEntries.length > 0) {
+      for (const entry of segmentEntries) inputIndexForStill(entry.path);
+      continue;
+    }
+    const bakedEntry = staticBakedEntryOf(clip);
     if (bakedEntry) {
       inputIndexForStill(bakedEntry.path);
       continue;
@@ -566,7 +644,7 @@ export function buildFfmpegArgs(
       // fallback styling — it is skipped rather than failing the export, and
       // the skip is reported so it can never be a silent drop.
       if (clip.type === 'shape') {
-        const bakedPath = bakedByClipId.get(clip.id)?.path;
+        const bakedPath = bakedEntriesByClipId.get(clip.id)?.[0]?.path;
         if (!bakedPath) {
           warnings?.push(
             `Shape clip "${clip.label ?? clip.id}" (${clip.shapeKind ?? 'shape'}) was left out of the render: `
@@ -629,7 +707,76 @@ export function buildFfmpegArgs(
       // Advanced titles composite from their baked full-canvas RGBA (#525/
       // #529): footage overlays a band with knocked-out glyphs; inverted
       // difference-blends a white silhouette. Fades ride alpha on the bake.
-      const bakedEntry = bakedByClipId.get(clip.id);
+      const segmentEntries = segmentEntriesOf(clip);
+      if (segmentEntries.length > 0) {
+        // Segment bake: one looping still per constant-state segment,
+        // each overlaid only inside its enable window (absolute segment
+        // frames minus the range start, so ranged exports stay aligned
+        // even when the range trims the clip's head). No preset warning
+        // and no animated-size warp: each
+        // raster was drawn at its segment sample frame's true size and
+        // preset state (the size factor is part of the segment state),
+        // so the peak-bake perspective warp must not compose on top.
+        // Opacity and fades ride every segment chain on the timeline
+        // clock, exactly as on the single bake below, so the visible
+        // segment at time t carries the correct fade/opacity at t.
+        // Fades keep their ORIGINAL endpoints (absolute coverage from
+        // the segment windows, which tile the clip) minus the range
+        // start, so a ranged export never restarts a fade that the
+        // range trimmed into. A fade partially elapsed at the range
+        // start cannot use a negative st (FFmpeg rejects it), so its
+        // timestamps shift by the elapsed span, the fade runs from 0,
+        // and they shift back for overlay sync.
+        const coverageStart = Math.min(...segmentEntries.map((entry) => entry.segmentStartFrame));
+        const coverageEnd = Math.max(...segmentEntries.map((entry) => entry.segmentEndFrame));
+        const segmentFade = (kind: 'in' | 'out', fadeStartAbs: number, fadeFrames: number): string => {
+          const fadeEndAbs = fadeStartAbs + fadeFrames;
+          if (fadeEndAbs <= rangeStart || fadeStartAbs >= rangeStart + total) return '';
+          if (fadeStartAbs >= rangeStart) {
+            return `,fade=t=${kind}:st=${((fadeStartAbs - rangeStart) / fps).toFixed(4)}:d=${(fadeFrames / fps).toFixed(4)}:alpha=1`;
+          }
+          const elapsedSec = ((rangeStart - fadeStartAbs) / fps).toFixed(6);
+          return `,setpts=PTS+${elapsedSec}/TB,fade=t=${kind}:st=0:d=${(fadeFrames / fps).toFixed(4)}:alpha=1,setpts=PTS-${elapsedSec}/TB`;
+        };
+        for (const entry of segmentEntries) {
+          const segmentOut = `[vt${titleIndex}]`;
+          // Half-frame-shifted window: between() includes both ends and
+          // rounded bounds can move past their frame, so adjacent
+          // segments could double-show or gap at a boundary. Shifting
+          // both bounds by half a frame makes the predicate implement
+          // [segmentStartFrame, segmentEndFrame) exactly on frame
+          // timestamps, with margin far above the 6-decimal rounding.
+          const segStartSec = ((entry.segmentStartFrame - rangeStart - 0.5) / fps).toFixed(6);
+          const segEndSec = ((entry.segmentEndFrame - rangeStart - 0.5) / fps).toFixed(6);
+          const segmentInputIdx = inputIndexByPath.get(entry.path)!;
+          let segmentChain = `[${segmentInputIdx}:v]format=rgba`;
+          if (clip.opacity !== undefined && clip.opacity !== 1) {
+            segmentChain += `,colorchannelmixer=aa=${Math.min(1, Math.max(0, clip.opacity)).toFixed(4)}`;
+          }
+          if (clip.fadeInFrames && clip.fadeInFrames > 0) {
+            segmentChain += segmentFade('in', coverageStart, clip.fadeInFrames);
+          }
+          if (clip.fadeOutFrames && clip.fadeOutFrames > 0) {
+            segmentChain += segmentFade('out', coverageEnd - clip.fadeOutFrames, clip.fadeOutFrames);
+          }
+          const segmentLabel = `[bk${titleIndex}]`;
+          filters.push(`${segmentChain}${segmentLabel}`);
+          filters.push(
+            `${currentVideo}${segmentLabel}overlay=eof_action=pass`
+            + `:enable='between(t,${segStartSec},${segEndSec})'${segmentOut}`,
+          );
+          currentVideo = segmentOut;
+          titleIndex += 1;
+        }
+        continue;
+      }
+      // Static fallback: the first entry that is NOT a valid segment
+      // (no window, or a malformed window that validSegmentEntriesOf
+      // rejects and the segment branch above therefore never consumed).
+      // A valid segment entry must never be reused here: its raster is
+      // sampled in an entrance state (popIn frame 0 is invisible).
+      // Inverted titles never segment, so their first entry is static.
+      const bakedEntry = staticBakedEntryOf(clip);
       if (bakedEntry) {
         pushTextAnimationWarning(warnings, clip);
         const bakedPath = bakedEntry.path;

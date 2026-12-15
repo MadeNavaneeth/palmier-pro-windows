@@ -23,6 +23,7 @@ import {
 import type { Clip, Project } from '../../shared/types/project';
 import { BLEND_MODES, FFMPEG_BLEND_MODES, type BlendMode } from '../../shared/types/blend-mode';
 import { buildFfmpegArgs, videoCodecArgs } from './export-args';
+import { titleTextAnimationExportSegments } from '../../shared/editor/title';
 
 const execFileAsync = promisify(execFile);
 
@@ -769,6 +770,372 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(warnings[0]).toMatch(/Baked animated card/);
     expect(warnings[0]).toMatch(/"wordReveal" text animation preset/);
   });
+
+  it('plays a popIn preset from segment bakes with per-segment enable windows', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Segmented card',
+        startFrame: 30,
+        durationFrames: 30,
+        text: 'Pop in',
+        textAnimationPreset: 'popIn',
+      }],
+    );
+    // Hand-planned popIn segments (ramp frames 0..5, then settled), so the
+    // window assertions below do not just restate the planner. Entry
+    // windows are absolute timeline frames: clip start 30 + relative.
+    const windows: Array<[number, number]> = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 30]];
+    const warnings: string[] = [];
+    const args = build(project, {
+      bakedTitles: windows.map(([relStart, relEnd], i) => ({
+        clipId: 'clip-0',
+        path: `C:/baked/seg${i}.png`,
+        segmentStartFrame: 30 + relStart,
+        segmentEndFrame: 30 + relEnd,
+      })),
+    }, warnings);
+    expect(warnings).toEqual([]);
+    expect(args.some((arg) => arg.includes('drawtext'))).toBe(false);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    expect(graph.split('overlay=eof_action=pass')).toHaveLength(8); // 7 overlays
+    // Clip starts at frame 30 (1s @30fps): segment windows ride that clock.
+    // Bounds are half-frame-shifted so the inclusive between() implements
+    // [start, end) exactly on frame timestamps: segment [30,31) enables
+    // frame 30 (t=1.0) but not frame 31 (t=1.0333...).
+    expect(graph).toContain(":enable='between(t,0.983333,1.016667)'");
+    expect(graph).toContain(":enable='between(t,1.150000,1.183333)'");
+    expect(graph).toContain(":enable='between(t,1.183333,1.983333)'");
+    // Every segment PNG is its own looping still input.
+    for (let i = 0; i < windows.length; i += 1) {
+      const at = args.indexOf(`C:/baked/seg${i}.png`);
+      expect(at).toBeGreaterThan(0);
+      expect(args[at - 3]).toBe('-loop');
+      expect(args[at - 2]).toBe('1');
+      expect(args[at - 1]).toBe('-i');
+    }
+  });
+
+  it('plays per-word presets from planner segments (windows follow evaluator states)', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Word card',
+        startFrame: 0,
+        durationFrames: 90,
+        text: 'ONE TWO THREE',
+        textAnimationPreset: 'wordReveal',
+      }],
+    );
+    const clip = project.timeline.clips[0] as Clip;
+    const segments = titleTextAnimationExportSegments(clip)!;
+    expect(segments.length).toBeGreaterThan(1);
+    expect(segments.length).toBeLessThan(90); // constant-state runs merged
+    const warnings: string[] = [];
+    const args = build(project, {
+      bakedTitles: segments.map((seg, i) => ({
+        clipId: 'clip-0',
+        path: `C:/baked/word-seg${i}.png`,
+        segmentStartFrame: clip.startFrame + seg.startFrame,
+        segmentEndFrame: clip.startFrame + seg.endFrame,
+      })),
+    }, warnings);
+    expect(warnings).toEqual([]);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    expect(graph.split('overlay=eof_action=pass')).toHaveLength(segments.length + 1);
+    for (const seg of segments) {
+      const win = `between(t,${((clip.startFrame + seg.startFrame - 0.5) / 30).toFixed(6)},${((clip.startFrame + seg.endFrame - 0.5) / 30).toFixed(6)})`;
+      expect(graph).toContain(win);
+    }
+    expect(graph).not.toContain('drawtext');
+  });
+
+  it('rides opacity and timeline-clocked fades on every segment chain', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 30,
+        durationFrames: 60,
+        text: 'Faded',
+        opacity: 0.5,
+        fadeInFrames: 15,
+        fadeOutFrames: 30,
+        textAnimationPreset: 'popIn',
+      }],
+    );
+    const warnings: string[] = [];
+    const args = build(project, {
+      bakedTitles: [
+        { clipId: 'clip-0', path: 'C:/baked/ramp.png', segmentStartFrame: 30, segmentEndFrame: 60 },
+        { clipId: 'clip-0', path: 'C:/baked/settled.png', segmentStartFrame: 60, segmentEndFrame: 90 },
+      ],
+    }, warnings);
+    expect(warnings).toEqual([]);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    // Fade stages use the clip's timeline position (start 1s, out at 2s),
+    // repeated identically per segment so the visible segment at t
+    // carries the fade alpha for t.
+    expect(graph.split('fade=t=in:st=1.0000:d=0.5000:alpha=1')).toHaveLength(3);
+    expect(graph.split('fade=t=out:st=2.0000:d=1.0000:alpha=1')).toHaveLength(3);
+    expect(graph.split('colorchannelmixer=aa=0.5000')).toHaveLength(3);
+  });
+
+  it('does not run the peak-bake warp on segment entries (animated size rides the segment state)', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Grows',
+        textAnimationPreset: 'popIn',
+        motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+      }],
+    );
+    const clip = project.timeline.clips[0] as Clip;
+    const segments = titleTextAnimationExportSegments(clip)!;
+    // Size factor moves every frame, so every segment is a single frame.
+    expect(segments.every((seg) => seg.endFrame - seg.startFrame === 1)).toBe(true);
+    const warnings: string[] = [];
+    const args = build(project, {
+      bakedTitles: segments.map((seg, i) => ({
+        clipId: 'clip-0',
+        path: `C:/baked/grow-seg${i}.png`,
+        segmentStartFrame: clip.startFrame + seg.startFrame,
+        segmentEndFrame: clip.startFrame + seg.endFrame,
+      })),
+    }, warnings);
+    expect(warnings).toEqual([]);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    expect(graph).not.toContain('perspective=');
+    expect(graph).not.toContain('fps=30');
+    expect(graph.split('overlay=eof_action=pass')).toHaveLength(segments.length + 1);
+  });
+
+  it('keeps inverted preset titles on the single bake with a loss report (no segment windows)', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Inverted card',
+        startFrame: 30,
+        durationFrames: 30,
+        text: 'Invert',
+        titleFillMode: 'inverted',
+        textAnimationPreset: 'popIn',
+      }],
+    );
+    const warnings: string[] = [];
+    const args = build(project, {
+      bakedTitles: [
+        { clipId: 'clip-0', path: 'C:/baked/inv0.png', segmentStartFrame: 30, segmentEndFrame: 31 },
+        { clipId: 'clip-0', path: 'C:/baked/inv1.png', segmentStartFrame: 31, segmentEndFrame: 60 },
+      ],
+    }, warnings);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    expect(graph).toContain('blend=all_mode=difference');
+    expect(graph).not.toContain('between(t,1.0000,1.0333)');
+    // Only the first (single-bake) still is registered; the second segment
+    // entry is not consumed by an inverted blend chain.
+    expect(args).toContain('C:/baked/inv0.png');
+    expect(args).not.toContain('C:/baked/inv1.png');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/Inverted card/);
+    expect(warnings[0]).toMatch(/"popIn" text animation preset/);
+  });
+
+  it('falls back to the single static bake (with loss report) for malformed segment entries', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Broken segments',
+        startFrame: 0,
+        durationFrames: 30,
+        text: 'Static',
+        textAnimationPreset: 'slideUp',
+      }],
+    );
+    const warnings: string[] = [];
+    const args = build(project, {
+      bakedTitles: [{ clipId: 'clip-0', path: 'C:/baked/single.png', segmentStartFrame: 5, segmentEndFrame: 5 }],
+    }, warnings);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    expect(graph).toContain("[1:v]format=rgba[bk0];[0:v][bk0]overlay=eof_action=pass:enable='between(t,0.0000,1.0000)'[vt0]");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/"slideUp" text animation preset/);
+    // The malformed-window entry is a supplied static raster (never
+    // consumable as a segment), so the static fallback uses it rather
+    // than dropping to drawtext.
+  });
+
+  it('keeps absolute segment windows aligned in a ranged export that trims the clip head', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Ranged card',
+        startFrame: 30,
+        durationFrames: 60,
+        text: 'Ranged',
+        textAnimationPreset: 'popIn',
+      }],
+    );
+    const clip = project.timeline.clips[0] as Clip;
+    const segments = titleTextAnimationExportSegments(clip)!;
+    const warnings: string[] = [];
+    // Range starts at absolute frame 35, five frames into the clip.
+    const args = buildFfmpegArgs(
+      project,
+      {
+        outputPath: 'out.mp4',
+        format: 'mp4',
+        quality: 'normal',
+        range: { start: 35, end: 75 },
+        bakedTitles: segments.map((seg, i) => ({
+          clipId: 'clip-0',
+          path: `C:/baked/range-seg${i}.png`,
+          segmentStartFrame: clip.startFrame + seg.startFrame,
+          segmentEndFrame: clip.startFrame + seg.endFrame,
+        })),
+      },
+      1920,
+      1080,
+      30,
+      40,
+      warnings,
+    );
+    expect(warnings).toEqual([]);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    // Absolute frame 35 is output t=0; the segment starting there shows
+    // first, and the settled segment ([36, 90) absolute) starts at 1/30.
+    // Bounds are half-frame-shifted (see the popIn segment test).
+    expect(graph).toContain(":enable='between(t,-0.016667,0.016667)'");
+    expect(graph).toContain(":enable='between(t,0.016667,1.816667)'");
+    // Pre-range segments map to negative windows and can never show.
+    expect(graph).toContain(":enable='between(t,-0.183333,-0.150000)'");
+  });
+
+  it('keeps original fade endpoints in ranged segment chains (partial fade shifts pts)', () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'Ranged fades',
+        startFrame: 30,
+        durationFrames: 60,
+        text: 'Fades',
+        fadeInFrames: 30,
+        fadeOutFrames: 30,
+        textAnimationPreset: 'popIn',
+      }],
+    );
+    const warnings: string[] = [];
+    // Range [35, 75) cuts both fades' original intervals: fade-in
+    // [30,60) is 5 frames elapsed at output t=0; fade-out starts at
+    // absolute 60, i.e. output frame 25.
+    const args = buildFfmpegArgs(
+      project,
+      {
+        outputPath: 'out.mp4',
+        format: 'mp4',
+        quality: 'normal',
+        range: { start: 35, end: 75 },
+        bakedTitles: [
+          { clipId: 'clip-0', path: 'C:/baked/fade0.png', segmentStartFrame: 30, segmentEndFrame: 60 },
+          { clipId: 'clip-0', path: 'C:/baked/fade1.png', segmentStartFrame: 60, segmentEndFrame: 90 },
+        ],
+      },
+      1920,
+      1080,
+      30,
+      40,
+      warnings,
+    );
+    expect(warnings).toEqual([]);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    // Partial fade-in: FFmpeg rejects negative st, so pts shift by the
+    // elapsed 5 frames (0.166667s), fade from 0, shift back -- present
+    // once per segment chain, never restarted plain at output zero.
+    const shiftedIn = 'setpts=PTS+0.166667/TB,fade=t=in:st=0:d=1.0000:alpha=1,setpts=PTS-0.166667/TB';
+    expect(graph.split(shiftedIn)).toHaveLength(3);
+    expect(graph).toContain('fade=t=out:st=0.8333:d=1.0000:alpha=1');
+    expect(graph).not.toContain('fade=t=in:st=0.0000');
+  });
+
+  it('drops segment bakes over the Windows argv budget instead of overflowing the command line', () => {
+    const longPath = (clip: string, i: number): string =>
+      `C:/Users/VideoEditor/AppData/Roaming/palmier-pro-windows/baked-titles/1720000000000-abcdef/${clip}-segment-${i}-padding-padding.png`;
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        label: 'First card',
+        startFrame: 0,
+        durationFrames: 100,
+        text: 'First',
+        textAnimationPreset: 'popIn',
+      }, {
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-1',
+        label: 'Second card',
+        startFrame: 200,
+        durationFrames: 100,
+        text: 'Second',
+        textAnimationPreset: 'popIn',
+      }],
+    );
+    const segmentEntries = (clipId: string, start: number) => Array.from({ length: 100 }, (_, i) => ({
+      clipId,
+      path: longPath(clipId, i),
+      segmentStartFrame: start + i,
+      segmentEndFrame: start + i + 1,
+    }));
+    const warnings: string[] = [];
+    const args = build(project, {
+      bakedTitles: [...segmentEntries('clip-0', 0), ...segmentEntries('clip-1', 200)],
+    }, warnings);
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    // First clip's segments fit the budget and play with windows...
+    expect(graph).toContain(":enable='between(t,-0.016667,0.016667)'");
+    expect(args).toContain(longPath('clip-0', 99));
+    // ...the second clip exceeds the cumulative argv budget, so none of
+    // its segment paths become inputs (a segment raster sampled in an
+    // entrance state must never be reused as the whole-clip fallback --
+    // the delivery panel supplies a complete static bake for dropped
+    // clips) and the preset loss is reported by name on drawtext.
+    expect(args).not.toContain(longPath('clip-1', 0));
+    expect(args).not.toContain(longPath('clip-1', 50));
+    // The dropped clip falls back to drawtext (no baked layer supplied for
+    // it), reported with its clip name and preset.
+    expect(graph).toContain("drawtext=text='Second'");
+    expect(graph).toContain(":enable='between(t,6.6667,10.0000)'");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/Second card/);
+    expect(warnings[0]).toMatch(/"popIn" text animation preset/);
+  });
   it('schedules baked title fades on the timeline clock, not the still clock (#330 review)', () => {
     // A delayed tracking title takes the bake path; its looped PNG keeps
     // timeline pts for the overlay sync, so fade st must offset by the
@@ -1055,6 +1422,104 @@ describe('animated baked title export end to end (real ffmpeg, #539 remainder)',
     }
   }, REAL_PROCESS_TIMEOUT_MS);
 });
+
+describe('preset segment baked title export end to end (real ffmpeg)', { timeout: REAL_PROCESS_TIMEOUT_MS }, () => {
+  let tmpDir = '';
+  let redPath = '';
+  let greenPath = '';
+
+  beforeAll(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-segtitle-export-'));
+    redPath = path.join(tmpDir, 'seg-red.png');
+    greenPath = path.join(tmpDir, 'seg-green.png');
+    // Stand-in segment rasters: solid full-canvas frames, so the segment
+    // shown at a frame is readable directly from its centre pixel.
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1', '-frames:v', '1', redPath,
+    ]);
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=green:s=320x240:d=1', '-frames:v', '1', greenPath,
+    ]);
+  }, REAL_PROCESS_TIMEOUT_MS);
+
+  afterAll(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  async function centerPixel(outputPath: string, frame: number): Promise<[number, number, number]> {
+    const rawPath = path.join(tmpDir, `frame${frame}.rgb`);
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', outputPath,
+      '-vf', `select='eq(n\\,${frame})'`,
+      '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', rawPath,
+    ]);
+    const buf = await fs.readFile(rawPath);
+    const at = ((120 * 320) + 160) * 3;
+    return [buf[at] ?? 0, buf[at + 1] ?? 0, buf[at + 2] ?? 0];
+  }
+
+  it('shows each segment raster only inside its enable window', async () => {
+    const project = projectWithMedia(
+      [],
+      [{
+        type: 'title',
+        assetId: '__title__',
+        id: 'clip-0',
+        startFrame: 30,
+        durationFrames: 60,
+        text: 'Seg',
+        textAnimationPreset: 'popIn',
+      }],
+    );
+    project.settings.width = 320;
+    project.settings.height = 240;
+    const outputPath = path.join(tmpDir, 'segmented.mp4');
+    const warnings: string[] = [];
+    const args = buildFfmpegArgs(
+      project,
+      {
+        outputPath,
+        format: 'mp4',
+        quality: 'draft',
+        bakedTitles: [
+          { clipId: 'clip-0', path: redPath, segmentStartFrame: 30, segmentEndFrame: 60 },
+          { clipId: 'clip-0', path: greenPath, segmentStartFrame: 60, segmentEndFrame: 90 },
+        ],
+      },
+      320,
+      240,
+      30,
+      90,
+      warnings,
+    );
+    expect(warnings).toEqual([]);
+    await execFileAsync('ffmpeg', args);
+    // Frame 15 (t=0.5s) is before the clip window: black canvas.
+    const before = await centerPixel(outputPath, 15);
+    expect(before.every((v) => v < 40)).toBe(true);
+    // Frame 45 (t=1.5s) sits in segment 0's window: red.
+    const red = await centerPixel(outputPath, 45);
+    expect(red[0]).toBeGreaterThan(180);
+    expect(red[1]).toBeLessThan(90);
+    // Frame 75 (t=2.5s) sits in segment 1's window: green replaces red.
+    const green = await centerPixel(outputPath, 75);
+    expect(green[1]).toBeGreaterThan(110);
+    expect(green[0]).toBeLessThan(110);
+    // Half-open boundaries: frame 29 is still before segment 0, frame 30
+    // is its first frame; frame 59 is segment 0's last, frame 60 flips
+    // to segment 1 (no shared-boundary double-show).
+    const at29 = await centerPixel(outputPath, 29);
+    expect(at29.every((v) => v < 40)).toBe(true);
+    const at30 = await centerPixel(outputPath, 30);
+    expect(at30[0]).toBeGreaterThan(180);
+    const at59 = await centerPixel(outputPath, 59);
+    expect(at59[0]).toBeGreaterThan(180);
+    const at60 = await centerPixel(outputPath, 60);
+    expect(at60[1]).toBeGreaterThan(110);
+    expect(at60[0]).toBeLessThan(110);
+  }, REAL_PROCESS_TIMEOUT_MS);
+});
+
 describe('clarity export end to end (real ffmpeg)', { timeout: REAL_PROCESS_TIMEOUT_MS }, () => {
   let tmpDir = '';
   let sourcePath = '';
@@ -1150,6 +1615,8 @@ function build(
     bakeHeight?: number;
     bakePadLeft?: number;
     bakePadTop?: number;
+    segmentStartFrame?: number;
+    segmentEndFrame?: number;
   }> },
   warnings?: string[],
 ): string[] {

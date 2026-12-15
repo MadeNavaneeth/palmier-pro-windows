@@ -30,7 +30,7 @@ import { createEmptyProject } from '../../shared/types/project';
 import type { Clip, Project, Timeline, Track } from '../../shared/types/project';
 import { hasShapeContent } from '../../shared/editor/shape';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
-import { isAdvancedTitle } from '../../shared/editor/title';
+import { isAdvancedTitle, titleTextAnimationExportSegments } from '../../shared/editor/title';
 import { buildFfmpegArgs } from '../../main/media/export-args';
 import { bakeExportLayers, collectBakeCandidates, type BakeCandidates } from './ExportDialog';
 
@@ -42,7 +42,7 @@ const PROJECT_HEIGHT = 240;
 // ─── Stubs ───────────────────────────────────────────────────────────────────
 
 /** One `fillText` call: the baked title's drawn position on the canvas. */
-let drawnText: Array<{ text: string; x: number; y: number }> = [];
+let drawnText: Array<{ text: string; x: number; y: number; alpha: number }> = [];
 /** Font strings in force at each fillText (the baked size). */
 let drawnFonts: string[] = [];
 
@@ -63,13 +63,14 @@ class FakeContext {
   clearRect(): void {}
   fillRect(): void {}
   fillText(text: string, x: number, y: number): void {
-    drawnText.push({ text, x, y });
+    drawnText.push({ text, x, y, alpha: this.globalAlpha });
     drawnFonts.push(this.font);
   }
   strokeText(): void {}
   drawImage(): void {}
   transform(): void {}
   translate(): void {}
+  scale(): void {}
   beginPath(): void {}
   rect(): void {}
   ellipse(): void {}
@@ -572,3 +573,164 @@ describe('export bake sweep at one level of nesting', () => {
     expect(bakeCalls[0]!.canvasSizes).toEqual([[PROJECT_WIDTH, PROJECT_HEIGHT], [200, 120]]);
   });
 });
+
+// ─── Preset segment bakes ────────────────────────────────────────────────────
+
+describe('export bake sweep for text animation presets', () => {
+  it('segment-bakes a plain popIn title the static bake gate would never take', async () => {
+    const project = baseProject();
+    const title = plainTitle('pop-title', 'Pop', { textAnimationPreset: 'popIn', startFrame: 30 });
+    project.timeline.clips.push(title);
+    // Preset alone is not advanced (#182 gate preserved): the segment
+    // planner is what makes this clip a bake candidate.
+    expect(isAdvancedTitle(title)).toBe(false);
+    expect(ids(collectBakeCandidates(project).titles)).toEqual(['pop-title']);
+
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    expect(bakeCalls[0]!.clipIds).toEqual(Array(7).fill('pop-title'));
+    expect(result!.bakedTitles).toHaveLength(7);
+    // Windows are absolute timeline frames (clip starts at 30).
+    expect(result!.bakedTitles.map((e) => [e.segmentStartFrame, e.segmentEndFrame])).toEqual([
+      [30, 31], [31, 32], [32, 33], [33, 34], [34, 35], [35, 36], [36, 60],
+    ]);
+    for (const entry of result!.bakedTitles) {
+      expect(entry.clipId).toBe('pop-title');
+      expect('bakeTextScale' in entry).toBe(false);
+    }
+    expect(drawnText.length).toBeGreaterThan(0);
+  });
+
+  it('segment-bakes per-word presets at the planner windows', async () => {
+    const project = baseProject();
+    const title = plainTitle('word-title', 'ONE TWO', {
+      textAnimationPreset: 'wordReveal',
+      durationFrames: 90,
+      outPoint: 90,
+    });
+    project.timeline.clips.push(title);
+    const expected = titleTextAnimationExportSegments(title)!;
+    expect(expected.length).toBeGreaterThan(1);
+
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    expect(result!.bakedTitles.map((e) => [e.segmentStartFrame, e.segmentEndFrame]))
+      .toEqual(expected.map((s) => [s.startFrame, s.endFrame]));
+    expect(bakeCalls[0]!.clipIds).toEqual(expected.map(() => 'word-title'));
+  });
+
+  it('keeps inverted and footage per-word presets on the single static bake', async () => {
+    const project = baseProject();
+    project.timeline.clips.push(
+      advancedTitle('inv-title', 'Invert', { titleFillMode: 'inverted', textAnimationPreset: 'popIn' }),
+      advancedTitle('foot-title', 'Reveal', { textAnimationPreset: 'wordReveal' }),
+    );
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    // Both are advanced candidates, but neither gets segment files: the
+    // planner declines inverted fill outright and footage per-word glyphs
+    // stay whole-line in drawTitle, so export keeps the single bake and
+    // its preset loss report.
+    expect(result!.bakedTitles).toEqual([
+      { clipId: 'inv-title', path: `${BAKE_DIR}/inv-title.png` },
+      { clipId: 'foot-title', path: `${BAKE_DIR}/foot-title.png` },
+    ]);
+  });
+
+  it('neutralizes clip opacity in the single static bake (the graph applies it once)', async () => {
+    const project = baseProject();
+    // Solid draw (not footage): the footage branch forces glyph-erasure
+    // alpha to 1 regardless of clip.opacity, so it would not catch the
+    // neutralized-opacity regression; tracking keeps the title advanced.
+    project.timeline.clips.push(advancedTitle('faded', 'Faded', { titleFillMode: undefined, titleTracking: 1, opacity: 0.5 }));
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    expect(result!.bakedTitles).toHaveLength(1);
+    // drawTitle receives opacity 1: baking clip.opacity into the PNG alpha
+    // and then applying colorchannelmixer in the graph would square it.
+    expect(drawnText.length).toBeGreaterThan(0);
+    expect(drawnText.every((entry) => entry.alpha === 1)).toBe(true);
+  });
+
+  it('rejects a shared segment plan when another occurrence of the same id cannot be planned', async () => {
+    const project = baseProject();
+    // Same leaf id resolves twice: A is plannable, B exceeds the segment cap.
+    project.timeline.clips.push(
+      plainTitle('shared-id', 'Short', { startFrame: 0, textAnimationPreset: 'popIn', durationFrames: 30, outPoint: 30 }),
+      plainTitle('shared-id', 'Long', {
+        startFrame: 100,
+        textAnimationPreset: 'popIn',
+        textAnimationPerWordFrames: 500,
+        durationFrames: 600,
+        outPoint: 600,
+      }),
+    );
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    // No shared plan: the plannable occurrence is not segment-baked with
+    // windows that would be stamped onto the unplannable occurrence too.
+    expect(result!.bakedTitles).toEqual([]);
+  });
+
+  it('does not candidate a preset title whose segment plan exceeds the cap', async () => {
+    const project = baseProject();
+    project.timeline.clips.push(plainTitle('huge-title', 'Huge', {
+      textAnimationPreset: 'popIn',
+      textAnimationPerWordFrames: 500,
+      durationFrames: 600,
+      outPoint: 600,
+    }));
+    expect(collectBakeCandidates(project).titles).toEqual([]);
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    expect(result).toBeUndefined();
+    expect(bakeCalls).toEqual([]);
+  });
+
+  it('bakes preset + animated size at true per-segment sizes, with no peak warp meta', async () => {
+    const project = baseProject();
+    const title = plainTitle('grow-title', 'Grow', {
+      textAnimationPreset: 'popIn',
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    });
+    project.timeline.clips.push(title);
+    const expected = titleTextAnimationExportSegments(title)!;
+    // Size factor moves every frame, so segments are single-frame.
+    expect(expected.every((s) => s.endFrame - s.startFrame === 1)).toBe(true);
+
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    expect(result!.bakedTitles).toHaveLength(expected.length);
+    for (const entry of result!.bakedTitles) {
+      expect('bakeTextScale' in entry).toBe(false);
+      expect(entry.segmentEndFrame! - entry.segmentStartFrame!).toBe(1);
+    }
+    // Each segment raster was drawn at its own size factor.
+    expect(new Set(drawnFonts).size).toBeGreaterThan(1);
+
+    const warnings: string[] = [];
+    const args = buildFfmpegArgs(
+      project,
+      {
+        outputPath: 'out.mp4',
+        format: 'mp4',
+        quality: 'draft',
+        bakedTitles: result!.bakedTitles,
+      },
+      PROJECT_WIDTH,
+      PROJECT_HEIGHT,
+      30,
+      30,
+      warnings,
+    );
+    const graph = args[args.indexOf('-filter_complex') + 1]!;
+    expect(graph).not.toContain('perspective=');
+    expect(warnings).toEqual([]);
+  });
+
+  it('aborts before persisting when cancelled during segment baking', async () => {
+    const project = baseProject();
+    project.timeline.clips.push(plainTitle('cancel-title', 'Cancel', { textAnimationPreset: 'popIn' }));
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT, {
+      isCancelled: () => true,
+    });
+    // No bake IPC call, so no temp dir exists for a cancelled export to
+    // clean up and handleExport never starts the render.
+    expect(result).toBeUndefined();
+    expect(bakeCalls).toEqual([]);
+  });
+});
+

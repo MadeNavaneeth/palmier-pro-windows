@@ -630,7 +630,8 @@ function reportUnsupportedProperties(clip: Clip, unsupported: string[]): void {
     if (hasTitleShadow(clip)) lost.push('drop shadow');
     // Text animation presets evaluate per frame upstream; this exporter
     // emits one static title, so the preset is reported, never dropped
-    // silently (FFmpeg export warns the same way).
+    // silently. (Delivery-panel FFmpeg export segment-bakes eligible
+    // presets; this static FCPXML route still cannot.)
     if (hasTitleTextAnimation(clip)) lost.push('text animation preset');
     if (clip.titleStrokeWidth && clip.titleStrokeWidth > 0 && clip.titleStrokeColor) {
       lost.push('text outline');
