@@ -28,11 +28,11 @@ Measured on the current `main` build (Windows 11, RTX 3070 Ti Laptop, wgpu 31, r
 
 | Workload | Result |
 |---|---|
-| GPU compositor, 1920×1080 — 1 layer | **median 5.61 ms and 5.79 ms / frame** (two runs) |
-| GPU compositor, 1920×1080 — 6 layers | **median 13.69 ms and 14.08 ms / frame** (two runs) |
+| GPU compositor, 1920×1080 canvas — 1 layer (1280×720) | **median 5.61 ms and 5.79 ms / frame** (two runs) |
+| GPU compositor, 1920×1080 canvas — 6 layers (1280×720 each) | **median 13.69 ms and 14.08 ms / frame** (two runs) |
 | 60 fps frame budget | 16.7 ms — both fit |
 
-Each number is a run median from the built-in benchmark (which also reports its own per-run p25/p75 over 12 batch medians); the two values per row are two consecutive runs. Compositing runs off the main thread with async readback, so the UI event loop stays free during a composite.
+The benchmark composites 1280×720 layers on a 1920×1080 canvas; each layer pass is scissored to its bounds, so these are not full-canvas layer costs. Each number is a run median from the built-in benchmark (which also reports its own per-run p25/p75 over 12 batch medians); the two values per row are two consecutive runs. Compositing runs off the main thread with async readback, so the UI event loop stays free during a composite.
 
 Reproduce the compositor benchmark:
 
@@ -54,7 +54,7 @@ Code quality gates: **4,537 tests across 365 Vitest files** (`npm test`), TypeSc
 | GPU compositor | Rust + wgpu 31 (napi-rs native addon) |
 | Video decode/encode | FFmpeg (external process) |
 | AI agent (BYOK) | Provider-agnostic agent layer over the command surface |
-| MCP server | @modelcontextprotocol/sdk — loopback HTTP endpoint (stateless) |
+| MCP server | @modelcontextprotocol/server + @modelcontextprotocol/node — loopback HTTP endpoint (stateless) |
 | State | Zustand (renderer), shared `EditorController` (renderer + main) |
 | Persistence | `.vproj` project files (atomic writes); autosave writes a separate recovery snapshot |
 
