@@ -500,6 +500,14 @@ export function registerExportHandlers(
   resolve: (sender: SessionSender) => ExportRequestContext | null,
 ): void {
   const exporter = getExporter();
+  // Bake dirs this process created, keyed by resolved absolute path ->
+  // owning session id. export:bake-titles records here; discard may
+  // only remove a dir its own session created (a compromised renderer
+  // must not delete another session's in-flight bake, or the shared
+  // root). Entries are dropped on discard; dirs from a restarted
+  // process are not in the map and are refused (orphan cleanup is a
+  // startup concern, not an IPC decision).
+  const bakeDirOwners = new Map<string, string>();
 
   ipcMain.handle('export:history', () => {
     return { success: true, history: loadExportHistory() };
@@ -508,7 +516,7 @@ export function registerExportHandlers(
   // Renderer-baked advanced title layers (#525/#529): the renderer draws
   // each clip with the shared title renderer and ships PNG bytes; main only
   // persists them to a per-export directory it reports back for cleanup.
-  ipcMain.handle('export:bake-titles', async (_event, payload: unknown) => {
+  ipcMain.handle('export:bake-titles', async (event, payload: unknown) => {
     const files = (payload as { files?: unknown } | null)?.files;
     // Segment bakes send one file per constant-state segment, so the
     // cap covers many segments of one title, not just many titles.
@@ -542,13 +550,15 @@ export function registerExportHandlers(
         do {
           seen += 1;
           fileName = seen === 1 ? `${safeName}.png` : `${safeName}-${seen}.png`;
-        } while (usedFileNames.has(fileName));
+        } while (usedFileNames.has(fileName.toLowerCase()));
         usedNames.set(safeName, seen);
-        usedFileNames.add(fileName);
+        usedFileNames.add(fileName.toLowerCase());
         const filePath = path.join(dir, fileName);
         await fs.writeFile(filePath, Buffer.from(file.bytes));
         paths.push(filePath);
       }
+      const bakeCtx = resolve(event.sender);
+      bakeDirOwners.set(path.resolve(dir), bakeCtx?.sessionId ?? '');
       return { success: true, dir, paths };
     } catch (err: unknown) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -559,16 +569,22 @@ export function registerExportHandlers(
   // started: the renderer owns cancellation during rasterization (no
   // export job exists yet), so it asks main to remove the temp dir it
   // no longer needs. The path must stay inside the bake-titles root.
-  ipcMain.handle('export:discard-baked', async (_event, payload: unknown) => {
+  ipcMain.handle('export:discard-baked', async (event, payload: unknown) => {
     const dir = (payload as { dir?: unknown } | null)?.dir;
     if (typeof dir !== 'string' || dir.length === 0) {
       return { success: false, error: 'Invalid bake directory.' };
     }
     const root = path.resolve(app.getPath('userData'), 'baked-titles');
     const resolved = path.resolve(dir);
-    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    // The root itself is never discardable, and only the session that
+    // created a bake dir may discard it (ownership recorded at bake
+    // time; unrecorded dirs from prior processes are refused here).
+    const discardCtx = resolve(event.sender);
+    if (resolved === root || !resolved.startsWith(root + path.sep)
+      || !discardCtx || bakeDirOwners.get(resolved) !== discardCtx.sessionId) {
       return { success: false, error: 'Invalid bake directory.' };
     }
+    bakeDirOwners.delete(resolved);
     try {
       await fs.rm(resolved, { recursive: true, force: true });
       return { success: true };

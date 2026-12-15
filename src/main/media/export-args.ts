@@ -442,6 +442,17 @@ export function buildFfmpegArgs(
     }
   }
   const segmentEntriesOf = (clip: Clip): SegmentEntry[] => budgetedSegmentEntriesByClipId.get(clip.id) ?? [];
+  // The entry the static fallback branch consumes (see below): inverted
+  // titles take their first entry; others take the first entry that is
+  // not a valid segment window, so registration never consumes a
+  // segment raster the graph then resolves to drawtext.
+  const staticBakedEntryOf = (clip: Clip) => (clip.titleFillMode === 'inverted'
+    ? bakedEntriesByClipId.get(clip.id)?.[0]
+    : (bakedEntriesByClipId.get(clip.id) ?? []).find(
+      (entry) => !(typeof entry.segmentStartFrame === 'number' && Number.isFinite(entry.segmentStartFrame)
+        && typeof entry.segmentEndFrame === 'number' && Number.isFinite(entry.segmentEndFrame)
+        && entry.segmentStartFrame >= 0 && entry.segmentEndFrame > entry.segmentStartFrame),
+    ));
 
   const args: string[] = ['-y']; // overwrite output
 
@@ -482,7 +493,7 @@ export function buildFfmpegArgs(
       for (const entry of segmentEntries) inputIndexForStill(entry.path);
       continue;
     }
-    const bakedEntry = bakedEntriesByClipId.get(clip.id)?.[0];
+    const bakedEntry = staticBakedEntryOf(clip);
     if (bakedEntry) {
       inputIndexForStill(bakedEntry.path);
       continue;
@@ -759,7 +770,13 @@ export function buildFfmpegArgs(
         }
         continue;
       }
-      const bakedEntry = bakedEntriesByClipId.get(clip.id)?.[0];
+      // Static fallback: the first entry that is NOT a valid segment
+      // (no window, or a malformed window that validSegmentEntriesOf
+      // rejects and the segment branch above therefore never consumed).
+      // A valid segment entry must never be reused here: its raster is
+      // sampled in an entrance state (popIn frame 0 is invisible).
+      // Inverted titles never segment, so their first entry is static.
+      const bakedEntry = staticBakedEntryOf(clip);
       if (bakedEntry) {
         pushTextAnimationWarning(warnings, clip);
         const bakedPath = bakedEntry.path;

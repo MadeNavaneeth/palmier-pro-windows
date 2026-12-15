@@ -979,6 +979,9 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     expect(graph).toContain("[1:v]format=rgba[bk0];[0:v][bk0]overlay=eof_action=pass:enable='between(t,0.0000,1.0000)'[vt0]");
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatch(/"slideUp" text animation preset/);
+    // The malformed-window entry is a supplied static raster (never
+    // consumable as a segment), so the static fallback uses it rather
+    // than dropping to drawtext.
   });
 
   it('keeps absolute segment windows aligned in a ranged export that trims the clip head', () => {
@@ -1118,12 +1121,16 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     // First clip's segments fit the budget and play with windows...
     expect(graph).toContain(":enable='between(t,-0.016667,0.016667)'");
     expect(args).toContain(longPath('clip-0', 99));
-    // ...the second clip exceeds the cumulative argv budget, so only
-    // its single static bake is registered (later segment paths never
-    // become inputs) and the preset loss is reported by name.
-    expect(args).toContain(longPath('clip-1', 0));
+    // ...the second clip exceeds the cumulative argv budget, so none of
+    // its segment paths become inputs (a segment raster sampled in an
+    // entrance state must never be reused as the whole-clip fallback --
+    // the delivery panel supplies a complete static bake for dropped
+    // clips) and the preset loss is reported by name on drawtext.
+    expect(args).not.toContain(longPath('clip-1', 0));
     expect(args).not.toContain(longPath('clip-1', 50));
-    // Single-bake window for the dropped clip: its full rebased span.
+    // The dropped clip falls back to drawtext (no baked layer supplied for
+    // it), reported with its clip name and preset.
+    expect(graph).toContain("drawtext=text='Second'");
     expect(graph).toContain(":enable='between(t,6.6667,10.0000)'");
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatch(/Second card/);

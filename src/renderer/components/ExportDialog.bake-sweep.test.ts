@@ -634,6 +634,24 @@ describe('export bake sweep for text animation presets', () => {
     ]);
   });
 
+  it('falls back to one complete static bake when the segment plan drops over budget', async () => {
+    const project = baseProject();
+    project.timeline.clips.push(plainTitle('over-title', 'Over', {
+      textAnimationPreset: 'popIn',
+      textAnimationPerWordFrames: 500,
+      durationFrames: 600,
+      outPoint: 600,
+    }));
+    const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
+    // Not undefined: a complete static (preset-off) bake entry exists, with
+    // no segment window, so export can never reuse an entrance-state
+    // segment raster as the whole-clip fallback.
+    expect(result).toBeDefined();
+    expect(result!.bakedTitles).toHaveLength(1);
+    expect(result!.bakedTitles[0]!.segmentStartFrame).toBeUndefined();
+    expect(result!.bakedTitles[0]!.segmentEndFrame).toBeUndefined();
+  });
+
   it('does not candidate a preset title whose segment plan exceeds the cap', async () => {
     const project = baseProject();
     project.timeline.clips.push(plainTitle('huge-title', 'Huge', {
@@ -642,10 +660,14 @@ describe('export bake sweep for text animation presets', () => {
       durationFrames: 600,
       outPoint: 600,
     }));
-    expect(collectBakeCandidates(project).titles).toEqual([]);
+    // Over the segment cap the title still candidates for ONE complete
+    // static bake (preset-off draw): the segment raster must never be
+    // reused as the whole-clip fallback (entrance frame 0 is invisible).
+    expect(ids(collectBakeCandidates(project).titles)).toEqual(['huge-title']);
     const result = await bakeExportLayers(project, PROJECT_WIDTH, PROJECT_HEIGHT);
-    expect(result).toBeUndefined();
-    expect(bakeCalls).toEqual([]);
+    expect(result).toBeDefined();
+    expect(result!.bakedTitles).toHaveLength(1);
+    expect(result!.bakedTitles[0]!.segmentStartFrame).toBeUndefined();
   });
 
   it('bakes preset + animated size at true per-segment sizes, with no peak warp meta', async () => {
