@@ -26,6 +26,7 @@ import {
 } from '../../shared/editor/shape';
 import { mergeChromaKey, DEFAULT_CHROMA_KEY_COLOR } from '../../shared/editor/chroma-key';
 import {
+  TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT,
   TITLE_VARIATION_ITAL_DEFAULT,
   TITLE_VARIATION_SLNT_DEFAULT,
   TITLE_VARIATION_WDTH_DEFAULT,
@@ -40,6 +41,8 @@ import {
   sanitizeTitleVariationWght,
   titleFootageMatteColor,
   titleShadowOf,
+  titleTextAnimationOf,
+  titleTextAnimationUsesHighlight,
 } from '../../shared/editor/title';
 import {
   COLOR_GRADE_LIMITS,
@@ -129,6 +132,8 @@ import {
   writeTitleShadowEnabled,
   writeTitleShadowOffset,
   writeTitleShadowOpacity,
+  writeTitleTextAnimation,
+  writeTitleTextAnimationHighlightColor,
   writeTitleTilt,
   writeTitleTracking,
   type TitleFillChoice,
@@ -140,6 +145,7 @@ import { wheelsForEditing } from '../lib/color-wheels';
 import { ColorWheels } from './ColorWheels';
 import { hueCurvesForEditing } from '../lib/hue-curves';
 import { HueCurveEditor } from './HueCurveEditor';
+import { TitleAnimationGallery } from './TitleAnimationGallery';
 import { useGradePresetsStore } from '../store/grade-presets';
 import { useActiveLocale, useTranslation } from '../lib/localization';
 import { resolveMessageLocale } from '../../shared/localization/localization';
@@ -452,6 +458,13 @@ export function Inspector() {
              {/* Paired Size keyframes (upstream #535-541's Inspector Size row):
                  one scalar size written to both scale axes as one undo step. */}
             {clip.type === 'title' && <TitleSizeKeyframeControls clipId={clip.id} />}
+
+            {/* Title text animation (upstream #524's TextAnimateTab surface):
+                the CaptionPresetGallery cells plus the per-word highlight
+                color row, each selection one undoable shared-patch write. */}
+            {clip.type === 'title' && (
+              <TitleAnimationControls clipId={clip.id} clip={clip} controller={controller} />
+            )}
 
              {/* Media stages below (grade, effects, chroma, edges) operate on
                  decoded frames. Title, shape, and compound clips use separate
@@ -2022,6 +2035,54 @@ export function TitleTextStyleControls({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * Title text animation (upstream PR #524's TextAnimateTab with the
+ * CaptionPresetGallery surface): Off plus per-line and per-word preset
+ * cells, each a small canvas drawn by the shared `drawTitle` that loops
+ * on hover or while selected and settles on the final frame otherwise.
+ * The picker writes through `lib/title-text-controls.ts` so it rides the
+ * same Agent patch as the headless surfaces (a preset preserves a stored
+ * highlight and per-word frame count; Off clears all animation fields),
+ * and the Highlight color row appears only for per-word presets,
+ * mirroring upstream `usesHighlight`.
+ */
+function TitleAnimationControls({
+  clipId,
+  clip,
+  controller,
+}: {
+  clipId: string;
+  clip: Clip;
+  controller: EditorController;
+}) {
+  const t = useTranslation();
+  if (clip.type !== 'title') return null;
+  const animation = titleTextAnimationOf(clip);
+  const highlight = animation.highlightColor ?? TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT;
+  return (
+    <div className="flex flex-col gap-2 border-t border-white/10 pt-1">
+      <span className="text-2xs text-text-muted uppercase tracking-wide">{t('Animation')}</span>
+      <TitleAnimationGallery
+        selection={animation.preset ?? 'off'}
+        highlight={animation.highlightColor}
+        onSelect={(preset) => writeTitleTextAnimation(controller, clipId, preset)}
+      />
+      {titleTextAnimationUsesHighlight(animation.preset) && (
+        <div className="flex items-center justify-between gap-2">
+          <label className="text-2xs text-text-muted uppercase tracking-wide">{t('Highlight')}</label>
+          <input
+            type="color"
+            value={highlight.slice(0, 7)}
+            onChange={(e) => writeTitleTextAnimationHighlightColor(controller, clipId, e.target.value)}
+            aria-label={t('Title highlight color')}
+            className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
+          />
+        </div>
+      )}
     </div>
   );
 }

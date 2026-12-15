@@ -37,6 +37,10 @@
  *   clamps to 0..100 (default 6 clears). Turning the shadow off
  *   clears only the enabled flag, so re-enabling restores the stored
  *   color, offsets, and blur.
+ * - text animation: routed through the shared Agent patch
+ *   `applyTitleTextAnimationPatch`, so picking a preset preserves a
+ *   stored highlight and per-word frame count, Off clears all three
+ *   fields, and a six-digit highlight keeps the stored alpha byte.
  */
 
 import type { EditorController } from '../../shared/editor/controller';
@@ -49,11 +53,14 @@ import {
   TITLE_TRACKING_MIN,
   applyTitleFillMode,
   applyTitleShadowPatch,
+  applyTitleTextAnimationPatch,
   titleAlignOf,
   titleShadowOf,
+  titleTextAnimationOf,
   type TitleAlign,
   type TitleFontCase,
   type TitleShadowPatchFields,
+  type TitleTextAnimationChoice,
 } from '../../shared/editor/title';
 import type { Clip } from '../../shared/types/project';
 
@@ -353,4 +360,61 @@ export function writeTitleShadowBlur(
   const clean = clampInt(value, TITLE_SHADOW_BLUR_MIN, TITLE_SHADOW_BLUR_MAX);
   if (titleShadowOf(clip).blur === clean) return;
   writeTitleShadow(controller, clipId, 'Title shadow blur', { blur: clean });
+}
+
+/**
+ * Pick a text animation preset (or Off) in one undoable write through
+ * the shared Agent patch. Picking a preset keeps a stored highlight and
+ * per-word frame count, mirroring upstream TextAnimateTab mutating the
+ * existing TextAnimation; Off clears every animation field, matching
+ * the shared patch and the upstream nil-the-whole-value write. Off
+ * with nothing stored, or the already-active preset, makes no call.
+ */
+export function writeTitleTextAnimation(
+  controller: EditorController,
+  clipId: string,
+  animation: TitleTextAnimationChoice,
+): void {
+  const clip = titleClipOf(controller, clipId);
+  if (!clip) return;
+  if (animation === 'off') {
+    if (clip.textAnimationPreset === undefined
+      && clip.textAnimationPerWordFrames === undefined
+      && clip.textAnimationHighlightColor === undefined) return;
+  } else if (titleTextAnimationOf(clip).preset === animation) {
+    return;
+  }
+  controller.applyClipProperties([clipId], 'Title animation', (draft) => {
+    if (draft.type !== 'title') return false;
+    applyTitleTextAnimationPatch(draft, { animation });
+    return true;
+  });
+}
+
+/**
+ * Set the per-word highlight tint from the native color input (six
+ * digits). Six digits preserve a stored alpha byte, like the shadow
+ * color; an absent highlight takes the default's opaque alpha. The
+ * explicit default yellow still stores: upstream keeps
+ * TextAnimation.highlight apart from the default, and an explicit tint
+ * is what makes wordReveal/wordSlide color the active word. Invalid
+ * input, and a repeat of the stored six-digit color, make no call.
+ */
+export function writeTitleTextAnimationHighlightColor(
+  controller: EditorController,
+  clipId: string,
+  color: string,
+): void {
+  const clip = titleClipOf(controller, clipId);
+  if (!clip) return;
+  const rgb = color.trim().toLowerCase();
+  if (!/^#[0-9a-f]{6}$/.test(rgb)) return;
+  const stored = titleTextAnimationOf(clip).highlightColor;
+  if (stored !== undefined && stored.slice(0, 7) === rgb) return;
+  const alpha = stored !== undefined ? stored.slice(7, 9) : 'ff';
+  controller.applyClipProperties([clipId], 'Title highlight color', (draft) => {
+    if (draft.type !== 'title') return false;
+    applyTitleTextAnimationPatch(draft, { highlightColor: rgb + alpha });
+    return true;
+  });
 }

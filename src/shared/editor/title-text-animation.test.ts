@@ -9,6 +9,9 @@
 import { describe, it, expect } from 'vitest';
 import type { Clip } from '../types/project';
 import {
+  TITLE_TEXT_ANIMATION_PER_LINE_PRESETS,
+  TITLE_TEXT_ANIMATION_PER_WORD_PRESETS,
+  TITLE_TEXT_ANIMATION_PRESETS,
   applyTitleTextAnimationPatch,
   evenTitleWordTimings,
   hasTitleTextAnimation,
@@ -20,6 +23,7 @@ import {
   sanitizeTitleTextAnimationPreset,
   textAnimationClipEntry,
   titleTextAnimationOf,
+  titleTextAnimationUsesHighlight,
   titleTextAnimationExportSegments,
   titleTextAnimationStateKey,
   titleTextAnimationWordState,
@@ -323,6 +327,31 @@ describe('stored text-animation fields', () => {
     expect(narrowTitleTextAnimationClip(clip)).toBe(clip);
     expect(titleTextAnimationOf(clip).preset).toBeNull();
     expect(hasTitleTextAnimation(clip)).toBe(false);
+  });
+});
+
+describe('text animation preset groups (upstream perLine/perWord/usesHighlight)', () => {
+  it('partitions every stored preset into per-line and per-word groups', () => {
+    expect(TITLE_TEXT_ANIMATION_PER_LINE_PRESETS).toEqual(['popIn', 'slideUp', 'typewriter']);
+    expect(TITLE_TEXT_ANIMATION_PER_WORD_PRESETS).toEqual([
+      'wordReveal', 'wordSlide', 'highlightPop', 'highlightBlock',
+    ]);
+    expect(TITLE_TEXT_ANIMATION_PRESETS).toEqual([
+      ...TITLE_TEXT_ANIMATION_PER_LINE_PRESETS,
+      ...TITLE_TEXT_ANIMATION_PER_WORD_PRESETS,
+    ]);
+    expect(new Set(TITLE_TEXT_ANIMATION_PRESETS).size).toBe(TITLE_TEXT_ANIMATION_PRESETS.length);
+  });
+
+  it('uses highlight for every per-word preset and none of the per-line or off ones', () => {
+    for (const preset of TITLE_TEXT_ANIMATION_PER_WORD_PRESETS) {
+      expect(titleTextAnimationUsesHighlight(preset)).toBe(true);
+    }
+    for (const preset of TITLE_TEXT_ANIMATION_PER_LINE_PRESETS) {
+      expect(titleTextAnimationUsesHighlight(preset)).toBe(false);
+    }
+    expect(titleTextAnimationUsesHighlight(null)).toBe(false);
+    expect(titleTextAnimationUsesHighlight(undefined)).toBe(false);
   });
 });
 

@@ -827,10 +827,31 @@ export function narrowTitleTrackingShadowClip<T extends TitleTrackingShadowLike 
  * preset as unsupported instead of silently flattening it, and
  * presets alone stay out of isAdvancedTitle (the static bake gate).
  */
-export const TITLE_TEXT_ANIMATION_PRESETS = [
+/** Upstream TextAnimation.Preset.perLine (whole-clip / per-line presets). */
+export const TITLE_TEXT_ANIMATION_PER_LINE_PRESETS = [
   'popIn', 'slideUp', 'typewriter',
+] as const satisfies readonly TitleTextAnimationPreset[];
+
+/** Upstream TextAnimation.Preset.perWord. */
+export const TITLE_TEXT_ANIMATION_PER_WORD_PRESETS = [
   'wordReveal', 'wordSlide', 'highlightPop', 'highlightBlock',
 ] as const satisfies readonly TitleTextAnimationPreset[];
+
+export const TITLE_TEXT_ANIMATION_PRESETS = [
+  ...TITLE_TEXT_ANIMATION_PER_LINE_PRESETS,
+  ...TITLE_TEXT_ANIMATION_PER_WORD_PRESETS,
+] as const satisfies readonly TitleTextAnimationPreset[];
+
+/** Upstream TextAnimation.Preset.usesHighlight (all per-word presets). */
+export function titleTextAnimationUsesHighlight(
+  preset: TitleTextAnimationPreset | null | undefined,
+): boolean {
+  return preset !== null && preset !== undefined
+    && (TITLE_TEXT_ANIMATION_PER_WORD_PRESETS as readonly string[]).includes(preset);
+}
+
+/** A title animation choice including the Agent's 'off' (no stored preset). */
+export type TitleTextAnimationChoice = 'off' | TitleTextAnimationPreset;
 
 /** Upstream TextAnimation.perWordFrames default. */
 export const TITLE_TEXT_ANIMATION_PER_WORD_FRAMES_DEFAULT = 6;
@@ -915,7 +936,7 @@ export interface TitleTextAnimationFields {
  */
 export function applyTitleTextAnimationPatch(
   draft: TitleTextAnimationFields,
-  patch: { animation?: 'off' | TitleTextAnimationPreset; highlightColor?: string },
+  patch: { animation?: TitleTextAnimationChoice; highlightColor?: string },
 ): void {
   if (patch.animation !== undefined) {
     if (patch.animation === 'off') {
