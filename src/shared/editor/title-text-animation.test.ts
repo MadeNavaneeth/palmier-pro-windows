@@ -14,11 +14,13 @@ import {
   hasTitleTextAnimation,
   isAdvancedTitle,
   narrowTitleTextAnimationClip,
+  parseTitleTextAnimationColor,
   sanitizeTitleTextAnimationHighlightColor,
   sanitizeTitleTextAnimationPerWordFrames,
   sanitizeTitleTextAnimationPreset,
   textAnimationClipEntry,
   titleTextAnimationOf,
+  titleTextAnimationExportSegments,
   titleTextAnimationStateKey,
   titleTextAnimationWordState,
   titleTypewriterVisibleText,
@@ -386,3 +388,109 @@ describe('titleTextAnimationStateKey (raster cache signature)', () => {
     expect(isAdvancedTitle(titleClip({ textAnimationPreset: 'wordReveal', textAnimationHighlightColor: '#ff0000ff' }))).toBe(false);
   });
 });
+
+describe('titleTextAnimationExportSegments (segment-bake planner)', () => {
+  function expectContiguousCover(segments: NonNullable<ReturnType<typeof titleTextAnimationExportSegments>>, duration: number): void {
+    expect(segments.length).toBeGreaterThan(0);
+    expect(segments[0]!.startFrame).toBe(0);
+    expect(segments[segments.length - 1]!.endFrame).toBe(duration);
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      expect(seg.sampleFrame).toBe(seg.startFrame);
+      expect(seg.endFrame).toBeGreaterThan(seg.startFrame);
+      if (i > 0) expect(seg.startFrame).toBe(segments[i - 1]!.endFrame);
+    }
+  }
+
+  it('entrance presets segment per ramp frame, then one settled segment', () => {
+    for (const preset of ['popIn', 'slideUp'] as const) {
+      const segments = titleTextAnimationExportSegments(titleClip({ textAnimationPreset: preset }));
+      expect(segments).not.toBeNull();
+      expectContiguousCover(segments!, 90);
+      // Default perWordFrames = 6: frames 0..5 each differ, frame 6 on settles.
+      expect(segments!.slice(0, 6).map((s) => [s.startFrame, s.endFrame])).toEqual([
+        [0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6],
+      ]);
+      expect(segments![6]).toEqual({ startFrame: 6, endFrame: 90, sampleFrame: 6 });
+      expect(segments).toHaveLength(7);
+    }
+  });
+
+  it('typewriter segments keep the visible substring constant inside each segment', () => {
+    const clip = titleClip({ textAnimationPreset: 'typewriter', text: 'Aa Bb Cc', durationFrames: 54 });
+    const segments = titleTextAnimationExportSegments(clip)!;
+    expectContiguousCover(segments, 54);
+    for (const seg of segments) {
+      const sampled = titleTypewriterVisibleText(clip.text!, clip.durationFrames, seg.sampleFrame);
+      for (let rel = seg.startFrame; rel < seg.endFrame; rel += 1) {
+        expect(titleTypewriterVisibleText(clip.text!, clip.durationFrames, rel)).toBe(sampled);
+      }
+    }
+    // Adjacent segments differ (maximal runs, no redundant bakes).
+    for (let i = 1; i < segments.length; i += 1) {
+      const prev = titleTypewriterVisibleText(clip.text!, clip.durationFrames, segments[i - 1]!.sampleFrame);
+      const here = titleTypewriterVisibleText(clip.text!, clip.durationFrames, segments[i]!.sampleFrame);
+      expect(here).not.toBe(prev);
+    }
+  });
+
+  it('per-word presets segment on word-state changes and stay constant within', () => {
+    for (const preset of ['wordReveal', 'wordSlide', 'highlightPop', 'highlightBlock'] as const) {
+      const clip = titleClip({ textAnimationPreset: preset, textAnimationHighlightColor: '#ff0000ff' });
+      const segments = titleTextAnimationExportSegments(clip)!;
+      expectContiguousCover(segments, 90);
+      const anim = titleTextAnimationOf(clip);
+      const base = parseTitleTextAnimationColor(clip.titleColor ?? '#ffffff') ?? { r: 1, g: 1, b: 1, a: 1 };
+      const timings = evenTitleWordTimings(clip.text!, clip.durationFrames);
+      const snapshot = (rel: number): string => timings.map((word, i) => {
+        const st = titleTextAnimationWordState(anim, word, timings[i + 1] ?? null, rel, base);
+        return JSON.stringify(st);
+      }).join(';');
+      for (const seg of segments) {
+        const sampled = snapshot(seg.sampleFrame);
+        for (let rel = seg.startFrame; rel < seg.endFrame; rel += 1) {
+          expect(snapshot(rel)).toBe(sampled);
+        }
+      }
+    }
+  });
+
+  it('declines inverted fill, footage non-entrance presets, and preset-less clips', () => {
+    expect(titleTextAnimationExportSegments(titleClip({ textAnimationPreset: 'popIn', titleFillMode: 'inverted' }))).toBeNull();
+    expect(titleTextAnimationExportSegments(titleClip({ textAnimationPreset: 'wordReveal', titleFillMode: 'footage' }))).toBeNull();
+    expect(titleTextAnimationExportSegments(titleClip({ textAnimationPreset: 'typewriter', titleFillMode: 'footage' }))).toBeNull();
+    // Footage entrances compose in drawTitle's layer path, so they segment.
+    expect(titleTextAnimationExportSegments(titleClip({ textAnimationPreset: 'popIn', titleFillMode: 'footage' }))).not.toBeNull();
+    expect(titleTextAnimationExportSegments(titleClip())).toBeNull();
+    expect(titleTextAnimationExportSegments(titleClip({ textAnimationPreset: 'popIn', text: '' }))).toBeNull();
+    expect(titleTextAnimationExportSegments(titleClip({ textAnimationPreset: 'popIn', durationFrames: 0 }))).toBeNull();
+  });
+
+  it('declines segment runs over the segment cap instead of approximating', () => {
+    const clip = titleClip({
+      textAnimationPreset: 'popIn',
+      textAnimationPerWordFrames: 500,
+      durationFrames: 600,
+    });
+    expect(titleTextAnimationExportSegments(clip)).toBeNull();
+  });
+
+  it('animated text size splits segments while the size factor moves', () => {
+    const clip = titleClip({
+      textAnimationPreset: 'popIn',
+      durationFrames: 90,
+      motionScaleX: [{ frame: 0, value: 1 }, { frame: 30, value: 2 }],
+    });
+    const segments = titleTextAnimationExportSegments(clip)!;
+    expectContiguousCover(segments, 90);
+    // Size factor changes every frame until frame 30, then holds: the
+    // settled tail is one segment, earlier frames are not merged across
+    // size changes, so no segment raster is reused at the wrong size.
+    expect(segments[segments.length - 1]).toEqual({ startFrame: 30, endFrame: 90, sampleFrame: 30 });
+    expect(segments.length).toBeGreaterThan(7);
+    for (const seg of segments) {
+      if (seg.endFrame <= 30) expect(seg.endFrame - seg.startFrame).toBe(1);
+    }
+  });
+});
+

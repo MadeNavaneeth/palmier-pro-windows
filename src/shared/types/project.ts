@@ -255,9 +255,10 @@ export interface Clip {
    * whole-clip entrances popIn/slideUp, typewriter, and per-word
    * wordReveal/wordSlide/highlightPop/highlightBlock. Absent = off, and
    * legacy titles render byte-identically (see titleTextAnimationOf in
-   * shared/editor/title.ts). Preview and the bake-init raster evaluate
-   * the preset per frame; FFmpeg/FCPXML export report it unsupported
-   * because neither route can redraw titles per frame yet.
+   * shared/editor/title.ts). Preview evaluates the preset per frame;
+   * delivery-panel FFmpeg export segment-bakes the constant-state runs
+   * (titleTextAnimationExportSegments), while routes without renderer
+   * bakes and FCPXML export report it unsupported.
    */
   textAnimationPreset?: TitleTextAnimationPreset;
   /** Entrance/per-word ramp length in frames (upstream perWordFrames). Default 6. */
