@@ -74,6 +74,9 @@ import {
   narrowTitleTrackingShadowClip,
   narrowTitleTextAnimationClip,
   sanitizeTitleText,
+  sanitizeTitleTextAnimationHighlightColor,
+  sanitizeTitleTextAnimationPreset,
+  type TitleTextAnimationSelection,
 } from './title';
 import {
   DEFAULT_SHAPE_STYLE,
@@ -3683,7 +3686,13 @@ export class EditorController {  private project: Project;
    */
   addTitleClipsOnNewTrack(
     entries: ReadonlyArray<{ text: string; startFrame: Frame; durationFrames: Frame }>,
+    animation?: TitleTextAnimationSelection,
   ): { trackId: string; clipIds: string[] } {
+    // One animation choice for the whole batch (upstream CaptionTab passes one
+    // TextAnimation into generation); hostile values narrow to absent, so a
+    // bad preset stores nothing rather than a broken field.
+    const preset = sanitizeTitleTextAnimationPreset(animation?.preset);
+    const highlight = sanitizeTitleTextAnimationHighlightColor(animation?.highlightColor);
     const tracks = this.scopedTimeline().tracks;
     const track: Track = {
       id: nanoid(),
@@ -3704,13 +3713,18 @@ export class EditorController {  private project: Project;
     for (const entry of entries) {
       const text = sanitizeTitleText(entry.text);
       if (!text) continue;
-      clips.push(this.createTitleClip(
+      const clip = this.createTitleClip(
         track.id,
         text,
         clampFrame(entry.startFrame),
         clampFrame(entry.durationFrames, 1),
         captionGroupId,
-      ));
+      );
+      if (preset !== undefined) {
+        clip.textAnimationPreset = preset;
+        if (highlight !== undefined) clip.textAnimationHighlightColor = highlight;
+      }
+      clips.push(clip);
     }
     if (clips.length === 0) return { trackId: '', clipIds: [] };
 

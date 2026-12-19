@@ -853,6 +853,16 @@ export function titleTextAnimationUsesHighlight(
 /** A title animation choice including the Agent's 'off' (no stored preset). */
 export type TitleTextAnimationChoice = 'off' | TitleTextAnimationPreset;
 
+/**
+ * A chosen preset plus an optional highlight, as the generation surfaces pass
+ * it into placement: the preset is stored on every created clip and the
+ * highlight only when it survives canonicalization.
+ */
+export interface TitleTextAnimationSelection {
+  preset: TitleTextAnimationPreset;
+  highlightColor?: string;
+}
+
 /** Upstream TextAnimation.perWordFrames default. */
 export const TITLE_TEXT_ANIMATION_PER_WORD_FRAMES_DEFAULT = 6;
 /** Upstream TextAnimation.defaultHighlight (1, 0.85, 0, 1) as #rrggbbaa. */
