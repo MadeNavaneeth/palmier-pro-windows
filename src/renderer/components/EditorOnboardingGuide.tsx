@@ -41,8 +41,11 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { resolveMessageLocale } from '../../shared/localization/localization';
+import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 import { useProjectStore } from '../store/project';
 import { useUiStore } from '../store/ui';
+import { useActiveLocale, useTranslation } from '../lib/localization';
 import { isWelcomeTourDismissed } from './OnboardingTour';
 
 export const EDITOR_GUIDE_STORAGE_KEY = 'palmier.onboarding.editor.dismissed';
@@ -57,8 +60,8 @@ export type EditorGuideTarget =
   | 'agent';
 
 export const EDITOR_GUIDE_STEPS: ReadonlyArray<{
-  title: string;
-  body: string;
+  title: MessageKey;
+  body: MessageKey;
   target: EditorGuideTarget;
 }> = [
   {
@@ -282,6 +285,11 @@ function sameRect(a: GuideRect | null, b: GuideRect | null): boolean {
 }
 
 export function EditorOnboardingGuide() {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  // lang metadata follows the catalog that actually supplied each string,
+  // so English fallback copy is not announced as the active locale.
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const isLoaded = useProjectStore((s) => s.isLoaded);
   const panels = useUiStore((s) => s.panels);
   const detached = useUiStore((s) => s.detached);
@@ -468,32 +476,46 @@ export function EditorOnboardingGuide() {
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Editor guide"
+        aria-label={t('Editor guide')}
+        lang={messageLang('Editor guide')}
         data-editor-guide-step={step.target}
         onKeyDown={handleKeyDown}
         className="absolute w-[320px] max-w-[calc(100vw-24px)] rounded-lg border border-surface-3 bg-surface-1 p-5 shadow-2xl"
         style={{ left: cardPosition.x, top: cardPosition.y }}
       >
-        <p className="text-[10px] uppercase tracking-wide text-text-muted">Step {index + 1} of {EDITOR_GUIDE_STEPS.length}</p>
-        <h2 className="mt-1 text-sm font-medium text-text-primary">{step.title}</h2>
-        <p className="mt-2 text-xs leading-5 text-text-secondary">{step.body}</p>
+        <p
+          lang={messageLang('Step {current} of {total}')}
+          className="text-[10px] uppercase tracking-wide text-text-muted"
+        >
+          {t('Step {current} of {total}', { current: index + 1, total: EDITOR_GUIDE_STEPS.length })}
+        </p>
+        <h2 lang={messageLang(step.title)} className="mt-1 text-sm font-medium text-text-primary">{t(step.title)}</h2>
+        <p lang={messageLang(step.body)} className="mt-2 text-xs leading-5 text-text-secondary">{t(step.body)}</p>
         <div className="mt-4 flex items-center justify-between">
-          <button onClick={close} className="text-[11px] text-text-muted hover:text-text-secondary">Skip tour</button>
+          <button
+            onClick={close}
+            lang={messageLang('Skip tour')}
+            className="text-[11px] text-text-muted hover:text-text-secondary"
+          >
+            {t('Skip tour')}
+          </button>
           <div className="flex items-center gap-2">
             {index > 0 && (
               <button
                 onClick={goBack}
+                lang={messageLang('Back')}
                 className="rounded border border-surface-3 px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-2"
               >
-                Back
+                {t('Back')}
               </button>
             )}
             <button
               ref={primaryRef}
               onClick={goNext}
+              lang={messageLang(last ? 'Done' : 'Next')}
               className="rounded bg-accent px-3 py-1.5 text-xs font-medium text-surface-0 hover:bg-accent-hover"
             >
-              {last ? 'Done' : 'Next'}
+              {last ? t('Done') : t('Next')}
             </button>
           </div>
         </div>

@@ -24,6 +24,7 @@ const uiState = vi.hoisted(() => ({
   panels: { media: true, inspector: true, agent: true, export: false },
   detached: [] as string[],
   groups: [] as string[][],
+  languagePreference: 'system' as string,
   togglePanel: vi.fn(),
 }));
 
@@ -81,6 +82,7 @@ function removeWindow(): void {
 beforeEach(() => {
   backing = new Map();
   projectState.isLoaded = true;
+  uiState.languagePreference = 'system';
   installWindow();
 });
 
@@ -115,6 +117,16 @@ describe('EditorOnboardingGuide rendering', () => {
 
   it('stays hidden while the welcome tour has not been done or skipped', () => {
     expect(renderGuide()).toBe('');
+  });
+
+  it('renders the card chrome through the active locale', () => {
+    backing.set(WELCOME_TOUR_STORAGE_KEY, '1');
+    uiState.languagePreference = 'de';
+    const html = renderGuide();
+    expect(html).toContain('Weiter');
+    expect(html).toMatch(/<button[^>]*lang="de"[^>]*>Weiter<\/button>/);
+    expect(html).toMatch(/<h2[^>]*lang="en"[^>]*>Media panel<\/h2>/);
+    expect(html).toContain('aria-label="Editor guide"');
   });
 
   it('stays hidden when no project is open', () => {
