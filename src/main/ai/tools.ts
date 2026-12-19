@@ -596,9 +596,11 @@ export const tools = {
 
   setTitleTextTool: {
     name: 'set_title_text',
-    description: "Update the text and/or style of an existing title clip. align/x/y move the alignment-relative anchor (#509): omitted fields keep the current anchor, and changing align preserves the anchor point. Unknown fields (including width/height, #507) are rejected. Styling can also be sent as one nested style patch (upstream #330); flat fields keep working and the nested value wins on conflict.",
+    description: "Update the text and/or style of an existing title clip, or of every text clip in a caption group via captionGroupId. align/x/y move the alignment-relative anchor (#509): omitted fields keep the current anchor, and changing align preserves the anchor point. Unknown fields (including width/height, #507) are rejected. Styling can also be sent as one nested style patch (upstream #330); flat fields keep working and the nested value wins on conflict.",
     parameters: z.object({
-      clipId: z.string().describe('The title clip to update.'),
+      clipId: z.string().optional().describe('The title clip to update.'),
+      captionGroupId: z.string().optional()
+        .describe('Restyle a whole caption group instead of one clip: every text clip sharing this captionGroupId is updated in the same undo step (upstream update_text captionGroupId). Combined with clipId, the group is added to it; refused when the group has no text clips.'),
       text: z.string().min(1).max(300).optional().describe('New title text.'),
       style: titleStylePatchSchema.optional(),
       fontSize: z.number().finite().min(8).max(400).optional().describe('New font size in pixels.'),
@@ -653,6 +655,9 @@ export const tools = {
       highlightColor: z.string().regex(/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/).optional()
         .describe('Highlight tint as #RRGGBB or #RRGGBBAA (upstream highlightColor). With animation it applies to the new preset; on its own it updates the highlight of the existing animation (or stores one for a later animation) without changing the preset.'),
     }).strict().refine(
+      (op) => op.clipId !== undefined || op.captionGroupId !== undefined,
+      { message: 'Pass clipId or captionGroupId.' },
+    ).refine(
       (op) => op.text !== undefined || op.style !== undefined || op.fontSize !== undefined || op.color !== undefined
         || op.bold !== undefined || op.fontFamily !== undefined || op.align !== undefined
         || op.x !== undefined || op.y !== undefined || op.backgroundColor !== undefined
