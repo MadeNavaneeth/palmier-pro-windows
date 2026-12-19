@@ -677,6 +677,10 @@ export const MESSAGE_KEYS = [
   "This is where you edit. Drag a clip to move it, and drag a clip edge to trim it. Select a clip to change it in the Inspector. Press Ctrl+Z to undo.",
   "Your inspector for the selected clip — transform, adjust, audio, and more.",
   "Chat with your agent! It can generate content, edit clips, and organize your assets. If the panel asks you to connect a provider, use Configure Agent there.",
+  "AI-native video editor for Windows",
+  "Recent projects will appear here",
+  "A derivative of",
+  "by Palmier, Inc. (GPL-3.0)",
 ] as const;
 
 export type MessageCatalog = Partial<Record<MessageKey, string>>;
@@ -1927,6 +1931,10 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "This is where you edit. Drag a clip to move it, and drag a clip edge to trim it. Select a clip to change it in the Inspector. Press Ctrl+Z to undo.": "This is where you edit. Drag a clip to move it, and drag a clip edge to trim it. Select a clip to change it in the Inspector. Press Ctrl+Z to undo.",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Your inspector for the selected clip — transform, adjust, audio, and more.",
     "Chat with your agent! It can generate content, edit clips, and organize your assets. If the panel asks you to connect a provider, use Configure Agent there.": "Chat with your agent! It can generate content, edit clips, and organize your assets. If the panel asks you to connect a provider, use Configure Agent there.",
+    "AI-native video editor for Windows": "AI-native video editor for Windows",
+    "Recent projects will appear here": "Recent projects will appear here",
+    "A derivative of": "A derivative of",
+    "by Palmier, Inc. (GPL-3.0)": "by Palmier, Inc. (GPL-3.0)",
   },
   "es": {
     "Language": "Idioma",
