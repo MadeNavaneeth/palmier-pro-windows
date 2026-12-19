@@ -42,6 +42,12 @@ import { applyFcpxmlPlan, type ApplyFcpxmlResult } from '../../shared/fcpxml/app
 import { applyCaptionCues } from '../../shared/captions/apply';
 import { CaptionPrepQueue } from '../../shared/captions/prep';
 import {
+  TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT,
+  titleTextAnimationUsesHighlight,
+  type TitleTextAnimationChoice,
+} from '../../shared/editor/title';
+import { TitleAnimationGallery } from './TitleAnimationGallery';
+import {
   CAPTION_CLOSE_GAP_DEFAULT_SEC,
   CAPTION_PLAN_LIMITS,
   normalizeCaptionPlanOptions,
@@ -1474,6 +1480,12 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
     saveCaptionPlan(plan);
   }, [plan]);
 
+  // Animation applied to generated captions (upstream CaptionTab's animation
+  // section): session state like the upstream @State, passed into placement so
+  // every caption clip carries the chosen preset. Off stores nothing.
+  const [captionAnimation, setCaptionAnimation] = useState<TitleTextAnimationChoice>('off');
+  const [captionHighlight, setCaptionHighlight] = useState(TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT);
+
   // Load any persisted custom server (#287) + engine choice once.
   useEffect(() => {
     void window.palmier.media.getTranscribeConfig().then((res) => {
@@ -1654,6 +1666,9 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
       const applied = applyCaptionCues(controller, outcome.cues, {
         assetId: activeAsset.id,
         closeGapSec: normalizeCaptionPlanOptions(plan).closeGapSec,
+        ...(captionAnimation === 'off'
+          ? {}
+          : { animation: { preset: captionAnimation, highlightColor: captionHighlight } }),
       });
       useProjectStore.getState().markDirty();
       // Upstream #511: a successful generate turns the preview off (the
@@ -1681,7 +1696,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
         setRunProgress(null);
       }
     }
-  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer, audioTrack, audioTracks, t]);
+  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer, audioTrack, audioTracks, captionAnimation, captionHighlight, t]);
 
   const cancelRun = useCallback(() => {
     prepQueueRef.current?.cancel();
@@ -1940,6 +1955,37 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
               onChange={(closeGapSec) => setPlan((current) => ({ ...current, closeGapSec }))}
               disabled={busy}
             />
+            {/* Animation section (upstream CaptionTab): the preset gallery and
+                the per-word highlight color, applied to generated captions.
+                Disabled while a run is in flight, like the planning controls:
+                run() keeps the selection it captured before its awaits, so a
+                late change must not look like it affected the running job. */}
+            <fieldset
+              disabled={busy}
+              className="m-0 flex min-w-0 flex-col gap-1.5 border-0 p-0 disabled:opacity-60"
+              data-caption-animation
+            >
+              <span className="text-2xs uppercase tracking-wide text-text-muted">
+                {t('Animation')}
+              </span>
+              <TitleAnimationGallery
+                selection={captionAnimation}
+                highlight={captionAnimation === 'off' ? undefined : captionHighlight}
+                onSelect={setCaptionAnimation}
+              />
+              {titleTextAnimationUsesHighlight(captionAnimation === 'off' ? null : captionAnimation) && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-2xs uppercase tracking-wide text-text-muted">{t('Highlight')}</span>
+                  <input
+                    type="color"
+                    value={captionHighlight.slice(0, 7)}
+                    onChange={(event) => setCaptionHighlight(event.target.value)}
+                    aria-label={t('Title highlight color')}
+                    className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
+                  />
+                </div>
+              )}
+            </fieldset>
             {runProgress !== null && runProgress.ratio !== null && (
               <div className="flex items-center gap-2" data-transcribe-progress>
                 <div className="h-1 min-w-0 flex-1 overflow-hidden rounded bg-surface-3">

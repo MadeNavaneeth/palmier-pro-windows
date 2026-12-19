@@ -188,6 +188,24 @@ describe('applyCaptionCues (#91/#39 wiring)', () => {
 
   // ─── Undo granularity ──────────────────────────────────────────────────
 
+  it('stamps the chosen animation on every placed caption and stores nothing when omitted', () => {
+    const editor = new EditorController();
+    const animated = applyCaptionCues(editor, [
+      { startSec: 0, endSec: 1, text: 'First' },
+      { startSec: 1, endSec: 2, text: 'Second' },
+    ], { animation: { preset: 'wordReveal', highlightColor: '#FF000080' } });
+    const clips = captionClips(editor, animated.trackId);
+    expect(clips.map((c) => c.textAnimationPreset)).toEqual(['wordReveal', 'wordReveal']);
+    // Canonicalized like every stored animation field.
+    expect(clips.map((c) => c.textAnimationHighlightColor)).toEqual(['#ff000080', '#ff000080']);
+
+    const plain = new EditorController();
+    const plainResult = applyCaptionCues(plain, [{ startSec: 0, endSec: 1, text: 'Plain' }]);
+    const plainClip = captionClips(plain, plainResult.trackId)[0]!;
+    expect(plainClip.textAnimationPreset).toBeUndefined();
+    expect(plainClip.textAnimationHighlightColor).toBeUndefined();
+  });
+
   it('is one undoable step: the track and every cue come back together', () => {
     const editor = new EditorController();
     const tracksBefore = editor.getTracks().length;
