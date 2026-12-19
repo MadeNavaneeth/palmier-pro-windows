@@ -474,6 +474,75 @@ describe('title text animation writes', () => {
   });
 });
 
+describe('title text animation group writes (upstream captionGroupTextClipIds)', () => {
+  interface GroupCall { ids: string[]; label: string; drafts: Clip[] }
+  function groupHarness(clipOverrides: Partial<Clip>[]) {
+    const timeline = clipOverrides.map((overrides, index) => ({
+      id: `clip-${index + 1}`,
+      type: 'title',
+      startFrame: index * 30,
+      durationFrames: 30,
+      scaleX: 1,
+      scaleY: 1,
+      text: `Cue ${index + 1}`,
+      ...overrides,
+    } as Clip));
+    const calls: GroupCall[] = [];
+    const controller = {
+      getClips: () => timeline,
+      applyClipProperties: (ids: string[], label: string, mutate: (draft: Clip) => boolean) => {
+        const drafts = ids
+          .map((id) => timeline.find((candidate) => candidate.id === id))
+          .filter((candidate): candidate is Clip => candidate !== undefined)
+          .map((candidate) => structuredClone(candidate));
+        const accepted = drafts.map((draft) => mutate(draft));
+        calls.push({ ids, label, drafts });
+        return { accepted };
+      },
+    } as unknown as EditorController;
+    return { timeline, calls, controller };
+  }
+
+  it('writes one preset to every text clip of the group in one call', () => {
+    const { calls, controller } = groupHarness([
+      { captionGroupId: 'g1' }, { captionGroupId: 'g1' }, {},
+    ]);
+    writeTitleTextAnimation(controller, 'clip-1', 'popIn');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.ids).toEqual(['clip-1', 'clip-2']);
+    expect(calls[0]!.label).toBe('Title animation');
+    expect(calls[0]!.drafts.map((draft) => draft.textAnimationPreset)).toEqual(['popIn', 'popIn']);
+  });
+
+  it('makes no call when every group member already carries the preset', () => {
+    const { calls, controller } = groupHarness([
+      { captionGroupId: 'g1', textAnimationPreset: 'popIn' },
+      { captionGroupId: 'g1', textAnimationPreset: 'popIn' },
+    ]);
+    writeTitleTextAnimation(controller, 'clip-1', 'popIn');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('off clears every member, and a highlight write keeps each clip alpha byte', () => {
+    const off = groupHarness([
+      { captionGroupId: 'g1', textAnimationPreset: 'wordReveal', textAnimationHighlightColor: '#ff0000ff' },
+      { captionGroupId: 'g1', textAnimationPreset: 'wordReveal', textAnimationPerWordFrames: 12 },
+    ]);
+    writeTitleTextAnimation(off.controller, 'clip-1', 'off');
+    expect(off.calls[0]!.drafts.map((draft) => [
+      draft.textAnimationPreset, draft.textAnimationPerWordFrames, draft.textAnimationHighlightColor,
+    ])).toEqual([[undefined, undefined, undefined], [undefined, undefined, undefined]]);
+
+    const color = groupHarness([
+      { captionGroupId: 'g1', textAnimationPreset: 'wordReveal', textAnimationHighlightColor: '#00000080' },
+      { captionGroupId: 'g1', textAnimationPreset: 'wordReveal', textAnimationHighlightColor: '#000000ff' },
+    ]);
+    writeTitleTextAnimationHighlightColor(color.controller, 'clip-1', '#00FF00');
+    expect(color.calls[0]!.drafts.map((draft) => draft.textAnimationHighlightColor))
+      .toEqual(['#00ff0080', '#00ff00ff']);
+  });
+});
+
 describe('title text writes on a non-title clip', () => {
   it('refuses every write without touching the controller', () => {
     const { calls, controller } = harness({ type: 'video' });

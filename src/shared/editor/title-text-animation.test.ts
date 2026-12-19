@@ -23,6 +23,7 @@ import {
   sanitizeTitleTextAnimationPreset,
   textAnimationClipEntry,
   titleTextAnimationOf,
+  titleTextAnimationPatchChanges,
   titleTextAnimationUsesHighlight,
   titleTextAnimationExportSegments,
   titleTextAnimationStateKey,
@@ -386,6 +387,20 @@ describe('applyTitleTextAnimationPatch (upstream agent semantics)', () => {
     const draft = { textAnimationPreset: 'wordReveal' as const, textAnimationHighlightColor: '#ff0000ff' };
     applyTitleTextAnimationPatch(draft, { animation: 'highlightPop', highlightColor: '#0000ff' });
     expect(draft.textAnimationHighlightColor).toBe('#0000ffff');
+  });
+});
+
+describe('titleTextAnimationPatchChanges', () => {
+  it('reports only real changes and never mutates the input', () => {
+    const fields = { textAnimationPreset: 'popIn' as const };
+    expect(titleTextAnimationPatchChanges(fields, { animation: 'popIn' })).toBe(false);
+    expect(titleTextAnimationPatchChanges(fields, { animation: 'off' })).toBe(true);
+    expect(fields).toEqual({ textAnimationPreset: 'popIn' });
+    expect(titleTextAnimationPatchChanges({}, { animation: 'off' })).toBe(false);
+    expect(titleTextAnimationPatchChanges(
+      { textAnimationHighlightColor: '#ff000080' },
+      { highlightColor: '#ff0000' },
+    )).toBe(true);
   });
 });
 

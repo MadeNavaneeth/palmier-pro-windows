@@ -965,6 +965,22 @@ export function applyTitleTextAnimationPatch(
 }
 
 /**
+ * Dry-run the patch on a copy and report whether it changed anything: the
+ * no-op gate for Inspector writes, which must not record a history entry
+ * when the clip already carries the requested state.
+ */
+export function titleTextAnimationPatchChanges(
+  fields: TitleTextAnimationFields,
+  patch: { animation?: TitleTextAnimationChoice; highlightColor?: string },
+): boolean {
+  const draft = { ...fields };
+  applyTitleTextAnimationPatch(draft, patch);
+  return draft.textAnimationPreset !== fields.textAnimationPreset
+    || draft.textAnimationPerWordFrames !== fields.textAnimationPerWordFrames
+    || draft.textAnimationHighlightColor !== fields.textAnimationHighlightColor;
+}
+
+/**
  * Narrow a stored clip's text-animation fields on read: unknown presets,
  * non-positive/non-integer frame counts, malformed highlight colors,
  * and the default frame count degrade to absent. A highlight stored
