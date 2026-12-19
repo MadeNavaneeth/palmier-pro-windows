@@ -41,11 +41,7 @@ import { GeneratePanel, useGeneratePanel } from './GeneratePanel';
 import { applyFcpxmlPlan, type ApplyFcpxmlResult } from '../../shared/fcpxml/apply';
 import { applyCaptionCues } from '../../shared/captions/apply';
 import { CaptionPrepQueue } from '../../shared/captions/prep';
-import {
-  TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT,
-  titleTextAnimationUsesHighlight,
-  type TitleTextAnimationChoice,
-} from '../../shared/editor/title';
+import { titleTextAnimationUsesHighlight } from '../../shared/editor/title';
 import { TitleAnimationGallery } from './TitleAnimationGallery';
 import {
   CAPTION_CLOSE_GAP_DEFAULT_SEC,
@@ -1481,10 +1477,13 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
   }, [plan]);
 
   // Animation applied to generated captions (upstream CaptionTab's animation
-  // section): session state like the upstream @State, passed into placement so
-  // every caption clip carries the chosen preset. Off stores nothing.
-  const [captionAnimation, setCaptionAnimation] = useState<TitleTextAnimationChoice>('off');
-  const [captionHighlight, setCaptionHighlight] = useState(TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT);
+  // section): lives in the ui store like the preview center, so the preview
+  // overlay in the viewer can draw the same preset this panel will stamp on
+  // every placed caption. Off stores nothing.
+  const captionAnimation = useUiStore((s) => s.captionPreviewAnimation);
+  const setCaptionAnimation = useUiStore((s) => s.setCaptionPreviewAnimation);
+  const captionHighlight = useUiStore((s) => s.captionPreviewHighlight);
+  const setCaptionHighlight = useUiStore((s) => s.setCaptionPreviewHighlight);
 
   // Load any persisted custom server (#287) + engine choice once.
   useEffect(() => {

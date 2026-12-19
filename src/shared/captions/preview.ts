@@ -21,6 +21,18 @@
  * nothing here persists, mutates the timeline, or reaches the exporter.
  */
 
+import {
+  evenTitleWordTimings,
+  sanitizeTitleTextAnimationHighlightColor,
+  textAnimationClipEntry,
+  titleTextAnimationRgbaCss,
+  titleTextAnimationWordState,
+  titleTypewriterVisibleText,
+  type TitleTextAnimation,
+  type TitleTextAnimationPreset,
+  type TitleTextAnimationRgba,
+} from '../editor/title';
+
 export interface CaptionPreviewCenter {
   x: number;
   y: number;
@@ -131,4 +143,101 @@ export function nudgedCaptionPreviewCenter(
     x: snappedCaptionPreviewCoordinate(center.x + delta.x),
     y: snappedCaptionPreviewCoordinate(center.y + delta.y),
   };
+}
+
+/** Upstream CaptionPreviewRender.loopFrames for the non-entrance sample: 54. */
+export const CAPTION_PREVIEW_LOOP_FRAMES = 54;
+/** Upstream TextAnimation.perWordFrames default, which the sample uses. */
+export const CAPTION_PREVIEW_PER_WORD_FRAMES = 6;
+
+/** One sample token's evaluated state, as CSS-ready values. */
+export interface CaptionPreviewWordState {
+  text: string;
+  opacity: number;
+  /** Vertical offset as a fraction of the font size (positive = down). */
+  dy: number;
+  color: string;
+  backgroundColor: string | null;
+}
+
+/**
+ * The sample caption's state at one frame (upstream CaptionPreviewRender
+ * feeding TextFrameRenderer the draft TextAnimation):
+ *
+ * - entrance presets (popIn/slideUp) drive the whole sample's opacity,
+ *   scale and vertical offset;
+ * - typewriter exposes the visible substring (with the evaluator's caret);
+ * - per-word presets expose one state per token;
+ * - off is the identity, so the static sample renders exactly as before.
+ */
+export interface CaptionPreviewFrameState {
+  opacity: number;
+  scale: number;
+  dy: number;
+  typewriterText: string | null;
+  words: CaptionPreviewWordState[] | null;
+}
+
+const CAPTION_PREVIEW_IDENTITY_FRAME: CaptionPreviewFrameState = {
+  opacity: 1,
+  scale: 1,
+  dy: 0,
+  typewriterText: null,
+  words: null,
+};
+
+const CAPTION_PREVIEW_BASE_COLOR: TitleTextAnimationRgba = { r: 1, g: 1, b: 1, a: 1 };
+
+/**
+ * Evaluate the sample at `frame` for a preset (null = off) and an optional
+ * stored highlight. Frames wrap over the loop, so any integer is safe.
+ */
+export function captionPreviewFrameState(
+  preset: TitleTextAnimationPreset | null,
+  highlightColor: string | undefined,
+  frame: number,
+): CaptionPreviewFrameState {
+  if (preset === null) return CAPTION_PREVIEW_IDENTITY_FRAME;
+  const loop = CAPTION_PREVIEW_LOOP_FRAMES;
+  const raw = Number.isFinite(frame) ? Math.trunc(frame) : 0;
+  const rel = ((raw % loop) + loop) % loop;
+  const anim: TitleTextAnimation = {
+    preset,
+    perWordFrames: CAPTION_PREVIEW_PER_WORD_FRAMES,
+    highlightColor: sanitizeTitleTextAnimationHighlightColor(highlightColor),
+  };
+  switch (preset) {
+    case 'popIn':
+    case 'slideUp': {
+      const entrance = textAnimationClipEntry(preset, CAPTION_PREVIEW_PER_WORD_FRAMES, rel);
+      return { ...CAPTION_PREVIEW_IDENTITY_FRAME, ...entrance };
+    }
+    case 'typewriter':
+      return {
+        ...CAPTION_PREVIEW_IDENTITY_FRAME,
+        typewriterText: titleTypewriterVisibleText(CAPTION_PREVIEW_SAMPLE_TEXT, loop, rel),
+      };
+    default: {
+      const timings = evenTitleWordTimings(CAPTION_PREVIEW_SAMPLE_TEXT, loop);
+      return {
+        ...CAPTION_PREVIEW_IDENTITY_FRAME,
+        words: timings.map((word, index) => {
+          const state = titleTextAnimationWordState(
+            anim,
+            word,
+            timings[index + 1] ?? null,
+            rel,
+            CAPTION_PREVIEW_BASE_COLOR,
+          );
+          return {
+            text: word.text,
+            opacity: state.opacity,
+            dy: state.dy,
+            color: titleTextAnimationRgbaCss(state.color),
+            backgroundColor: state.bgColor ? titleTextAnimationRgbaCss(state.bgColor) : null,
+          };
+        }),
+      };
+    }
+  }
 }

@@ -33,16 +33,19 @@
  * interaction is never blocked.
  */
 
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Captions, X } from 'lucide-react';
 import { useUiStore } from '../../store/ui';
 import {
   CAPTION_PREVIEW_KEYBOARD_STEP,
+  CAPTION_PREVIEW_LOOP_FRAMES,
   CAPTION_PREVIEW_SAMPLE_TEXT,
+  captionPreviewFrameState,
   movedCaptionPreviewCenter,
   nudgedCaptionPreviewCenter,
   type CaptionPreviewCenter,
 } from '../../../shared/captions/preview';
+import type { TitleTextAnimationChoice } from '../../../shared/editor/title';
 import {
   applyTitleFontCase,
   DEFAULT_TITLE_STYLE,
@@ -60,7 +63,14 @@ interface CaptionPreviewOverlayViewProps extends CaptionPreviewOverlayProps {
   center: CaptionPreviewCenter;
   onCenterChange: (center: CaptionPreviewCenter) => void;
   onDismiss: () => void;
+  /** Text animation being previewed ('off' = the static sample). */
+  animation: TitleTextAnimationChoice;
+  /** Stored highlight tint for per-word presets (canonical #rrggbbaa). */
+  highlightColor: string;
 }
+
+/** Upstream preview frame rate: the sample loops at 30 fps. */
+const CAPTION_PREVIEW_FPS = 30;
 
 /** CSS for the sample from a title style at the displayed frame size. */
 export function captionPreviewSampleStyle(displayHeight: number): React.CSSProperties {
@@ -99,11 +109,41 @@ export function CaptionPreviewOverlayView({
   center,
   onCenterChange,
   onDismiss,
+  animation,
+  highlightColor,
 }: CaptionPreviewOverlayViewProps) {
   const dragRef = useRef<{ pointerId: number; startCenter: CaptionPreviewCenter; startX: number; startY: number } | null>(null);
   const [dragging, setDragging] = useState(false);
+  // Track the sample's animation clock only while a preset is chosen; the
+  // static sample (off) never re-renders from the loop. The frame state itself
+  // is the shared evaluator, so preview and generation cannot disagree.
+  const [previewFrame, setPreviewFrame] = useState(0);
+  const animating = animation !== 'off';
+  useEffect(() => {
+    if (!animating) return;
+    let raf = 0;
+    const startedAt = performance.now();
+    const tick = (now: number): void => {
+      setPreviewFrame(Math.floor(((now - startedAt) / 1000) * CAPTION_PREVIEW_FPS) % CAPTION_PREVIEW_LOOP_FRAMES);
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [animating]);
 
   if (displayWidth <= 0 || displayHeight <= 0) return null;
+  const frameState = captionPreviewFrameState(
+    animation === 'off' ? null : animation,
+    highlightColor,
+    previewFrame,
+  );
+  const fontSizePx = Math.max(1, DEFAULT_TITLE_STYLE.sizeRatio * displayHeight);
+  const entranceStyle: React.CSSProperties = animation === 'popIn' || animation === 'slideUp'
+    ? {
+        opacity: frameState.opacity,
+        transform: `translate(-50%, -50%) translateY(${frameState.dy * displayHeight}px) scale(${frameState.scale})`,
+      }
+    : {};
 
   const atCenterX = center.x === 0.5;
   const atCenterY = center.y === 0.5;
@@ -210,6 +250,7 @@ export function CaptionPreviewOverlayView({
           left: `${center.x * 100}%`,
           top: `${center.y * 100}%`,
           transform: 'translate(-50%, -50%)',
+          ...entranceStyle,
           cursor: dragging ? 'grabbing' : 'grab',
           touchAction: 'none',
           // Position-independent layout width: an absolutely positioned
@@ -222,7 +263,55 @@ export function CaptionPreviewOverlayView({
           ...captionPreviewSampleStyle(displayHeight),
         }}
       >
-        {applyTitleFontCase(CAPTION_PREVIEW_SAMPLE_TEXT, DEFAULT_TITLE_STYLE.fontCase)}
+        {frameState.words ? (
+          // Per-word presets: each token carries its own opacity, color,
+          // highlight block and offset, drawn by the same shared evaluator
+          // the timeline renderer uses.
+          frameState.words.map((word, index) => (
+            <React.Fragment key={index}>
+              {index > 0 ? ' ' : null}
+              <span
+                data-caption-preview-word={index}
+                style={{
+                  position: 'relative',
+                  display: 'inline-block',
+                  opacity: word.opacity,
+                  color: word.color,
+                  transform: word.dy !== 0 ? `translateY(${word.dy * fontSizePx}px)` : undefined,
+                }}
+              >
+                {/* The highlight block paints BEHIND the glyphs without
+                    affecting layout, like the renderer's padded rect around
+                    unchanged token positions. */}
+                {word.backgroundColor ? (
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      position: 'absolute',
+                      inset: '-0.1em -0.18em',
+                      borderRadius: '0.12em',
+                      backgroundColor: word.backgroundColor,
+                      zIndex: -1,
+                    }}
+                  />
+                ) : null}
+                {word.text}
+              </span>
+            </React.Fragment>
+          ))
+        ) : frameState.typewriterText !== null ? (
+          // Reserve the full sample's layout and reveal the substring at the
+          // same fixed left edge, so characters do not drift as they appear
+          // (the renderer keeps the full line width too).
+          <span className="relative block">
+            <span aria-hidden="true" style={{ visibility: 'hidden' }}>
+              {applyTitleFontCase(CAPTION_PREVIEW_SAMPLE_TEXT, DEFAULT_TITLE_STYLE.fontCase)}
+            </span>
+            <span className="absolute inset-0 text-left">{frameState.typewriterText}</span>
+          </span>
+        ) : (
+          applyTitleFontCase(CAPTION_PREVIEW_SAMPLE_TEXT, DEFAULT_TITLE_STYLE.fontCase)
+        )}
       </div>
     </div>
   );
@@ -242,6 +331,8 @@ export function CaptionPreviewOverlay({
   const center = useUiStore((state) => state.captionPreviewCenter);
   const setCenter = useUiStore((state) => state.setCaptionPreviewCenter);
   const dismiss = useUiStore((state) => state.dismissCaptionPreview);
+  const animation = useUiStore((state) => state.captionPreviewAnimation);
+  const highlightColor = useUiStore((state) => state.captionPreviewHighlight);
 
   if (!engaged || !enabled) return null;
   return (
@@ -251,6 +342,8 @@ export function CaptionPreviewOverlay({
       center={center}
       onCenterChange={setCenter}
       onDismiss={dismiss}
+      animation={animation}
+      highlightColor={highlightColor}
     />
   );
 }
