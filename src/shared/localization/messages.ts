@@ -681,6 +681,18 @@ export const MESSAGE_KEYS = [
   "Recent projects will appear here",
   "A derivative of",
   "by Palmier, Inc. (GPL-3.0)",
+  "Keyboard Shortcuts",
+  "Press {chord} to close",
+  "Preset",
+  "Close keyboard shortcuts",
+  "No binding in this preset",
+  "Shortcuts are inactive while a text field has focus.",
+  "Type a command or shortcut…",
+  "Search commands",
+  "Esc to close",
+  "No commands match “{query}”.",
+  "↑↓ to navigate · Enter to run · Esc to close",
+  "{chord} to toggle",
 ] as const;
 
 export type MessageCatalog = Partial<Record<MessageKey, string>>;
@@ -1935,6 +1947,18 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Recent projects will appear here": "Recent projects will appear here",
     "A derivative of": "A derivative of",
     "by Palmier, Inc. (GPL-3.0)": "by Palmier, Inc. (GPL-3.0)",
+    "Keyboard Shortcuts": "Keyboard Shortcuts",
+    "Press {chord} to close": "Press {chord} to close",
+    "Preset": "Preset",
+    "Close keyboard shortcuts": "Close keyboard shortcuts",
+    "No binding in this preset": "No binding in this preset",
+    "Shortcuts are inactive while a text field has focus.": "Shortcuts are inactive while a text field has focus.",
+    "Type a command or shortcut…": "Type a command or shortcut…",
+    "Search commands": "Search commands",
+    "Esc to close": "Esc to close",
+    "No commands match “{query}”.": "No commands match “{query}”.",
+    "↑↓ to navigate · Enter to run · Esc to close": "↑↓ to navigate · Enter to run · Esc to close",
+    "{chord} to toggle": "{chord} to toggle",
   },
   "es": {
     "Language": "Idioma",
@@ -4467,6 +4491,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "时间线",
     "AI agent": "AI Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "所选片段的检查器 — 变换、调整、音频等。",
+    "Keyboard Shortcuts": "键盘快捷键",
   },
   "zh-Hant": {
     "Language": "語言",
@@ -4591,5 +4616,6 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "時間軸",
     "AI agent": "AI Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "所選片段的檢查器 — 變換、調整、音訊等。",
+    "Keyboard Shortcuts": "鍵盤快速鍵",
   },
 };
