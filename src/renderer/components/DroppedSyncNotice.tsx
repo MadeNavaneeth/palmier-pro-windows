@@ -28,6 +28,7 @@
 
 import { useProjectStore, type DroppedSyncConflict } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
+import { useTranslation } from '../lib/localization';
 
 /**
  * The one line the user reads about a refused inbound push, or null when there
@@ -71,6 +72,7 @@ export function droppedSyncNotice(conflict: DroppedSyncConflict): string | null 
  * something different from what the agent surface says.
  */
 export function DroppedSyncNotice() {
+  const t = useTranslation();
   const conflict = useProjectStore((state) => state.droppedSync);
   const undoRefusal = useProjectStore((state) => state.undoRefusal);
   const clearDroppedSync = useProjectStore((state) => state.clearDroppedSync);
@@ -92,7 +94,7 @@ export function DroppedSyncNotice() {
           type="button"
           data-dropped-sync-notice
           onClick={clearDroppedSync}
-          title="Click to dismiss"
+          title={t('Click to dismiss')}
           className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
         >
           {notice}
@@ -103,7 +105,7 @@ export function DroppedSyncNotice() {
           type="button"
           data-undo-refusal-notice
           onClick={clearUndoRefusal}
-          title="Click to dismiss"
+          title={t('Click to dismiss')}
           className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
         >
           {undoRefusal}
@@ -114,7 +116,7 @@ export function DroppedSyncNotice() {
           type="button"
           data-ripple-refusal-notice
           onClick={clearRippleRefusal}
-          title="Click to dismiss"
+          title={t('Click to dismiss')}
           className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
         >
           {rippleRefusal}
