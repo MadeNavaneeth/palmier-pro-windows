@@ -8,6 +8,7 @@
 
 import React from 'react';
 import { useRecovery } from '../hooks/useRecovery';
+import { useTranslation } from '../lib/localization';
 
 /**
  * A notice for the case where there is no candidate left to attach an error to.
@@ -28,6 +29,7 @@ export function recoveryNotice(hasCandidate: boolean, error: string | null): str
 }
 
 export function RecoveryPrompt() {
+  const t = useTranslation();
   const { candidate, busy, error, restore, discard } = useRecovery();
   const notice = recoveryNotice(candidate !== null, error);
   if (!candidate) {
@@ -57,18 +59,16 @@ export function RecoveryPrompt() {
         className="w-[420px] rounded-lg border border-surface-3 bg-surface-1 p-5 shadow-2xl"
       >
         <p className="text-[10px] uppercase tracking-wide text-amber-300">
-          Unsaved work found
+          {t('Unsaved work found')}
         </p>
         <h2 id="recovery-prompt-title" className="mt-1 text-sm font-medium text-text-primary">
-          Recover this project?
+          {t('Recover this project?')}
         </h2>
         <p className="mt-2 text-xs leading-5 text-text-secondary">
-          Palmier found a crash-recovery snapshot. It may contain edits that are not
-          in the last saved project. Restore it to continue from the snapshot, or
-          discard it to start from the current project.
+          {t('Palmier found a crash-recovery snapshot. It may contain edits that are not in the last saved project. Restore it to continue from the snapshot, or discard it to start from the current project.')}
         </p>
         <p className="mt-3 truncate text-[10px] text-text-muted">
-          {candidate.snapshot.projectName || 'Untitled Project'} ·{' '}
+          {candidate.snapshot.projectName || t('Untitled Project')} ·{' '}
           {new Date(candidate.snapshot.savedAt).toLocaleString()}
         </p>
         {error && <p role="alert" className="mt-3 text-[10px] text-red-300">{error}</p>}
@@ -79,7 +79,7 @@ export function RecoveryPrompt() {
             onClick={() => { void discard(); }}
             className="rounded border border-surface-3 px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-2 disabled:opacity-50"
           >
-            Discard
+            {t('Discard')}
           </button>
           <button
             type="button"
@@ -88,7 +88,7 @@ export function RecoveryPrompt() {
             onClick={() => { void restore(); }}
             className="rounded bg-accent px-3 py-1.5 text-xs font-medium text-surface-0 hover:bg-accent-hover disabled:opacity-50"
           >
-            Restore
+            {t('Restore')}
           </button>
         </div>
       </div>
