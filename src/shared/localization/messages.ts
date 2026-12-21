@@ -778,6 +778,15 @@ export const MESSAGE_KEYS = [
   "No transcript rows match this source.",
   "Transcription finished, but no speech was detected on that track.",
   "Could not sync the latest timeline edits. Please try transcribing again.",
+  "Color Wheels",
+  "Curves",
+  "Curve channel",
+  "Hue Curves",
+  "Hue curve channel",
+  "Zoom keyframe lanes out",
+  "Zoom keyframe lanes in",
+  "Double-click to add a keyframe at the clicked frame",
+  "Shape transform",
 ] as const;
 
 export type MessageCatalog = Partial<Record<MessageKey, string>>;
@@ -2134,6 +2143,15 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "No transcript rows match this source.": "No transcript rows match this source.",
     "Transcription finished, but no speech was detected on that track.": "Transcription finished, but no speech was detected on that track.",
     "Could not sync the latest timeline edits. Please try transcribing again.": "Could not sync the latest timeline edits. Please try transcribing again.",
+    "Color Wheels": "Color Wheels",
+    "Curves": "Curves",
+    "Curve channel": "Curve channel",
+    "Hue Curves": "Hue Curves",
+    "Hue curve channel": "Hue curve channel",
+    "Zoom keyframe lanes out": "Zoom keyframe lanes out",
+    "Zoom keyframe lanes in": "Zoom keyframe lanes in",
+    "Double-click to add a keyframe at the clicked frame": "Double-click to add a keyframe at the clicked frame",
+    "Shape transform": "Shape transform",
   },
   "es": {
     "Language": "Idioma",

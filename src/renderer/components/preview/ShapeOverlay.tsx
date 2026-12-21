@@ -30,6 +30,7 @@
  */
 
 import React, { useEffect, useRef } from 'react';
+import { useTranslation } from '../../lib/localization';
 import { scopeTimelineOf, useTimelineStore } from '../../store/timeline';
 import { hasShapeContent } from '../../../shared/editor/shape';
 import { isTitleTilted, titleClipTiltCorners } from '../../../shared/editor/title';
@@ -209,6 +210,7 @@ export function ShapeOverlay({
   displayWidth,
   displayHeight,
 }: ShapeOverlayProps) {
+  const t = useTranslation();
   const wrapRef = useRef<HTMLDivElement>(null);
   const gestureRef = useRef<Gesture | null>(null);
 
@@ -570,7 +572,7 @@ export function ShapeOverlay({
     <div
       ref={wrapRef}
       role="group"
-      aria-label="Shape transform"
+      aria-label={t('Shape transform')}
       tabIndex={chromeActive ? 0 : -1}
       data-shape-overlay=""
       data-shape-chrome={chromeActive ? '' : undefined}
