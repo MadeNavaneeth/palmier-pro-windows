@@ -305,6 +305,7 @@ describe('message catalogs', () => {
       'Threshold',
       'Tint',
       'Tracking',
+      'Transcribe',
       'Vibrance',
       'Whites',
       'Width',
