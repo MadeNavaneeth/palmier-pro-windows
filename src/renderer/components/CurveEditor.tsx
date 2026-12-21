@@ -14,6 +14,7 @@
  */
 
 import React, { useId, useRef, useState } from 'react';
+import { useTranslation } from '../lib/localization';
 import {
   COLOR_GRADE_CURVE_LIMITS,
   evalCurve,
@@ -77,6 +78,7 @@ export function CurveEditor({
   curve: GradeCurve;
   onCommit: (next: GradeCurve, label: string) => void;
 }) {
+  const t = useTranslation();
   const boxRef = useRef<HTMLDivElement | null>(null);
   const hintId = useId();
   const [channel, setChannel] = useState<GradeCurveChannel>('master');
@@ -203,7 +205,7 @@ export function CurveEditor({
   return (
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-2" data-curve-editor>
       <div className="flex items-center justify-between">
-        <span className="text-2xs uppercase tracking-wide text-text-muted">Curves</span>
+        <span className="text-2xs uppercase tracking-wide text-text-muted">{t('Curves')}</span>
         {!isIdentityPoints(points) && (
           <button
             type="button"
@@ -220,7 +222,7 @@ export function CurveEditor({
         )}
       </div>
 
-      <div role="group" aria-label="Curve channel" className="flex gap-0.5">
+      <div role="group" aria-label={t('Curve channel')} className="flex gap-0.5">
         {CHANNELS.map((entry) => (
           <button
             key={entry.channel}
