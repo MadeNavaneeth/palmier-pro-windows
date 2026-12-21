@@ -28,7 +28,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Flag, Search, Trash2 } from 'lucide-react';
-import type { MarkerStatus, TimelineMarker } from '../../../shared/editor/markers';
+import { MARKER_DEFAULT_STATUS, type MarkerStatus, type TimelineMarker } from '../../../shared/editor/markers';
 import { useTimelineStore } from '../../store/timeline';
 import { frameToTimecode } from '../../../shared/utils/time';
 import { thumbnailSize } from '../../../shared/media/thumbnail';
@@ -36,6 +36,7 @@ import { visibleTitleRasters } from '../../engine/title-raster-cache';
 import { visibleShapeRasters } from '../../engine/shape-raster-cache';
 import { parseMarkerDurationInput, parseMarkerFrameInput } from './marker-frame-input';
 import { MARKER_COLOR_SWATCHES } from './MarkerEditorPopover';
+import { useTranslation } from '../../lib/localization';
 
 type MarkerPatch = {
   name?: string;
@@ -114,7 +115,21 @@ export function nameEditRestoresFocus(end: NameEditEnd): boolean {
 }
 
 export function MarkerIndexBrowser() {
-  const markers = useTimelineStore((s) => s.controller.getMarkers());
+  const t = useTranslation();
+  // Select the stored array (a stable project reference), never
+  // controller.getMarkers(): it maps to a new array of new objects on every
+  // call, and zustand v5 hands the selector to useSyncExternalStore, whose
+  // cached-snapshot requirement an unstable result violates - the Index tab
+  // re-render-looped into React #185 on mount. The status default that
+  // getMarkers() applies is applied to the memoized copies here instead.
+  const storedMarkers = useTimelineStore((s) => s.project.timeline.markers);
+  const markers = useMemo(
+    () => (storedMarkers ?? []).map((marker) => ({
+      ...marker,
+      status: marker.status ?? MARKER_DEFAULT_STATUS,
+    })),
+    [storedMarkers],
+  );
   const fps = useTimelineStore((s) => s.getProjectFps());
   const canvas = useTimelineStore((s) => s.project.settings);
   const selectMarker = useTimelineStore((s) => s.selectMarker);
@@ -199,8 +214,8 @@ export function MarkerIndexBrowser() {
         className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center outline-none"
       >
         <Flag size={18} className="text-text-muted" />
-        <p className="text-xs font-medium text-text-secondary">No markers</p>
-        <p className="text-xs text-text-muted">Press M in the timeline to add a marker.</p>
+        <p className="text-xs font-medium text-text-secondary">{t('No markers')}</p>
+        <p className="text-xs text-text-muted">{t('Press M in the timeline to add a marker.')}</p>
       </div>
     );
   }
@@ -220,35 +235,39 @@ export function MarkerIndexBrowser() {
                 setQuery('');
               }
             }}
-            placeholder="Search markers"
+            placeholder={t('Search markers')}
             className="min-w-0 flex-1 bg-transparent text-xs text-text-primary outline-none placeholder:text-text-muted"
-            aria-label="Search markers"
+            aria-label={t('Search markers')}
           />
         </div>
         <select
           value={statusFilter ?? ''}
           onChange={(event) => setStatusFilter((event.target.value || null) as MarkerStatus | null)}
           className="rounded-sm border border-white/10 bg-surface-0 px-1 py-1 text-xs text-text-primary outline-none"
-          aria-label="Status filter"
+          aria-label={t('Status filter')}
         >
-          <option value="">All</option>
-          <option value="open">Open</option>
-          <option value="review">Review</option>
-          <option value="resolved">Resolved</option>
+          <option value="">{t('All')}</option>
+          <option value="open">{t('Open')}</option>
+          <option value="review">{t('Review')}</option>
+          <option value="resolved">{t('Resolved')}</option>
         </select>
       </div>
       <p aria-live="polite" className="sr-only">
-        {filtered.length} {filtered.length === 1 ? 'marker' : 'markers'} shown
+        {filtered.length === 1
+          ? t('1 marker shown')
+          : t('{count} markers shown', { count: filtered.length })}
       </p>
 
       {filtered.length === 0 ? (
         <p className="p-4 text-center text-xs text-text-muted">
-          {query.trim().length > 0 ? `No matches for "${query.trim()}".` : 'No markers match this filter.'}
+          {query.trim().length > 0
+            ? t('No matches for "{query}".', { query: query.trim() })
+            : t('No markers match this filter.')}
         </p>
       ) : (
         <ul
           ref={listRef}
-          aria-label="Timeline markers"
+          aria-label={t('Timeline markers')}
           tabIndex={-1}
           onKeyDown={handleListKeyDown}
           className="flex-1 overflow-auto outline-none"
@@ -296,6 +315,7 @@ function MarkerIndexRow({
   onUpdate,
   onRestoreFocus,
 }: MarkerIndexRowProps) {
+  const t = useTranslation();
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(marker.name);
   const nameCancelledRef = useRef(false);
@@ -530,8 +550,8 @@ function MarkerIndexRow({
               setColorOpen(false);
             }}
             className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full hover:bg-white/10"
-            title={`Status: ${marker.status}`}
-            aria-label={`Status ${marker.status} for ${marker.name}. Change status`}
+            title={t('Status: {status}', { status: marker.status })}
+            aria-label={t('Status {status} for {name}. Change status', { status: marker.status, name: marker.name })}
             aria-expanded={statusOpen}
           >
             <span
@@ -543,8 +563,8 @@ function MarkerIndexRow({
             type="button"
             onClick={() => onDelete(marker)}
             className="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm text-text-muted hover:bg-red-500/10 hover:text-red-400"
-            title="Delete marker"
-            aria-label={`Delete ${marker.name}`}
+            title={t('Delete marker')}
+            aria-label={t('Delete {name}', { name: marker.name })}
           >
             <Trash2 size={12} />
           </button>
@@ -554,7 +574,7 @@ function MarkerIndexRow({
           <div
             role="group"
             onKeyDown={handleMenuKeyDown}
-            aria-label={`Marker color for ${marker.name}`}
+            aria-label={t('Marker color for {name}', { name: marker.name })}
             className="flex flex-wrap gap-1 rounded-sm border border-white/10 bg-surface-0 p-1"
           >
             {MARKER_COLOR_SWATCHES.map(({ color: swatch, label }) => (
@@ -633,8 +653,8 @@ function MarkerIndexRow({
               }
             }}
             className="min-w-0 flex-1 rounded-sm border border-white/10 bg-surface-0 px-1.5 py-0.5 font-mono text-[11px] text-text-primary outline-none focus:border-accent/60"
-            aria-label={`Time for ${marker.name}`}
-            title="Start timecode or frames"
+            aria-label={t('Time for {name}', { name: marker.name })}
+            title={t('Start timecode or frames')}
           />
           <input
             value={durationDraft}
@@ -664,8 +684,8 @@ function MarkerIndexRow({
             }}
             placeholder="-"
             className="w-14 shrink-0 rounded-sm border border-white/10 bg-surface-0 px-1.5 py-0.5 font-mono text-[11px] text-text-primary outline-none placeholder:text-text-muted focus:border-accent/60"
-            aria-label={`Duration in seconds for ${marker.name}`}
-            title="Duration in seconds; empty is a point marker"
+            aria-label={t('Duration in seconds for {name}', { name: marker.name })}
+            title={t('Duration in seconds; empty is a point marker')}
           />
         </div>
 
@@ -696,9 +716,9 @@ function MarkerIndexRow({
               (event.target as HTMLTextAreaElement).blur();
             }
           }}
-          placeholder="Add a comment"
+          placeholder={t('Add a comment')}
           className="w-full resize-none rounded-sm border border-white/10 bg-surface-0 px-1.5 py-1 text-xs text-text-primary outline-none placeholder:text-text-muted focus:border-accent/60"
-          aria-label={`Comments for ${marker.name}`}
+          aria-label={t('Comments for {name}', { name: marker.name })}
         />
       </div>
     </li>
