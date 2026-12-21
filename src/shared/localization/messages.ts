@@ -764,6 +764,20 @@ export const MESSAGE_KEYS = [
   "Index sections",
   "Transcript",
   "Markers",
+  "No transcript to browse yet",
+  "Open the main timeline to transcribe its speech here.",
+  "Transcribe the speech on this timeline to browse it here. No captions will be added.",
+  "There is no speech on an audio track to transcribe here. Generate captions in the Captions tab, then browse them here.",
+  "Transcribe",
+  "Open Captions",
+  "Search transcript",
+  "Transcript source",
+  "Jump to Playhead",
+  "1 transcript row shown",
+  "{count} transcript rows shown",
+  "No transcript rows match this source.",
+  "Transcription finished, but no speech was detected on that track.",
+  "Could not sync the latest timeline edits. Please try transcribing again.",
 ] as const;
 
 export type MessageCatalog = Partial<Record<MessageKey, string>>;
@@ -885,6 +899,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "المخطط الزمني",
     "AI agent": "وكيل الذكاء الاصطناعي",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "لوحة الخصائص للمقطع المحدد — التحويل والضبط والصوت والمزيد.",
+    "Transcribe": "تفريغ",
   },
   "bn": {
     "Language": "ভাষা",
@@ -1002,6 +1017,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "টাইমলাইন",
     "AI agent": "AI এজেন্ট",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "সিলেক্ট করা ক্লিপের ইনস্পেক্টর — ট্রান্সফর্ম, অ্যাডজাস্ট, অডিও এবং আরও অনেক কিছু।",
+    "Transcribe": "ট্রান্সক্রাইব",
   },
   "cs": {
     "Language": "Jazyk",
@@ -1125,6 +1141,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Časová osa",
     "AI agent": "AI Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Inspektor vybraného klipu — transformace, úpravy, audio a další.",
+    "Transcribe": "Přepsat",
   },
   "da": {
     "Language": "Sprog",
@@ -1249,6 +1266,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Tidslinje",
     "AI agent": "AI-agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Din inspektør til det valgte klip — transformering, justering, lyd og mere.",
+    "Transcribe": "Transskriber",
   },
   "de": {
     "Language": "Sprache",
@@ -1369,6 +1387,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Timeline",
     "AI agent": "KI-Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Ihr Inspektor für den ausgewählten Clip — Transformieren, Anpassen, Audio und mehr.",
+    "Transcribe": "Transkribieren",
   },
   "en": {
     "Language": "Language",
@@ -2101,6 +2120,20 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Index sections": "Index sections",
     "Transcript": "Transcript",
     "Markers": "Markers",
+    "No transcript to browse yet": "No transcript to browse yet",
+    "Open the main timeline to transcribe its speech here.": "Open the main timeline to transcribe its speech here.",
+    "Transcribe the speech on this timeline to browse it here. No captions will be added.": "Transcribe the speech on this timeline to browse it here. No captions will be added.",
+    "There is no speech on an audio track to transcribe here. Generate captions in the Captions tab, then browse them here.": "There is no speech on an audio track to transcribe here. Generate captions in the Captions tab, then browse them here.",
+    "Transcribe": "Transcribe",
+    "Open Captions": "Open Captions",
+    "Search transcript": "Search transcript",
+    "Transcript source": "Transcript source",
+    "Jump to Playhead": "Jump to Playhead",
+    "1 transcript row shown": "1 transcript row shown",
+    "{count} transcript rows shown": "{count} transcript rows shown",
+    "No transcript rows match this source.": "No transcript rows match this source.",
+    "Transcription finished, but no speech was detected on that track.": "Transcription finished, but no speech was detected on that track.",
+    "Could not sync the latest timeline edits. Please try transcribing again.": "Could not sync the latest timeline edits. Please try transcribing again.",
   },
   "es": {
     "Language": "Idioma",
@@ -2221,6 +2254,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Línea de tiempo",
     "AI agent": "Agente de IA",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "El inspector del clip seleccionado: transformar, ajustar, audio y más.",
+    "Transcribe": "Transcribir",
   },
   "fi": {
     "Language": "Kieli",
@@ -2344,6 +2378,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Aikajana",
     "AI agent": "AI Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Valitun leikkeen tarkastaja — muunnos, säätö, ääni ja muuta.",
+    "Transcribe": "Litteroi",
   },
   "fr": {
     "Language": "Langue",
@@ -2464,6 +2499,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Timeline",
     "AI agent": "Agent IA",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "L’inspecteur du clip sélectionné — transformation, ajustement, audio et plus encore.",
+    "Transcribe": "Transcrire",
   },
   "he": {
     "Language": "שפה",
@@ -2582,6 +2618,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "ציר זמן",
     "AI agent": "Agent של AI",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "המפקח לקליפ שנבחר — שינוי צורה, כוונון, שמע ועוד.",
+    "Transcribe": "תמלל",
   },
   "hi": {
     "Language": "भाषा",
@@ -2699,6 +2736,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "टाइमलाइन",
     "AI agent": "AI एजेंट",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "चयनित क्लिप का इंस्पेक्टर — ट्रांसफ़ॉर्म, एडजस्ट, ऑडियो और बहुत कुछ।",
+    "Transcribe": "ट्रांसक्राइब",
   },
   "id": {
     "Language": "Bahasa",
@@ -2823,6 +2861,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Linimasa",
     "AI agent": "Agent AI",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Inspektur untuk klip yang dipilih — transformasi, penyesuaian, audio, dan lainnya.",
+    "Transcribe": "Transkripsi",
   },
   "it": {
     "Language": "Lingua",
@@ -2945,6 +2984,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Timeline",
     "AI agent": "Agente AI",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "L’Inspector della clip selezionata: trasformazioni, regolazioni, audio e altro.",
+    "Transcribe": "Trascrivi",
   },
   "ja": {
     "Language": "言語",
@@ -3062,6 +3102,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "タイムライン",
     "AI agent": "AIエージェント",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "選択したクリップのインスペクタです。変形、調整、オーディオなどを確認できます。",
+    "Transcribe": "文字起こし",
   },
   "ko": {
     "Language": "언어",
@@ -3182,6 +3223,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "타임라인",
     "AI agent": "AI 에이전트",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "선택한 클립의 인스펙터입니다. 변형, 조정, 오디오 등을 확인하세요.",
+    "Transcribe": "트랜스크립션",
   },
   "nb": {
     "Language": "Språk",
@@ -3306,6 +3348,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Tidslinje",
     "AI agent": "AI-agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Inspektøren for det valgte klippet — transformer, juster, lyd og mer.",
+    "Transcribe": "Transkriber",
   },
   "nl": {
     "Language": "Taal",
@@ -3429,6 +3472,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Timeline",
     "AI agent": "AI-agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Uw Inspector voor de geselecteerde clip — transformatie, aanpassen, audio en meer.",
+    "Transcribe": "Transcriberen",
   },
   "pl": {
     "Language": "Język",
@@ -3551,6 +3595,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Oś czasu",
     "AI agent": "Agent AI",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Inspektor zaznaczonego klipu — przekształcenie, korekcja, audio i więcej.",
+    "Transcribe": "Transkrybuj",
   },
   "pt-BR": {
     "Language": "Idioma",
@@ -3673,6 +3718,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Linha do tempo",
     "AI agent": "Agente de AI",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "O inspetor do clipe selecionado — transformar, ajustar, áudio e muito mais.",
+    "Transcribe": "Transcrever",
   },
   "pt-PT": {
     "Language": "Idioma",
@@ -3795,6 +3841,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Timeline",
     "AI agent": "agente de AI",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "O teu inspetor do clip selecionado — transformação, ajuste, áudio e mais.",
+    "Transcribe": "Transcrever",
   },
   "ru": {
     "Language": "Язык",
@@ -3912,6 +3959,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Таймлайн",
     "AI agent": "AI-агент",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Инспектор выбранного клипа — трансформация, коррекция, аудио и многое другое.",
+    "Transcribe": "Расшифровать",
   },
   "sv": {
     "Language": "Språk",
@@ -4035,6 +4083,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Tidslinje",
     "AI agent": "AI Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Din inspektör för det markerade klippet — transformera, justera, ljud och mer.",
+    "Transcribe": "Transkribera",
   },
   "th": {
     "Language": "ภาษา",
@@ -4152,6 +4201,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "ไทม์ไลน์",
     "AI agent": "AI Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "ตัวตรวจสอบสำหรับคลิปที่เลือก — แปลง ปรับ เสียง และอื่นๆ",
+    "Transcribe": "ถอดเสียง",
   },
   "tr": {
     "Language": "Dil",
@@ -4274,6 +4324,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Zaman Ekseni",
     "AI agent": "Yapay zekâ aracısı",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Seçili klip için denetçi — dönüştür, ayarla, ses ve daha fazlası.",
+    "Transcribe": "Yazıya Çevir",
   },
   "uk": {
     "Language": "Мова",
@@ -4391,6 +4442,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Таймлайн",
     "AI agent": "AI Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Інспектор вибраного кліпу — трансформація, корекція, аудіо та інше.",
+    "Transcribe": "Транскрибувати",
   },
   "vi": {
     "Language": "Ngôn ngữ",
@@ -4509,6 +4561,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Timeline": "Timeline",
     "AI agent": "Agent AI",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "Trình kiểm tra của clip đã chọn — biến đổi, điều chỉnh, âm thanh và nhiều hơn nữa.",
+    "Transcribe": "Chép lời",
   },
   "zh-Hans": {
     "Language": "语言",
@@ -4634,6 +4687,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "AI agent": "AI Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "所选片段的检查器 — 变换、调整、音频等。",
     "Keyboard Shortcuts": "键盘快捷键",
+    "Transcribe": "转录",
+    "Jump to Playhead": "跳到播放头",
   },
   "zh-Hant": {
     "Language": "語言",
@@ -4759,5 +4814,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "AI agent": "AI Agent",
     "Your inspector for the selected clip — transform, adjust, audio, and more.": "所選片段的檢查器 — 變換、調整、音訊等。",
     "Keyboard Shortcuts": "鍵盤快速鍵",
+    "Transcribe": "轉錄",
+    "Jump to Playhead": "跳到播放磁頭",
   },
 };
