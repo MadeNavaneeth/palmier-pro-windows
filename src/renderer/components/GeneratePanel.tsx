@@ -16,6 +16,10 @@ import type { GenerationModelCapabilities } from '../../main/generation/types';
 import type { MediaAsset } from '../../shared/types/project';
 import { secondsToProjectFrames } from '../../shared/media/source-time';
 import { useTimelineStore } from '../store/timeline';
+import { useActiveLocale, useTranslation } from '../lib/localization';
+import { resolveMessageLocale, type MessageParams } from '../../shared/localization/localization';
+import { MESSAGES } from '../../shared/localization/messages';
+import type { MessageKey } from '../../shared/localization/messages';
 
 type GenType = 'image' | 'video' | 'audio';
 
@@ -29,7 +33,7 @@ interface ProviderInfo {
   modelCapabilities?: Record<string, GenerationModelCapabilities>;
 }
 
-const TYPE_LABELS: Record<GenType, string> = {
+const TYPE_LABELS: Record<GenType, MessageKey> = {
   image: 'Image',
   video: 'Video',
   audio: 'Audio',
@@ -266,6 +270,7 @@ export function useGeneratePanel({
   /** Called with the completed, provenance-bearing library asset. */
   onImported: (asset: MediaAsset) => void;
 }): GeneratePanelController {
+  const t = useTranslation();
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [type, setType] = useState<GenType>('image');
@@ -279,6 +284,11 @@ export function useGeneratePanel({
   const cancelWaiters = useRef(new Map<string, () => void>());
   const [progressPercent, setProgressPercent] = useState(0);
   const [progressMessage, setProgressMessage] = useState('');
+  // App-owned statuses are stored as their catalog key (with parameters) and
+  // resolved during render, so a locale switch re-translates text already on
+  // screen; provider-supplied text stays verbatim in the plain string state.
+  const [progressKey, setProgressKey] = useState<MessageKey | null>(null);
+  const [errorKey, setErrorKey] = useState<{ key: MessageKey; params?: MessageParams } | null>(null);
   const [error, setError] = useState('');
   const [requestedHeight, setRequestedHeight] = useState(GENERATE_PANEL_DEFAULT_HEIGHT);
 
@@ -321,7 +331,10 @@ export function useGeneratePanel({
       const p = data as { id?: string; percent?: number; message?: string };
       if (p.id !== requestId) return;
       setProgressPercent(p.percent ?? 0);
-      if (p.message) setProgressMessage(p.message);
+      if (p.message) {
+        setProgressKey(null);
+        setProgressMessage(p.message);
+      }
     });
     return unsub;
   }, [requestId]);
@@ -330,7 +343,8 @@ export function useGeneratePanel({
     setError('');
     setRunning(true);
     setProgressPercent(0);
-    setProgressMessage('Submitting…');
+    setProgressMessage('');
+    setProgressKey('Submitting…');
 
     const started = await window.palmier.generation.start(generationStartRequest({
       type,
@@ -344,7 +358,9 @@ export function useGeneratePanel({
     if (!started.success || !started.id) {
       setRunning(false);
       setProgressMessage('');
-      setError(started.error ?? 'Generation failed to start.');
+      setProgressKey(null);
+      setError(started.error ?? '');
+      setErrorKey(started.error ? null : { key: 'Generation failed to start.' });
       return;
     }
     const startedId = started.id;
@@ -355,6 +371,8 @@ export function useGeneratePanel({
       costCredits?: number;
       error?: string;
       cancelled?: boolean;
+      /** True when the local timeout produced the error, not the provider. */
+      timedOut?: boolean;
     }>((resolve) => {
       let settled = false;
       let unsubProgress = () => {};
@@ -364,6 +382,7 @@ export function useGeneratePanel({
         costCredits?: number;
         error?: string;
         cancelled?: boolean;
+        timedOut?: boolean;
       }) => {
         if (settled) return;
         settled = true;
@@ -377,7 +396,7 @@ export function useGeneratePanel({
       unsubProgress = window.palmier.on('generation:progress', (data: unknown) => {
         const p = data as { id?: string; status?: string; message?: string };
         if (p.id !== startedId || p.status !== 'failed') return;
-        finish({ error: p.message ?? 'Generation timed out.' });
+        finish({ error: p.message ?? '', timedOut: p.message === undefined });
       });
       unsubComplete = window.palmier.on('generation:complete', (data: unknown) => {
         const r = data as {
@@ -395,11 +414,15 @@ export function useGeneratePanel({
     setRunning(false);
     setRequestId('');
     setProgressMessage('');
+    setProgressKey(null);
 
     if (result.cancelled) return;
 
     if (!result.outputPath) {
-      setError(result.error ?? 'Generation produced no output.');
+      setError(result.error ?? '');
+      setErrorKey(result.error
+        ? null
+        : { key: result.timedOut ? 'Generation timed out.' : 'Generation produced no output.' });
       return;
     }
 
@@ -407,7 +430,8 @@ export function useGeneratePanel({
       success: boolean; info?: MediaProbeResult; error?: string;
     };
     if (!probed.success || !probed.info) {
-      setError(probed.error ?? 'Generated file could not be read.');
+      setError(probed.error ?? '');
+      setErrorKey(probed.error ? null : { key: 'Generated file could not be read.' });
       return;
     }
     onImported(generatedMediaAssetFromProbe(probed.info, {
@@ -417,7 +441,7 @@ export function useGeneratePanel({
       referenceImagePath: referencePath,
     }, projectFps));
     onClose();
-  }, [type, prompt, providerId, modelId, durationSeconds, referencePath, projectFps, onImported, onClose]);
+  }, [type, prompt, providerId, modelId, durationSeconds, referencePath, projectFps, onImported, onClose, t]);
 
   const cancel = useCallback(async () => {
     if (!requestId) return;
@@ -432,24 +456,25 @@ export function useGeneratePanel({
         remoteCancellation?: 'confirmed' | 'unsupported' | 'pending' | 'failed' | 'not-found';
         error?: string;
       };
+      setError(response.success ? '' : response.error ?? '');
       if (!response.success) {
-        setError(response.error ?? 'Generation cancellation failed.');
+        setErrorKey(response.error ? null : { key: 'Generation cancellation failed.' });
       } else if (response.remoteCancellation === 'unsupported') {
-        setError(
-          `Stopped waiting, but ${provider?.name ?? 'The provider'} has no remote cancel API. `
-          + 'Its job may continue and incur provider charges.',
-        );
+        setErrorKey({
+          key: 'Stopped waiting, but {provider} has no remote cancel API. Its job may continue and incur provider charges.',
+          params: { provider: provider?.name ?? t('The provider') },
+        });
       } else if (response.remoteCancellation === 'failed') {
-        setError(
-          `Stopped waiting, but remote cancellation was not confirmed${response.error ? `: ${response.error}` : '.'}`,
-        );
+        setErrorKey(response.error
+          ? { key: 'Stopped waiting, but remote cancellation was not confirmed: {error}', params: { error: response.error } }
+          : { key: 'Stopped waiting, but remote cancellation was not confirmed.' });
       } else if (response.remoteCancellation === 'pending') {
-        setError('Stopped waiting. Remote cancellation is pending the provider job id.');
+        setErrorKey({ key: 'Stopped waiting. Remote cancellation is pending the provider job id.' });
       }
     } catch {
-      setError('Stopped waiting, but the provider could not be contacted to cancel remotely.');
+      setErrorKey({ key: 'Stopped waiting, but the provider could not be contacted to cancel remotely.' });
     }
-  }, [providerId, providers, requestId]);
+  }, [providerId, providers, requestId, t]);
 
   const remoteCancellationUnavailable = providers.find((p) => p.id === providerId)
     ?.cancellationSupport === 'local-only';
@@ -474,6 +499,8 @@ export function useGeneratePanel({
     if (next !== 'image') setReferenceId('');
   };
 
+  // Resolved during render from the stored keys, so a locale switch updates
+  // text already on screen; provider-supplied strings pass through verbatim.
   return {
     providers,
     type,
@@ -493,8 +520,10 @@ export function useGeneratePanel({
     onDurationChange: setDurationSeconds,
     running,
     progressPercent,
-    progressMessage,
-    error,
+    // Resolved during render from the stored keys, so a locale switch updates
+    // text already on screen; provider-supplied strings pass through verbatim.
+    progressMessage: progressKey ? t(progressKey) : progressMessage,
+    error: errorKey ? t(errorKey.key, errorKey.params) : error,
     canSubmit,
     remoteCancellationUnavailable,
     requestedHeight,
@@ -558,6 +587,10 @@ export function GeneratePanel({
     return () => observer.disconnect();
   }, []);
 
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  // lang metadata follows the catalog that actually supplied each string.
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const effectivePanelHeight = clampGeneratePanelHeight(requestedHeight, containerHeight);
 
   return (
@@ -571,11 +604,11 @@ export function GeneratePanel({
       <div
         role="separator"
         aria-orientation="horizontal"
-        aria-label="Resize generation panel"
+        aria-label={t('Resize generation panel')}
         aria-valuemin={GENERATE_PANEL_MIN_HEIGHT}
         aria-valuemax={generatePanelMaxHeight(containerHeight)}
         aria-valuenow={effectivePanelHeight}
-        aria-valuetext={`${effectivePanelHeight} pixels`}
+        aria-valuetext={t('{height} pixels', { height: effectivePanelHeight })}
         tabIndex={0}
         data-generate-resize-handle
         className="h-[5px] shrink-0 cursor-row-resize rounded bg-transparent transition-colors hover:bg-white/15 focus-visible:bg-white/15 focus-visible:outline-none"
@@ -610,10 +643,14 @@ export function GeneratePanel({
         }}
       />
         <div className="panel-header flex items-center justify-between px-3">
-          <h2 id="generate-title" className="text-[11px] font-medium text-text-primary">
-            AI Generate
+          <h2
+            id="generate-title"
+            lang={messageLang('AI Generate')}
+            className="text-[11px] font-medium text-text-primary"
+          >
+            {t('AI Generate')}
           </h2>
-          <button onClick={onClose} aria-label="Close" className="rounded p-0.5 text-text-muted hover:bg-white/10 hover:text-text-primary">
+          <button onClick={onClose} aria-label={t('Close')} lang={messageLang('Close')} className="rounded p-0.5 text-text-muted hover:bg-white/10 hover:text-text-primary">
             <X size={14} />
           </button>
         </div>
@@ -621,18 +658,19 @@ export function GeneratePanel({
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
           <Field label="Type">
             <div className="flex gap-1.5">
-              {(Object.keys(TYPE_LABELS) as GenType[]).map((t) => (
+              {(Object.keys(TYPE_LABELS) as GenType[]).map((genType) => (
                 <button
-                  key={t}
+                  key={genType}
+                  lang={messageLang(TYPE_LABELS[genType])}
                   disabled={running}
-                  onClick={() => onTypeChange(t)}
+                  onClick={() => onTypeChange(genType)}
                   className={`flex-1 rounded border px-2 py-1 text-[11px] transition ${
-                    type === t
+                    type === genType
                       ? 'border-accent bg-accent/10 text-accent'
                       : 'border-surface-3 bg-surface-2 text-text-secondary hover:border-surface-4'
                   }`}
                 >
-                  {TYPE_LABELS[t]}
+                  {t(TYPE_LABELS[genType])}
                 </button>
               ))}
             </div>
@@ -644,7 +682,7 @@ export function GeneratePanel({
               onChange={(event) => onPromptChange(event.target.value)}
               rows={3}
               maxLength={2000}
-              placeholder="Describe what to generate…"
+              placeholder={t('Describe what to generate…')}
               className="w-full resize-none rounded-lg border border-surface-3 bg-surface-2 px-2 py-1.5 text-[11px] text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
             />
           </Field>
@@ -656,7 +694,7 @@ export function GeneratePanel({
                 onChange={(event) => onReferenceChange(event.target.value)}
                 className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-[11px] text-text-primary focus:border-accent focus:outline-none"
               >
-                <option value="">None (text-to-image)</option>
+                <option value="">{t('None (text-to-image)')}</option>
                 {referenceChoices.map((asset) => (
                   <option key={asset.id} value={asset.id} className="bg-surface-2">{asset.filename}</option>
                 ))}
@@ -670,7 +708,7 @@ export function GeneratePanel({
               onChange={(event) => onProviderChange(event.target.value)}
               className="w-full rounded border border-surface-3 bg-surface-2 px-2 py-1 text-[11px] text-text-primary focus:border-accent focus:outline-none"
             >
-              {providers.length === 0 && <option value="">No configured providers</option>}
+              {providers.length === 0 && <option value="">{t('No configured providers')}</option>}
               {providers.map((p) => (
                 <option key={p.id} value={p.id} className="bg-surface-2">{p.name}</option>
               ))}
@@ -703,7 +741,7 @@ export function GeneratePanel({
           )}
 
           {type !== 'image' && (
-            <Field label={`Duration · ${durationSeconds}s`}>
+            <Field label="Duration · {seconds}s" labelParams={{ seconds: durationSeconds }}>
               <input
                 type="range"
                 min={1}
@@ -720,7 +758,7 @@ export function GeneratePanel({
           {running && (
             <div>
               <div className="mb-1 flex justify-between text-[10px] text-text-secondary">
-                <span>{progressMessage || 'Generating…'}</span>
+                <span>{progressMessage || t('Generating…')}</span>
                 <span>{progressPercent}%</span>
               </div>
               <div className="h-1.5 overflow-hidden rounded-full bg-surface-3">
@@ -741,27 +779,29 @@ export function GeneratePanel({
             <button
               onClick={() => void onCancel()}
               title={remoteCancellationUnavailable
-                ? 'This provider has no remote cancel API. The provider job may continue.'
+                ? t('This provider has no remote cancel API. The provider job may continue.')
                 : undefined}
               className="rounded border border-red-500/50 px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10"
             >
-              {remoteCancellationUnavailable ? 'Stop Waiting' : 'Cancel Generation'}
+              {remoteCancellationUnavailable ? t('Stop Waiting') : t('Cancel Generation')}
             </button>
           ) : (
             <>
               <button
                 onClick={onClose}
+                lang={messageLang('Cancel')}
                 className="rounded px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-3"
               >
-                Cancel
+                {t('Cancel')}
               </button>
               <button
                 onClick={() => void onSubmit()}
+                lang={messageLang('Generate')}
                 disabled={!canSubmit}
                 className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-xs font-medium text-surface-0 hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {running && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
-                Generate
+                {t('Generate')}
               </button>
             </>
           )}
@@ -770,11 +810,24 @@ export function GeneratePanel({
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+function Field({
+  label,
+  labelParams,
+  children,
+}: {
+  label: MessageKey;
+  labelParams?: MessageParams;
+  children: React.ReactNode;
+}) {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
   return (
     <div>
-      <label className="mb-1 block text-[10px] uppercase tracking-wide text-text-secondary">
-        {label}
+      <label
+        lang={resolveMessageLocale(MESSAGES, activeLocale, label)}
+        className="mb-1 block text-[10px] uppercase tracking-wide text-text-secondary"
+      >
+        {t(label, labelParams)}
       </label>
       {children}
     </div>
