@@ -306,6 +306,7 @@ describe('message catalogs', () => {
       'Tint',
       'Tracking',
       'Transcribe',
+      'Click Generate to open the generation panel.',
       'Vibrance',
       'Whites',
       'Width',

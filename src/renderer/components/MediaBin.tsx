@@ -364,6 +364,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
             </button>
             <button
               onClick={() => setGenerateOpen((open) => !open)}
+              data-tour-anchor="generate"
               className="icon-button"
               title={t('AI Generate media')}
               aria-label={t('AI Generate media')}

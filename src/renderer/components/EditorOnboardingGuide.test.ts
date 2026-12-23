@@ -54,6 +54,7 @@ const {
   usableGuideRect,
   spotlightRingRect,
   placeGuideCard,
+  scrimBands,
   guideIndexAfter,
   guideFocusTrapIndex,
 } = await import('./EditorOnboardingGuide');
@@ -108,7 +109,7 @@ describe('EditorOnboardingGuide rendering', () => {
     backing.set(WELCOME_TOUR_STORAGE_KEY, '1');
     const html = renderGuide();
     expect(html).toContain('aria-label="Editor guide"');
-    expect(html).toContain('Step 1 of 6');
+    expect(html).toContain('Step 1 of 7');
     expect(html).toContain('Media panel');
     expect(html).toContain('Skip tour');
     expect(html).toContain('Next');
@@ -143,7 +144,7 @@ describe('EditorOnboardingGuide rendering', () => {
 
   it('spotlights the existing panels in upstream panel order, with the import element after Media', () => {
     expect(EDITOR_GUIDE_STEPS.map((s) => s.target)).toEqual([
-      'media', 'import', 'preview', 'timeline', 'inspector', 'agent',
+      'media', 'import', 'generate', 'preview', 'timeline', 'inspector', 'agent',
     ]);
     const titles = EDITOR_GUIDE_STEPS.map((s) => s.title);
     expect(titles).toContain('Timeline');
@@ -172,6 +173,7 @@ describe('guide anchors and host panels', () => {
     expect(guideAnchorSelector('inspector')).toBe('[data-tour-anchor="inspector"]');
     expect(guideAnchorSelector('agent')).toBe('[data-tour-anchor="agent"]');
     expect(guideAnchorSelector('import')).toBe('[data-tour-anchor="import"]');
+    expect(guideAnchorSelector('generate')).toBe('[data-tour-anchor="generate"]');
     expect(guideAnchorSelector('preview')).toBe('[data-tour-anchor="preview"]');
     expect(guideAnchorSelector('timeline')).toBe('[data-tour-anchor="timeline"]');
   });
@@ -179,6 +181,7 @@ describe('guide anchors and host panels', () => {
   it('prepares only the panels the UI store owns; Preview and Timeline are always mounted', () => {
     expect(hostPanelForTarget('media')).toBe('media');
     expect(hostPanelForTarget('import')).toBe('media');
+    expect(hostPanelForTarget('generate')).toBe('media');
     expect(hostPanelForTarget('inspector')).toBe('inspector');
     expect(hostPanelForTarget('agent')).toBe('agent');
     expect(hostPanelForTarget('preview')).toBeNull();
@@ -252,6 +255,25 @@ describe('spotlight rect math', () => {
     })).toEqual({ x: 256, y: 16 });
   });
 });
+  it('splits the dismissing scrim into bands around the spotlight hole', () => {
+    const bands = scrimBands({ x: 96, y: 46, width: 208, height: 88 }, { width: 1000, height: 800 });
+    // Nothing covers the hole, so the spotlighted control stays clickable.
+    for (const band of bands) {
+      const coversHole = band.x < 304 && band.x + band.width > 96
+        && band.y < 134 && band.y + band.height > 46;
+      expect(coversHole).toBe(false);
+    }
+    // Together the bands tile everything else in the viewport.
+    const area = bands.reduce((sum, band) => sum + band.width * band.height, 0);
+    expect(area).toBe(1000 * 800 - 208 * 88);
+  });
+
+  it('clamps an off-screen ring and drops empty bands', () => {
+    expect(scrimBands({ x: 0, y: 0, width: 1000, height: 800 }, { width: 1000, height: 800 }))
+      .toEqual([]);
+    expect(scrimBands({ x: -20, y: 0, width: 60, height: 50 }, { width: 100, height: 100 }))
+      .toEqual([{ x: 0, y: 50, width: 100, height: 50 }, { x: 40, y: 0, width: 60, height: 50 }]);
+  });
 
 describe('step sequencing and focus trap', () => {
   it('advances, backs, and closes past the last step', () => {
