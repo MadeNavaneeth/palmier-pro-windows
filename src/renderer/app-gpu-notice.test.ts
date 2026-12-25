@@ -32,6 +32,22 @@ describe('gpuUnavailableNotice', () => {
     expect(gpuUnavailableNotice('unexpected')).toContain('may be missing');
   });
 
+  it('routes the notice through the supplied translator', () => {
+    const seen: Array<{ key: string; detail: unknown }> = [];
+    const t = (key: string, params?: Readonly<Record<string, string | number>>) => {
+      seen.push({ key, detail: params?.detail });
+      return `translated${params?.detail ?? ''}`;
+    };
+    expect(gpuUnavailableNotice({ success: false, error: 'GPU init failed' }, t))
+      .toBe('translated (GPU init failed)');
+    expect(seen).toEqual([
+      {
+        key: 'GPU compositing unavailable{detail}. Layered preview and marker thumbnails may be missing.',
+        detail: ' (GPU init failed)',
+      },
+    ]);
+  });
+
   it('reaches the existing notice store, which is what the user sees', () => {
     useMediaPanelStore.getState().setNotice(null);
 
