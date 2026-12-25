@@ -816,6 +816,7 @@ export const MESSAGE_KEYS = [
   "Stopped waiting, but remote cancellation was not confirmed: {error}",
   "Stopped waiting. Remote cancellation is pending the provider job id.",
   "Stopped waiting, but the provider could not be contacted to cancel remotely.",
+  "Click Generate to open the generation panel.",
 ] as const;
 
 export type MessageCatalog = Partial<Record<MessageKey, string>>;
@@ -940,6 +941,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Transcribe": "تفريغ",
     "Video": "الفيديو",
     "Close": "إغلاق",
+    "Click Generate to open the generation panel.": "انقر على «إنشاء» لفتح لوحة الإنشاء.",
   },
   "bn": {
     "Language": "ভাষা",
@@ -1060,6 +1062,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Transcribe": "ট্রান্সক্রাইব",
     "Video": "ভিডিও",
     "Close": "বন্ধ করুন",
+    "Click Generate to open the generation panel.": "জেনারেশন প্যানেল খুলতে ‘জেনারেট’ ক্লিক করুন।",
   },
   "cs": {
     "Language": "Jazyk",
@@ -1190,6 +1193,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Generování…",
     "Generate": "Generovat",
+    "Click Generate to open the generation panel.": "Kliknutím na Generovat otevřete panel generování.",
   },
   "da": {
     "Language": "Sprog",
@@ -1321,6 +1325,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Genererer…",
     "Generate": "Generer",
+    "Click Generate to open the generation panel.": "Klik på Generer for at åbne genereringspanelet.",
   },
   "de": {
     "Language": "Sprache",
@@ -1447,6 +1452,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Wird generiert…",
     "Generate": "Generieren",
+    "Click Generate to open the generation panel.": "Klicken Sie auf Generieren, um den Generierungsbereich zu öffnen.",
   },
   "en": {
     "Language": "Language",
@@ -2231,6 +2237,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Stopped waiting, but remote cancellation was not confirmed: {error}": "Stopped waiting, but remote cancellation was not confirmed: {error}",
     "Stopped waiting. Remote cancellation is pending the provider job id.": "Stopped waiting. Remote cancellation is pending the provider job id.",
     "Stopped waiting, but the provider could not be contacted to cancel remotely.": "Stopped waiting, but the provider could not be contacted to cancel remotely.",
+    "Click Generate to open the generation panel.": "Click Generate to open the generation panel.",
   },
   "es": {
     "Language": "Idioma",
@@ -2357,6 +2364,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Indicación",
     "Generating…": "Generando…",
     "Generate": "Generar",
+    "Click Generate to open the generation panel.": "Haz clic en Generar para abrir el panel de generación.",
   },
   "fi": {
     "Language": "Kieli",
@@ -2487,6 +2495,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Kehote",
     "Generating…": "Generoidaan…",
     "Generate": "Generoi",
+    "Click Generate to open the generation panel.": "Valitse Generoi avataksesi generointipaneelin.",
   },
   "fr": {
     "Language": "Langue",
@@ -2613,6 +2622,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Génération…",
     "Generate": "Générer",
+    "Click Generate to open the generation panel.": "Cliquez sur Générer pour ouvrir le panneau de génération.",
   },
   "he": {
     "Language": "שפה",
@@ -2736,6 +2746,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Close": "סגור",
     "Prompt": "הנחיה",
     "Generate": "הפק",
+    "Click Generate to open the generation panel.": "לחץ על «הפק» כדי לפתוח את לוח ההפקה.",
   },
   "hi": {
     "Language": "भाषा",
@@ -2856,6 +2867,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Transcribe": "ट्रांसक्राइब",
     "Video": "वीडियो",
     "Close": "बंद करें",
+    "Click Generate to open the generation panel.": "जेनरेशन पैनल खोलने के लिए जेनरेट पर क्लिक करें।",
   },
   "id": {
     "Language": "Bahasa",
@@ -2987,6 +2999,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Menghasilkan…",
     "Generate": "Hasilkan",
+    "Click Generate to open the generation panel.": "Klik Hasilkan untuk membuka panel generasi.",
   },
   "it": {
     "Language": "Lingua",
@@ -3115,6 +3128,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Generazione…",
     "Generate": "Genera",
+    "Click Generate to open the generation panel.": "Fai clic su Genera per aprire il pannello di generazione.",
   },
   "ja": {
     "Language": "言語",
@@ -3235,6 +3249,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Transcribe": "文字起こし",
     "Video": "ビデオ",
     "Close": "閉じる",
+    "Click Generate to open the generation panel.": "「生成」をクリックして生成パネルを開きます。",
   },
   "ko": {
     "Language": "언어",
@@ -3360,6 +3375,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Close": "닫기",
     "Prompt": "프롬프트",
     "Generate": "생성",
+    "Click Generate to open the generation panel.": "생성을 클릭하여 생성 패널을 여세요.",
   },
   "nb": {
     "Language": "Språk",
@@ -3491,6 +3507,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Genererer…",
     "Generate": "Generer",
+    "Click Generate to open the generation panel.": "Klikk på Generer for å åpne genereringspanelet.",
   },
   "nl": {
     "Language": "Taal",
@@ -3621,6 +3638,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Genereren…",
     "Generate": "Genereer",
+    "Click Generate to open the generation panel.": "Klik op Genereer om het generatiepaneel te openen.",
   },
   "pl": {
     "Language": "Język",
@@ -3750,6 +3768,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Generowanie…",
     "Generate": "Generuj",
+    "Click Generate to open the generation panel.": "Kliknij Generuj, aby otworzyć panel generowania.",
   },
   "pt-BR": {
     "Language": "Idioma",
@@ -3878,6 +3897,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Gerando…",
     "Generate": "Gerar",
+    "Click Generate to open the generation panel.": "Clique em Gerar para abrir o painel de geração.",
   },
   "pt-PT": {
     "Language": "Idioma",
@@ -4006,6 +4026,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "A gerar…",
     "Generate": "Gerar",
+    "Click Generate to open the generation panel.": "Clica em Gerar para abrir o painel de geração.",
   },
   "ru": {
     "Language": "Язык",
@@ -4126,6 +4147,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Transcribe": "Расшифровать",
     "Video": "Видео",
     "Close": "Закрыть",
+    "Click Generate to open the generation panel.": "Нажмите «Создать», чтобы открыть панель генерации.",
   },
   "sv": {
     "Language": "Språk",
@@ -4256,6 +4278,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "Prompt",
     "Generating…": "Genererar…",
     "Generate": "Generera",
+    "Click Generate to open the generation panel.": "Klicka på Generera för att öppna genereringspanelen.",
   },
   "th": {
     "Language": "ภาษา",
@@ -4376,6 +4399,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Transcribe": "ถอดเสียง",
     "Video": "วิดีโอ",
     "Close": "ปิด",
+    "Click Generate to open the generation panel.": "คลิก สร้าง เพื่อเปิดแผงการสร้าง",
   },
   "tr": {
     "Language": "Dil",
@@ -4504,6 +4528,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "İstem",
     "Generating…": "Oluşturuluyor…",
     "Generate": "Oluştur",
+    "Click Generate to open the generation panel.": "Oluşturma panelini açmak için Oluştur'u tıklayın.",
   },
   "uk": {
     "Language": "Мова",
@@ -4624,6 +4649,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Transcribe": "Транскрибувати",
     "Video": "Відео",
     "Close": "Закрити",
+    "Click Generate to open the generation panel.": "Клацніть «Згенерувати», щоб відкрити панель генерації.",
   },
   "vi": {
     "Language": "Ngôn ngữ",
@@ -4747,6 +4773,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Close": "Đóng",
     "Prompt": "Câu lệnh",
     "Generate": "Tạo",
+    "Click Generate to open the generation panel.": "Bấm Tạo để mở bảng tạo nội dung.",
   },
   "zh-Hans": {
     "Language": "语言",
@@ -4880,6 +4907,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "提示词",
     "Generating…": "正在生成…",
     "Generate": "生成",
+    "Click Generate to open the generation panel.": "点按“生成”以打开生成面板。",
   },
   "zh-Hant": {
     "Language": "語言",
@@ -5013,5 +5041,6 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Prompt": "提示詞",
     "Generating…": "正在產生…",
     "Generate": "產生",
+    "Click Generate to open the generation panel.": "按一下“產生”以打開產生面板。",
   },
 };

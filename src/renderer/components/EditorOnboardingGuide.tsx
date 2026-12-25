@@ -54,6 +54,7 @@ export const EDITOR_GUIDE_STORAGE_KEY = 'palmier.onboarding.editor.dismissed';
 export type EditorGuideTarget =
   | 'media'
   | 'import'
+  | 'generate'
   | 'preview'
   | 'timeline'
   | 'inspector'
@@ -73,6 +74,11 @@ export const EDITOR_GUIDE_STEPS: ReadonlyArray<{
     title: 'Import footage',
     body: 'Import your footage here, or drag and drop files into the media panel.',
     target: 'import',
+  },
+  {
+    title: 'Generate',
+    body: 'Click Generate to open the generation panel.',
+    target: 'generate',
   },
   {
     title: 'Preview',
@@ -142,6 +148,7 @@ export function guideAnchorSelector(target: EditorGuideTarget): string {
   switch (target) {
     case 'media': return '[data-tour-anchor="media"]';
     case 'import': return '[data-tour-anchor="import"]';
+    case 'generate': return '[data-tour-anchor="generate"]';
     case 'preview': return '[data-tour-anchor="preview"]';
     case 'timeline': return '[data-tour-anchor="timeline"]';
     case 'inspector': return '[data-tour-anchor="inspector"]';
@@ -160,7 +167,8 @@ export function hostPanelForTarget(
 ): 'media' | 'inspector' | 'agent' | null {
   switch (target) {
     case 'media':
-    case 'import': return 'media';
+    case 'import':
+    case 'generate': return 'media';
     case 'inspector': return 'inspector';
     case 'agent': return 'agent';
     case 'preview':
@@ -214,6 +222,31 @@ function clampToRange(value: number, lo: number, hi: number): number {
  * is centred, as upstream centres it. Returned coordinates are the card's
  * top-left corner.
  */
+/**
+ * The dismissing scrim split into the rectangles around the spotlight hole,
+ * so a click inside the hole reaches the control the step points at - a step
+ * whose instruction asks for that click must not have the overlay swallow it -
+ * while a click on any band still dismisses the tour. A clip path was tried
+ * first and Chromium still hit-tests the clipped-away region, so the hole is
+ * real geometry instead. The dim itself is the ring's box shadow.
+ */
+export function scrimBands(ring: GuideRect, viewport: GuideViewport): GuideRect[] {
+  const left = Math.max(0, Math.min(viewport.width, ring.x));
+  const top = Math.max(0, Math.min(viewport.height, ring.y));
+  const right = Math.max(left, Math.min(viewport.width, ring.x + ring.width));
+  const bottom = Math.max(top, Math.min(viewport.height, ring.y + ring.height));
+  const bands: GuideRect[] = [];
+  if (top > 0) bands.push({ x: 0, y: 0, width: viewport.width, height: top });
+  if (bottom < viewport.height) {
+    bands.push({ x: 0, y: bottom, width: viewport.width, height: viewport.height - bottom });
+  }
+  if (left > 0) bands.push({ x: 0, y: top, width: left, height: bottom - top });
+  if (right < viewport.width) {
+    bands.push({ x: right, y: top, width: viewport.width - right, height: bottom - top });
+  }
+  return bands;
+}
+
 export function placeGuideCard(args: {
   rect: GuideRect | null;
   viewport: GuideViewport;
@@ -455,15 +488,31 @@ export function EditorOnboardingGuide() {
   const cardPosition = placeGuideCard({ rect, viewport });
 
   return (
-    <div className="fixed inset-0 z-40">
+    // The overlay itself never takes pointer events: the scrim bands (and the
+    // card) opt back in, so the spotlight hole stays click-through.
+    <div className="pointer-events-none fixed inset-0 z-40">
       {/* Scrim: clicking outside the card ends the tour, as upstream's
           scrim tap does. The dim itself is the ring's box shadow, which
           paints over this layer and leaves the target cut out. */}
-      <div
-        aria-hidden="true"
-        className={ring ? 'absolute inset-0' : 'absolute inset-0 bg-black/60'}
-        onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
-      />
+      {ring ? (
+        // Bands around the hole: the hole itself stays click-through so the
+        // spotlighted control can be used, and each band dismisses the tour.
+        scrimBands(ring, viewport).map((band, bandIndex) => (
+          <div
+            key={bandIndex}
+            aria-hidden="true"
+            className="pointer-events-auto absolute"
+            style={{ left: band.x, top: band.y, width: band.width, height: band.height }}
+            onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
+          />
+        ))
+      ) : (
+        <div
+          aria-hidden="true"
+          className="pointer-events-auto absolute inset-0 bg-black/60"
+          onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
+        />
+      )}
       {ring && (
         <div
           aria-hidden="true"
@@ -480,7 +529,7 @@ export function EditorOnboardingGuide() {
         lang={messageLang('Editor guide')}
         data-editor-guide-step={step.target}
         onKeyDown={handleKeyDown}
-        className="absolute w-[320px] max-w-[calc(100vw-24px)] rounded-lg border border-surface-3 bg-surface-1 p-5 shadow-2xl"
+        className="pointer-events-auto absolute w-[320px] max-w-[calc(100vw-24px)] rounded-lg border border-surface-3 bg-surface-1 p-5 shadow-2xl"
         style={{ left: cardPosition.x, top: cardPosition.y }}
       >
         <p
