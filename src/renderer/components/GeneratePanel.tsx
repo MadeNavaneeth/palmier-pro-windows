@@ -597,6 +597,7 @@ export function GeneratePanel({
     <section
       ref={panelRef}
       data-generate-panel
+      data-tour-anchor="generation-panel"
       aria-labelledby="generate-title"
       className="relative flex shrink-0 flex-col border-t border-white/10 bg-surface-1"
       style={{ height: effectivePanelHeight }}

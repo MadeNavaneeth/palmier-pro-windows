@@ -848,6 +848,8 @@ export const MESSAGE_KEYS = [
   "{label} panel tabs",
   "{label} region",
   "With {label}",
+  "Generation panel",
+  "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.",
 ] as const;
 
 export type MessageCatalog = Partial<Record<MessageKey, string>>;
@@ -976,6 +978,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "الحساب",
     "Appearance": "المظهر",
     "Workspace layout": "تخطيط مساحة العمل",
+    "Generation panel": "لوحة الإنشاء",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "أنشئ فيديو أو صورة أو صوتًا باستخدام نماذج وإعدادات مختلفة. اسحب الأصول من لوحة الوسائط أعلاه إلى إطار المرجع.",
   },
   "bn": {
     "Language": "ভাষা",
@@ -1100,6 +1104,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "অ্যাকাউন্ট",
     "Appearance": "অ্যাপিয়ারেন্স",
     "Workspace layout": "ওয়ার্কস্পেস লেআউট",
+    "Generation panel": "জেনারেশন প্যানেল",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "বিভিন্ন মডেল ও সেটিংস দিয়ে ভিডিও, ইমেজ বা অডিও জেনারেট করুন। উপরের মিডিয়া প্যানেল থেকে অ্যাসেট রেফারেন্স ফ্রেমে ড্র্যাগ করুন।",
   },
   "cs": {
     "Language": "Jazyk",
@@ -1234,6 +1240,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Účet",
     "Appearance": "Vzhled",
     "Workspace layout": "Rozložení pracovního prostoru",
+    "Generation panel": "Panel generování",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Generujte video, obraz nebo audio s různými modely a nastaveními. Přetáhněte materiály z panelu médií výše do referenčního rámečku.",
   },
   "da": {
     "Language": "Sprog",
@@ -1369,6 +1377,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Konto",
     "Appearance": "Udseende",
     "Workspace layout": "Layout for arbejdsområde",
+    "Generation panel": "Genereringspanel",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Generer video, billede eller lyd med forskellige modeller og indstillinger. Træk medier fra mediepanelet ovenfor ind i referencerammen.",
   },
   "de": {
     "Language": "Sprache",
@@ -1499,6 +1509,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Account",
     "Appearance": "Erscheinungsbild",
     "Workspace layout": "Arbeitsbereich-Layout",
+    "Generation panel": "Generierungsbereich",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Video, Bild oder Audio mit verschiedenen Modellen und Einstellungen generieren. Bewegen Sie Medien aus dem Medienbereich oben in den Referenzrahmen.",
   },
   "en": {
     "Language": "Language",
@@ -2315,6 +2327,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "{label} panel tabs": "{label} panel tabs",
     "{label} region": "{label} region",
     "With {label}": "With {label}",
+    "Generation panel": "Generation panel",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.",
   },
   "es": {
     "Language": "Idioma",
@@ -2445,6 +2459,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Cuenta",
     "Appearance": "Apariencia",
     "Workspace layout": "Disposición del espacio de trabajo",
+    "Generation panel": "Panel de generación",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Genera vídeo, imagen o audio con distintos modelos y ajustes. Arrastra recursos desde el panel multimedia de arriba hasta el fotograma de referencia.",
   },
   "fi": {
     "Language": "Kieli",
@@ -2579,6 +2595,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Tili",
     "Appearance": "Ulkoasu",
     "Workspace layout": "Työtilan asettelu",
+    "Generation panel": "Generointipaneeli",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Generoi videota, kuvaa tai ääntä eri malleilla ja asetuksilla. Vedä aineistoja yllä olevasta mediapaneelista viitekehykseen.",
   },
   "fr": {
     "Language": "Langue",
@@ -2709,6 +2727,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Compte",
     "Appearance": "Apparence",
     "Workspace layout": "Disposition de l’espace de travail",
+    "Generation panel": "Panneau de génération",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Générez de la vidéo, des images ou de l’audio avec différents modèles et réglages. Faites glisser les ressources du panneau Médias ci-dessus vers l’image de référence.",
   },
   "he": {
     "Language": "שפה",
@@ -2836,6 +2856,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "חשבון",
     "Appearance": "מראה",
     "Workspace layout": "פריסת סביבת עבודה",
+    "Generation panel": "לוח הפקה",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "הפק וידאו, תמונה או שמע במודלים והגדרות שונים. גרור נכסים מלוח המדיה למעלה אל מסגרת הייחוס.",
   },
   "hi": {
     "Language": "भाषा",
@@ -2960,6 +2982,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "खाता",
     "Appearance": "अपीयरेंस",
     "Workspace layout": "वर्कस्पेस लेआउट",
+    "Generation panel": "जेनरेशन पैनल",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "अलग-अलग मॉडल और सेटिंग्स से वीडियो, इमेज या ऑडियो जेनरेट करें। ऊपर के मीडिया पैनल से एसेट को रेफ़रेंस फ़्रेम में ड्रैग करें।",
   },
   "id": {
     "Language": "Bahasa",
@@ -3095,6 +3119,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Akun",
     "Appearance": "Tampilan",
     "Workspace layout": "Tata letak ruang kerja",
+    "Generation panel": "Panel generasi",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Hasilkan video, gambar, atau audio dengan model dan pengaturan berbeda. Seret aset dari panel media di atas ke frame referensi.",
   },
   "it": {
     "Language": "Lingua",
@@ -3227,6 +3253,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Account",
     "Appearance": "Aspetto",
     "Workspace layout": "Layout area di lavoro",
+    "Generation panel": "Pannello di generazione",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Genera video, immagini o audio con modelli e impostazioni diversi. Trascina le risorse dal pannello multimediale qui sopra nel fotogramma di riferimento.",
   },
   "ja": {
     "Language": "言語",
@@ -3351,6 +3379,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "アカウント",
     "Appearance": "外観",
     "Workspace layout": "ワークスペースレイアウト",
+    "Generation panel": "生成パネル",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "さまざまなモデルと設定でビデオ、画像、オーディオを生成します。上のメディアパネルから参照フレームへアセットをドラッグしてください。",
   },
   "ko": {
     "Language": "언어",
@@ -3480,6 +3510,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "계정",
     "Appearance": "화면 모드",
     "Workspace layout": "작업 공간 레이아웃",
+    "Generation panel": "생성 패널",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "다양한 모델과 설정으로 비디오, 이미지 또는 오디오를 생성합니다. 위의 미디어 패널에서 참조 프레임으로 에셋을 드래그하세요.",
   },
   "nb": {
     "Language": "Språk",
@@ -3615,6 +3647,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Konto",
     "Appearance": "Utseende",
     "Workspace layout": "Arbeidsområdeoppsett",
+    "Generation panel": "Genereringspanel",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Generer video, bilde eller lyd med ulike modeller og innstillinger. Dra ressurser fra mediapanelet over til referanserammen.",
   },
   "nl": {
     "Language": "Taal",
@@ -3749,6 +3783,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Account",
     "Appearance": "Weergave",
     "Workspace layout": "Werkruimte-indeling",
+    "Generation panel": "Generatiepaneel",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Genereer video, afbeelding of audio met verschillende modellen en instellingen. Sleep assets vanuit het mediapaneel hierboven naar het referentieframe.",
   },
   "pl": {
     "Language": "Język",
@@ -3882,6 +3918,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Konto",
     "Appearance": "Wygląd",
     "Workspace layout": "Układ przestrzeni roboczej",
+    "Generation panel": "Panel generowania",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Generuj wideo, obraz albo dźwięk z różnymi modelami i ustawieniami. Przeciągnij zasoby z panelu multimediów powyżej do ramki referencyjnej.",
   },
   "pt-BR": {
     "Language": "Idioma",
@@ -4014,6 +4052,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Conta",
     "Appearance": "Aparência",
     "Workspace layout": "Layout do espaço de trabalho",
+    "Generation panel": "Painel de geração",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Gere vídeo, imagem ou áudio com modelos e ajustes diferentes. Arraste recursos do painel de mídia acima para o quadro de referência.",
   },
   "pt-PT": {
     "Language": "Idioma",
@@ -4146,6 +4186,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Conta",
     "Appearance": "Aspeto",
     "Workspace layout": "Disposição do espaço de trabalho",
+    "Generation panel": "Painel de geração",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Gera vídeo, imagem ou áudio com modelos e definições diferentes. Arrasta recursos do painel de média acima para o fotograma de referência.",
   },
   "ru": {
     "Language": "Язык",
@@ -4270,6 +4312,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Учётная запись",
     "Appearance": "Оформление",
     "Workspace layout": "Расположение рабочей области",
+    "Generation panel": "Панель генерации",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Создавайте видео, изображения или аудио с разными моделями и настройками. Перетащите материалы из панели медиафайлов выше в область референса.",
   },
   "sv": {
     "Language": "Språk",
@@ -4404,6 +4448,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Konto",
     "Appearance": "Utseende",
     "Workspace layout": "Arbetsytelayout",
+    "Generation panel": "Genereringspanel",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Generera video, bild eller ljud med olika modeller och inställningar. Dra tillgångar från mediapanelen ovan till referensrutan.",
   },
   "th": {
     "Language": "ภาษา",
@@ -4528,6 +4574,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "บัญชี",
     "Appearance": "ลักษณะ",
     "Workspace layout": "เค้าโครงพื้นที่ทำงาน",
+    "Generation panel": "แผงการสร้าง",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "สร้างวิดีโอ ภาพ หรือเสียงด้วยโมเดลและการตั้งค่าต่างๆ ลากแอสเซ็ตจากแผงมีเดียด้านบนมาที่เฟรมอ้างอิง",
   },
   "tr": {
     "Language": "Dil",
@@ -4660,6 +4708,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Hesap",
     "Appearance": "Görünüm",
     "Workspace layout": "Çalışma alanı düzeni",
+    "Generation panel": "Oluşturma paneli",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Farklı modeller ve ayarlarla video, görüntü veya ses oluşturun. Yukarıdaki medya panelinden varlıkları referans karesine sürükleyin.",
   },
   "uk": {
     "Language": "Мова",
@@ -4784,6 +4834,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Обліковий запис",
     "Appearance": "Вигляд",
     "Workspace layout": "Компонування робочого простору",
+    "Generation panel": "Панель генерації",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Генеруйте відео, зображення або аудіо з різними моделями й параметрами. Перетягніть ресурси з панелі медіа вище в кадр референсу.",
   },
   "vi": {
     "Language": "Ngôn ngữ",
@@ -4911,6 +4963,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "Tài khoản",
     "Appearance": "Giao diện",
     "Workspace layout": "Bố cục không gian làm việc",
+    "Generation panel": "Bảng tạo nội dung",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "Tạo video, hình ảnh hoặc âm thanh bằng nhiều mô hình và cài đặt. Kéo tài nguyên từ bảng phương tiện ở trên vào khung tham chiếu.",
   },
   "zh-Hans": {
     "Language": "语言",
@@ -5048,6 +5102,8 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "账户",
     "Appearance": "外观",
     "Workspace layout": "工作区布局",
+    "Generation panel": "生成面板",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "使用不同模型和设置生成视频、图像或音频。将素材从上方媒体面板拖入参考框。",
   },
   "zh-Hant": {
     "Language": "語言",
@@ -5185,5 +5241,7 @@ export const MESSAGES: Record<SupportedLocale, MessageCatalog> = {
     "Account": "帳號",
     "Appearance": "外觀",
     "Workspace layout": "工作區配置",
+    "Generation panel": "產生面板",
+    "Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.": "使用不同模型和設定產生影片、圖像或音訊。將素材從上方媒體面板拖入參考框。",
   },
 };

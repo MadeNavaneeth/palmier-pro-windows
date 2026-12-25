@@ -72,6 +72,7 @@ describe('GeneratePanel docking (upstream PR #559)', () => {
     const html = renderPanel();
 
     expect(html).toContain('data-generate-panel');
+    expect(html).toContain('data-tour-anchor="generation-panel"');
     expect(html).not.toContain('fixed inset-0');
     expect(html).not.toContain('aria-modal');
     expect(html).not.toContain('role="dialog"');
