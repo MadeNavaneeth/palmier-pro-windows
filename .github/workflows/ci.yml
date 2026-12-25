@@ -66,6 +66,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Localization coverage check
+        run: npm run localization:check
+
       - name: Unit tests
         run: npm test
 
@@ -129,6 +132,9 @@ jobs:
 
       - name: Lint
         run: npm run lint
+
+      - name: Localization coverage check
+        run: npm run localization:check
 
       - name: Unit tests
         run: npm test

@@ -28,6 +28,7 @@
     "test:watch": "vitest",
     "evals": "vitest run src/main/ai/evals",
     "lint": "eslint src/ --ext .ts,.tsx",
+    "localization:check": "node scripts/localization-check.mjs",
     "upstream:audit": "node scripts/upstream-audit.mjs",
     "upstream:audit:write": "node scripts/upstream-audit.mjs --write",
     "upstream:audit:check": "node scripts/upstream-audit.mjs --check",
