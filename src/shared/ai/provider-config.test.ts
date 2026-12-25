@@ -17,6 +17,7 @@ import {
   validateBinaryPathShape,
   validateProviderConfig,
 } from './provider-config';
+import { MESSAGE_KEYS } from '../localization/messages';
 
 function expectRejected(raw: unknown): string {
   const result = validateBaseUrl(raw);
@@ -362,5 +363,35 @@ describe('validateBinaryPathShape', () => {
       expect(result.ok, String(raw)).toBe(false);
     }
     expect(validateBinaryPathShape('C:\\bin\0codex').ok).toBe(false);
+  });
+});
+
+describe('provider-config localization keys', () => {
+  it('registers every preset hint and validation reason in the message catalog', () => {
+    const registered = new Set<string>(MESSAGE_KEYS);
+    for (const preset of PROVIDER_PRESETS) {
+      if (preset.hint) expect(registered.has(preset.hint), preset.id).toBe(true);
+    }
+    const rejected = [
+      validateBaseUrl(''),
+      validateBaseUrl('not a url'),
+      validateBaseUrl('ftp://example.com/v1'),
+      validateBaseUrl('https://user:pass@example.com/v1'),
+      validateBaseUrl('https://example.com/v1?x=1'),
+      validateBaseUrl('http://example.com/v1'),
+      validateBinaryPathShape(''),
+      validateBinaryPathShape('bad\0path'),
+      validateBinaryPathShape('relative/codex'),
+      validateProviderConfig({ kind: 'unknown', model: 'm' }),
+      validateProviderConfig({ kind: 'openai-compatible', model: '' }),
+      validateProviderConfig({ kind: 'openai-compatible', model: 'm' }),
+      validateProviderConfig({ kind: 'codex-cli', model: 'x'.repeat(300) }),
+      validateProviderConfig({ kind: 'codex-cli', model: 'm', binaryPath: 'relative/codex' }),
+      validateProviderConfig({ kind: 'openai-compatible', model: 'm', baseUrl: 'ftp://example.com/v1' }),
+    ];
+    for (const result of rejected) {
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(registered.has(result.reason), result.reason).toBe(true);
+    }
   });
 });
