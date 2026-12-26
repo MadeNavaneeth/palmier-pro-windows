@@ -41,6 +41,8 @@ import { GeneratePanel, useGeneratePanel } from './GeneratePanel';
 import { applyFcpxmlPlan, type ApplyFcpxmlResult } from '../../shared/fcpxml/apply';
 import { applyCaptionCues } from '../../shared/captions/apply';
 import { CaptionPrepQueue } from '../../shared/captions/prep';
+import { titleTextAnimationUsesHighlight } from '../../shared/editor/title';
+import { TitleAnimationGallery } from './TitleAnimationGallery';
 import {
   CAPTION_CLOSE_GAP_DEFAULT_SEC,
   CAPTION_PLAN_LIMITS,
@@ -183,7 +185,8 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
   const [query, setQuery] = useState('');
   const [isFileDragActive, setIsFileDragActive] = useState(false);
   const [importResult, setImportResult] = useState<ImportResultState>(NO_IMPORT_RESULT);
-  const [generateOpen, setGenerateOpen] = useState(false);
+  const generateOpen = useMediaPanelStore((state) => state.generatePanelOpen);
+  const setGenerateOpen = useMediaPanelStore((state) => state.setGeneratePanelOpen);
 
   // Generation state lives here, above the tab switch: switching media
   // tabs unmounts the panel view, and an in-flight generation (draft,
@@ -361,7 +364,8 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
               {t('Import')}
             </button>
             <button
-              onClick={() => setGenerateOpen((open) => !open)}
+              onClick={() => setGenerateOpen(!generateOpen)}
+              data-tour-anchor="generate"
               className="icon-button"
               title={t('AI Generate media')}
               aria-label={t('AI Generate media')}
@@ -1474,6 +1478,15 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
     saveCaptionPlan(plan);
   }, [plan]);
 
+  // Animation applied to generated captions (upstream CaptionTab's animation
+  // section): lives in the ui store like the preview center, so the preview
+  // overlay in the viewer can draw the same preset this panel will stamp on
+  // every placed caption. Off stores nothing.
+  const captionAnimation = useUiStore((s) => s.captionPreviewAnimation);
+  const setCaptionAnimation = useUiStore((s) => s.setCaptionPreviewAnimation);
+  const captionHighlight = useUiStore((s) => s.captionPreviewHighlight);
+  const setCaptionHighlight = useUiStore((s) => s.setCaptionPreviewHighlight);
+
   // Load any persisted custom server (#287) + engine choice once.
   useEffect(() => {
     void window.palmier.media.getTranscribeConfig().then((res) => {
@@ -1654,6 +1667,9 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
       const applied = applyCaptionCues(controller, outcome.cues, {
         assetId: activeAsset.id,
         closeGapSec: normalizeCaptionPlanOptions(plan).closeGapSec,
+        ...(captionAnimation === 'off'
+          ? {}
+          : { animation: { preset: captionAnimation, highlightColor: captionHighlight } }),
       });
       useProjectStore.getState().markDirty();
       // Upstream #511: a successful generate turns the preview off (the
@@ -1681,7 +1697,7 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
         setRunProgress(null);
       }
     }
-  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer, audioTrack, audioTracks, t]);
+  }, [activeAsset, controller, language, model, engine, serverUrl, serverKey, plan, showServer, audioTrack, audioTracks, captionAnimation, captionHighlight, t]);
 
   const cancelRun = useCallback(() => {
     prepQueueRef.current?.cancel();
@@ -1940,6 +1956,37 @@ function CaptionsPanel({ panelVisible }: { panelVisible: boolean }) {
               onChange={(closeGapSec) => setPlan((current) => ({ ...current, closeGapSec }))}
               disabled={busy}
             />
+            {/* Animation section (upstream CaptionTab): the preset gallery and
+                the per-word highlight color, applied to generated captions.
+                Disabled while a run is in flight, like the planning controls:
+                run() keeps the selection it captured before its awaits, so a
+                late change must not look like it affected the running job. */}
+            <fieldset
+              disabled={busy}
+              className="m-0 flex min-w-0 flex-col gap-1.5 border-0 p-0 disabled:opacity-60"
+              data-caption-animation
+            >
+              <span className="text-2xs uppercase tracking-wide text-text-muted">
+                {t('Animation')}
+              </span>
+              <TitleAnimationGallery
+                selection={captionAnimation}
+                highlight={captionAnimation === 'off' ? undefined : captionHighlight}
+                onSelect={setCaptionAnimation}
+              />
+              {titleTextAnimationUsesHighlight(captionAnimation === 'off' ? null : captionAnimation) && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-2xs uppercase tracking-wide text-text-muted">{t('Highlight')}</span>
+                  <input
+                    type="color"
+                    value={captionHighlight.slice(0, 7)}
+                    onChange={(event) => setCaptionHighlight(event.target.value)}
+                    aria-label={t('Title highlight color')}
+                    className="h-6 w-10 cursor-pointer rounded border border-surface-3 bg-surface-2"
+                  />
+                </div>
+              )}
+            </fieldset>
             {runProgress !== null && runProgress.ratio !== null && (
               <div className="flex items-center gap-2" data-transcribe-progress>
                 <div className="h-1 min-w-0 flex-1 overflow-hidden rounded bg-surface-3">

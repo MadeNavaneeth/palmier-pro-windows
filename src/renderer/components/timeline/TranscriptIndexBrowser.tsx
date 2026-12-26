@@ -72,6 +72,7 @@ import type { Clip, MediaAsset, Timeline } from '../../../shared/types/project';
 import { useTimelineStore } from '../../store/timeline';
 import { frameToTimecode } from '../../../shared/utils/time';
 import { resolveAutomaticTranscriptionTargets } from '../../../shared/captions/transcript-session';
+import { useTranslation } from '../../lib/localization';
 import {
   beginTranscription,
   endTranscription,
@@ -594,6 +595,7 @@ export function TranscriptIndexBrowser({
    */
   dominantDocument?: TranscriptIndexDocument | null;
 }) {
+  const t = useTranslation();
   const timeline = useTimelineStore((s) => s.getScopeTimeline());
   const fps = useTimelineStore((s) => s.getProjectFps());
   const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
@@ -807,7 +809,7 @@ export function TranscriptIndexBrowser({
           setTranscribeNotice(
             error instanceof Error && error.message === INDEX_TRANSCRIBE_DOCUMENT_CHANGED_MESSAGE
               ? INDEX_TRANSCRIBE_DOCUMENT_CHANGED_MESSAGE
-              : 'Could not sync the latest timeline edits. Please try transcribing again.',
+              : t('Could not sync the latest timeline edits. Please try transcribing again.'),
           );
         }
         return;
@@ -820,7 +822,7 @@ export function TranscriptIndexBrowser({
       if (!mountedRef.current) return;
       if (outcome.ok) {
         if (outcome.words === 0) {
-          setTranscribeNotice('Transcription finished, but no speech was detected on that track.');
+          setTranscribeNotice(t('Transcription finished, but no speech was detected on that track.'));
         }
         // No refresh call here: the finally below settles the shared
         // run, whose completion revision reloads the document.
@@ -840,13 +842,13 @@ export function TranscriptIndexBrowser({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
         <Subtitles size={18} className="text-text-muted" />
-        <p className="text-xs font-medium text-text-secondary">No transcript to browse yet</p>
+        <p className="text-xs font-medium text-text-secondary">{t('No transcript to browse yet')}</p>
         <p className="max-w-56 text-xs text-text-muted">
           {activeTimelineId !== null
-            ? 'Open the main timeline to transcribe its speech here.'
+            ? t('Open the main timeline to transcribe its speech here.')
             : indexTranscribeTrackIndex !== null
-              ? 'Transcribe the speech on this timeline to browse it here. No captions will be added.'
-              : 'There is no speech on an audio track to transcribe here. Generate captions in the Captions tab, then browse them here.'}
+              ? t('Transcribe the speech on this timeline to browse it here. No captions will be added.')
+              : t('There is no speech on an audio track to transcribe here. Generate captions in the Captions tab, then browse them here.')}
         </p>
         <button
           type="button"
@@ -858,7 +860,7 @@ export function TranscriptIndexBrowser({
           {(transcribeRunning || sharedTranscribeRunning) && (
             <Loader2 size={12} className="animate-spin" aria-hidden="true" />
           )}
-          {transcribeRunning ? 'Transcribing…' : 'Transcribe'}
+          {transcribeRunning ? t('Transcribing…') : t('Transcribe')}
         </button>
         {transcribeNotice && (
           <p
@@ -874,7 +876,7 @@ export function TranscriptIndexBrowser({
             onClick={onOpenCaptions}
             className="text-xs font-medium text-text-secondary hover:text-text-primary"
           >
-            Open Captions
+            {t('Open Captions')}
           </button>
         )}
       </div>
@@ -895,9 +897,9 @@ export function TranscriptIndexBrowser({
                 setQuery('');
               }
             }}
-            placeholder="Search transcript"
+            placeholder={t('Search transcript')}
             className="min-w-0 flex-1 bg-transparent text-xs text-text-primary outline-none placeholder:text-text-muted"
-            aria-label="Search transcript"
+            aria-label={t('Search transcript')}
           />
         </div>
         {sources.length > 1 && (
@@ -905,8 +907,8 @@ export function TranscriptIndexBrowser({
             value={transcriptDocumentSourceKey(sourceDocument)}
             onChange={(event) => setSourceKey(event.target.value)}
             className="max-w-28 rounded-sm border border-white/10 bg-surface-0 px-1 py-1 text-xs text-text-primary outline-none"
-            aria-label="Transcript source"
-            title="Transcript source"
+            aria-label={t('Transcript source')}
+            title={t('Transcript source')}
           >
             {sources.map((entry) => (
               <option key={transcriptDocumentSourceKey(entry)} value={transcriptDocumentSourceKey(entry)}>
@@ -920,24 +922,28 @@ export function TranscriptIndexBrowser({
           onClick={jumpToPlayheadRow}
           disabled={currentRow === null}
           className="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-text-secondary hover:bg-white/10 disabled:cursor-default disabled:text-text-muted disabled:hover:bg-transparent"
-          title="Jump to Playhead"
-          aria-label="Jump to Playhead"
+          title={t('Jump to Playhead')}
+          aria-label={t('Jump to Playhead')}
         >
           <Crosshair size={13} />
         </button>
       </div>
       <p aria-live="polite" className="sr-only">
-        {rows.length} {rows.length === 1 ? 'transcript row shown' : 'transcript rows shown'}
+        {rows.length === 1
+          ? t('1 transcript row shown')
+          : t('{count} transcript rows shown', { count: rows.length })}
       </p>
 
       {rows.length === 0 ? (
         <p className="p-4 text-center text-xs text-text-muted">
-          {query.trim().length > 0 ? `No matches for "${query.trim()}".` : 'No transcript rows match this source.'}
+          {query.trim().length > 0
+            ? t('No matches for "{query}".', { query: query.trim() })
+            : t('No transcript rows match this source.')}
         </p>
       ) : (
         <ul
           ref={listRef}
-          aria-label="Transcript"
+          aria-label={t('Transcript')}
           tabIndex={-1}
           onKeyDown={handleListKeyDown}
           className="flex-1 overflow-auto outline-none"

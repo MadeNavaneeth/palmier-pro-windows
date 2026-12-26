@@ -14,12 +14,14 @@
  */
 
 import React, { useRef, useState } from 'react';
+import type { MessageKey } from '../../../shared/localization/messages';
+import { useTranslation } from '../../lib/localization';
 import { MarkerIndexBrowser } from './MarkerIndexBrowser';
 import { TranscriptIndexBrowser } from './TranscriptIndexBrowser';
 
 type TimelineIndexMode = 'transcript' | 'markers';
 
-const MODES: { id: TimelineIndexMode; label: string }[] = [
+const MODES: { id: TimelineIndexMode; label: MessageKey }[] = [
   { id: 'transcript', label: 'Transcript' },
   { id: 'markers', label: 'Markers' },
 ];
@@ -44,6 +46,7 @@ export function TimelineIndexBrowser({
   /** Switch the panel to the Captions tab (generation lives there). */
   onOpenCaptions?: () => void;
 }) {
+  const t = useTranslation();
   const [mode, setMode] = useState<TimelineIndexMode>('markers');
   const tabRefs = useRef<Partial<Record<TimelineIndexMode, HTMLButtonElement | null>>>({});
 
@@ -69,7 +72,7 @@ export function TimelineIndexBrowser({
     <div className="flex min-w-0 flex-1 flex-col">
       <div
         role="tablist"
-        aria-label="Index sections"
+        aria-label={t('Index sections')}
         onKeyDown={handleTabListKeyDown}
         className="flex items-center gap-3 border-b border-white/10 px-2"
       >
@@ -90,7 +93,7 @@ export function TimelineIndexBrowser({
               onClick={() => selectMode(id, false)}
               className={`relative py-1.5 text-xs ${selected ? 'font-semibold text-text-primary' : 'text-text-muted hover:text-text-secondary'}`}
             >
-              {label}
+              {t(label)}
               {selected && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-text-primary" />}
             </button>
           );

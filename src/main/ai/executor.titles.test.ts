@@ -1069,3 +1069,52 @@ describe('text animation presets on add_texts/set_title_text', () => {
     expect(clips.find((c) => c.id === id)!.textAnimationPreset).toBe('typewriter');
   });
 });
+
+
+describe('set_title_text captionGroupId scope (upstream update_text group scope)', () => {
+  function groupedCaption() {
+    const { editor, executor } = executorWithTracks();
+    const { clipIds } = editor.addTitleClipsOnNewTrack([
+      { text: 'One', startFrame: 0, durationFrames: 30 },
+      { text: 'Two', startFrame: 30, durationFrames: 30 },
+    ]);
+    const groupId = editor.getClips().find((c) => c.id === clipIds[0])!.captionGroupId!;
+    return { editor, executor, clipIds, groupId };
+  }
+
+  it('styles every text clip of the group in one undo step', async () => {
+    const { editor, executor, clipIds, groupId } = groupedCaption();
+    const before = clipIds.map((id) => editor.getClips().find((c) => c.id === id)!.titleColor);
+    const result = await executor.execute('set_title_text', { captionGroupId: groupId, color: '#ff0000' });
+    expect(result.success).toBe(true);
+    expect((result.data as { updatedIds?: string[] }).updatedIds).toEqual(clipIds);
+    expect(clipIds.map((id) => editor.getClips().find((c) => c.id === id)!.titleColor))
+      .toEqual(['#ff0000', '#ff0000']);
+    editor.undo();
+    expect(clipIds.map((id) => editor.getClips().find((c) => c.id === id)!.titleColor)).toEqual(before);
+  });
+
+  it('applies text to every group clip and unions clipId with the group', async () => {
+    const { editor, executor, clipIds, groupId } = groupedCaption();
+    const solo = editor.addTitleClip({ trackId: 'v1', text: 'Solo' });
+    const result = await executor.execute('set_title_text', {
+      clipId: solo, captionGroupId: groupId, text: 'Same',
+    });
+    expect(result.success).toBe(true);
+    expect([...clipIds, solo].map((id) => editor.getClips().find((c) => c.id === id)!.text))
+      .toEqual(['Same', 'Same', 'Same']);
+    editor.undo();
+    expect(editor.getClips().find((c) => c.id === solo)!.text).toBe('Solo');
+    expect(clipIds.map((id) => editor.getClips().find((c) => c.id === id)!.text))
+      .toEqual(['One', 'Two']);
+  });
+
+  it('refuses an empty group and a scope without clipId or captionGroupId', async () => {
+    const { executor } = executorWithTracks();
+    const ghost = await executor.execute('set_title_text', { captionGroupId: 'ghost', color: '#ff0000' });
+    expect(ghost.success).toBe(false);
+    expect(ghost.success ? '' : ghost.error).toMatch(/No caption clips found for captionGroupId: ghost/);
+    const unscoped = await executor.execute('set_title_text', { color: '#ff0000' });
+    expect(unscoped.success).toBe(false);
+  });
+});

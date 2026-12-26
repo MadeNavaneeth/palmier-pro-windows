@@ -20,6 +20,9 @@ import {
   type ShortcutPresetId,
 } from '../../shared/editor/shortcuts';
 import { useUiStore } from '../store/ui';
+import { useActiveLocale, useTranslation } from '../lib/localization';
+import { resolveMessageLocale } from '../../shared/localization/localization';
+import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 
 interface ShortcutHelpDialogProps {
   isOpen: boolean;
@@ -27,6 +30,10 @@ interface ShortcutHelpDialogProps {
 }
 
 export function ShortcutHelpDialog({ isOpen, onClose }: ShortcutHelpDialogProps) {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  // lang metadata follows the catalog that actually supplied each string.
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
@@ -90,18 +97,26 @@ export function ShortcutHelpDialog({ isOpen, onClose }: ShortcutHelpDialogProps)
       >
         <header className="flex shrink-0 items-center justify-between border-b border-white/10 px-5 py-3.5">
           <div>
-            <h2 id="shortcut-help-title" className="text-sm font-medium text-text-primary">
-              Keyboard Shortcuts
+            <h2
+              id="shortcut-help-title"
+              lang={messageLang('Keyboard Shortcuts')}
+              className="text-sm font-medium text-text-primary"
+            >
+              {t('Keyboard Shortcuts')}
             </h2>
             {closeChord && (
               <p className="mt-0.5 text-[10px] text-text-muted">
-                Press {closeChord} to close
+                {t('Press {chord} to close', { chord: closeChord })}
               </p>
             )}
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <label htmlFor="shortcut-preset" className="text-[10px] text-text-muted">
-              Preset
+            <label
+              htmlFor="shortcut-preset"
+              lang={messageLang('Preset')}
+              className="text-[10px] text-text-muted"
+            >
+              {t('Preset')}
             </label>
             <select
               id="shortcut-preset"
@@ -119,7 +134,7 @@ export function ShortcutHelpDialog({ isOpen, onClose }: ShortcutHelpDialogProps)
               ref={closeButtonRef}
               onClick={onClose}
               className="icon-button"
-              aria-label="Close keyboard shortcuts"
+              aria-label={t('Close keyboard shortcuts')}
             >
               <X size={14} />
             </button>
@@ -146,7 +161,10 @@ export function ShortcutHelpDialog({ isOpen, onClose }: ShortcutHelpDialogProps)
                         {item.bindings.length === 0 ? (
                           // A preset can deliberately leave a command unbound
                           // (#579); say so rather than rendering an empty cell.
-                          <span className="text-[10px] text-text-muted" title="No binding in this preset">
+                          <span
+                            className="text-[10px] text-text-muted"
+                            title={t('No binding in this preset')}
+                          >
                             —
                           </span>
                         ) : (
@@ -166,8 +184,11 @@ export function ShortcutHelpDialog({ isOpen, onClose }: ShortcutHelpDialogProps)
           </div>
         </div>
 
-        <footer className="shrink-0 border-t border-white/10 px-5 py-2.5 text-[10px] text-text-muted">
-          Shortcuts are inactive while a text field has focus.
+        <footer
+          lang={messageLang('Shortcuts are inactive while a text field has focus.')}
+          className="shrink-0 border-t border-white/10 px-5 py-2.5 text-[10px] text-text-muted"
+        >
+          {t('Shortcuts are inactive while a text field has focus.')}
         </footer>
       </div>
     </div>

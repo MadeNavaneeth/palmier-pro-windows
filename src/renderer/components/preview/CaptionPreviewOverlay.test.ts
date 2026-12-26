@@ -45,6 +45,8 @@ function renderView(center: { x: number; y: number } = { x: 0.5, y: 0.9 }) {
     center,
     onCenterChange: () => {},
     onDismiss: () => {},
+    animation: 'off',
+    highlightColor: '#ffd900ff',
   }));
 }
 
@@ -127,5 +129,39 @@ describe('CaptionPreviewToggle (#511)', () => {
   it('shows the Preview switch off and follows the busy state', () => {
     expect(renderToggle(false)).not.toContain('checked=""');
     expect(renderToggle(true, true)).toContain('disabled=""');
+  });
+});
+describe('CaptionPreviewOverlay animation (#524)', () => {
+  it('renders per-word tokens with their own state for a per-word preset', () => {
+    const markup = renderToStaticMarkup(React.createElement(CaptionPreviewOverlayView, {
+      displayWidth: 800,
+      displayHeight: 450,
+      center: { x: 0.5, y: 0.9 },
+      onCenterChange: () => {},
+      onDismiss: () => {},
+      animation: 'wordReveal',
+      highlightColor: '#ffd900ff',
+    }));
+    expect(markup).toContain('data-caption-preview-word="0"');
+    expect(markup).toContain('data-caption-preview-word="4"');
+  });
+
+  it('renders the typewriter substring for the typewriter preset', () => {
+    const markup = renderToStaticMarkup(React.createElement(CaptionPreviewOverlayView, {
+      displayWidth: 800,
+      displayHeight: 450,
+      center: { x: 0.5, y: 0.9 },
+      onCenterChange: () => {},
+      onDismiss: () => {},
+      animation: 'typewriter',
+      highlightColor: '#ffd900ff',
+    }));
+    // The full sample is reserved invisibly for layout; only the prefix shows.
+    expect(markup).toContain('visibility:hidden');
+    const visible = /<span class="absolute inset-0 text-left">([^<]*)<\/span>/.exec(markup);
+    expect(visible).not.toBeNull();
+    expect(visible![1]!.length).toBeLessThan('Captions will look like this'.length);
+    expect('Captions will look like this'.startsWith(visible![1]!.replaceAll('|', ''))).toBe(true);
+    expect(markup).not.toContain('data-caption-preview-word');
   });
 });

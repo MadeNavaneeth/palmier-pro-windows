@@ -25,6 +25,7 @@ import {
 import { GUIDE_KINDS, GUIDE_LABELS, type GuideKind } from '../../shared/preview/guides';
 import { listGridLayoutPresets, type GridLayoutPreset } from '../../shared/editor/grid-layout';
 import { timelineExtent } from '../../shared/editor/edit-points';
+import { useTranslation } from '../lib/localization';
 
 export { PLAYBACK_RATE_PRESETS } from '../../shared/editor/playback-rate';
 
@@ -64,6 +65,7 @@ export function Preview() {
     ),
   );
 
+  const t = useTranslation();
   const engine = useRef(getPlaybackEngine());
 
   // Preview always renders the whole project from the root (delivery is
@@ -150,7 +152,7 @@ export function Preview() {
         emptyMessage={
           hasVisualClipAtPlayhead
             ? undefined
-            : 'Drop video or an image onto a video track to preview it'
+            : t('Drop video or an image onto a video track to preview it')
         }
       />
 
@@ -161,7 +163,7 @@ export function Preview() {
           max={durationFrames}
           value={Math.min(playhead, durationFrames)}
           onChange={(event) => setRootPlayhead(Number(event.target.value))}
-          aria-label="Preview playhead"
+          aria-label={t('Preview playhead')}
           className="h-1 w-full accent-accent"
         />
       </div>
@@ -187,17 +189,17 @@ export function Preview() {
         </div>
 
         <div className="flex items-center gap-1.5">
-          <TransportButton label="Go to beginning" onClick={() => setRootPlayhead(0)}>
+          <TransportButton label={t('Go to beginning')} onClick={() => setRootPlayhead(0)}>
             <SkipBack size={13} fill="currentColor" />
           </TransportButton>
-          <TransportButton label="Previous frame" onClick={() => stepRootFrame(-1)}>
+          <TransportButton label={t('Previous frame')} onClick={() => stepRootFrame(-1)}>
             <ChevronLeft size={15} strokeWidth={2} />
           </TransportButton>
           <button
             onClick={handleTogglePlay}
             className="flex h-7 w-7 items-center justify-center rounded-md text-text-primary hover:bg-white/[0.08]"
-            title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
-            aria-label={isPlaying ? 'Pause' : 'Play'}
+            title={isPlaying ? t('Pause (Space)') : t('Play (Space)')}
+            aria-label={isPlaying ? t('Pause') : t('Play')}
           >
             {isPlaying
               ? <Pause size={13} fill="currentColor" />
@@ -214,8 +216,8 @@ export function Preview() {
             type="button"
             onClick={toggleLoop}
             className={loopEnabled ? "flex h-7 w-7 items-center justify-center rounded-md text-accent bg-accent/20" : "flex h-7 w-7 items-center justify-center rounded-md text-text-muted hover:bg-white/[0.08]"}
-            title={loopEnabled ? "Disable loop (L)" : "Enable loop (L)"}
-            aria-label={loopEnabled ? "Disable loop" : "Enable loop"}
+            title={loopEnabled ? t('Disable loop (L)') : t('Enable loop (L)')}
+            aria-label={loopEnabled ? t('Disable loop') : t('Enable loop')}
           >
             <Repeat size={13} />
           </button>
@@ -225,17 +227,17 @@ export function Preview() {
           {behind && (
             <span
               className="h-2 w-2 shrink-0 rounded-full bg-amber-400"
-              title="Preview is behind the clock — generate a proxy or lower the resolution"
+              title={t('Preview is behind the clock - generate a proxy or lower the resolution')}
               data-preview-behind
             />
           )}
           <label
             className="flex h-7 items-center gap-1 px-1.5 text-[10px] text-text-muted @max-xl:hidden"
-            title="Playback speed"
+            title={t('Playback speed')}
           >
             <Gauge size={13} />
             <select
-              aria-label="Playback speed"
+              aria-label={t('Playback speed')}
               value={String(Math.abs(playbackRate))}
               onChange={(event) => setPlaybackRate(Number(event.target.value))}
               className="cursor-pointer bg-transparent text-[10px] text-text-muted outline-none hover:text-text-primary"
@@ -251,10 +253,10 @@ export function Preview() {
           <GridLayoutMenu selectedClipIds={selectedClipIds} applyLayout={applyLayout} />
           <div
             className="flex h-7 items-center gap-1 px-1.5 text-[10px] text-text-muted @max-xl:hidden"
-            title="Canvas zoom"
+            title={t('Canvas zoom')}
           >
             <ZoomIn size={13} />
-            Fit
+            {t('Fit')}
           </div>
         </div>
       </div>
@@ -270,6 +272,7 @@ export function Preview() {
  * they did not ask for to reach the one they did.
  */
 function GuidesMenu() {
+  const t = useTranslation();
   const guides = useUiStore((state) => state.guides);
   const toggleGuide = useUiStore((state) => state.toggleGuide);
   const clearGuides = useUiStore((state) => state.clearGuides);
@@ -304,21 +307,21 @@ function GuidesMenu() {
         className={`flex h-7 items-center gap-1 rounded-md px-1.5 text-[10px] transition hover:bg-white/[0.08] hover:text-text-primary ${
           active ? 'text-text-primary' : 'text-text-muted'
         }`}
-        title="Composition guides"
-        aria-label="Composition guides"
+        title={t('Composition guides')}
+        aria-label={t('Composition guides')}
         aria-haspopup="true"
         aria-expanded={open}
       >
         <Grid2x2 size={13} />
         {/* Container-queried against the transport row that holds this menu, so
             the label drops when that row is narrow rather than when the window is. */}
-        <span className="@max-xl:hidden">Guides</span>
+        <span className="@max-xl:hidden">{t('Guides')}</span>
       </button>
 
       {open && (
         <div
           role="menu"
-          aria-label="Composition guides"
+          aria-label={t('Composition guides')}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.stopPropagation();
@@ -342,7 +345,7 @@ function GuidesMenu() {
             disabled={!active}
             className="flex w-full items-center px-2 py-1.5 text-left text-[11px] text-text-secondary transition hover:bg-white/[0.06] hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
           >
-            <span className="ml-5">Hide all guides</span>
+            <span className="ml-5">{t('Hide all guides')}</span>
           </button>
         </div>
       )}
@@ -405,6 +408,7 @@ function GridLayoutMenu({
   selectedClipIds: Set<string>;
   applyLayout: (clipIds: string[], preset: GridLayoutPreset) => number;
 }) {
+  const t = useTranslation();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const presets = listGridLayoutPresets();
@@ -434,19 +438,19 @@ function GridLayoutMenu({
         className={`flex h-7 items-center gap-1 rounded-md px-1.5 text-[10px] transition hover:bg-white/[0.08] hover:text-text-primary ${
           hasSelection ? 'text-text-primary' : 'text-text-muted'
         }`}
-        title="Apply grid layout to selected clips"
-        aria-label="Grid layout"
+        title={t('Apply grid layout to selected clips')}
+        aria-label={t('Grid layout')}
         aria-haspopup="true"
         aria-expanded={open}
       >
         <Grid2x2 size={13} />
-        <span className="@max-xl:hidden">Layout</span>
+        <span className="@max-xl:hidden">{t('Layout')}</span>
       </button>
 
       {open && (
         <div
           role="menu"
-          aria-label="Grid layouts"
+          aria-label={t('Grid layouts')}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.stopPropagation();
@@ -457,7 +461,7 @@ function GridLayoutMenu({
         >
           {!hasSelection && (
             <div className="px-2 py-1.5 text-[10px] text-text-muted">
-              Select clips first
+              {t('Select clips first')}
             </div>
           )}
           {presets.map((preset) => (
@@ -471,8 +475,8 @@ function GridLayoutMenu({
               }}
               className="flex w-full items-center justify-between px-2 py-1.5 text-left text-[11px] text-text-secondary transition hover:bg-white/[0.06] hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
             >
-              <span>Grid {preset.label}</span>
-              <span className="text-[9px] text-text-muted">{preset.cellCount} cells</span>
+              <span>{t('Grid {label}', { label: preset.label })}</span>
+              <span className="text-[9px] text-text-muted">{t('{count} cells', { count: preset.cellCount })}</span>
             </button>
           ))}
         </div>
