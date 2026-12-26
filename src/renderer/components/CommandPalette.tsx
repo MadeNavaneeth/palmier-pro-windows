@@ -15,8 +15,10 @@ import { Search } from 'lucide-react';
 import { formatShortcut, primaryShortcutLabel, shortcutsForPreset } from '../../shared/editor/shortcuts';
 import { dispatchShortcut } from '../lib/shortcut-dispatcher';
 import { useUiStore } from '../store/ui';
+import { useTranslation } from '../lib/localization';
 
 export function CommandPalette() {
+  const t = useTranslation();
   const open = useUiStore((s) => s.commandPaletteOpen);
   const close = useUiStore((s) => s.closeCommandPalette);
   const preset = useUiStore((s) => s.shortcutPreset);
@@ -79,7 +81,7 @@ export function CommandPalette() {
         data-command-palette
         role="dialog"
         aria-modal="true"
-        aria-label="Command palette"
+        aria-label={t('Command palette')}
         className="flex max-h-[60vh] w-[520px] flex-col overflow-hidden rounded-lg border border-surface-3 bg-surface-1 shadow-2xl"
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown') {
@@ -103,16 +105,18 @@ export function CommandPalette() {
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Type a command or shortcut…"
+            placeholder={t('Type a command or shortcut…')}
             className="min-w-0 flex-1 bg-transparent text-sm text-text-primary outline-none placeholder:text-text-muted"
-            aria-label="Search commands"
+            aria-label={t('Search commands')}
           />
-          <span className="shrink-0 text-[10px] text-text-muted">Esc to close</span>
+          <span className="shrink-0 text-[10px] text-text-muted">{t('Esc to close')}</span>
         </div>
 
         <div ref={listRef} className="flex-1 overflow-auto py-1">
           {filtered.length === 0 ? (
-            <p className="px-3 py-6 text-center text-xs text-text-muted">No commands match “{query}”.</p>
+            <p className="px-3 py-6 text-center text-xs text-text-muted">
+              {t('No commands match “{query}”.', { query })}
+            </p>
           ) : (
             filtered.map((def, index) => {
               const chord = def.bindings.map(formatShortcut).join('  ·  ');
@@ -138,7 +142,8 @@ export function CommandPalette() {
         </div>
 
         <div className="border-t border-white/10 px-3 py-1.5 text-[10px] text-text-muted">
-          ↑↓ to navigate · Enter to run · Esc to close{toggleChord ? ` · ${toggleChord} to toggle` : ''}
+          {t('↑↓ to navigate · Enter to run · Esc to close')}
+          {toggleChord ? ` · ${t('{chord} to toggle', { chord: toggleChord })}` : ''}
         </div>
       </div>
     </div>

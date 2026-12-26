@@ -56,6 +56,7 @@
  */
 
 import React, { useEffect, useRef, useState } from 'react';
+import { useTranslation } from '../lib/localization';
 import { useTimelineStore } from '../store/timeline';
 import {
   commitLaneTrack,
@@ -125,6 +126,7 @@ interface LaneDrag {
 const dotKey = (laneId: string, frame: number) => `${laneId}:${frame}`;
 
 export function KeyframeLanes({ clipId }: { clipId: string }) {
+  const t = useTranslation();
   const clip = useTimelineStore((s) =>
     s.getScopeTimeline().clips.find((candidate) => candidate.id === clipId));
   const playhead = useTimelineStore((s) => s.getScopeTimeline().playheadFrame);
@@ -494,7 +496,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
           <button
             onClick={() => setZoom(nextLaneZoom(zoom, -1))}
             disabled={zoom <= LANE_ZOOM_STEPS[0]!}
-            aria-label="Zoom keyframe lanes out"
+            aria-label={t('Zoom keyframe lanes out')}
             data-lane-zoom-out
             className="rounded border border-surface-4 px-1 py-0.5 text-[9px] leading-none text-text-secondary hover:bg-white/10 hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -506,7 +508,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
           <button
             onClick={() => setZoom(nextLaneZoom(zoom, 1))}
             disabled={zoom >= LANE_ZOOM_STEPS[LANE_ZOOM_STEPS.length - 1]!}
-            aria-label="Zoom keyframe lanes in"
+            aria-label={t('Zoom keyframe lanes in')}
             data-lane-zoom-in
             className="rounded border border-surface-4 px-1 py-0.5 text-[9px] leading-none text-text-secondary hover:bg-white/10 hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -575,7 +577,7 @@ export function KeyframeLanes({ clipId }: { clipId: string }) {
                   role="group"
                   aria-label={`${lane.label} keyframe lane`}
                   aria-description="Double-click empty lane space to add a keyframe at the clicked frame; Alt+click a keyframe dot to remove it; drag a dot to move it, and in curve view to edit its value."
-                  title="Double-click to add a keyframe at the clicked frame"
+                  title={t('Double-click to add a keyframe at the clicked frame')}
                   data-lane-add-hint
                   className="relative h-5 flex-1 cursor-pointer select-none rounded-sm bg-surface-1"
                   onClick={(event) => onLaneClick(event, lane)}

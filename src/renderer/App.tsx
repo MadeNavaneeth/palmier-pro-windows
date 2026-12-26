@@ -38,6 +38,8 @@ import {
 } from './hooks/useDetachedPanels';
 import { useEditorSync } from './hooks/useEditorSync';
 import { useMediaSelectionSync } from './hooks/useMediaSelectionSync';
+import { useTranslation, type TranslateFn } from './lib/localization';
+import { formatMessage } from '../shared/localization/localization';
 
 /**
  * Which panel this window renders, when it is a detached panel window.
@@ -67,13 +69,16 @@ const DETACHED_PANEL = readDetachedPanel();
  * Exported because the mapping from an untyped IPC reply to a message is the
  * part worth pinning.
  */
-export function gpuUnavailableNotice(result: unknown): string | null {
+export function gpuUnavailableNotice(
+  result: unknown,
+  t: TranslateFn = (key, params) => formatMessage(key, params),
+): string | null {
   const reply = (result ?? {}) as { success?: unknown; error?: unknown };
   if (reply.success === true) return null;
   const detail = typeof reply.error === 'string' && reply.error.length > 0
     ? ` (${reply.error})`
     : '';
-  return `GPU compositing unavailable${detail}. Layered preview and marker thumbnails may be missing.`;
+  return t('GPU compositing unavailable{detail}. Layered preview and marker thumbnails may be missing.', { detail });
 }
 
 export function App() {
@@ -110,6 +115,7 @@ export function App() {
  */
 function DetachedAgentWindow() {
   const { status, retry } = useDetachedChatSession();
+  const t = useTranslation();
 
   const moveBack = () => {
     void window.palmier.panels.attach('agent').catch(() => {
@@ -124,14 +130,14 @@ function DetachedAgentWindow() {
         data-detached-frame
         className="flex h-11 shrink-0 items-center gap-2 border-b border-white/10 bg-surface-1 px-3"
       >
-        <span className="text-[11px] font-medium text-text-secondary">Agent</span>
+        <span className="text-[11px] font-medium text-text-secondary">{t('Agent')}</span>
         <button
           onClick={moveBack}
           className="ml-auto flex h-7 items-center rounded-md px-2 text-[11px] font-medium text-text-secondary hover:bg-white/[0.08] hover:text-text-primary"
-          title="Move back to workspace"
-          aria-label="Move back to workspace"
+          title={t('Move back to workspace')}
+          aria-label={t('Move back to workspace')}
         >
-          Move back to workspace
+          {t('Move back to workspace')}
         </button>
       </header>
       <div
@@ -145,18 +151,18 @@ function DetachedAgentWindow() {
             {status === 'unavailable' ? (
               <>
                 <p className="max-w-[240px] text-[11px] leading-4 text-text-muted">
-                  Couldn&apos;t load the conversation.
+                  {t("Couldn't load the conversation.")}
                 </p>
                 <button
                   onClick={retry}
                   className="rounded-md bg-accent px-3 py-1.5 text-[11px] font-medium text-surface-0 hover:bg-accent-hover"
                 >
-                  Try again
+                  {t('Try again')}
                 </button>
               </>
             ) : (
               <p className="max-w-[240px] text-[11px] leading-4 text-text-muted">
-                Loading the conversation…
+                {t('Loading the conversation…')}
               </p>
             )}
           </div>
@@ -194,6 +200,7 @@ function SyncedChatBody() {
  */
 function DetachedPanelWindow({ panel }: { panel: DetachablePanel }) {
   const status = useDetachedProject();
+  const t = useTranslation();
 
   const moveBack = () => {
     void window.palmier.panels.attach(panel).catch(() => {
@@ -208,14 +215,14 @@ function DetachedPanelWindow({ panel }: { panel: DetachablePanel }) {
         data-detached-frame
         className="flex h-11 shrink-0 items-center gap-2 border-b border-white/10 bg-surface-1 px-3"
       >
-        <span className="text-[11px] font-medium text-text-secondary">{PANEL_LABELS[panel]}</span>
+        <span className="text-[11px] font-medium text-text-secondary">{t(PANEL_LABELS[panel])}</span>
         <button
           onClick={moveBack}
           className="ml-auto flex h-7 items-center rounded-md px-2 text-[11px] font-medium text-text-secondary hover:bg-white/[0.08] hover:text-text-primary"
-          title="Move back to workspace"
-          aria-label="Move back to workspace"
+          title={t('Move back to workspace')}
+          aria-label={t('Move back to workspace')}
         >
-          Move back to workspace
+          {t('Move back to workspace')}
         </button>
       </header>
       <div
@@ -227,7 +234,7 @@ function DetachedPanelWindow({ panel }: { panel: DetachablePanel }) {
         ) : (
           <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-center">
             <p className="max-w-[240px] text-[11px] leading-4 text-text-muted">
-              Open a project in the main window
+              {t('Open a project in the main window')}
             </p>
           </div>
         )}
@@ -261,6 +268,7 @@ function SyncedPanelBody({
 function MainWorkspace() {
   const { isLoaded } = useProjectStore();
   const [systemReady, setSystemReady] = useState(false);
+  const t = useTranslation();
 
   // Panel layout is persisted (upstream #286): working with a reduced layout is
   // the point of the request, and local state reset it on every launch.
@@ -298,7 +306,7 @@ function MainWorkspace() {
         // fatal -- but it has to be visible, or the preview's degraded fallback
         // is indistinguishable from a working GPU. Routed through the existing
         // notice surface rather than a new visual.
-        const notice = gpuUnavailableNotice(await window.palmier.system.gpuInit());
+        const notice = gpuUnavailableNotice(await window.palmier.system.gpuInit(), t);
         if (notice) useMediaPanelStore.getState().setNotice(notice);
       } catch (err) {
         console.warn('System init partial failure:', err);
@@ -323,7 +331,7 @@ function MainWorkspace() {
       <div className="flex h-screen w-screen items-center justify-center bg-surface-0">
         <div className="flex flex-col items-center gap-3">
           <div className="h-8 w-8 animate-spin rounded-full border-2 border-surface-4 border-t-accent" />
-          <p className="text-sm text-text-secondary">Initializing...</p>
+          <p className="text-sm text-text-secondary">{t('Initializing...')}</p>
         </div>
       </div>
     );
@@ -558,6 +566,7 @@ function PanelRegion({
   alwaysMounted?: boolean;
   onCloseExport: () => void;
 }) {
+  const t = useTranslation();
   const group = groups.find((entry) => entry[0] === anchor);
   const visible = group ? dockedMembers(group, panels, detached) : [];
   const [active, setActive] = useState<PanelKey>(anchor);
@@ -583,7 +592,7 @@ function PanelRegion({
 
   return (
     <section
-      aria-label={`${PANEL_LABELS[anchor]} panel region`}
+      aria-label={t('{label} panel region', { label: t(PANEL_LABELS[anchor]) })}
       data-panel-region={anchor}
       data-export-panel={anchor === 'export' ? '' : undefined}
       // Inline display rather than the `hidden` class: both `hidden` and `flex`
@@ -687,6 +696,7 @@ function PanelTabs({
   active: PanelKey | undefined;
   onSelect: (panel: PanelKey) => void;
 }) {
+  const t = useTranslation();
   const tabRefs = useRef(new Map<PanelKey, HTMLButtonElement>());
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
@@ -712,7 +722,7 @@ function PanelTabs({
   return (
     <div
       role="tablist"
-      aria-label={`${PANEL_LABELS[anchor]} panel tabs`}
+      aria-label={t('{label} panel tabs', { label: t(PANEL_LABELS[anchor]) })}
       onKeyDown={handleKeyDown}
       className="flex h-7 shrink-0 items-stretch gap-px border-b border-white/10 bg-surface-2 px-1"
     >
@@ -731,7 +741,7 @@ function PanelTabs({
             aria-controls={`panel-${anchor}-${panel}`}
             tabIndex={selected ? 0 : -1}
             onClick={() => onSelect(panel)}
-            title={PANEL_LABELS[panel]}
+            title={t(PANEL_LABELS[panel])}
             className={`relative flex min-w-0 flex-1 items-center justify-center gap-1 rounded-t px-2 text-[10px] transition-colors ${
               selected
                 ? 'bg-surface-1 font-medium text-text-primary'
@@ -742,7 +752,7 @@ function PanelTabs({
               <span aria-hidden="true" className="absolute inset-x-1 top-0 h-[2px] rounded-full bg-accent" />
             )}
             <PanelIcon panel={panel} />
-            <span className="truncate">{PANEL_LABELS[panel]}</span>
+            <span className="truncate">{t(PANEL_LABELS[panel])}</span>
           </button>
         );
       })}

@@ -153,9 +153,10 @@ import { diagnoseTimeline } from '../../shared/editor/diagnostics';
 import { folderAssetCount } from '../../shared/media/folders';
 import { normalizePlan, planSummary, type PlanStep } from '../../shared/editor/plan';
 import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
-import { normalizeCaptionPlanOptions, planCaptions } from '../../shared/captions/planner';
+import { isValidWordTiming, normalizeCaptionPlanOptions, planCaptions } from '../../shared/captions/planner';
 import { CaptionPrepQueue } from '../../shared/captions/prep';
 import { applyCaptionCues, applyCaptionPlacements, resolveCaptionPlacements } from '../../shared/captions/apply';
+import { captionGroupTextClipIds } from '../../shared/captions/group';
 import { resolveTimelineTrackTranscriptionScope, type TimelineTranscriptionScope } from '../../shared/captions/track-scope';
 import {
   buildSessionWords,
@@ -1391,10 +1392,45 @@ export class ToolExecutor {
           // reported as updated while the batch silently skipped it. Every
           // sibling case (set_shape_style, set_clip_edge_effects, …) refuses
           // the wrong clip type up front; this one now does too.
-          const clip = this.editor.getClips().find((c) => c.id === args.clipId);
-          if (!clip) return { success: false, error: 'Clip not found.' };
-          if (clip.type !== 'title') {
-            return { success: false, error: 'Only title clips carry title text and styling.' };
+          //
+          // Scope: an explicit clipId, and/or every text clip of a caption
+          // group (upstream update_text: clipIds plus the group's text ids,
+          // unioned in order, refused when the group has none).
+          const targetIds: string[] = [];
+          const seenTargets = new Set<string>();
+          const addTarget = (id: string): void => {
+            if (seenTargets.has(id)) return;
+            seenTargets.add(id);
+            targetIds.push(id);
+          };
+          if (args.clipId !== undefined) addTarget(args.clipId);
+          if (args.captionGroupId !== undefined) {
+            const groupIds = captionGroupTextClipIds(this.editor.getClips(), args.captionGroupId);
+            if (groupIds.length === 0) {
+              return {
+                success: false,
+                error: `No caption clips found for captionGroupId: ${args.captionGroupId}`,
+              };
+            }
+            for (const id of groupIds) addTarget(id);
+          }
+          const groupScoped = args.captionGroupId !== undefined;
+          // One index for validation instead of a scan per target (a group can
+          // be most of the timeline).
+          const clipsById = new Map(this.editor.getClips().map((clip) => [clip.id, clip]));
+          for (const id of targetIds) {
+            const target = clipsById.get(id);
+            if (!target) {
+              return { success: false, error: groupScoped ? `Clip not found: ${id}` : 'Clip not found.' };
+            }
+            if (target.type !== 'title') {
+              return {
+                success: false,
+                error: groupScoped
+                  ? `Only title clips carry title text and styling: ${id} is ${target.type}.`
+                  : 'Only title clips carry title text and styling.',
+              };
+            }
           }
           // Validated here so setTitleText's false below can only mean "the
           // text is already this", never "the text was unusable".
@@ -1411,7 +1447,6 @@ export class ToolExecutor {
           // change without x must keep this anchor point, exactly as
           // upstream preserves it across auto-fit and layout changes.
           const anchorSettings = this.editor.getProject().settings;
-          const originalAnchor = titleAnchorNormalized(clip, anchorSettings.width, anchorSettings.height);
           // One tool call is one undo step: text and style land together, so a
           // single undo reverts both. A scope collecting only one command
           // publishes it as-is, so a text-only or style-only call keeps its
@@ -1419,11 +1454,28 @@ export class ToolExecutor {
           let textChanged = false;
           const styleReceipt = this.editor.transaction('Edit title text and style', () => {
             if (args.text !== undefined) {
-              textChanged = this.editor.setTitleText(args.clipId, args.text);
+              // Same content to every target, like upstream's per-clip loop,
+              // but as ONE bulk mutation: setTitleText per id would run a full
+              // index pass and command per caption. The label and no-op rule
+              // match setTitleText exactly.
+              const cleanText = args.text;
+              const textReceipt = this.editor.applyClipProperties(targetIds, 'Edit title text', (draft) => {
+                if (draft.type !== 'title') return false;
+                if (draft.text === cleanText) return false;
+                draft.text = cleanText;
+                draft.label = cleanText.slice(0, 60);
+                return true;
+              });
+              textChanged = textReceipt.changedClipIds.length > 0;
             }
             if (!styleFields.some((v) => v !== undefined)) return null;
-            return this.editor.applyClipProperties([args.clipId], 'Style title', (draft) => {
+            return this.editor.applyClipProperties(targetIds, 'Style title', (draft) => {
               if (draft.type !== 'title') return false;
+              // Captured per clip before any mutation, exactly where upstream
+              // reads originalAnchorX at the top of its loop: an align change
+              // without x preserves THIS clip's anchor, which differs across a
+              // caption group.
+              const originalAnchor = titleAnchorNormalized(draft, anchorSettings.width, anchorSettings.height);
               if (style.fontSize !== undefined) {
                 draft.titleSizeRatio = style.fontSize / this.editor.getProject().settings.height;
               }
@@ -1526,9 +1578,22 @@ export class ToolExecutor {
           // leaves unchanged, and setTitleText returns false for text that is
           // already set, so "success" here would be a lie.
           if (!textChanged && (styleReceipt?.changedClipIds.length ?? 0) === 0) {
-            return { success: true, data: { updated: args.clipId, changed: false } };
+            return {
+              success: true,
+              data: {
+                updated: targetIds[0],
+                ...(targetIds.length > 1 ? { updatedIds: targetIds } : {}),
+                changed: false,
+              },
+            };
           }
-          return { success: true, data: { updated: args.clipId } };
+          return {
+            success: true,
+            data: {
+              updated: targetIds[0],
+              ...(targetIds.length > 1 ? { updatedIds: targetIds } : {}),
+            },
+          };
         } catch (err) {
           return {
             success: false,
@@ -3515,7 +3580,7 @@ export class ToolExecutor {
           }
           return {
             success: true,
-            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt, ...timelineReceipt, ...(timelineScope ? this.transcriptWordsReceipt([]) : {}) },
+            data: { cues: 0, words: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt, ...timelineReceipt, ...(timelineScope ? this.transcriptWordsReceipt([]) : {}) },
           };
         }
 
@@ -3556,9 +3621,10 @@ export class ToolExecutor {
             data: {
               cues: 0,
               trackId: '',
-              words: [...timelineTranscriptions.values()].reduce((total, entry) => total + entry.words.length, 0),
+              words: sessionWords.length,
               model: [...new Set([...timelineTranscriptions.values()].map((entry) => entry.model))].join(', '),
               previewText: sessionWords[0]?.text ?? '',
+              ...(sessionWords.length === 0 ? { note: 'Transcription returned no valid timed words in the selected timeline range.' } : {}),
               ...trackReceipt,
               ...timelineReceipt,
               ...this.transcriptWordsReceipt(sessionWords),
@@ -3567,7 +3633,9 @@ export class ToolExecutor {
         }
         let applied: ReturnType<typeof applyCaptionCues>;
         let previewText = '';
-        let wordCount = transcription.words.length;
+        const assetWordCount = transcription.words.filter(
+          (word) => word.word.trim().length > 0 && isValidWordTiming(word),
+        ).length;
         let modelName = transcription.model;
         if (timelineScope) {
           const fps = this.editor.getProject().settings.fps;
@@ -3596,7 +3664,7 @@ export class ToolExecutor {
               const window = clipTrimSeconds(clip, fps);
               const clipEnd = clip.startFrame + clip.durationFrames;
               const localWords = (timelineTranscriptions.get(target.asset.id)!.words)
-                .filter((word) => word.endSec > window.start && word.startSec < window.end)
+                .filter((word) => isValidWordTiming(word) && word.endSec > window.start && word.startSec < window.end)
                 .map((word) => ({
                   word: word.word,
                   startSec: Math.max(0, (timelineFrameForSourceSeconds(clip, word.startSec, fps) - clip.startFrame) / fps),
@@ -3620,7 +3688,6 @@ export class ToolExecutor {
           }
           applied = applyCaptionPlacements(this.editor, placements, { closeGapSec: planOptions.closeGapSec });
           previewText = placements[0]?.text ?? '';
-          wordCount = [...timelineTranscriptions.values()].reduce((total, entry) => total + entry.words.length, 0);
           modelName = [...new Set([...timelineTranscriptions.values()].map((entry) => entry.model))].join(', ');
         } else {
           const prepared = new CaptionPrepQueue({
@@ -3656,9 +3723,12 @@ export class ToolExecutor {
           data: {
             cues: applied.count,
             trackId: applied.trackId,
-            words: wordCount,
+            // Timeline words count indexed rows across played clip windows,
+            // including repeated clips, before the receipt's row cap.
+            words: sessionWords?.length ?? assetWordCount,
             model: modelName,
             previewText,
+            ...(applied.count === 0 ? { note: 'Transcription produced no placeable caption cues in the selected source range — nothing was placed.' } : {}),
             ...trackReceipt,
             ...timelineReceipt,
             ...(sessionWords ? this.transcriptWordsReceipt(sessionWords) : {}),

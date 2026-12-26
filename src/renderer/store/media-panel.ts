@@ -46,6 +46,13 @@ export interface MediaPanelState {
    * clicked, so it does not need to survive a restart to be useful.
    */
   showSilenceSpans: boolean;
+  /**
+   * Whether the docked generation panel is open (upstream
+   * `showGenerationPanel`). Lifted out of MediaBin's local state so the
+   * onboarding tour can open the panel for its Generation panel step.
+   */
+  generatePanelOpen: boolean;
+  setGeneratePanelOpen: (open: boolean) => void;
 
   isSelected: (assetId: string) => boolean;
   publishVisibleItems: (orderedIds: readonly string[], columnCount: number) => void;
@@ -105,6 +112,9 @@ export const useMediaPanelStore = create<MediaPanelState>((set, get) => ({
   notice: null,
   armedSwap: null,
   showSilenceSpans: false,
+  generatePanelOpen: false,
+
+  setGeneratePanelOpen: (open) => set({ generatePanelOpen: open }),
 
   toggleSilenceSpans: (show) => set({ showSilenceSpans: show }),
 

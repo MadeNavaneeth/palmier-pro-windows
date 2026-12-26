@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Bot, Check, Circle, Loader2, Send, Settings, Square, Trash2, Wrench, X } from 'lucide-react';
 import { useAiStore, type ChatMessage, type ToolCallMessage } from '../../store/ai';
 import type { PlanStep } from '../../../shared/editor/plan';
+import { useTranslation } from '../../lib/localization';
 
 export function ChatPanel() {
+  const t = useTranslation();
   const { messages, isStreaming, isConfigured, sendMessage, cancelStream, clearHistory } =
     useAiStore();
   const plan = useAiStore((s) => s.plan);
@@ -37,15 +39,15 @@ export function ChatPanel() {
         <PanelHeader onClear={clearHistory} />
         <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
           <Bot size={26} strokeWidth={1.4} className="mb-3 text-text-muted" />
-          <h3 className="mb-1 text-[12px] font-medium text-text-primary">Agent</h3>
+          <h3 className="mb-1 text-[12px] font-medium text-text-primary">{t('Agent')}</h3>
           <p className="mb-4 max-w-[210px] text-[10px] leading-4 text-text-muted">
-            Connect a provider to edit the active timeline with Palmier Agent.
+            {t('Connect a provider to edit the active timeline with Palmier Agent.')}
           </p>
           <button
             onClick={() => useAiStore.setState({ showSettings: true })}
             className="rounded-md bg-accent px-3 py-1.5 text-[11px] font-medium text-surface-0 hover:bg-accent-hover"
           >
-            Configure Agent
+            {t('Configure Agent')}
           </button>
         </div>
       </div>
@@ -60,7 +62,7 @@ export function ChatPanel() {
         {messages.length === 0 && (
           <div className="py-8 text-center">
             <p className="text-[10px] leading-4 text-text-muted">
-              Ask the agent to inspect or edit the active timeline.
+              {t('Ask the agent to inspect or edit the active timeline.')}
             </p>
           </div>
         )}
@@ -76,7 +78,7 @@ export function ChatPanel() {
               <div className="h-1 w-1 animate-pulse rounded-full bg-accent [animation-delay:150ms]" />
               <div className="h-1 w-1 animate-pulse rounded-full bg-accent [animation-delay:300ms]" />
             </div>
-            <span className="text-[10px] text-text-muted">Thinking...</span>
+            <span className="text-[10px] text-text-muted">{t('Thinking...')}</span>
           </div>
         )}
         <div ref={messagesEndRef} />
@@ -90,7 +92,7 @@ export function ChatPanel() {
             value={input}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask Palmier Agent..."
+            placeholder={t('Ask Palmier Agent...')}
             rows={2}
             className="min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1 text-[11px] leading-4 text-text-primary outline-none placeholder:text-text-muted"
             disabled={isStreaming}
@@ -101,8 +103,8 @@ export function ChatPanel() {
             <button
               onClick={cancelStream}
               className="flex h-7 w-7 items-center justify-center rounded-md bg-surface-3 text-text-primary hover:bg-surface-4"
-              title="Stop"
-              aria-label="Stop generating"
+              title={t('Stop')}
+              aria-label={t('Stop generating')}
             >
               <Square size={11} fill="currentColor" />
             </button>
@@ -111,8 +113,8 @@ export function ChatPanel() {
               onClick={handleSend}
               disabled={!input.trim()}
               className="flex h-7 w-7 items-center justify-center rounded-md bg-accent text-surface-0 hover:bg-accent-hover disabled:opacity-30"
-              title="Send"
-              aria-label="Send message"
+              title={t('Send')}
+              aria-label={t('Send message')}
             >
               <Send size={13} />
             </button>
@@ -130,12 +132,13 @@ export function ChatPanel() {
  * cannot push the composer or the panel header off screen.
  */
 function PlanChecklist({ plan }: { plan: PlanStep[] }) {
+  const t = useTranslation();
   const done = plan.filter((entry) => entry.status === 'completed').length;
   return (
     <div className="border-t border-white/10 bg-surface-1/60 px-2.5 py-2">
       <div className="mb-1.5 flex items-center justify-between">
         <span className="text-2xs font-medium uppercase tracking-wide text-text-muted">
-          Working plan
+          {t('Working plan')}
         </span>
         <span className="font-mono text-2xs text-text-muted">
           {done}/{plan.length}
@@ -180,23 +183,24 @@ function PlanStepRow({ entry }: { entry: PlanStep }) {
 }
 
 function PanelHeader({ onClear }: { onClear: () => void }) {
+  const t = useTranslation();
   return (
     <div className="panel-header flex items-center justify-between px-2">
-      <span className="text-[11px] font-medium text-text-secondary">Agent</span>
+      <span className="text-[11px] font-medium text-text-secondary">{t('Agent')}</span>
       <div className="flex items-center gap-0.5">
         <button
           onClick={onClear}
           className="icon-button"
-          title="Clear conversation"
-          aria-label="Clear conversation"
+          title={t('Clear conversation')}
+          aria-label={t('Clear conversation')}
         >
           <Trash2 size={13} />
         </button>
         <button
           onClick={() => useAiStore.setState({ showSettings: true })}
           className="icon-button"
-          title="Agent settings"
-          aria-label="Agent settings"
+          title={t('Agent settings')}
+          aria-label={t('Agent settings')}
         >
           <Settings size={13} />
         </button>

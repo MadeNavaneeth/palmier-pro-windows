@@ -41,9 +41,15 @@
  *   `applyTitleTextAnimationPatch`, so picking a preset preserves a
  *   stored highlight and per-word frame count, Off clears all three
  *   fields, and a six-digit highlight keeps the stored alpha byte.
+ *   Both animation writes expand to the clip's caption group
+ *   (`captionGroupTargets`, upstream TextAnimateTab's
+ *   `captionGroupTextClipIds(expanding:)`), because a generated caption is
+ *   one clip of a batch that edits as a unit; a clip outside a group is
+ *   its own target.
  */
 
 import type { EditorController } from '../../shared/editor/controller';
+import { captionGroupTargets } from '../../shared/captions/group';
 import {
   TITLE_SHADOW_BLUR_MAX,
   TITLE_SHADOW_BLUR_MIN,
@@ -57,10 +63,12 @@ import {
   titleAlignOf,
   titleShadowOf,
   titleTextAnimationOf,
+  titleTextAnimationPatchChanges,
   type TitleAlign,
   type TitleFontCase,
   type TitleShadowPatchFields,
   type TitleTextAnimationChoice,
+  type TitleTextAnimationLike,
 } from '../../shared/editor/title';
 import type { Clip } from '../../shared/types/project';
 
@@ -377,17 +385,22 @@ export function writeTitleTextAnimation(
 ): void {
   const clip = titleClipOf(controller, clipId);
   if (!clip) return;
-  if (animation === 'off') {
-    if (clip.textAnimationPreset === undefined
-      && clip.textAnimationPerWordFrames === undefined
-      && clip.textAnimationHighlightColor === undefined) return;
-  } else if (titleTextAnimationOf(clip).preset === animation) {
+  const clips = controller.getClips();
+  const targets = captionGroupTargets(clips, clipId);
+  const byId = new Map(clips.map((candidate) => [candidate.id, candidate]));
+  if (targets.every((id) => {
+    const target = byId.get(id);
+    return target === undefined || !titleTextAnimationPatchChanges(target, { animation });
+  })) {
     return;
   }
-  controller.applyClipProperties([clipId], 'Title animation', (draft) => {
+  controller.applyClipProperties(targets, 'Title animation', (draft) => {
     if (draft.type !== 'title') return false;
-    applyTitleTextAnimationPatch(draft, { animation });
-    return true;
+    // Apply only when it changes something: the batch counts a mutator's
+    // true as an edit, so an already-matching member must answer false.
+    const changed = titleTextAnimationPatchChanges(draft, { animation });
+    if (changed) applyTitleTextAnimationPatch(draft, { animation });
+    return changed;
   });
 }
 
@@ -409,12 +422,26 @@ export function writeTitleTextAnimationHighlightColor(
   if (!clip) return;
   const rgb = color.trim().toLowerCase();
   if (!/^#[0-9a-f]{6}$/.test(rgb)) return;
-  const stored = titleTextAnimationOf(clip).highlightColor;
-  if (stored !== undefined && stored.slice(0, 7) === rgb) return;
-  const alpha = stored !== undefined ? stored.slice(7, 9) : 'ff';
-  controller.applyClipProperties([clipId], 'Title highlight color', (draft) => {
+  const clips = controller.getClips();
+  const targets = captionGroupTargets(clips, clipId);
+  const byId = new Map(clips.map((candidate) => [candidate.id, candidate]));
+  // Each clip keeps its own stored alpha byte; the no-op gate is per clip so
+  // a group whose members all already show this color records nothing.
+  const patchFor = (fields: TitleTextAnimationLike): { highlightColor: string } => {
+    const stored = titleTextAnimationOf(fields).highlightColor;
+    return { highlightColor: rgb + (stored !== undefined ? stored.slice(7, 9) : 'ff') };
+  };
+  if (targets.every((id) => {
+    const target = byId.get(id);
+    return target === undefined || !titleTextAnimationPatchChanges(target, patchFor(target));
+  })) {
+    return;
+  }
+  controller.applyClipProperties(targets, 'Title highlight color', (draft) => {
     if (draft.type !== 'title') return false;
-    applyTitleTextAnimationPatch(draft, { highlightColor: rgb + alpha });
-    return true;
+    const patch = patchFor(draft);
+    const changed = titleTextAnimationPatchChanges(draft, patch);
+    if (changed) applyTitleTextAnimationPatch(draft, patch);
+    return changed;
   });
 }

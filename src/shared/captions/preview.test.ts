@@ -12,6 +12,8 @@ import {
   CAPTION_PREVIEW_CENTER_SNAP_THRESHOLD,
   CAPTION_PREVIEW_DEFAULT_CENTER,
   CAPTION_PREVIEW_KEYBOARD_STEP,
+  CAPTION_PREVIEW_LOOP_FRAMES,
+  captionPreviewFrameState,
   CAPTION_PREVIEW_SAMPLE_TEXT,
   captionPreviewViewOffset,
   movedCaptionPreviewCenter,
@@ -101,5 +103,45 @@ describe('caption preview placement (#511)', () => {
       .toEqual({ x: 0.5, y: 0.9 });
     expect(nudgedCaptionPreviewCenter({ x: 0.5, y: 0.9 }, { x: 0, y: -0.01 }))
       .toEqual({ x: 0.5, y: 0.89 });
+  });
+});
+describe('caption preview animation (#524)', () => {
+  it('off is the identity frame', () => {
+    const state = captionPreviewFrameState(null, undefined, 17);
+    expect(state).toEqual({ opacity: 1, scale: 1, dy: 0, typewriterText: null, words: null });
+  });
+
+  it('entrance presets ramp the whole sample and settle at identity', () => {
+    expect(captionPreviewFrameState('popIn', undefined, 0)).toMatchObject({ opacity: 0, scale: 0.6 });
+    const mid = captionPreviewFrameState('popIn', undefined, 3);
+    expect(mid.opacity).toBeCloseTo(0.5, 10);
+    expect(mid.scale).toBeCloseTo(0.8, 10);
+    expect(captionPreviewFrameState('popIn', undefined, CAPTION_PREVIEW_LOOP_FRAMES - 1))
+      .toMatchObject({ opacity: 1, scale: 1 });
+    expect(captionPreviewFrameState('slideUp', undefined, 0).dy).toBeGreaterThan(0);
+  });
+
+  it('typewriter reveals a growing prefix of the sample', () => {
+    const early = captionPreviewFrameState('typewriter', undefined, 2).typewriterText ?? '';
+    const later = captionPreviewFrameState('typewriter', undefined, 20).typewriterText ?? '';
+    expect(later.length).toBeGreaterThan(early.length);
+    expect(later.replaceAll('|', '')).toMatch(/^Captions /);
+  });
+
+  it('per-word presets expose one state per token with even timings', () => {
+    const words = captionPreviewFrameState('wordReveal', undefined, 0).words!;
+    expect(words.map((word) => word.text)).toEqual(['Captions', 'will', 'look', 'like', 'this']);
+    expect(words[0]!.opacity).toBe(0);
+    const later = captionPreviewFrameState('wordReveal', undefined, 12).words!;
+    expect(later[0]!.opacity).toBe(1);
+    expect(later[4]!.opacity).toBe(0);
+  });
+
+  it('a stored highlight tints the active word for highlight presets', () => {
+    // Upstream TextAnimation.defaultHighlight is the fallback tint.
+    const plain = captionPreviewFrameState('highlightPop', undefined, 4).words!;
+    expect(plain[0]!.color).toBe('rgba(255,217,0,1)');
+    const tinted = captionPreviewFrameState('highlightPop', '#ff0000', 4).words!;
+    expect(tinted[0]!.color).not.toBe(plain[0]!.color);
   });
 });

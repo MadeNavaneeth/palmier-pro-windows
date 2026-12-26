@@ -16,6 +16,7 @@
  */
 
 import React, { useId, useRef, useState } from 'react';
+import { useTranslation } from '../lib/localization';
 import {
   COLOR_GRADE_HUE_CURVE_LIMITS,
   hueCurvesEqual,
@@ -76,6 +77,7 @@ export function HueCurveEditor({
   curves: HueCurves;
   onCommit: (next: HueCurves, label: string) => void;
 }) {
+  const t = useTranslation();
   const boxRef = useRef<HTMLDivElement | null>(null);
   const hintId = useId();
   const [channel, setChannel] = useState<HueCurveChannel>('hueVsHue');
@@ -197,7 +199,7 @@ export function HueCurveEditor({
   return (
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-2" data-hue-editor>
       <div className="flex items-center justify-between">
-        <span className="text-2xs uppercase tracking-wide text-text-muted">Hue Curves</span>
+        <span className="text-2xs uppercase tracking-wide text-text-muted">{t('Hue Curves')}</span>
         {!neutral && (
           <button
             type="button"
@@ -214,7 +216,7 @@ export function HueCurveEditor({
         )}
       </div>
 
-      <div role="group" aria-label="Hue curve channel" className="flex gap-0.5">
+      <div role="group" aria-label={t('Hue curve channel')} className="flex gap-0.5">
         {CHANNELS.map((entry) => (
           <button
             key={entry.channel}

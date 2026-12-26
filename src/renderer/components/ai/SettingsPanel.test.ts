@@ -151,6 +151,17 @@ describe('SettingsPanel in English', () => {
     const html = renderPanel();
     expect(html).toContain('>API key (optional)<');
     expect(html).toContain('Local runtimes usually ignore this. Leave it blank unless yours needs one.');
+    expect(html).toContain('Requires a running local Ollama server. Pull a tool-capable model first, e.g. `ollama pull llama3.1`.');
+  });
+
+  it('renders the provider hint and the initial URL validation reason for a compatible profile', () => {
+    aiState.providerId = 'openai';
+    const html = renderPanel();
+    // The initial blank base URL fails validation immediately, so the reason
+    // renders through the message catalog (and hints render for presets that carry one).
+    expect(html).toContain('Enter an API base URL.');
+    aiState.providerId = 'groq';
+    expect(renderPanel()).toContain('Free tier with rate limits — a good zero-cost option.');
   });
 });
 
@@ -167,5 +178,15 @@ describe('SettingsPanel in an explicit locale', () => {
     expect(html).toContain('AI Settings');
     expect(html).toContain('>Provider<');
     expect(html).toContain('Any model id the endpoint accepts.');
+  });
+
+  it('keeps the registered provider hint and validation copy in English fallback', () => {
+    uiState.languagePreference = 'fr';
+    aiState.providerId = 'openai';
+    const html = renderPanel();
+    expect(html).toContain('>Enregistrer<');
+    expect(html).toContain('Enter an API base URL.');
+    aiState.providerId = 'lmstudio';
+    expect(renderPanel()).toContain('Start the LM Studio local server first.');
   });
 });

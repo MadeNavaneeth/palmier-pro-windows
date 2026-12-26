@@ -14,15 +14,16 @@
  *
  * Only the steps whose targets exist here are ported, in upstream's panel
  * order (media, then preview, timeline, inspector, agent): the Media panel,
- * its Import button, Preview, Timeline, the Inspector panel and the Agent
- * panel. The upstream element steps with no Windows surface are not
- * invented: Generate/Generation (the docked generation panel landed in
- * #170, but this tour does not spotlight a Generate button or that panel),
- * Smart search (no on-device model
- * download surface), Screenshot a frame (no such Preview control), AI Edit
- * (the Inspector has no AI Edit/Video tabs and no clip-tab request seam, so
- * the clip/tab preparation upstream does for those steps has no analogue),
- * and Skills from the Agent panel (skills live in Agent settings here).
+ * its Import button, the Generate button, the Generation panel it opens
+ * (the docked panel's open state lives in the media panel store, so the
+ * tour opens it for that step the way upstream's showGenerationPanel does),
+ * Preview, Timeline, the Inspector panel and the Agent panel. The upstream
+ * element steps with no Windows surface are not invented: Smart search (no
+ * on-device model download surface), Screenshot a frame (no such Preview
+ * control), AI Edit (the Inspector has no AI Edit/Video tabs and no clip-tab
+ * request seam, so the clip/tab preparation upstream does for those steps
+ * has no analogue), and Skills from the Agent panel (skills live in Agent
+ * settings here).
  * Upstream's intro/outro bookends are likewise not ported. The empty-chat
  * starter cards #456 refreshed do not exist here (the empty chat is a
  * single prompt line), and neither does #458's welcome to profile to
@@ -41,8 +42,12 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { resolveMessageLocale } from '../../shared/localization/localization';
+import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 import { useProjectStore } from '../store/project';
 import { useUiStore } from '../store/ui';
+import { useMediaPanelStore } from '../store/media-panel';
+import { useActiveLocale, useTranslation } from '../lib/localization';
 import { isWelcomeTourDismissed } from './OnboardingTour';
 
 export const EDITOR_GUIDE_STORAGE_KEY = 'palmier.onboarding.editor.dismissed';
@@ -51,14 +56,16 @@ export const EDITOR_GUIDE_STORAGE_KEY = 'palmier.onboarding.editor.dismissed';
 export type EditorGuideTarget =
   | 'media'
   | 'import'
+  | 'generate'
+  | 'generation-panel'
   | 'preview'
   | 'timeline'
   | 'inspector'
   | 'agent';
 
 export const EDITOR_GUIDE_STEPS: ReadonlyArray<{
-  title: string;
-  body: string;
+  title: MessageKey;
+  body: MessageKey;
   target: EditorGuideTarget;
 }> = [
   {
@@ -70,6 +77,16 @@ export const EDITOR_GUIDE_STEPS: ReadonlyArray<{
     title: 'Import footage',
     body: 'Import your footage here, or drag and drop files into the media panel.',
     target: 'import',
+  },
+  {
+    title: 'Generate',
+    body: 'Click Generate to open the generation panel.',
+    target: 'generate',
+  },
+  {
+    title: 'Generation panel',
+    body: 'Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.',
+    target: 'generation-panel',
   },
   {
     title: 'Preview',
@@ -139,6 +156,8 @@ export function guideAnchorSelector(target: EditorGuideTarget): string {
   switch (target) {
     case 'media': return '[data-tour-anchor="media"]';
     case 'import': return '[data-tour-anchor="import"]';
+    case 'generate': return '[data-tour-anchor="generate"]';
+    case 'generation-panel': return '[data-tour-anchor="generation-panel"]';
     case 'preview': return '[data-tour-anchor="preview"]';
     case 'timeline': return '[data-tour-anchor="timeline"]';
     case 'inspector': return '[data-tour-anchor="inspector"]';
@@ -157,7 +176,9 @@ export function hostPanelForTarget(
 ): 'media' | 'inspector' | 'agent' | null {
   switch (target) {
     case 'media':
-    case 'import': return 'media';
+    case 'import':
+    case 'generate':
+    case 'generation-panel': return 'media';
     case 'inspector': return 'inspector';
     case 'agent': return 'agent';
     case 'preview':
@@ -211,6 +232,31 @@ function clampToRange(value: number, lo: number, hi: number): number {
  * is centred, as upstream centres it. Returned coordinates are the card's
  * top-left corner.
  */
+/**
+ * The dismissing scrim split into the rectangles around the spotlight hole,
+ * so a click inside the hole reaches the control the step points at - a step
+ * whose instruction asks for that click must not have the overlay swallow it -
+ * while a click on any band still dismisses the tour. A clip path was tried
+ * first and Chromium still hit-tests the clipped-away region, so the hole is
+ * real geometry instead. The dim itself is the ring's box shadow.
+ */
+export function scrimBands(ring: GuideRect, viewport: GuideViewport): GuideRect[] {
+  const left = Math.max(0, Math.min(viewport.width, ring.x));
+  const top = Math.max(0, Math.min(viewport.height, ring.y));
+  const right = Math.max(left, Math.min(viewport.width, ring.x + ring.width));
+  const bottom = Math.max(top, Math.min(viewport.height, ring.y + ring.height));
+  const bands: GuideRect[] = [];
+  if (top > 0) bands.push({ x: 0, y: 0, width: viewport.width, height: top });
+  if (bottom < viewport.height) {
+    bands.push({ x: 0, y: bottom, width: viewport.width, height: viewport.height - bottom });
+  }
+  if (left > 0) bands.push({ x: 0, y: top, width: left, height: bottom - top });
+  if (right < viewport.width) {
+    bands.push({ x: right, y: top, width: viewport.width - right, height: bottom - top });
+  }
+  return bands;
+}
+
 export function placeGuideCard(args: {
   rect: GuideRect | null;
   viewport: GuideViewport;
@@ -282,6 +328,11 @@ function sameRect(a: GuideRect | null, b: GuideRect | null): boolean {
 }
 
 export function EditorOnboardingGuide() {
+  const t = useTranslation();
+  const activeLocale = useActiveLocale();
+  // lang metadata follows the catalog that actually supplied each string,
+  // so English fallback copy is not announced as the active locale.
+  const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const isLoaded = useProjectStore((s) => s.isLoaded);
   const panels = useUiStore((s) => s.panels);
   const detached = useUiStore((s) => s.detached);
@@ -332,17 +383,25 @@ export function EditorOnboardingGuide() {
     setVisible(false);
   }, []);
 
-  // Preparation, upstream's applyStep narrowed to the panels this store
+  // Preparation, upstream's applyStep narrowed to the state this window
   // owns: a step whose host panel is hidden shows it first, so its target
   // has a frame. Detached panels live in their own window and are skipped.
   // The toggle persists panel visibility, like upstream's visible flags.
+  // The docked generation panel is opened only for its own step and closed
+  // on every other, mirroring applyStep's showGenerationPanel.
   useEffect(() => {
     if (!visible || !step) return;
     const host = hostPanelForTarget(step.target);
-    if (!host) return;
-    const ui = useUiStore.getState();
-    if (!ui.panels[host] && !ui.detached.includes(host)) {
-      ui.togglePanel(host);
+    if (host) {
+      const ui = useUiStore.getState();
+      if (!ui.panels[host] && !ui.detached.includes(host)) {
+        ui.togglePanel(host);
+      }
+    }
+    const media = useMediaPanelStore.getState();
+    const showGenerationPanel = step.target === 'generation-panel';
+    if (media.generatePanelOpen !== showGenerationPanel) {
+      media.setGeneratePanelOpen(showGenerationPanel);
     }
   }, [visible, index, step]);
 
@@ -447,15 +506,31 @@ export function EditorOnboardingGuide() {
   const cardPosition = placeGuideCard({ rect, viewport });
 
   return (
-    <div className="fixed inset-0 z-40">
+    // The overlay itself never takes pointer events: the scrim bands (and the
+    // card) opt back in, so the spotlight hole stays click-through.
+    <div className="pointer-events-none fixed inset-0 z-40">
       {/* Scrim: clicking outside the card ends the tour, as upstream's
           scrim tap does. The dim itself is the ring's box shadow, which
           paints over this layer and leaves the target cut out. */}
-      <div
-        aria-hidden="true"
-        className={ring ? 'absolute inset-0' : 'absolute inset-0 bg-black/60'}
-        onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
-      />
+      {ring ? (
+        // Bands around the hole: the hole itself stays click-through so the
+        // spotlighted control can be used, and each band dismisses the tour.
+        scrimBands(ring, viewport).map((band, bandIndex) => (
+          <div
+            key={bandIndex}
+            aria-hidden="true"
+            className="pointer-events-auto absolute"
+            style={{ left: band.x, top: band.y, width: band.width, height: band.height }}
+            onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
+          />
+        ))
+      ) : (
+        <div
+          aria-hidden="true"
+          className="pointer-events-auto absolute inset-0 bg-black/60"
+          onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
+        />
+      )}
       {ring && (
         <div
           aria-hidden="true"
@@ -468,32 +543,46 @@ export function EditorOnboardingGuide() {
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Editor guide"
+        aria-label={t('Editor guide')}
+        lang={messageLang('Editor guide')}
         data-editor-guide-step={step.target}
         onKeyDown={handleKeyDown}
-        className="absolute w-[320px] max-w-[calc(100vw-24px)] rounded-lg border border-surface-3 bg-surface-1 p-5 shadow-2xl"
+        className="pointer-events-auto absolute w-[320px] max-w-[calc(100vw-24px)] rounded-lg border border-surface-3 bg-surface-1 p-5 shadow-2xl"
         style={{ left: cardPosition.x, top: cardPosition.y }}
       >
-        <p className="text-[10px] uppercase tracking-wide text-text-muted">Step {index + 1} of {EDITOR_GUIDE_STEPS.length}</p>
-        <h2 className="mt-1 text-sm font-medium text-text-primary">{step.title}</h2>
-        <p className="mt-2 text-xs leading-5 text-text-secondary">{step.body}</p>
+        <p
+          lang={messageLang('Step {current} of {total}')}
+          className="text-[10px] uppercase tracking-wide text-text-muted"
+        >
+          {t('Step {current} of {total}', { current: index + 1, total: EDITOR_GUIDE_STEPS.length })}
+        </p>
+        <h2 lang={messageLang(step.title)} className="mt-1 text-sm font-medium text-text-primary">{t(step.title)}</h2>
+        <p lang={messageLang(step.body)} className="mt-2 text-xs leading-5 text-text-secondary">{t(step.body)}</p>
         <div className="mt-4 flex items-center justify-between">
-          <button onClick={close} className="text-[11px] text-text-muted hover:text-text-secondary">Skip tour</button>
+          <button
+            onClick={close}
+            lang={messageLang('Skip tour')}
+            className="text-[11px] text-text-muted hover:text-text-secondary"
+          >
+            {t('Skip tour')}
+          </button>
           <div className="flex items-center gap-2">
             {index > 0 && (
               <button
                 onClick={goBack}
+                lang={messageLang('Back')}
                 className="rounded border border-surface-3 px-3 py-1.5 text-xs text-text-secondary hover:bg-surface-2"
               >
-                Back
+                {t('Back')}
               </button>
             )}
             <button
               ref={primaryRef}
               onClick={goNext}
+              lang={messageLang(last ? 'Done' : 'Next')}
               className="rounded bg-accent px-3 py-1.5 text-xs font-medium text-surface-0 hover:bg-accent-hover"
             >
-              {last ? 'Done' : 'Next'}
+              {last ? t('Done') : t('Next')}
             </button>
           </div>
         </div>
