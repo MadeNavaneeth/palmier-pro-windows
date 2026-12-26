@@ -102,7 +102,8 @@
     "files": [
       "dist/**/*",
       "native/palmier-compositor.node",
-      "skills/**/*"
+      "skills/**/*",
+      "third-party-licenses/modelcontextprotocol-node-LICENSE.txt"
     ],
     "extraResources": [
       {
