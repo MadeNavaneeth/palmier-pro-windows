@@ -76,6 +76,14 @@ describe('buildCodexArgs', () => {
     expect(buildCodexArgs(base)).not.toContain('-m');
   });
 
+  it('preserves the exact dotted model ID from the configured selection (#589)', () => {
+    const args = buildCodexArgs({ ...base, model: 'gpt-6.1-sol' });
+    const selected = args.indexOf('-m');
+    expect(selected).toBeGreaterThanOrEqual(0);
+    expect(args[selected + 1]).toBe('gpt-6.1-sol');
+    expect(args).not.toContain('gpt-6-sol');
+  });
+
   it('reads the prompt from stdin so long conversations fit in argv', () => {
     // `-` is the documented stdin marker (cli.rs); a compacted conversation
     // can exceed the Windows argv limit, so the prompt must never be argv.
@@ -444,6 +452,21 @@ const BASE_REQUEST = {
 };
 
 describe('runCodexCompletion (stub process)', () => {
+  it('forwards a dotted model ID unchanged to the spawned CLI (#589)', async () => {
+    const fake = new FakeProcess();
+    const { seen, deps } = successDeps(fake, JSON.stringify({ content: 'done', tool_calls: [] }));
+    const pending = runCodexCompletion({ ...BASE_REQUEST, model: 'gpt-6.1-sol' }, deps);
+    await armed(fake);
+    fake.close(0);
+    await pending;
+    expect(seen).toHaveLength(1);
+    const args = seen[0]!.args;
+    const selected = args.indexOf('-m');
+    expect(selected).toBeGreaterThanOrEqual(0);
+    expect(args[selected + 1]).toBe('gpt-6.1-sol');
+    expect(args).not.toContain('gpt-6-sol');
+  });
+
   it('spawns argv-only in the sandbox dir and feeds the prompt on stdin', async () => {
     const fake = new FakeProcess();
     const { seen, deps } = successDeps(fake, JSON.stringify({ content: 'done', tool_calls: [] }));
