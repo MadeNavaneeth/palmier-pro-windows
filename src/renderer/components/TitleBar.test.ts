@@ -6,6 +6,13 @@ import { useUiStore } from '../store/ui';
 const dispatchShortcut = vi.hoisted(() => vi.fn());
 
 vi.mock('../lib/shortcut-dispatcher', () => ({ dispatchShortcut }));
+// The component is invoked directly in the save-action test below, so the
+// localization hooks resolve to plain functions here; localized rendering is
+// covered in app-shell.localization.test.ts around a real module load.
+vi.mock('../lib/localization', () => ({
+  useTranslation: () => (key: string) => key,
+  useActiveLocale: () => 'en',
+}));
 vi.mock('../store/project', () => ({
   useProjectStore: () => ({
     name: 'Test project',

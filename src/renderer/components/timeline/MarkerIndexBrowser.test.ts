@@ -24,7 +24,11 @@ vi.mock('../../store/timeline', () => ({
     (selector: (state: Record<string, unknown>) => unknown) => selector({
       controller: { getMarkers: () => mockState.markers },
       getProjectFps: () => 30,
-      project: { settings: { width: 1920, height: 1080 }, updatedAt: 1 },
+      project: {
+        settings: { width: 1920, height: 1080 },
+        updatedAt: 1,
+        timeline: { markers: mockState.markers },
+      },
       selectMarker: () => {},
       setPlayhead: () => {},
       deleteSelectedMarkers: () => true,

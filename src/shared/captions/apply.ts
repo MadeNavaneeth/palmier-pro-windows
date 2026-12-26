@@ -45,7 +45,7 @@
  */
 
 import type { EditorController } from '../editor/controller';
-import { sanitizeTitleText } from '../editor/title';
+import { sanitizeTitleText, type TitleTextAnimationSelection } from '../editor/title';
 import type { Frame } from '../types/project';
 import { clampFrame, MAX_FRAME } from '../utils/safe-number';
 import { CAPTION_CLOSE_GAP_DEFAULT_SEC } from './planner';
@@ -286,7 +286,7 @@ export function resolveImportedCaptionPlacements<T extends { startFrame: Frame; 
 export function applyCaptionPlacements(
   editor: EditorController,
   placements: ReadonlyArray<{ text: string; startFrame: Frame; durationFrames: Frame }>,
-  options: { closeGapSec?: number } = {},
+  options: { closeGapSec?: number; animation?: TitleTextAnimationSelection } = {},
 ): AppliedCaptions {
   // sanitizeTitleText returns null (never '') for refused text, so the
   // survival check is !== null: a cue the controller will drop must not
@@ -302,7 +302,7 @@ export function applyCaptionPlacements(
     fps: editor.getProject().settings.fps,
     timelineEndFrame,
   });
-  const { trackId, clipIds } = editor.addTitleClipsOnNewTrack(adjusted);
+  const { trackId, clipIds } = editor.addTitleClipsOnNewTrack(adjusted, options.animation);
   return { trackId, count: clipIds.length };
 }
 
@@ -315,6 +315,11 @@ export interface ApplyCaptionCuesOptions {
   assetId?: string;
   /** Close-gaps budget (sec, upstream #510); omitted uses the 0.5s default. */
   closeGapSec?: number;
+  /**
+   * Text animation stamped onto every placed caption (upstream CaptionTab's
+   * animation section feeding generation); omitted leaves the clips plain.
+   */
+  animation?: TitleTextAnimationSelection;
 }
 
 export function applyCaptionCues(
@@ -331,5 +336,6 @@ export function applyCaptionCues(
   // and the reported count is exactly what the assignment created.
   return applyCaptionPlacements(editor, resolveCaptionPlacements(base, cues, fps), {
     closeGapSec: options.closeGapSec,
+    animation: options.animation,
   });
 }

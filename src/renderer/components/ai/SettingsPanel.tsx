@@ -188,7 +188,7 @@ export function SettingsPanel() {
       binaryPath: binaryPath.trim() || undefined,
     });
     if (!validated.ok) {
-      setSave({ status: 'error', message: validated.reason });
+      setSave({ status: 'error', message: t(validated.reason) });
       return;
     }
 
@@ -269,7 +269,7 @@ export function SettingsPanel() {
                 ))}
               </select>
             </div>
-            {preset?.hint && <Hint>{preset.hint}</Hint>}
+            {preset?.hint && <Hint>{t(preset.hint)}</Hint>}
           </Field>
 
           {!isCodex && (
@@ -297,7 +297,7 @@ export function SettingsPanel() {
             />
             {urlError ? (
               <p id="ai-base-url-error" className="mt-1 text-[10px] text-red-400">
-                {urlError}
+                {t(urlError)}
               </p>
             ) : (
               <Hint>
@@ -326,7 +326,7 @@ export function SettingsPanel() {
             />
             {binaryError ? (
               <p id="ai-binary-path-error" className="mt-1 text-[10px] text-red-400">
-                {binaryError}
+                {t(binaryError)}
               </p>
             ) : codexStatus === null ? (
               <Hint>{t('Checking for the Codex CLI…')}</Hint>

@@ -28,6 +28,7 @@
     "test:watch": "vitest",
     "evals": "vitest run src/main/ai/evals",
     "lint": "eslint src/ --ext .ts,.tsx",
+    "localization:check": "node scripts/localization-check.mjs",
     "upstream:audit": "node scripts/upstream-audit.mjs",
     "upstream:audit:write": "node scripts/upstream-audit.mjs --write",
     "upstream:audit:check": "node scripts/upstream-audit.mjs --check",
@@ -71,7 +72,7 @@
     "rimraf": "^6.0.1",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.8.3",
-    "vite": "^6.4.5",
+    "vite": "^6.4.6",
     "vite-plugin-electron": "^0.29.0",
     "vite-plugin-electron-renderer": "^1.0.0",
     "vitest": "^5.0.5"

@@ -25,6 +25,8 @@
  * the same rules.
  */
 
+import type { MessageKey } from '../localization/messages';
+
 export const PANEL_KEYS = ['media', 'inspector', 'agent', 'export'] as const;
 
 export type PanelKey = (typeof PANEL_KEYS)[number];
@@ -40,7 +42,12 @@ export type PanelGroup = readonly PanelKey[];
 
 export type PanelGroups = readonly PanelGroup[];
 
-export const PANEL_LABELS: Record<PanelKey, string> = {
+/**
+ * English source labels, also the catalog keys the panel names translate
+ * through (upstream PR #431): values equal their keys in MESSAGES.en and the
+ * renderer resolves them with t() where the chrome is localized.
+ */
+export const PANEL_LABELS: Record<PanelKey, MessageKey> = {
   media: 'Media',
   inspector: 'Inspector',
   agent: 'Agent',

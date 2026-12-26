@@ -24,6 +24,12 @@ export interface WordTiming {
   endSec: number;
 }
 
+/** Validate before timeline conversion, which can hide an invalid range. */
+export function isValidWordTiming(word: Pick<WordTiming, 'startSec' | 'endSec'>): boolean {
+  return Number.isFinite(word.startSec) && Number.isFinite(word.endSec)
+    && word.startSec >= 0 && word.endSec >= word.startSec;
+}
+
 export interface CaptionCue {
   startSec: number;
   endSec: number;
@@ -127,8 +133,8 @@ function packLines(words: string[], maxChars: number): string[] {
  * Plan caption cues from timed words.
  *
  * Words are assumed sorted by startSec; out-of-order entries are sorted here
- * defensively. Non-finite or negative timings drop the word rather than
- * corrupting neighbors.
+ * defensively. Non-finite, negative, or reversed timings drop the word
+ * rather than corrupting neighbors.
  */
 export function planCaptions(
   words: readonly WordTiming[],
@@ -138,7 +144,7 @@ export function planCaptions(
 
   const clean = words
     .map((w) => ({ ...w, word: w.word.trim() }))
-    .filter((w) => w.word.length > 0 && Number.isFinite(w.startSec) && Number.isFinite(w.endSec))
+    .filter((w) => w.word.length > 0 && isValidWordTiming(w))
     .sort((a, b) => a.startSec - b.startSec);
 
   const cues: CaptionCue[] = [];

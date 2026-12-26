@@ -17,6 +17,7 @@
  */
 
 import React, { useEffect, useId, useRef, useState } from 'react';
+import { useTranslation } from '../lib/localization';
 import {
   COLOR_GRADE_WHEEL_LIMITS,
   GRADE_WHEEL_ZONES,
@@ -64,6 +65,7 @@ export function ColorWheels({
   wheels: GradeWheels;
   onCommit: (next: GradeWheels, label: string) => void;
 }) {
+  const t = useTranslation();
   const hintId = useId();
 
   const commitPad = (zone: GradeWheelZone, x: number, y: number) => {
@@ -88,7 +90,7 @@ export function ColorWheels({
 
   return (
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-2" data-wheels-editor>
-      <span className="text-2xs uppercase tracking-wide text-text-muted">Color Wheels</span>
+      <span className="text-2xs uppercase tracking-wide text-text-muted">{t('Color Wheels')}</span>
 
       <div className="flex gap-2">
         {GRADE_WHEEL_ZONES.map((zone) => {

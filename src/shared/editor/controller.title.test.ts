@@ -113,6 +113,25 @@ describe('batch title placement (upstream #372)', () => {
     expect(groupOf(first.clipIds)).toEqual(firstGroups);
   });
 
+  it('stamps one animation choice on the batch, narrowing hostile values', () => {
+    const ctrl = new EditorController();
+    const { clipIds } = ctrl.addTitleClipsOnNewTrack([
+      { text: 'One', startFrame: 0, durationFrames: 30 },
+      { text: 'Two', startFrame: 45, durationFrames: 15 },
+    ], { preset: 'highlightPop', highlightColor: '#00FF00' });
+    const clips = clipIds.map((id) => ctrl.getClips().find((c) => c.id === id)!);
+    expect(clips.map((c) => c.textAnimationPreset)).toEqual(['highlightPop', 'highlightPop']);
+    expect(clips.map((c) => c.textAnimationHighlightColor)).toEqual(['#00ff00ff', '#00ff00ff']);
+
+    const hostile = ctrl.addTitleClipsOnNewTrack(
+      [{ text: 'Three', startFrame: 0, durationFrames: 30 }],
+      { preset: 'bogus' as never, highlightColor: 'nope' },
+    );
+    const hostileClip = ctrl.getClips().find((c) => c.id === hostile.clipIds[0])!;
+    expect(hostileClip.textAnimationPreset).toBeUndefined();
+    expect(hostileClip.textAnimationHighlightColor).toBeUndefined();
+  });
+
   it('narrows a hostile stored captionGroupId away on load, keeping valid ones', () => {
     const ctrl = new EditorController();
     const { clipIds } = ctrl.addTitleClipsOnNewTrack([

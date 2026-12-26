@@ -32,6 +32,11 @@ import {
   type CaptionPreviewCenter,
 } from '../../shared/captions/preview';
 import {
+  TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT,
+  sanitizeTitleTextAnimationHighlightColor,
+  type TitleTextAnimationChoice,
+} from '../../shared/editor/title';
+import {
   isDetachablePanel,
   type DetachablePanel,
 } from '../../shared/ui/detached-panels';
@@ -411,6 +416,10 @@ interface UiState {
   captionPreviewEngaged: boolean;
   captionPreviewEnabled: boolean;
   captionPreviewCenter: CaptionPreviewCenter;
+  /** Previewed text animation (the Captions tab's gallery choice). */
+  captionPreviewAnimation: TitleTextAnimationChoice;
+  /** Previewed highlight tint, canonical #rrggbbaa. */
+  captionPreviewHighlight: string;
 
   openShortcutHelp: () => void;  closeShortcutHelp: () => void;
   toggleShortcutHelp: () => void;
@@ -457,6 +466,10 @@ interface UiState {
   dismissCaptionPreview: () => void;
   /** Move the preview center (drag or arrow keys), snapped, session only. */
   setCaptionPreviewCenter: (center: CaptionPreviewCenter) => void;
+  /** Preview one text animation preset ('off' = static sample). */
+  setCaptionPreviewAnimation: (animation: TitleTextAnimationChoice) => void;
+  /** Preview a highlight tint; unusable values keep the current one. */
+  setCaptionPreviewHighlight: (color: string) => void;
 }
 
 export const useUiStore = create<UiState>((set) => ({
@@ -475,6 +488,8 @@ export const useUiStore = create<UiState>((set) => ({
   captionPreviewEngaged: false,
   captionPreviewEnabled: true,
   captionPreviewCenter: { ...CAPTION_PREVIEW_DEFAULT_CENTER },
+  captionPreviewAnimation: 'off',
+  captionPreviewHighlight: TITLE_TEXT_ANIMATION_DEFAULT_HIGHLIGHT,
 
   openShortcutHelp: () => set({ shortcutHelpOpen: true }),
   closeShortcutHelp: () => set({ shortcutHelpOpen: false }),
@@ -675,6 +690,17 @@ export const useUiStore = create<UiState>((set) => ({
       }
       return { captionPreviewCenter: next };
     }),
+
+  setCaptionPreviewAnimation: (animation) =>
+    set((state) =>
+      state.captionPreviewAnimation === animation ? {} : { captionPreviewAnimation: animation }),
+
+  setCaptionPreviewHighlight: (color) => {
+    const clean = sanitizeTitleTextAnimationHighlightColor(color);
+    if (clean === undefined) return;
+    set((state) =>
+      state.captionPreviewHighlight === clean ? {} : { captionPreviewHighlight: clean });
+  },
 }));
 
 /**
