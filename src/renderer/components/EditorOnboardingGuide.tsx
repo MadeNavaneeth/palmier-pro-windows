@@ -14,15 +14,16 @@
  *
  * Only the steps whose targets exist here are ported, in upstream's panel
  * order (media, then preview, timeline, inspector, agent): the Media panel,
- * its Import button, Preview, Timeline, the Inspector panel and the Agent
- * panel. The upstream element steps with no Windows surface are not
- * invented: Generate/Generation (the docked generation panel landed in
- * #170, but this tour does not spotlight a Generate button or that panel),
- * Smart search (no on-device model
- * download surface), Screenshot a frame (no such Preview control), AI Edit
- * (the Inspector has no AI Edit/Video tabs and no clip-tab request seam, so
- * the clip/tab preparation upstream does for those steps has no analogue),
- * and Skills from the Agent panel (skills live in Agent settings here).
+ * its Import button, the Generate button, the Generation panel it opens
+ * (the docked panel's open state lives in the media panel store, so the
+ * tour opens it for that step the way upstream's showGenerationPanel does),
+ * Preview, Timeline, the Inspector panel and the Agent panel. The upstream
+ * element steps with no Windows surface are not invented: Smart search (no
+ * on-device model download surface), Screenshot a frame (no such Preview
+ * control), AI Edit (the Inspector has no AI Edit/Video tabs and no clip-tab
+ * request seam, so the clip/tab preparation upstream does for those steps
+ * has no analogue), and Skills from the Agent panel (skills live in Agent
+ * settings here).
  * Upstream's intro/outro bookends are likewise not ported. The empty-chat
  * starter cards #456 refreshed do not exist here (the empty chat is a
  * single prompt line), and neither does #458's welcome to profile to
@@ -45,6 +46,7 @@ import { resolveMessageLocale } from '../../shared/localization/localization';
 import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 import { useProjectStore } from '../store/project';
 import { useUiStore } from '../store/ui';
+import { useMediaPanelStore } from '../store/media-panel';
 import { useActiveLocale, useTranslation } from '../lib/localization';
 import { isWelcomeTourDismissed } from './OnboardingTour';
 
@@ -55,6 +57,7 @@ export type EditorGuideTarget =
   | 'media'
   | 'import'
   | 'generate'
+  | 'generation-panel'
   | 'preview'
   | 'timeline'
   | 'inspector'
@@ -79,6 +82,11 @@ export const EDITOR_GUIDE_STEPS: ReadonlyArray<{
     title: 'Generate',
     body: 'Click Generate to open the generation panel.',
     target: 'generate',
+  },
+  {
+    title: 'Generation panel',
+    body: 'Generate video, image, or audio with different models and settings. Drag assets from the media panel above into the reference frame.',
+    target: 'generation-panel',
   },
   {
     title: 'Preview',
@@ -149,6 +157,7 @@ export function guideAnchorSelector(target: EditorGuideTarget): string {
     case 'media': return '[data-tour-anchor="media"]';
     case 'import': return '[data-tour-anchor="import"]';
     case 'generate': return '[data-tour-anchor="generate"]';
+    case 'generation-panel': return '[data-tour-anchor="generation-panel"]';
     case 'preview': return '[data-tour-anchor="preview"]';
     case 'timeline': return '[data-tour-anchor="timeline"]';
     case 'inspector': return '[data-tour-anchor="inspector"]';
@@ -168,7 +177,8 @@ export function hostPanelForTarget(
   switch (target) {
     case 'media':
     case 'import':
-    case 'generate': return 'media';
+    case 'generate':
+    case 'generation-panel': return 'media';
     case 'inspector': return 'inspector';
     case 'agent': return 'agent';
     case 'preview':
@@ -373,17 +383,25 @@ export function EditorOnboardingGuide() {
     setVisible(false);
   }, []);
 
-  // Preparation, upstream's applyStep narrowed to the panels this store
+  // Preparation, upstream's applyStep narrowed to the state this window
   // owns: a step whose host panel is hidden shows it first, so its target
   // has a frame. Detached panels live in their own window and are skipped.
   // The toggle persists panel visibility, like upstream's visible flags.
+  // The docked generation panel is opened only for its own step and closed
+  // on every other, mirroring applyStep's showGenerationPanel.
   useEffect(() => {
     if (!visible || !step) return;
     const host = hostPanelForTarget(step.target);
-    if (!host) return;
-    const ui = useUiStore.getState();
-    if (!ui.panels[host] && !ui.detached.includes(host)) {
-      ui.togglePanel(host);
+    if (host) {
+      const ui = useUiStore.getState();
+      if (!ui.panels[host] && !ui.detached.includes(host)) {
+        ui.togglePanel(host);
+      }
+    }
+    const media = useMediaPanelStore.getState();
+    const showGenerationPanel = step.target === 'generation-panel';
+    if (media.generatePanelOpen !== showGenerationPanel) {
+      media.setGeneratePanelOpen(showGenerationPanel);
     }
   }, [visible, index, step]);
 

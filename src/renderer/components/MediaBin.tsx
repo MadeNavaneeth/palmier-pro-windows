@@ -185,7 +185,8 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
   const [query, setQuery] = useState('');
   const [isFileDragActive, setIsFileDragActive] = useState(false);
   const [importResult, setImportResult] = useState<ImportResultState>(NO_IMPORT_RESULT);
-  const [generateOpen, setGenerateOpen] = useState(false);
+  const generateOpen = useMediaPanelStore((state) => state.generatePanelOpen);
+  const setGenerateOpen = useMediaPanelStore((state) => state.setGeneratePanelOpen);
 
   // Generation state lives here, above the tab switch: switching media
   // tabs unmounts the panel view, and an in-flight generation (draft,
@@ -363,7 +364,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
               {t('Import')}
             </button>
             <button
-              onClick={() => setGenerateOpen((open) => !open)}
+              onClick={() => setGenerateOpen(!generateOpen)}
               data-tour-anchor="generate"
               className="icon-button"
               title={t('AI Generate media')}

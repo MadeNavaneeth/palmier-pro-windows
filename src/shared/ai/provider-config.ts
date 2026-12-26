@@ -15,6 +15,8 @@
  * that quietly sends timeline content somewhere unintended.
  */
 
+import type { MessageKey } from '../localization/messages';
+
 export type ProviderKind = 'anthropic' | 'openai-compatible' | 'codex-cli';
 
 export interface ProviderConfig {
@@ -45,7 +47,8 @@ export interface ProviderPreset {
   defaultModel: string;
   /** Local runtimes usually ignore the key, but the field must still exist. */
   requiresApiKey: boolean;
-  hint?: string;
+  /** English source hint, message-catalog key: display sites localize it through t(). */
+  hint?: MessageKey;
 }
 
 export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
@@ -168,7 +171,7 @@ export function presetById(id: string): ProviderPreset | undefined {
 
 export type UrlValidation =
   | { ok: true; url: string; isLoopback: boolean }
-  | { ok: false; reason: string };
+  | { ok: false; reason: MessageKey };
 
 /**
  * Hosts allowed to be reached over plain HTTP.
@@ -254,7 +257,7 @@ export function resolveEndpoint(baseUrl: string, path: string): string {
 
 export type ConfigValidation =
   | { ok: true; config: ProviderConfig }
-  | { ok: false; reason: string };
+  | { ok: false; reason: MessageKey };
 
 /**
  * Shape check for a Codex binary override (#142).
@@ -265,7 +268,7 @@ export type ConfigValidation =
  */
 export type BinaryPathShapeValidation =
   | { ok: true; path: string }
-  | { ok: false; reason: string };
+  | { ok: false; reason: MessageKey };
 
 export function validateBinaryPathShape(raw: unknown): BinaryPathShapeValidation {
   if (typeof raw !== 'string' || raw.trim().length === 0) {
