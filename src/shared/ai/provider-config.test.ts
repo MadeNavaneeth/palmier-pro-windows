@@ -315,6 +315,10 @@ describe('codex-cli provider (upstream #142)', () => {
       ok: true,
       config: { kind: 'codex-cli', model: '' },
     });
+    expect(validateProviderConfig({ kind: 'codex-cli', model: '  gpt-6.1-sol  ' })).toEqual({
+      ok: true,
+      config: { kind: 'codex-cli', model: 'gpt-6.1-sol' },
+    });
     expect(validateProviderConfig({ kind: 'codex-cli', model: '  gpt-5-codex  ' })).toEqual({
       ok: true,
       config: { kind: 'codex-cli', model: 'gpt-5-codex' },

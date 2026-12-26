@@ -26,6 +26,7 @@ import {
 } from './codex-cli';
 import { CancelledError } from './openai-compatible';
 import path from 'path';
+import { stat } from 'node:fs/promises';
 
 /**
  * Sandbox roots and probes, built from the platform's own root.
@@ -74,6 +75,14 @@ describe('buildCodexArgs', () => {
     const blank = buildCodexArgs({ ...base, model: '   ' });
     expect(blank).not.toContain('-m');
     expect(buildCodexArgs(base)).not.toContain('-m');
+  });
+
+  it('preserves the exact dotted model ID from the configured selection (#589)', () => {
+    const args = buildCodexArgs({ ...base, model: 'gpt-6.1-sol' });
+    const selected = args.indexOf('-m');
+    expect(selected).toBeGreaterThanOrEqual(0);
+    expect(args[selected + 1]).toBe('gpt-6.1-sol');
+    expect(args).not.toContain('gpt-6-sol');
   });
 
   it('reads the prompt from stdin so long conversations fit in argv', () => {
@@ -427,7 +436,8 @@ function successDeps(fake: FakeProcess, envelope: string) {
     removeFile: async (filePath) => {
       files.delete(filePath);
     },
-    makeTempDir: async () => 'C:\\tmp\\palmier-codex-test',
+    // Keep the real mkdtemp allocator: completion recursively removes its
+    // temporary directory, so a fixed fixture path could delete other files.
   };
   return { seen, files, deps };
 }
@@ -444,6 +454,40 @@ const BASE_REQUEST = {
 };
 
 describe('runCodexCompletion (stub process)', () => {
+  it('forwards a dotted model ID unchanged to the spawned CLI (#589)', async () => {
+    const fake = new FakeProcess();
+    const { seen, deps } = successDeps(fake, JSON.stringify({ content: 'done', tool_calls: [] }));
+    const pending = runCodexCompletion({ ...BASE_REQUEST, model: 'gpt-6.1-sol' }, deps);
+    await armed(fake);
+    fake.close(0);
+    await pending;
+    expect(seen).toHaveLength(1);
+    const args = seen[0]!.args;
+    const selected = args.indexOf('-m');
+    expect(selected).toBeGreaterThanOrEqual(0);
+    expect(args[selected + 1]).toBe('gpt-6.1-sol');
+    expect(args).not.toContain('gpt-6-sol');
+  });
+
+  it('uses distinct temporary directories and cleans them up after each stub run', async () => {
+    const envelope = JSON.stringify({ content: 'done', tool_calls: [] });
+    const first = new FakeProcess();
+    const second = new FakeProcess();
+    const a = successDeps(first, envelope);
+    const b = successDeps(second, envelope);
+    const pending = [runCodexCompletion(BASE_REQUEST, a.deps), runCodexCompletion(BASE_REQUEST, b.deps)];
+    await Promise.all([armed(first), armed(second)]);
+    const directory = (args: string[]) => path.dirname(args[args.indexOf('-o') + 1]!);
+    const dirs = [directory(a.seen[0]!.args), directory(b.seen[0]!.args)];
+    const existed = await Promise.all(dirs.map((dir) => stat(dir).then((value) => value.isDirectory(), () => false)));
+    first.close(0);
+    second.close(0);
+    await Promise.all(pending);
+    expect(dirs[0]).not.toBe(dirs[1]);
+    expect(existed).toEqual([true, true]);
+    for (const dir of dirs) await expect(stat(dir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('spawns argv-only in the sandbox dir and feeds the prompt on stdin', async () => {
     const fake = new FakeProcess();
     const { seen, deps } = successDeps(fake, JSON.stringify({ content: 'done', tool_calls: [] }));
