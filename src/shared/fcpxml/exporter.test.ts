@@ -7,6 +7,7 @@ import { describe, it, expect } from 'vitest';
 import type { Project, Timeline } from '../types/project';
 import { MAX_COMPOUND_DEPTH } from '../editor/compound';
 import { exportFcpxml, exportFcpxmlWithReport } from './exporter';
+import { parseFcpxml } from './importer';
 
 
 function baseProject(): Project {
@@ -535,6 +536,137 @@ describe('exportFcpxml (#154)', () => {
 });
 
 describe('compound ref-clip export (#154/#289)', () => {
+  it.each([false, true])('preserves root storyline order when an upper overlay is a compound (#595; shuffled tracks: %s)', (shuffled) => {
+    const p = baseProject();
+    addMedia(p, 'a', 'X:/talking-head.mp4', 'video', 'aac');
+    addMedia(p, 'b', 'X:/b-roll.mp4', 'video', 'aac');
+    addMedia(p, 'music', 'X:/music.wav', 'audio');
+    const [bottom, upper, audio] = p.timeline.tracks;
+    const top = { ...upper, id: 'v3', name: 'Video 3', order: 5 };
+    // Track order, not array position, determines visual stacking.
+    p.timeline.tracks = shuffled ? [top, upper, bottom, audio] : [bottom, upper, top, audio];
+    addClip(p, { label: 'Talking head', startFrame: 0, durationFrames: 180, inPoint: 15, outPoint: 195 });
+    addClip(p, { assetId: 'b', trackId: 'v2', label: 'B-roll', startFrame: 30, durationFrames: 60, inPoint: 0, outPoint: 60 });
+    addClip(p, { assetId: 'b', trackId: 'v3', label: 'Top overlay', startFrame: 45, durationFrames: 30, inPoint: 5, outPoint: 35 });
+    addClip(p, { assetId: 'music', type: 'audio', trackId: 'a1', label: 'Audio', startFrame: 10, durationFrames: 60, inPoint: 0, outPoint: 60 });
+
+    const plain = parseFcpxml(exportFcpxml(p));
+    expect(plain.clips).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: 'Talking head', lane: 0, startFrame: 0, durationFrames: 180, sourceInFrame: 15 }),
+      expect.objectContaining({ label: 'B-roll', lane: 1, startFrame: 30, durationFrames: 60 }),
+      expect.objectContaining({ label: 'Top overlay', lane: 2, startFrame: 45, durationFrames: 30, sourceInFrame: 5 }),
+      expect.objectContaining({ label: 'Audio', lane: -1, startFrame: 10, durationFrames: 60 }),
+    ]));
+
+    // Replace only the overlay with a nested sequence. The other clips must
+    // keep their lane and source/record windows on the same root timeline.
+    p.timelines = { overlay: timelineFixture('B-roll', [clipFixture({ assetId: 'b', label: 'Nested shot' })]) };
+    p.timeline.clips = p.timeline.clips.filter((c) => c.label !== 'B-roll');
+    addRootCompound(p, 'overlay', 'overlay', {
+      trackId: 'v2', startFrame: 30, durationFrames: 60, inPoint: 0, outPoint: 60,
+    });
+    addClip(p, { assetId: '__title__', type: 'title', text: 'Overlay title', trackId: 'v2', startFrame: 110, durationFrames: 30, inPoint: 0, outPoint: 30 });
+    const report = exportFcpxmlWithReport(p);
+    expect(report.unsupported).toEqual([
+      'Title "c5" uses a text-style reference; the platform-specific Basic Title effect resource is not emitted.',
+    ]);
+    expect(report.exportedClips).toBe(5);
+    expect(report.skippedClips).toBe(0);
+    const parsed = parseFcpxml(report.xml);
+    expect(parsed.clips).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: 'Talking head', lane: 0, startFrame: 0, durationFrames: 180, sourceInFrame: 15 }),
+      expect.objectContaining({ label: 'B-roll', lane: 1, startFrame: 30, durationFrames: 60, sourceInFrame: 0, compoundSequenceRef: 'nest1' }),
+      expect.objectContaining({ kind: 'title', text: 'Overlay title', lane: 1, startFrame: 110, durationFrames: 30 }),
+      expect.objectContaining({ label: 'Top overlay', lane: 2, startFrame: 45, durationFrames: 30, sourceInFrame: 5 }),
+      expect.objectContaining({ label: 'Audio', lane: -1, startFrame: 10, durationFrames: 60 }),
+    ]));
+    expect(parsed.sequences?.[0]?.clips).toEqual([
+      expect.objectContaining({ label: 'Nested shot', lane: 1, startFrame: 0, durationFrames: 60, sourceInFrame: 0 }),
+    ]);
+    expect(report.xml).toContain('<gap name="Timeline" offset="0s" start="0s" duration="2.000000s">');
+  });
+
+  it('retains connected root lanes when prospective primary clips overlap (#595)', () => {
+    const p = baseProject();
+    addMedia(p, 'a', 'X:/main.mp4', 'video', 'aac');
+    p.timelines = { inner: timelineFixture('Inner', [clipFixture({ label: 'Nested shot' })]) };
+    addClip(p, { label: 'Primary video', startFrame: 0, durationFrames: 180, inPoint: 15, outPoint: 195 });
+    addRootCompound(p, 'overlapping-compound', 'inner', {
+      startFrame: 30, durationFrames: 60, inPoint: 0, outPoint: 60,
+    });
+    addClip(p, { assetId: '__title__', type: 'title', text: 'Overlapping title', startFrame: 15, durationFrames: 30, inPoint: 0, outPoint: 30 });
+
+    const report = exportFcpxmlWithReport(p);
+    // No new primary-storyline representation for overlapping clips: keep
+    // the legacy lane assignment rather than make multiple primary siblings.
+    expect(parseFcpxml(report.xml).clips).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: 'Primary video', lane: 2, startFrame: 0, durationFrames: 180, sourceInFrame: 15 }),
+      expect.objectContaining({ label: 'Inner', lane: 2, startFrame: 30, durationFrames: 60, sourceInFrame: 0, compoundSequenceRef: 'nest1' }),
+      expect.objectContaining({ kind: 'title', text: 'Overlapping title', lane: 2, startFrame: 15, durationFrames: 30 }),
+    ]));
+    expect(report.exportedClips).toBe(3);
+    expect(report.skippedClips).toBe(0);
+  });
+
+  it.each(['missing media', 'invalid compound'])('retains root lanes when the only primary clip has %s (#595)', (unavailable) => {
+    const p = baseProject();
+    p.timeline.tracks.splice(2, 0, { ...p.timeline.tracks[1], id: 'v3', name: 'Video 3', order: 2 });
+    addMedia(p, 'a', 'X:/overlay.mp4', 'video', 'aac');
+    p.timelines = { nested: timelineFixture('Nested', [clipFixture({ label: 'Nested shot' })]) };
+    if (unavailable === 'missing media') {
+      addClip(p, { assetId: 'missing', label: 'Unavailable primary' });
+    } else {
+      addRootCompound(p, 'missing-nest', 'unknown-timeline');
+    }
+    addRootCompound(p, 'overlay', 'nested', { trackId: 'v2', startFrame: 30 });
+    addClip(p, { label: 'Top overlay', trackId: 'v3', startFrame: 30 });
+
+    const report = exportFcpxmlWithReport(p);
+    // The skipped primary cannot anchor a new lane map; preserve the
+    // connected lanes the exporter used before #595.
+    expect(report.exportedClips).toBe(2);
+    expect(report.skippedClips).toBe(1);
+    expect(parseFcpxml(report.xml).clips).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: 'Nested', lane: 2, startFrame: 30, durationFrames: 60, compoundSequenceRef: 'nest1' }),
+      expect.objectContaining({ label: 'Top overlay', lane: 1, startFrame: 30, durationFrames: 90, sourceInFrame: 15 }),
+    ]));
+  });
+
+  it('does not change shared nested validation order when remapping root lanes (#595)', () => {
+    const p = baseProject();
+    p.timeline.tracks.splice(2, 0, { ...p.timeline.tracks[1], id: 'v3', name: 'Video 3', order: 2 });
+    addMedia(p, 'a', 'X:/main.mp4', 'video', 'aac');
+    addClip(p, { label: 'Primary', durationFrames: 180, inPoint: 0, outPoint: 180 });
+
+    const leaf = timelineFixture('Leaf', [clipFixture({ label: 'Leaf' })]);
+    const shared = timelineFixture('Shared', []);
+    addNestedCompound(shared, 'shared-child', 'leaf');
+    p.timelines = { shared, leaf };
+    for (let depth = 1; depth < MAX_COMPOUND_DEPTH; depth += 1) {
+      const id = `d${depth}`;
+      const next = depth === MAX_COMPOUND_DEPTH - 1 ? 'shared' : `d${depth + 1}`;
+      const current = timelineFixture(id, []);
+      addNestedCompound(current, `${id}-carrier`, next);
+      p.timelines[id] = current;
+    }
+    // The legacy compound validator visits the top (shallow) carrier first
+    // when both begin together. Changing its memoization traversal would
+    // make the depth-limited path poison the independently valid shared ref.
+    addRootCompound(p, 'deep-root', 'd1', { trackId: 'v2', startFrame: 30 });
+    addRootCompound(p, 'shallow-root', 'shared', { trackId: 'v3', startFrame: 30 });
+
+    const report = exportFcpxmlWithReport(p);
+    expect(report.exportedClips).toBe(3); // same as before root lane remapping
+    expect(report.skippedClips).toBe(0);
+    const parsed = parseFcpxml(report.xml);
+    // Preserve the usable shallow carrier; the existing importer still
+    // rejects the over-depth path rather than materializing it partially.
+    expect(parsed.clips).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: 'Primary', lane: 0, startFrame: 0, durationFrames: 180 }),
+      expect.objectContaining({ label: 'Shared', lane: 2, startFrame: 30, durationFrames: 60 }),
+    ]));
+  });
+
   it('emits a nested sequence resource and parent ref-clip with the source window honored', () => {
     const p = baseProject();
     addMedia(p, 'a', 'X:/nested.mp4', 'video', 'aac');
@@ -559,7 +691,7 @@ describe('compound ref-clip export (#154/#289)', () => {
       '<sequence format="r1" duration="2.000000s" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">',
     );
     expect(report.xml).toMatch(
-      /<ref-clip ref="nest1" name="Intro" lane="2" offset="1\.000000s" start="0\.333333s" duration="1\.666667s" enabled="1" srcEnable="video">/,
+      /<ref-clip ref="nest1" name="Intro" offset="1\.000000s" start="0\.333333s" duration="1\.666667s" enabled="1" srcEnable="video">/,
     );
     expect(report.xml).toContain(
       '<gap name="Timeline" offset="0s" start="0s" duration="2.000000s">',
@@ -845,6 +977,8 @@ describe('every exported attribute value is escaped (#154 security)', () => {
     // the asset, title, compound-media and ref-clip attribute paths at once, and
     // the expectation is the exporter's output VERBATIM, captured before the fix,
     // so a single changed character anywhere in the emitter fails here.
+    // These synthetic clips overlap on the primary track; #595 must keep
+    // their legacy connected lanes rather than invent overlapping spine clips.
     const p = baseProject();
     addMedia(p, 'a', 'X:/clip.mp4', 'video', 'aac');
     addClip(p, { durationFrames: 60, inPoint: 0, outPoint: 60 });
