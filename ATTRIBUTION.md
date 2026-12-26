@@ -51,7 +51,7 @@ See `package.json` and `native/Cargo.toml` for the full dependency list. Key thi
 | napi-rs | MIT | Node native addon bridge |
 | FFmpeg | LGPL-2.1+ / GPL-2.0+ | Media decode/encode (external binary) |
 | @modelcontextprotocol/server | MIT | MCP server (2026-07-28 protocol) |
-| @modelcontextprotocol/node | MIT | MCP HTTP transport |
+| @modelcontextprotocol/node | Apache-2.0 / MIT (transition) | MCP HTTP transport; bundled license in `third-party-licenses/modelcontextprotocol-node-LICENSE.txt` |
 | @anthropic-ai/sdk | MIT | AI agent (BYOK) |
 | Zustand | MIT | State management |
 | Tailwind CSS | MIT | Styling |
