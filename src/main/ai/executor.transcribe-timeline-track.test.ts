@@ -140,6 +140,50 @@ describe('transcribe_audio timeline-track scope (#429)', () => {
     expect(byTimeline.extractAudioTrack).not.toHaveBeenCalled();
   });
 
+  it('rejects malformed source timings in both asset and timeline scope', async () => {
+    const malformedWords = [
+      { word: 'negative', startSec: -0.5, endSec: 0.1 },
+      { word: 'reversed', startSec: 0.502, endSec: 0.501 },
+      { word: 'valid', startSec: 0.6, endSec: 0.8 },
+    ];
+    mocks.transcribeAudio.mockResolvedValue(cloudResult(malformedWords, 'negative reversed valid'));
+    const byTimeline = harness();
+    byTimeline.place('speechA', 900);
+    const timeline = await byTimeline.executor.execute('transcribe_audio', {
+      timelineTrackIndex: byTimeline.audioTrackIndex,
+    });
+    const byAsset = harness();
+    byAsset.place('speechA', 900);
+    const asset = await byAsset.executor.execute('transcribe_audio', { assetId: 'speechA' });
+    expect(timeline.success).toBe(true);
+    expect(asset.success).toBe(true);
+    const timelineCues = captionFrames(byTimeline.editor, (timeline.data as { trackId: string }).trackId);
+    const assetCues = captionFrames(byAsset.editor, (asset.data as { trackId: string }).trackId);
+    expect(timelineCues).toEqual(assetCues);
+    expect(timelineCues.map(({ text, startFrame }) => ({ text, startFrame })))
+      .toEqual([{ text: 'valid', startFrame: 918 }]);
+    expect(timeline.data).toMatchObject({ transcriptWords: [{ text: 'valid' }] });
+  });
+
+  it('keeps valid words straddling a trimmed source boundary', async () => {
+    const h = harness();
+    const clipId = h.place('speechA', 900);
+    h.editor.trimClip(clipId, 15, 195);
+    mocks.transcribeAudio.mockResolvedValue(cloudResult([
+      { word: 'negative', startSec: -0.5, endSec: 0.6 },
+      { word: 'crossing', startSec: 0.4, endSec: 0.7 },
+      { word: 'reversed', startSec: 0.502, endSec: 0.501 },
+    ], 'negative crossing reversed'));
+    const result = await h.executor.execute('transcribe_audio', {
+      timelineTrackIndex: h.audioTrackIndex,
+    });
+    expect(result.success).toBe(true);
+    expect(captionFrames(h.editor, (result.data as { trackId: string }).trackId)
+      .map(({ text, startFrame }) => ({ text, startFrame })))
+      .toEqual([{ text: 'crossing', startFrame: 900 }]);
+    expect(result.data).toMatchObject({ transcriptWords: [{ text: 'crossing' }] });
+  });
+
   it('transcribes every clip on the track, anchored per clip, on one new track', async () => {
     const h = harness();
     const first = h.place('speechA', 900);

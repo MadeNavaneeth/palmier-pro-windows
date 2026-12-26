@@ -153,7 +153,7 @@ import { diagnoseTimeline } from '../../shared/editor/diagnostics';
 import { folderAssetCount } from '../../shared/media/folders';
 import { normalizePlan, planSummary, type PlanStep } from '../../shared/editor/plan';
 import { sanitizeVolumeKeyframes } from '../../shared/audio/volume-keyframes';
-import { normalizeCaptionPlanOptions, planCaptions } from '../../shared/captions/planner';
+import { isValidWordTiming, normalizeCaptionPlanOptions, planCaptions } from '../../shared/captions/planner';
 import { CaptionPrepQueue } from '../../shared/captions/prep';
 import { applyCaptionCues, applyCaptionPlacements, resolveCaptionPlacements } from '../../shared/captions/apply';
 import { captionGroupTextClipIds } from '../../shared/captions/group';
@@ -3661,7 +3661,7 @@ export class ToolExecutor {
               const window = clipTrimSeconds(clip, fps);
               const clipEnd = clip.startFrame + clip.durationFrames;
               const localWords = (timelineTranscriptions.get(target.asset.id)!.words)
-                .filter((word) => word.endSec > window.start && word.startSec < window.end)
+                .filter((word) => isValidWordTiming(word) && word.endSec > window.start && word.startSec < window.end)
                 .map((word) => ({
                   word: word.word,
                   startSec: Math.max(0, (timelineFrameForSourceSeconds(clip, word.startSec, fps) - clip.startFrame) / fps),
