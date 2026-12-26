@@ -317,7 +317,8 @@ describe('rasterizeTitle geometry contract', () => {
     const first = rasterizeTitle(titleClip({ text: 'Hello' }), 1920, 1080);
     const second = rasterizeTitle(titleClip({ text: 'Goodbye' }), 1920, 1080);
 
-    expect(second).not.toBe(first);
+    // Compare identity without asking Vitest to pretty-print large rasters.
+    expect(first === second).toBe(false);
   });
 
   it('invalidates the cache entry when a variation axis changes (#50)', () => {
