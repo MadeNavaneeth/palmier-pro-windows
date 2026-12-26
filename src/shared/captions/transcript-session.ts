@@ -27,6 +27,7 @@
 import type { Clip, Frame, MediaAsset } from '../types/project';
 import { clipTrimSeconds, effectiveSpeed, timelineFrameForSourceSeconds } from '../media/source-time';
 import { mergeRippleRanges, type RippleRange } from '../editor/ripple';
+import { isValidWordTiming } from './planner';
 
 /** One transcribed word in SOURCE seconds, as the engine reported it. */
 export interface SourceWord {
@@ -226,7 +227,7 @@ export function mapSourceWordsToClip(
   const clipStart = clip.startFrame;
   const clipEnd = clip.startFrame + clip.durationFrames;
   return sourceWords
-    .filter((word) => word.endSec > window.start && word.startSec < window.end)
+    .filter((word) => isValidWordTiming(word) && word.endSec > window.start && word.startSec < window.end)
     .map((word) => ({
       text: word.word,
       startFrame: Math.max(clipStart, timelineFrameForSourceSeconds(clip, word.startSec, fps)),
