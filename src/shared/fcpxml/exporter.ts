@@ -731,13 +731,32 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
   let skippedClips = 0;
   const timelines = project.timelines ?? {};
 
+  // Only use the existing flat root-storyline mapping for sequential primary
+  // clip windows. An overlap would create multiple simultaneous primary
+  // siblings; keep the compound export's legacy connected lanes in that
+  // case. This does not construct native FCPXML gaps or anchored descendants.
+  const primaryTrack = project.timeline.tracks
+    .filter((track) => track.type === 'video')
+    .sort((a, b) => a.order - b.order)[0];
+  const primaryClips = project.timeline.clips
+    .filter((clip) => clip.trackId === primaryTrack?.id && clip.type !== 'audio' && clip.type !== 'shape')
+    .sort((a, b) => a.startFrame - b.startFrame);
+  const hasSequentialPrimary = primaryClips.length > 0 && primaryClips.every((clip, i) => {
+    const end = clip.startFrame + clip.durationFrames;
+    const previous = primaryClips[i - 1];
+    return Number.isFinite(clip.startFrame) && clip.startFrame >= 0
+      && Number.isFinite(end) && clip.durationFrames > 0
+      && (!previous || previous.startFrame + previous.durationFrames <= clip.startFrame);
+  });
+
   interface TimelineLayout {
     tracks: TrackInfo[];
     videoTracks: TrackInfo[];
     audioTracks: TrackInfo[];
+    rootStoryline: boolean;
   }
 
-  const layoutFor = (timeline: Timeline): TimelineLayout => {
+  const layoutFor = (timeline: Timeline, rootStoryline = false): TimelineLayout => {
     const tracks = timeline.tracks.map((track, index) => ({
       id: track.id,
       kind: track.type,
@@ -745,10 +764,16 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
       index,
       visible: track.visible,
     }));
+    const videoTracks = tracks.filter((track) => track.kind === 'video');
+    // Preserve the Windows flat export's primary storyline and track-order
+    // mapping when a compound carrier selects this exporter (#595). Nested
+    // sequences still use the upstream-style single gap and connected lanes.
+    if (rootStoryline) videoTracks.sort((a, b) => a.order - b.order);
     return {
       tracks,
-      videoTracks: tracks.filter((track) => track.kind === 'video'),
+      videoTracks,
       audioTracks: tracks.filter((track) => track.kind === 'audio'),
+      rootStoryline,
     };
   };
 
@@ -758,10 +783,14 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
       const index = layout.audioTracks.findIndex((candidate) => candidate.id === clip.trackId);
       return -(index + 1);
     }
-    // Upstream numbers visual lanes from the top: a lone video track is lane 1.
     const index = layout.videoTracks.findIndex((candidate) => candidate.id === clip.trackId);
-    return index < 0 ? 1 : Math.max(1, layout.videoTracks.length - index);
+    if (index < 0) return 1;
+    if (layout.rootStoryline) return index;
+    // Nested visual lanes are connected to a gap, including a lone track.
+    return Math.max(1, layout.videoTracks.length - index);
   };
+
+  const visualLaneAttribute = (lane: number): string => lane === 0 ? '' : ` lane="${lane}"`;
 
   const enabledFor = (clip: Clip, layout: TimelineLayout): boolean =>
     layout.tracks.find((track) => track.id === clip.trackId)?.visible !== false;
@@ -901,11 +930,24 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
     return valid;
   }
 
-  const rootLayout = layoutFor(project.timeline);
-  const rootClips = orderedClips(project.timeline, rootLayout);
-  for (const clip of rootClips) {
+  // Keep compound validation's legacy traversal order. Its memoized
+  // graph decisions must not depend on the new root serialization lanes.
+  for (const clip of orderedClips(project.timeline, layoutFor(project.timeline))) {
     if (clip.type === 'compound') inspectCompound(clip, '', 0, []);
   }
+
+  const assetFor = (clip: Clip): MediaAsset | null =>
+    project.media.find((asset) => asset.id === clip.assetId) ?? null;
+  // A missing asset or invalid compound window/reference cannot provide an
+  // emitted primary clip. Reuse the validated graph decisions, and retain the
+  // old layout if the entire prospective primary would be skipped.
+  const useRootStoryline = hasSequentialPrimary && primaryClips.some((clip) => {
+    if (clip.type === 'title') return true;
+    if (clip.type === 'compound') return compoundValid.get(compoundKey('', clip.id)) === true;
+    return assetFor(clip) !== null;
+  });
+  const rootLayout = layoutFor(project.timeline, useRootStoryline);
+  const rootClips = orderedClips(project.timeline, rootLayout);
 
   // Allocate nest IDs in discovery/preorder, matching upstream's nest1,
   // nest2, ... naming while reusing a resource for shared references.
@@ -930,8 +972,6 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
 
   const assetsByPath = new Map<string, { id: number; asset: MediaAsset }>();
   let nextResourceId = 2; // 1 is reserved for the project format
-  const assetFor = (clip: Clip): MediaAsset | null =>
-    project.media.find((asset) => asset.id === clip.assetId) ?? null;
   const resourceIdFor = (clip: Clip): number | null => {
     const asset = assetFor(clip);
     if (!asset) return null;
@@ -943,8 +983,8 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
     return id;
   };
 
-  const collectAssetResources = (timeline: Timeline, visited: Set<string>): void => {
-    const layout = layoutFor(timeline);
+  const collectAssetResources = (timeline: Timeline, visited: Set<string>, rootStoryline = false): void => {
+    const layout = layoutFor(timeline, rootStoryline);
     for (const clip of orderedClips(timeline, layout)) {
       if (clip.type === 'compound') {
         const ref = sanitizeCompoundTimelineId(clip.compoundTimelineId);
@@ -959,7 +999,7 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
       void resourceIdFor(clip);
     }
   };
-  collectAssetResources(project.timeline, new Set());
+  collectAssetResources(project.timeline, new Set(), useRootStoryline);
 
   let styleSeq = 0;
   const styleDefs: string[] = [];
@@ -981,7 +1021,7 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
     reportTitleEffectResource(clip, unsupported);
     const lane = laneFor(clip, layout);
     const enabled = enabledFor(clip, layout);
-    return `<title ref="${escapeAttr(styleId)}" name="${escapeAttr(text.slice(0, 60))}" lane="${lane}"`
+    return `<title ref="${escapeAttr(styleId)}" name="${escapeAttr(text.slice(0, 60))}"${visualLaneAttribute(lane)}`
       + ` offset="${sec(clip.startFrame, fps)}" start="${sec(clip.inPoint, fps)}"`
       + ` duration="${sec(clip.durationFrames, fps)}" enabled="${enabled ? '1' : '0'}">`
       + `<text><text-style ref="${escapeAttr(styleId)}">${escapeXml(text)}</text-style></text>`
@@ -1015,7 +1055,7 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
     const lane = laneFor(clip, layout);
     const enabled = enabledFor(clip, layout);
     const name = child.name?.trim() || clip.label || 'Nested sequence';
-    const attrs = `<ref-clip ref="${escapeAttr(mediaId)}" name="${escapeAttr(name)}" lane="${lane}"`
+    const attrs = `<ref-clip ref="${escapeAttr(mediaId)}" name="${escapeAttr(name)}"${visualLaneAttribute(lane)}`
       + ` offset="${sec(clip.startFrame, fps)}" start="${sec(sourceStart, fps)}"`
       + ` duration="${sec(duration, fps)}" enabled="${enabled ? '1' : '0'}" srcEnable="video"`;
     const children = CONFORM_ELEMENT
@@ -1059,7 +1099,7 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
     const timeMap = asset ? timeMapElement(clip, asset, fps, unsupported) : '';
     const clipSourceIn = timeMap ? retimedSourceStart(clip, fps) : start;
     const elementName = clip.type === 'image' ? 'video' : 'asset-clip';
-    const open = `<${elementName} ref="${resourceId}" name="${name}" lane="${lane}"`
+    const open = `<${elementName} ref="${resourceId}" name="${name}"${visualLaneAttribute(lane)}`
       + ` offset="${offset}" start="${clipSourceIn}" duration="${duration}" enabled="${enabled ? '1' : '0'}"`;
     const adjust = timeMap
       + CONFORM_ELEMENT
@@ -1070,8 +1110,7 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
     return adjust ? `${open}>${adjust}</${elementName}>` : `${open}/>`;
   };
 
-  const renderClip = (clip: Clip, timeline: Timeline, timelineId: string): string | null => {
-    const layout = layoutFor(timeline);
+  const renderClip = (clip: Clip, timelineId: string, layout: TimelineLayout): string | null => {
     if (clip.type === 'title') return renderTitle(clip, layout);
     if (clip.type === 'shape') {
       unsupported.push(`Shape clip "${clip.id}" skipped; shape clips have no FCPXML form.`);
@@ -1083,11 +1122,11 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
   };
 
   const renderTimelineBody = (timeline: Timeline, timelineId: string): { xml: string; exportedClips: number } => {
-    const layout = layoutFor(timeline);
+    const layout = layoutFor(timeline, timelineId === '' && useRootStoryline);
     reportLinkedAvGroups(orderedClips(timeline, layout), unsupported);
     const elements: string[] = [];
     for (const clip of orderedClips(timeline, layout)) {
-      const element = renderClip(clip, timeline, timelineId);
+      const element = renderClip(clip, timelineId, layout);
       if (element) elements.push(element);
     }
     return { xml: elements.join(''), exportedClips: elements.length };
