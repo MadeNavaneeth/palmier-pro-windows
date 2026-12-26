@@ -98,6 +98,15 @@ describe('planCaptions (#91)', () => {
     ])).toHaveLength(1);
   });
 
+  it('drops negative and reversed word ranges without shifting valid cues', () => {
+    expect(planCaptions(words(
+      ['negative', -0.5, 0.1],
+      ['first', 0.2, 0.4],
+      ['reversed', 0.5, 0.3],
+      ['second', 0.6, 0.8],
+    ))).toEqual([{ startSec: 0.2, endSec: 0.8, text: 'first second' }]);
+  });
+
   it('enforces a words-per-caption ceiling', () => {
     const cues = planCaptions(words(
       ['one', 0.0, 0.2],

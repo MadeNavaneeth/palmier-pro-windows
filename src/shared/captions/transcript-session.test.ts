@@ -198,6 +198,19 @@ describe('mapSourceWordsToClip (#146 mapping)', () => {
     }]);
   });
 
+  it('rejects malformed source ranges before creating transcript rows', () => {
+    const trimmed = clip({ inPoint: 15, outPoint: 195 });
+    const mapped = mapSourceWordsToClip(trimmed, [
+      { word: 'negative', startSec: -0.5, endSec: 0.6 },
+      { word: 'crossing', startSec: 0.4, endSec: 0.7 },
+      { word: 'reversed', startSec: 0.502, endSec: 0.501 },
+    ], 30);
+    expect(mapped).toEqual([{
+      text: 'crossing', startFrame: 900, endFrame: 906,
+      sourceStartSec: 0.4, sourceEndSec: 0.7,
+    }]);
+  });
+
   it('maps through speed', () => {
     const sped = clip({ startFrame: 0, durationFrames: 90, outPoint: 180, speed: 2 });
     const mapped = mapSourceWordsToClip(sped, [{ word: 'fast', startSec: 2.0, endSec: 2.5 }], 30);
