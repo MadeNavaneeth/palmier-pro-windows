@@ -39,6 +39,23 @@ describe('parseSrt', () => {
     expect(cues).toHaveLength(2);
   });
 
+  it('separates cues on whitespace-only lines without flattening multiline dialogue', () => {
+    const srt = [
+      '1',
+      '00:00:00,000 --> 00:00:01,000',
+      'First',
+      '  continued',
+      ' \t ',
+      '2',
+      '00:00:02,000 --> 00:00:03,000',
+      'Second',
+    ].join('\r\n');
+    expect(parseSrt(srt)).toEqual([
+      { startSec: 0, endSec: 1, text: 'First\n  continued' },
+      { startSec: 2, endSec: 3, text: 'Second' },
+    ]);
+  });
+
   it('strips simple markup tags from cue text', () => {
     const cues = parseSrt(
       '1\n00:00:00,000 --> 00:00:01,000\n<i>italic</i> and <b>bold</b>',
