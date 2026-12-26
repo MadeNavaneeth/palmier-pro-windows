@@ -162,7 +162,8 @@ describe('transcribe_audio timeline-track scope (#429)', () => {
     expect(timelineCues).toEqual(assetCues);
     expect(timelineCues.map(({ text, startFrame }) => ({ text, startFrame })))
       .toEqual([{ text: 'valid', startFrame: 918 }]);
-    expect(timeline.data).toMatchObject({ transcriptWords: [{ text: 'valid' }] });
+    expect(timeline.data).toMatchObject({ words: 1, transcriptWords: [{ text: 'valid' }] });
+    expect(asset.data).toMatchObject({ words: 1 });
   });
 
   it('keeps valid words straddling a trimmed source boundary', async () => {
@@ -181,7 +182,62 @@ describe('transcribe_audio timeline-track scope (#429)', () => {
     expect(captionFrames(h.editor, (result.data as { trackId: string }).trackId)
       .map(({ text, startFrame }) => ({ text, startFrame })))
       .toEqual([{ text: 'crossing', startFrame: 900 }]);
-    expect(result.data).toMatchObject({ transcriptWords: [{ text: 'crossing' }] });
+    expect(result.data).toMatchObject({ words: 1, transcriptWords: [{ text: 'crossing' }] });
+  });
+
+  it('explains when malformed timestamps leave no placeable captions', async () => {
+    const bad = cloudResult([
+      { word: 'negative', startSec: -0.5, endSec: 0.1 },
+      { word: 'reversed', startSec: 0.502, endSec: 0.501 },
+    ], 'negative reversed');
+    mocks.transcribeAudio.mockResolvedValue(bad);
+    for (const scope of ['asset', 'timeline'] as const) {
+      const h = harness();
+      h.place('speechA', 900);
+      const tracksBefore = h.editor.getTracks().length;
+      const result = await h.executor.execute('transcribe_audio', scope === 'asset'
+        ? { assetId: 'speechA' }
+        : { timelineTrackIndex: h.audioTrackIndex });
+      expect(result.success).toBe(true);
+      expect(result.data).toMatchObject({ words: 0, cues: 0, trackId: '', note: expect.stringContaining('nothing was placed') });
+      expect(h.editor.getTracks()).toHaveLength(tracksBefore);
+    }
+    const h = harness();
+    h.place('speechA', 900);
+    const result = await h.executor.execute('transcribe_audio', {
+      timelineTrackIndex: h.audioTrackIndex, transcriptOnly: true,
+    });
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({
+      words: 0, cues: 0, transcriptWords: [], note: expect.stringContaining('no valid timed words'),
+    });
+  });
+
+  it('reports the indexed timeline word count for transcript-only repeated clips', async () => {
+    const h = harness();
+    const first = h.place('speechA', 900);
+    h.place('speechA', 3600);
+    h.editor.trimClip(first, 15, 195);
+    mocks.transcribeAudio.mockResolvedValue(cloudResult([
+      { word: 'negative', startSec: -0.5, endSec: 0.6 },
+      { word: 'before', startSec: 0.1, endSec: 0.4 },
+      { word: 'crossing', startSec: 0.4, endSec: 0.7 },
+      { word: 'after', startSec: 0.8, endSec: 1.0 },
+      { word: 'reversed', startSec: 1.2, endSec: 1.1 },
+      { word: 'extra', startSec: 1.3, endSec: 1.5 },
+    ], 'negative before crossing after reversed extra'));
+    const result = await h.executor.execute('transcribe_audio', {
+      timelineTrackIndex: h.audioTrackIndex, transcriptOnly: true,
+    });
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({
+      cues: 0, words: 7,
+      transcriptWords: [
+        { text: 'crossing' }, { text: 'after' }, { text: 'extra' },
+        { text: 'before' }, { text: 'crossing' }, { text: 'after' }, { text: 'extra' },
+      ],
+    });
+    expect(mocks.transcribeAudio).toHaveBeenCalledTimes(1);
   });
 
   it('transcribes every clip on the track, anchored per clip, on one new track', async () => {
@@ -220,8 +276,9 @@ describe('transcribe_audio timeline-track scope (#429)', () => {
     });
     expect(result.success).toBe(true);
     expect(mocks.transcribeAudio).toHaveBeenCalledTimes(1);
-    const data = result.data as { cues: number; trackId: string };
+    const data = result.data as { cues: number; trackId: string; words: number };
     expect(data.cues).toBe(2);
+    expect(data.words).toBe(WORDS_A.length * 2);
     expect(captionFrames(h.editor, data.trackId).map((c) => c.startFrame)).toEqual([900, 3600]);
     expect(result.data).toMatchObject({ sourceAssetIds: ['speechA'] });
   });

@@ -3580,7 +3580,7 @@ export class ToolExecutor {
           }
           return {
             success: true,
-            data: { cues: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt, ...timelineReceipt, ...(timelineScope ? this.transcriptWordsReceipt([]) : {}) },
+            data: { cues: 0, words: 0, text: transcription.text, note: 'Transcription returned no timed words — nothing was placed.', ...trackReceipt, ...timelineReceipt, ...(timelineScope ? this.transcriptWordsReceipt([]) : {}) },
           };
         }
 
@@ -3621,9 +3621,10 @@ export class ToolExecutor {
             data: {
               cues: 0,
               trackId: '',
-              words: [...timelineTranscriptions.values()].reduce((total, entry) => total + entry.words.length, 0),
+              words: sessionWords.length,
               model: [...new Set([...timelineTranscriptions.values()].map((entry) => entry.model))].join(', '),
               previewText: sessionWords[0]?.text ?? '',
+              ...(sessionWords.length === 0 ? { note: 'Transcription returned no valid timed words in the selected timeline range.' } : {}),
               ...trackReceipt,
               ...timelineReceipt,
               ...this.transcriptWordsReceipt(sessionWords),
@@ -3632,7 +3633,9 @@ export class ToolExecutor {
         }
         let applied: ReturnType<typeof applyCaptionCues>;
         let previewText = '';
-        let wordCount = transcription.words.length;
+        const assetWordCount = transcription.words.filter(
+          (word) => word.word.trim().length > 0 && isValidWordTiming(word),
+        ).length;
         let modelName = transcription.model;
         if (timelineScope) {
           const fps = this.editor.getProject().settings.fps;
@@ -3685,7 +3688,6 @@ export class ToolExecutor {
           }
           applied = applyCaptionPlacements(this.editor, placements, { closeGapSec: planOptions.closeGapSec });
           previewText = placements[0]?.text ?? '';
-          wordCount = [...timelineTranscriptions.values()].reduce((total, entry) => total + entry.words.length, 0);
           modelName = [...new Set([...timelineTranscriptions.values()].map((entry) => entry.model))].join(', ');
         } else {
           const prepared = new CaptionPrepQueue({
@@ -3721,9 +3723,12 @@ export class ToolExecutor {
           data: {
             cues: applied.count,
             trackId: applied.trackId,
-            words: wordCount,
+            // Timeline words count indexed rows across played clip windows,
+            // including repeated clips, before the receipt's row cap.
+            words: sessionWords?.length ?? assetWordCount,
             model: modelName,
             previewText,
+            ...(applied.count === 0 ? { note: 'Transcription produced no placeable caption cues in the selected source range — nothing was placed.' } : {}),
             ...trackReceipt,
             ...timelineReceipt,
             ...(sessionWords ? this.transcriptWordsReceipt(sessionWords) : {}),
