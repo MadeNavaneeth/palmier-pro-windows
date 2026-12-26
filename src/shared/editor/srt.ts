@@ -34,7 +34,7 @@ export function parseSrtTimecode(raw: string): number | null {
  */
 export function parseSrt(content: string): SrtCue[] {
   const text = content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-  const blocks = text.split(/\n{2,}/);
+  const blocks = text.split(/\n(?:[ \t]*\n)+/);
   const cues: SrtCue[] = [];
 
   for (const block of blocks) {
