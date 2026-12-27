@@ -10,7 +10,9 @@ The machine-generated tracker is in
 [`UPSTREAM_SNAPSHOT.md`](./UPSTREAM_SNAPSHOT.md).
 [`UPSTREAM_ISSUES.md`](./UPSTREAM_ISSUES.md) carries one explicit disposition for
 every open upstream issue in that snapshot, plus implementation notes. This file
-holds the high-priority ledger, which is deliberately shorter.
+holds the high-priority ledger, which is deliberately shorter. For a separate
+capability inventory against the final GPL source and the current documented
+release, see [UPSTREAM_RELEASE_PARITY.md](./UPSTREAM_RELEASE_PARITY.md).
 
 ## Workflow
 
@@ -46,11 +48,11 @@ titles are discovery aids, not sufficient implementation specifications.
 
 - Upstream repository: `palmier-io/palmier-pro`
 - Upstream branch: `main`
-- Upstream baseline: `892e77d6960d83383fd45460258ff881d27f5631`
-- Baseline date: 2026-12-17
-- Windows audit date: 2026-12-19
-- Upstream release at baseline: v1.0.8 appcast (source development retired via PR #578; the baselines from `eeafde2` through `892e77d` are appcast-only moves with no source or PR movement, while issues filed against the closed-source app are triaged in `UPSTREAM_ISSUES.md`)
-- Previous baseline: `1551e86aa073f0d1370612855c8e76d781e6ba87` (v1.0.6 appcast, 2026-12-15); before that `67ccd2cf03731d0f40c9210aa39c86119ba8a662` (v1.0.5 appcast, 2026-12-12), `2a5a3f74e3956b08cad86fadbf067c7600ff30e1` (v1.0.2 appcast, 2026-12-09), `2b62304f44d83e2b5dd3d5f1fe23fa4fa5b399ef` (v1.0.0 appcast, 2026-12-05), `64b55e398feabb8fbd04dddc2e1d06ecee6c1623` (v1.0.0-beta.7 appcast, 2026-12-01); earlier `eeafde20086b1dffb01ccb59da80e470abadeda8` (v0.10.1 appcast, 2026-09-26), `21f756e0a018fa670a38b2c8b02d5ab25515ec53` (v0.10.0 appcast, 2026-09-23), `b4b1333f9404a2ca8a9509443955cd1c501de480` (v0.9.0, 2026-09-09), and `8805801fa4df8bc2dbc57cb0a854a1f5108f95c6` (v0.7.7+, 2026-08-24); the v0.7.0–v0.7.6 changes are triaged in the rows below
+- Current public main snapshot: `4b4bd1d5b2446b5c9043726dd6aa2a71b0ddc444` (2026-12-22, v1.1.0 appcast; see the generated snapshot)
+- Final GPL source reference: `last-gpl-source` / `8805801fa4df8bc2dbc57cb0a854a1f5108f95c6` (v0.7.6); later release binaries are proprietary per PR #578. No application source or test changes between the frozen tag and current public main.
+- Windows capability inventory checked against main `31d9b34b3858c1b8ee593069f503cc894886c7dc` on 2026-12-27 using public source and documented release behavior; issue dispositions below cover their named slices, not all current binary features.
+- Prior issue-ledger baseline: `892e77d6960d83383fd45460258ff881d27f5631` (v1.0.8 appcast, 2026-12-17; Windows issue audit 2026-12-19).
+- Previous baseline: `1551e86aa073f0d1370612855c8e76d781e6ba87` (v1.0.6 appcast, 2026-12-15); before that `67ccd2cf03731d0f40c9210aa39c86119ba8a662` (v1.0.5 appcast, 2026-12-12), `2a5a3f74e3956b08cad86fadbf067c7600ff30e1` (v1.0.2 appcast, 2026-12-09), `2b62304f44d83e2b5dd3d5f1fe23fa4fa5b399ef` (v1.0.0 appcast, 2026-12-05), `64b55e398feabb8fbd04dddc2e1d06ecee6c1623` (v1.0.0-beta.7 appcast, 2026-12-01); earlier `eeafde20086b1dffb01ccb59da80e470abadeda8` (v0.10.1 appcast, 2026-09-26), `21f756e0a018fa670a38b2c8b02d5ab25515ec53` (v0.10.0 appcast, 2026-09-23), `b4b1333f9404a2ca8a9509443955cd1c501de480` (v0.9.0, 2026-09-09), and `8805801fa4df8bc2dbc57cb0a854a1f5108f95c6` (final public GPL source tag, 2026-08-24); the v0.7.0–v0.7.6 changes are triaged in the rows below
 
 ## High-Priority Parity Ledger
 
