@@ -1516,6 +1516,17 @@ export class EditorController {  private project: Project;
   }
 
   /**
+   * Prune only stale main-process shadows against a verified same-document
+   * witness. This is silent and preserves the history epoch, project, and
+   * any actual local authoring. Unlike forgetHistory it cannot make main
+   * discard its commands when the next registration arrives.
+   */
+  pruneMainShadowsToWitness(undo: readonly number[], redo: readonly number[]): boolean {
+    if (this.getUnhistoryedWrites() > 0) return false;
+    return this.history.pruneMainShadowsToWitness(undo, redo);
+  }
+
+  /**
    * Drop this controller's history without touching the project or notifying.
    *
    * Used when the session learns its document changed underneath it: the

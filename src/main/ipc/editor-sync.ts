@@ -71,10 +71,13 @@
 
 import { ipcMain, BrowserWindow } from 'electron';
 import { ToolExecutor } from '../ai/executor';
+import { commitPreparedProjectOpen } from '../services/project-open';
 import {
   hasSessionProjectPath,
   sessionProjectPathOf,
   sessionDocumentEpochOf,
+  sessionPathRevisionOf,
+  recordSessionProjectPath,
   takeSessionProjectPathAnnouncement,
   consumeSessionProjectPathAnnouncement,
   isSessionFilePath,
@@ -822,6 +825,10 @@ function broadcastRendererSync(
     contents.send('editor:apply-from-main', payload, {
       source: RENDERER_SYNC_SOURCE,
       sequence,
+      sessionFilePath: sessionProjectPathOf(session),
+      sessionPathKnown: hasSessionProjectPath(session),
+      sessionPathReceipt: sessionPathRevisionOf(session),
+      documentEpoch: sessionDocumentEpochOf(session),
     });
   }
   return sequence;
@@ -830,6 +837,30 @@ function broadcastRendererSync(
 export function registerEditorSyncHandlers(
   onRendererSync?: (project: Project, win: BrowserWindow | null) => Promise<void> | void,
 ): void {
+  // A prepared open becomes visible to main as one document switch, never
+  // a path-only report. The receipt shares the broadcast/history order.
+  ipcMain.handle('project:commit-open', async (event, token: unknown) => {
+    const committed = commitPreparedProjectOpen(event?.sender, token);
+    if (!committed.success) return committed;
+    const { session, project, ...reply } = committed;
+    const sequence = (rendererSyncSequences.get(session) ?? 0) + 1;
+    rendererSyncSequences.set(session, sequence);
+    // The ordinary renderer mirror would have done these side effects.
+    // A compositor or selection notification failure must not claim the
+    // already committed project/path was rolled back.
+    try {
+      republishMediaSelection(session);
+    } catch (error: unknown) {
+      console.warn('[project] Could not refresh selection after opening:', error);
+    }
+    try {
+      await onRendererSync?.(project, BrowserWindow.fromWebContents(event.sender));
+    } catch (error: unknown) {
+      console.warn('[project] Could not refresh preview after opening:', error);
+    }
+    return { ...reply, sequence };
+  });
+
   ipcMain.handle(
     'editor:execute',
     async (event, commandName: string, args: Record<string, unknown>) => {
@@ -861,10 +892,14 @@ export function registerEditorSyncHandlers(
       success: true,
       data: session.controller.getProject(),
       filePath: sessionProjectPathOf(session),
+      sessionPathKnown: hasSessionProjectPath(session),
       // The document epoch this project belongs to, so a window seeding from
       // this pull starts its switch detection at the current document
       // instead of clearing its (empty) history on the next ordinary push.
       documentEpoch: sessionDocumentEpochOf(session),
+      sequence: rendererSyncSequences.get(session) ?? 0,
+      sessionPathReceipt: sessionPathRevisionOf(session),
+      mainHistory: { undo: mainUndoIds(session), redo: mainRedoIds(session) },
     };
   });
   // `success` is the controller's real boolean, never a constant: undo/redo
@@ -916,7 +951,7 @@ export function registerEditorSyncHandlers(
       data: controller.getProject(),
       ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
       ...(success && hasSessionProjectPath(session)
-        ? { filePath: sessionProjectPathOf(session) }
+        ? { filePath: sessionProjectPathOf(session), sessionPathReceipt: sessionPathRevisionOf(session) }
         : {}),
       ...(refusal ? { error: refusal } : {}),
     };
@@ -946,7 +981,7 @@ export function registerEditorSyncHandlers(
       data: controller.getProject(),
       ...(success ? { sequence: rendererSyncSequences.get(session) ?? 0 } : {}),
       ...(success && hasSessionProjectPath(session)
-        ? { filePath: sessionProjectPathOf(session) }
+        ? { filePath: sessionProjectPathOf(session), sessionPathReceipt: sessionPathRevisionOf(session) }
         : {}),
       // Which main step was replayed, so a window that had no shadow of it can
       // reconcile instead of appending a second copy.
@@ -970,9 +1005,13 @@ export function registerEditorSyncHandlers(
     projectJson: string,
     filePath?: string | null,
     history?: unknown,
+    documentSwitch?: unknown,
   ) => {
     const session = getSessionForSender(event.sender);
     if (!session) return { success: false, error: NO_SESSION_ERROR };
+    if (documentSwitch !== undefined && (documentSwitch !== true || (filePath !== null && !isSessionFilePath(filePath)))) {
+      return { success: false, error: 'Invalid document switch.' };
+    }
     try {
       const parsed = JSON.parse(projectJson);
       const registration = narrowHistoryRegistration(history);
@@ -1027,12 +1066,19 @@ export function registerEditorSyncHandlers(
       // two. A push that carries no path says nothing about the file and leaves
       // the record alone.
       if (filePath !== undefined && (filePath === null || isSessionFilePath(filePath))) {
-        consumeSessionProjectPathAnnouncement(session, filePath);
+        if (documentSwitch === true) recordSessionProjectPath(session, filePath);
+        else consumeSessionProjectPathAnnouncement(session, filePath);
       }
       const project = session.controller.getProject();
       // Explicitly propagate renderer edits without notifying the controller;
       // siblings adopt this tagged snapshot through setProjectSilent as well.
       const sequence = broadcastRendererSync(session, event.sender.id, project);
+      const pathIdentity = {
+        documentEpoch: sessionDocumentEpochOf(session),
+        sessionFilePath: sessionProjectPathOf(session),
+        sessionPathKnown: hasSessionProjectPath(session),
+        sessionPathReceipt: sessionPathRevisionOf(session),
+      };
       // The selection this window reported may name media the mirror only just
       // received (an asset imported and selected inside the push debounce);
       // publish it now that the filter can see it (media-selection-sync).
@@ -1041,7 +1087,7 @@ export function registerEditorSyncHandlers(
         project,
         BrowserWindow.fromWebContents(event.sender),
       );
-      return { success: true, sequence };
+      return { success: true, sequence, ...pathIdentity };
     } catch (err: unknown) {
       return {
         success: false,
@@ -1288,7 +1334,10 @@ export function attachSessionEditorPush(session: Session): void {
         ...((syntheticBroadcast || syntheticOnlyExtension) && mainEntryId !== null ? { transferredBranch: true } : {}),
         ...(mainUndoneEntryId === null ? {} : { mainUndoneEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
-        ...(documentEpoch > 0 ? { documentEpoch } : {}),
+        documentEpoch,
+        sessionFilePath: sessionProjectPathOf(session),
+        sessionPathKnown: hasSessionProjectPath(session),
+        sessionPathReceipt: sessionPathRevisionOf(session),
       };
       collapsedKind = 'playhead';
       const payload = JSON.stringify(session.controller.getProject());

@@ -28,7 +28,9 @@
 
 import { useProjectStore, type DroppedSyncConflict } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
-import { useTranslation } from '../lib/localization';
+import { useActiveLocale, useTranslation } from '../lib/localization';
+import { MESSAGES } from '../../shared/localization/messages';
+import { resolveMessageLocale } from '../../shared/localization/localization';
 
 /**
  * The one line the user reads about a refused inbound push, or null when there
@@ -73,6 +75,9 @@ export function droppedSyncNotice(conflict: DroppedSyncConflict): string | null 
  */
 export function DroppedSyncNotice() {
   const t = useTranslation();
+  const locale = useActiveLocale();
+  const openRefusal = useProjectStore(state => state.openRefusal);
+  const clearOpenRefusal = useProjectStore(state => state.clearOpenRefusal);
   const conflict = useProjectStore((state) => state.droppedSync);
   const undoRefusal = useProjectStore((state) => state.undoRefusal);
   const clearDroppedSync = useProjectStore((state) => state.clearDroppedSync);
@@ -80,7 +85,7 @@ export function DroppedSyncNotice() {
   const rippleRefusal = useTimelineStore((state) => state.rippleRefusal);
   const clearRippleRefusal = useTimelineStore((state) => state.clearRippleRefusal);
   const notice = conflict ? droppedSyncNotice(conflict) : null;
-  if (!notice && !undoRefusal && !rippleRefusal) return null;
+  if (!notice && !undoRefusal && !rippleRefusal && !openRefusal) return null;
   return (
     // The live region is the container, not the button, so the button keeps its
     // own semantics: `role="status"` on the button itself would replace them and
@@ -98,6 +103,20 @@ export function DroppedSyncNotice() {
           className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
         >
           {notice}
+        </button>
+      ) : null}
+      {openRefusal ? (
+        <button
+          type="button"
+          data-open-refusal-notice
+          onClick={clearOpenRefusal}
+          title={t('Click to dismiss')}
+          className="pointer-events-auto block w-full break-words rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
+        >
+          <span lang={resolveMessageLocale(MESSAGES, locale, 'Could not open the project.')}>
+            {t('Could not open the project.')}
+          </span>
+          {openRefusal.detail ? <> <span dir="auto">{openRefusal.detail}</span></> : null}
         </button>
       ) : null}
       {undoRefusal ? (

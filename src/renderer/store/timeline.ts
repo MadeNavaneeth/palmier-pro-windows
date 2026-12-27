@@ -21,6 +21,7 @@ import type { SilenceConfig } from '../../shared/audio/silence-detector';
 import { mapSilenceRangesToTimeline, type OmittedSilenceRange } from '../../shared/editor/silence-scoping';
 import { nextEditPoint, previousEditPoint, timelineContentEnd, timelineExtent } from '../../shared/editor/edit-points';
 import { primarySelectedClip, resolveSelectedClips } from '../lib/selection';
+import { hasHardMainHistoryFailure } from './main-history-authority';
 
 // ──── Types ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -1365,6 +1366,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         delegateHistory('undo');
         return;
       }
+      if (hasHardMainHistoryFailure(controller)) return;
       controller.undo();
     },
     redo: () => {
@@ -1373,6 +1375,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         delegateHistory('redo');
         return;
       }
+      if (hasHardMainHistoryFailure(controller)) return;
       controller.redo();
     },
 

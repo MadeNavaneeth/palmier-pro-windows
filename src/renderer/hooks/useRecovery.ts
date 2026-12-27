@@ -11,6 +11,7 @@ import { EditorController } from '../../shared/editor/controller';
 import type { Project } from '../../shared/types/project';
 import { useProjectStore } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
+import { hasHardMainHistoryFailure } from '../store/main-history-authority';
 
 export interface RecoverySnapshot {
   savedAt: string;
@@ -95,6 +96,7 @@ export function parseRecoveryProject(snapshot: RecoverySnapshot): Project {
 
 /** Apply a validated snapshot to the authoritative renderer controller. */
 export function applyRecoverySnapshot(snapshot: RecoverySnapshot): boolean {
+  if (hasHardMainHistoryFailure(useTimelineStore.getState().controller)) return false;
   try {
     const project = parseRecoveryProject(snapshot);
     useTimelineStore.getState().loadProject(project);

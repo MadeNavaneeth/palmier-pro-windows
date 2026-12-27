@@ -20,9 +20,9 @@
  *
  * The contract implemented here:
  *
- *   - Writes to the same destination are serialized first-in-first-out.
- *   - Writes to different destinations stay independent.
- *   - One failure never stalls the queue and never blocks later writes.
+ *   - Project reads and writes to the same destination are serialized first-in-first-out.
+ *   - Operations on different destinations stay independent.
+ *   - One failure never stalls the queue or blocks later operations.
  *   - Every write is atomic: a uniquely named temp file is written and flushed,
  *     then renamed over the destination. A failure leaves the previous file
  *     intact and removes the staging file; a hard kill leaves the previous file
@@ -42,9 +42,9 @@ import fs from 'fs/promises';
 import path from 'path';
 import { randomBytes } from 'crypto';
 
-/** Tail of the write chain per destination. These promises never reject. */
+/** Tail of the operation chain per destination. These promises never reject. */
 const writeTails = new Map<string, Promise<void>>();
-/** Outstanding write count per destination, used to release idle queues. */
+/** Outstanding operation count per destination, used to release idle queues. */
 const pendingWrites = new Map<string, number>();
 
 let tempCounter = 0;
@@ -199,7 +199,7 @@ export async function atomicWriteFile(filePath: string, contents: string): Promi
 }
 
 /**
- * Run `task` after every write already queued for `filePath` has settled.
+ * Run `task` after every operation already queued for `filePath` has settled.
  *
  * The returned promise reports only this task's outcome. A rejection is
  * contained: the queue advances to the next task regardless, so one failed save
@@ -241,7 +241,12 @@ export function writeProjectFile(filePath: string, contents: string): Promise<vo
   return enqueueWrite(filePath, () => atomicWriteFile(filePath, contents));
 }
 
-/** Number of writes queued or running for `filePath` (all destinations if omitted). */
+/** Read after previously queued operations for the same destination settle. */
+export function readProjectFile(filePath: string): Promise<string> {
+  return enqueueWrite(filePath, () => fs.readFile(filePath, 'utf-8'));
+}
+
+/** Number of operations queued or running for `filePath` (all destinations if omitted). */
 export function pendingWriteCount(filePath?: string): number {
   if (filePath !== undefined) return pendingWrites.get(writeKey(filePath)) ?? 0;
   let total = 0;
@@ -249,7 +254,7 @@ export function pendingWriteCount(filePath?: string): number {
   return total;
 }
 
-/** Resolve once every queued write has settled. Used by shutdown and by tests. */
+/** Resolve once every queued operation has settled. Used by shutdown and by tests. */
 export async function drainWrites(): Promise<void> {
   while (writeTails.size > 0) {
     await Promise.all([...writeTails.values()]);

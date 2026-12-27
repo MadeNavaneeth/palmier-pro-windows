@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EditorController } from '../../shared/editor/controller';
-import { createEmptyProject } from '../../shared/types/project';
+import { createEmptyProject, type Project, type ProjectPathReportOptions } from '../../shared/types/project';
 import { useProjectStore } from './project';
 import { useTimelineStore } from './timeline';
 import { createEditorSync, type EditorSync } from '../hooks/useEditorSync';
@@ -36,6 +36,8 @@ beforeEach(() => {
     filePath: null,
     isLoaded: true,
     hasUnsavedChanges: true,
+    openCoordinator: null,
+    sessionIdentityUnverified: false, documentSwitchRevision:0, confirmedSavePathRevision:0,
   });
   const controller = new EditorController(createEmptyProject('Saved project'));
   useTimelineStore.setState({
@@ -70,14 +72,48 @@ describe('saving while the editor continues changing', () => {
   const getController = () => useTimelineStore.getState().controller;
   const saved = { success: true, path: 'C:/Projects/saved.vproj' } as const;
 
+  let seq: number, documentEpoch: number, revision: number;
+  let mainPath: string | null, mainProject: Project | null, pathKnown: boolean;
+  let saveReservation: { revision:number; filePath:string|null; phase:'reserved'|'confirmed' } | null;
+  let applyFromMain: ((payload:unknown,metadata?:unknown)=>void)|undefined;
+  function reserveSavePath(filePath:string) {
+    const reserved=++revision;
+    saveReservation={revision:reserved,filePath,phase:'reserved'};
+    return reserved;
+  }
   beforeEach(async () => {
-    let seq = 0;
-    sync = createEditorSync({
-      controller: getController(),
-      pullSessionState: async () => ({ project: null, filePath: null }),
-      pushSnapshot: async () => ({ success: true, sequence: ++seq }),
-      onApply: () => () => {},
-      reportSessionPath: async () => ({ success: true }),
+    seq=documentEpoch=revision=0;
+    mainPath=null;mainProject=null;pathKnown=false;saveReservation=null;
+    setSessionPath.mockImplementation(async (filePath:string|null,options?:ProjectPathReportOptions) => {
+      const expected=options?.expectedRevision;
+      if (expected!==undefined) {
+        if (expected!==revision) return {success:false,error:'Superseded'};
+        if (options?.saveReceipt) {
+          if (!saveReservation||saveReservation.revision!==expected
+            ||(options.saveReceipt==='confirm'
+              &&(saveReservation.phase!=='reserved'||saveReservation.filePath!==filePath))) {
+            return {success:false,error:'Superseded'};
+          }
+          mainPath=filePath;pathKnown=true;revision++;
+          saveReservation=options.saveReceipt==='confirm'?{revision,filePath,phase:'confirmed'}:null;
+        } else if (!pathKnown||filePath!==mainPath) return {success:false,error:'Superseded'};
+      } else if (options?.documentSwitch||!pathKnown||filePath!==mainPath) {
+        mainPath=filePath;pathKnown=true;revision++;saveReservation=null;
+      }
+      return {success:true,filePath:mainPath,sessionPathReceipt:revision};
+    });
+    sync=createEditorSync({
+      controller:getController(),
+      pullSessionState:async()=>({project:mainProject,filePath:mainPath,sequence:seq,documentEpoch,
+        sessionPathReceipt:revision,sessionPathKnown:pathKnown}),
+      pushSnapshot:async(payload,filePath,_history,documentSwitch)=>{
+        mainProject=JSON.parse(payload) as Project;
+        if(documentSwitch||!pathKnown||filePath!==mainPath){mainPath=filePath;pathKnown=true;revision++;saveReservation=null;}
+        return {success:true,sequence:++seq,sessionFilePath:mainPath,
+          sessionPathKnown:pathKnown,sessionPathReceipt:revision};
+      },
+      onApply:listener=>{applyFromMain=listener;return()=>{applyFromMain=undefined;};},
+      reportSessionPath:(filePath,options)=>options===undefined?setSessionPath(filePath):setSessionPath(filePath,options),
     });
     await sync.ready;
   });
@@ -130,19 +166,82 @@ describe('saving while the editor continues changing', () => {
     expect(clearRecovery).not.toHaveBeenCalled();
   });
 
-  it('ignores an old receipt even after reopening the same path and editing', async () => {
+  it('ignores an old receipt even after a main-origin reopen of the same path and editing', async () => {
     useProjectStore.setState({ filePath: saved.path });
     const pending = deferred<SaveReply>();
     saveProject.mockReturnValueOnce(pending.promise);
     const writing = useProjectStore.getState().save();
-    openProject.mockResolvedValueOnce({ success: true, path: saved.path, data: JSON.stringify(createEmptyProject('Reopened')) });
-    await useProjectStore.getState().openExisting();
+    await vi.waitFor(() => expect(saveProject).toHaveBeenCalledOnce());
+    const oldReceipt = reserveSavePath(saved.path); // actual old file save completed, reply held
+    const oldEpoch = getController().getHistoryEpoch();
+    mainProject = createEmptyProject('Reopened');
+    mainPath = saved.path;
+    ++documentEpoch; ++seq; ++revision; pathKnown=true; saveReservation=null;
+    const reopenReceipt = revision;
+    applyFromMain!(JSON.stringify(mainProject), {
+      source: 'main', kind: 'edit', sequence: seq, documentEpoch,
+      filePath: mainPath, sessionPathReceipt: revision, sessionPathKnown:true, sessionFilePath: mainPath,
+    });
+    expect(getController().getHistoryEpoch()).toBeGreaterThan(oldEpoch);
     getController().addTrack('audio','New edit');
-    pending.resolve(saved);
+    pending.resolve({ ...saved, sessionPathReceipt: oldReceipt });
     await writing;
     expect(useProjectStore.getState().name).toBe('Reopened');
     expect(useProjectStore.getState().hasUnsavedChanges).toBe(true);
     expect(clearRecovery).not.toHaveBeenCalled();
+    expect(setSessionPath).toHaveBeenCalledWith(saved.path, { expectedRevision: oldReceipt, saveReceipt:'repair' });
+    expect(revision).toBe(reopenReceipt);
+  });
+
+
+  it('promotes only the exact reserved receipt and clears recovery after the committed receipt',async()=>{
+    const pending=deferred<SaveReply>();
+    saveProject.mockReturnValueOnce(pending.promise);
+    const writing=useProjectStore.getState().save();
+    const reserved=reserveSavePath(saved.path);
+    expect(mainPath).toBeNull();
+    pending.resolve({...saved,sessionPathReceipt:reserved});
+    await writing;
+    expect(setSessionPath).toHaveBeenCalledWith(saved.path,{expectedRevision:reserved,saveReceipt:'confirm'});
+    expect(mainPath).toBe(saved.path);
+    expect(revision).toBe(reserved+1);
+    expect(useProjectStore.getState().filePath).toBe(saved.path);
+    expect(useProjectStore.getState().hasUnsavedChanges).toBe(false);
+    expect(clearRecovery).toHaveBeenCalledTimes(1);
+  });
+  it('uses the returned committed receipt for an obsolete local save repair',async()=>{
+    const pending=deferred<SaveReply>();
+    saveProject.mockReturnValueOnce(pending.promise);
+    const writing=useProjectStore.getState().save();
+    const reserved=reserveSavePath(saved.path);
+    const actual=setSessionPath.getMockImplementation()!;
+    setSessionPath.mockImplementationOnce(async(filePath:string|null,options?:ProjectPathReportOptions)=>{
+      const reply=await actual(filePath,options);
+      expect(reply).toMatchObject({success:true,filePath:saved.path,sessionPathReceipt:reserved+1});
+      useProjectStore.getState().createNew();
+      return reply;
+    });
+    pending.resolve({...saved,sessionPathReceipt:reserved});
+    await writing;
+    expect(setSessionPath).toHaveBeenCalledWith(null,{expectedRevision:reserved+1,saveReceipt:'repair'});
+    expect(useProjectStore.getState().filePath).toBeNull();
+    expect(clearRecovery).not.toHaveBeenCalled();
+  });
+
+  it('opens a local picker only after the earlier save settles, and preserves the project on cancellation', async () => {
+    const pending = deferred<SaveReply>();
+    saveProject.mockReturnValueOnce(pending.promise);
+    openProject.mockResolvedValueOnce({ success: false });
+    const writing = useProjectStore.getState().save();
+    const opening = useProjectStore.getState().openExisting();
+    expect(openProject).not.toHaveBeenCalled();
+    pending.resolve(saved);
+    await Promise.all([writing, opening]);
+    expect(openProject).toHaveBeenCalledOnce();
+    expect(openProject.mock.calls[0]?.[0]).toMatchObject({ documentEpoch, filePath: saved.path });
+    expect(useProjectStore.getState().name).toBe('Saved project');
+    expect(useProjectStore.getState().filePath).toBe(saved.path);
+    expect(clearRecovery).toHaveBeenCalledTimes(1);
   });
 
   it('serializes overlapping first saves and writes the latest content to the chosen path', async () => {

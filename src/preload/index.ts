@@ -10,16 +10,22 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { SilenceConfig } from '../shared/audio/silence-detector';
 import type { MarkerSettings } from '../shared/editor/marker-settings';
 import type { FcpxmlExportResult } from '../shared/fcpxml/exporter';
-import type { ProjectPathReportOptions } from '../shared/types/project';
+import type { ProjectSaveWitness, ProjectPathReportOptions, ProjectOpenBaseline, ProjectOpenPreparedResult, ProjectOpenCommitResult } from '../shared/types/project';
 
 // ─── Type-safe API exposed to the renderer as `window.palmier` ───────────────
 
 const api = {
   // ── Project ──────────────────────────────────────────────────────────────────
   project: {
-    save: (projectJson: string, filePath?: string) =>
-      ipcRenderer.invoke('project:save', projectJson, filePath),
-    open: () => ipcRenderer.invoke('project:open'),
+    save: (projectJson: string, filePath?: string, witness?: ProjectSaveWitness | null) =>
+      witness === undefined ? ipcRenderer.invoke('project:save', projectJson, filePath)
+        : ipcRenderer.invoke('project:save', projectJson, filePath, witness),
+    open: (baseline: ProjectOpenBaseline): Promise<ProjectOpenPreparedResult> =>
+      ipcRenderer.invoke('project:open', baseline),
+    commitOpen: (token: string): Promise<ProjectOpenCommitResult> =>
+      ipcRenderer.invoke('project:commit-open', token),
+    discardOpen: (token: string): Promise<{ success: boolean }> =>
+      ipcRenderer.invoke('project:discard-open', token),
     getRecent: () => ipcRenderer.invoke('project:get-recent'),
     /**
      * Report which .vproj this window holds (null for a project with no file).
@@ -205,8 +211,10 @@ const api = {
     // remembered transcript session (empty with a reason when none/
     // stale). Read-only; see shared/captions/transcript-document.ts.
     getTranscriptDocument: () => ipcRenderer.invoke('editor:get-transcript-document'),
-    syncState: (projectJson: string, filePath?: string | null, history?: unknown) =>
-      ipcRenderer.invoke('editor:sync-from-renderer', projectJson, filePath, history),
+    syncState: (projectJson: string, filePath?: string | null, history?: unknown, documentSwitch?: true) =>
+      documentSwitch === undefined
+        ? ipcRenderer.invoke('editor:sync-from-renderer', projectJson, filePath, history)
+        : ipcRenderer.invoke('editor:sync-from-renderer', projectJson, filePath, history, documentSwitch),
     // The window's undo/redo stacks as identity, so the session can order them
     // against its own history (upstream #331, phase 2a).
     reportHistory: (registration: unknown) =>

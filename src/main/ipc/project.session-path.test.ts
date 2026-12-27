@@ -1,3 +1,4 @@
+import type { ProjectSaveWitness } from '../../shared/types/project';
 /**
  * Which file a session holds, end to end.
  *
@@ -23,10 +24,11 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { EditorController } from '../../shared/editor/controller';
-import { createEmptyProject, type Project, type ProjectPathReportOptions } from '../../shared/types/project';
+import { createEmptyProject, type Project, type ProjectPathReportOptions, type ProjectOpenBaseline } from '../../shared/types/project';
 import { useProjectStore } from '../../renderer/store/project';
 import { useTimelineStore } from '../../renderer/store/timeline';
-import { createEditorSync } from '../../renderer/hooks/useEditorSync';
+import { createEditorSync, type EditorSync } from '../../renderer/hooks/useEditorSync';
+import type { HistoryRegistration } from '../../shared/editor/history-sync';
 import { drainWrites } from '../services/project-writer';
 import type * as ProjectWriter from '../services/project-writer';
 import { markSessionDocumentSwitch, takeSessionProjectPathAnnouncement } from '../session-project-path';
@@ -152,36 +154,52 @@ function session(): Session {
  */
 const windowBridge = {
   project: {
-    open: () => Promise.resolve(invoke('project:open', 1)),
-    save: (projectJson: string, filePath?: string) =>
-      Promise.resolve(invoke('project:save', 1, projectJson, filePath)),
+    open: (baseline: ProjectOpenBaseline) => Promise.resolve(invoke('project:open', 1, baseline)),
+    commitOpen: (token: string) => Promise.resolve(invoke('project:commit-open', 1, token)),
+    discardOpen: (token: string) => Promise.resolve(invoke('project:discard-open', 1, token)),
+    save: (projectJson: string, filePath?: string, witness?: ProjectSaveWitness | null) =>
+      Promise.resolve(invoke('project:save', 1, projectJson, filePath, witness)),
     setSessionPath: (filePath: string | null, options?: ProjectPathReportOptions) =>
       Promise.resolve(invoke('project:set-session-path', 1, filePath, options)),
     recoveryClear: async () => ({ success: true }),
   },
   editor: {
     getState: () => Promise.resolve(invoke('editor:get-state', 1)),
-    syncState: (payload: string, filePath?: string | null) =>
-      Promise.resolve(invoke('editor:sync-from-renderer', 1, payload, filePath)),
+    syncState: (payload: string, filePath?: string | null, history?: HistoryRegistration, documentSwitch?: true) =>
+      Promise.resolve(invoke('editor:sync-from-renderer', 1, payload, filePath, history, documentSwitch)),
+    reportHistory: (registration: HistoryRegistration) => Promise.resolve(invoke('editor:report-history', 1, registration)),
   },
 };
 
+const mountedMirrors = new Set<EditorSync>();
 function mountWindow() {
   const target = window1;
-  return createEditorSync({
+  const mirror = createEditorSync({
     controller: useTimelineStore.getState().controller,
     pullSessionState: async () => {
       const response = await windowBridge.editor.getState() as {
         success: boolean;
         data?: unknown;
         filePath?: unknown;
+        documentEpoch?: unknown;
+        sequence?: unknown;
+        sessionPathReceipt?: unknown;
+        sessionPathKnown?: unknown;
       };
+      const revision = (value: unknown): number | undefined =>
+        typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
       return {
         project: response.success ? response.data as Project : null,
         filePath: typeof response.filePath === 'string' ? response.filePath : null,
+        documentEpoch: revision(response.documentEpoch),
+        sequence: revision(response.sequence),
+        sessionPathReceipt: revision(response.sessionPathReceipt),
+        sessionPathKnown: typeof response.sessionPathKnown === 'boolean' ? response.sessionPathKnown : undefined,
       };
     },
-    pushSnapshot: (payload, filePath) => windowBridge.editor.syncState(payload, filePath),
+    pushSnapshot: (payload, filePath, history, documentSwitch) =>
+      windowBridge.editor.syncState(payload, filePath, history, documentSwitch),
+    reportHistory: registration => windowBridge.editor.reportHistory(registration),
     onApply: (listener) => {
       target.onSend = listener;
       return () => {
@@ -190,6 +208,8 @@ function mountWindow() {
     },
     reportSessionPath: (filePath, options) => windowBridge.project.setSessionPath(filePath, options),
   });
+  mountedMirrors.add(mirror);
+  return mirror;
 }
 
 /** A project on real disk, as an existing .vproj would be. */
@@ -209,6 +229,8 @@ function simulateReload(): void {
     filePath: null,
     isLoaded: false,
     hasUnsavedChanges: false,
+    openCoordinator: null,
+    sessionIdentityUnverified:false, documentSwitchRevision:0, confirmedSavePathRevision:0,
   });
 }
 
@@ -233,6 +255,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  for (const mirror of mountedMirrors) mirror.dispose();
+  mountedMirrors.clear();
   vi.unstubAllGlobals();
   await drainWrites();
   resetSessions();
@@ -287,9 +311,9 @@ describe('a reloaded window still knows its file', () => {
     const filePath = await writeVprojFile(dir, 'clean-cursor.vproj');
     session();
     electronState.openPath = filePath;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
     await useProjectStore.getState().save();
     await drainWrites();
     expect(useProjectStore.getState().hasUnsavedChanges).toBe(false);
@@ -308,6 +332,27 @@ describe('a reloaded window still knows its file', () => {
     expect(useProjectStore.getState().hasUnsavedChanges).toBe(false);
     expect(useProjectStore.getState().filePath).toBe(filePath);
     reloaded.dispose();
+  });
+
+  it('keeps first-launch unrecorded authority usable after cancelling the chooser', async () => {
+    const dir = scratchDirs[scratchDirs.length - 1]!;
+    const filePath = await writeVprojFile(dir, 'after-cancel.vproj');
+    session();
+    const mirror=mountWindow();
+    await mirror.ready;
+    expect(invoke('editor:get-state',1)).toMatchObject({filePath:null,sessionPathKnown:false});
+    await useProjectStore.getState().openExisting();
+    expect(electronState.openDialogCalls).toBe(1);
+    expect(useProjectStore.getState()).toMatchObject({filePath:null,sessionIdentityUnverified:false,openRefusal:null});
+    expect(invoke('editor:get-state',1)).toMatchObject({filePath:null,sessionPathKnown:false});
+    electronState.openPath=filePath;
+    await useProjectStore.getState().openExisting();
+    expect(useProjectStore.getState().filePath).toBe(filePath);
+    expect(sessionFilePath(1)).toBe(filePath);
+    await useProjectStore.getState().save();
+    expect(electronState.saveDialogCalls).toBe(0);
+    expect(JSON.parse(await fs.readFile(filePath,'utf8')).name).toBe('Recorded project');
+    mirror.dispose();
   });
 
   it('has no path on a first launch, so Save still offers Save As', async () => {
@@ -338,9 +383,9 @@ describe('every transition to a new path', () => {
     const opened = await writeVprojFile(dir, 'opened.vproj');
     session();
     electronState.openPath = opened;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
 
     // New project: nothing of the old document survives, including its path.
     useProjectStore.getState().createNew();
@@ -396,9 +441,9 @@ describe('every transition to a new path', () => {
     const filePath = await writeVprojFile(dir, 'imported-into.vproj');
     session();
     electronState.openPath = filePath;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
 
     // A media or FCPXML import adds to the project the user already has open;
     // it is not a new document, so the file it is saved to cannot change. The
@@ -419,9 +464,9 @@ describe('every transition to a new path', () => {
     const filePath = await writeVprojFile(dir, 'survives-empty.vproj');
     session();
     electronState.openPath = filePath;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
 
     // A reload rebuilds the store around nothing, and a window with no project
     // of its own has no standing to tell the session it holds no file: the
@@ -565,11 +610,11 @@ describe('explicit save path receipt ordering', () => {
     const reply = await invoke('project:save', 1, JSON.stringify(createEmptyProject()), target) as { sessionPathReceipt: number };
     expect(Number.isSafeInteger(reply.sessionPathReceipt)).toBe(true);
     expect(takeSessionProjectPathAnnouncement(current)).toBeUndefined();
-    expect(invoke('project:set-session-path', 1, null, { expectedRevision: reply.sessionPathReceipt })).toMatchObject({ success: true });
+    expect(invoke('project:set-session-path', 1, null, { expectedRevision: reply.sessionPathReceipt, saveReceipt:'repair' })).toMatchObject({ success: true });
     expect(sessionFilePath(1)).toBeNull();
     const replacement = path.join(dir, 'new.vproj');
     markSessionDocumentSwitch(current, replacement);
-    expect(invoke('project:set-session-path', 1, target, { expectedRevision: reply.sessionPathReceipt })).toMatchObject({ success: false });
+    expect(invoke('project:set-session-path', 1, target, { expectedRevision: reply.sessionPathReceipt, saveReceipt:'repair' })).toMatchObject({ success: false });
     expect(sessionFilePath(1)).toBe(replacement);
   });
 

@@ -1,3 +1,4 @@
+import type { ProjectSaveWitness } from '../../shared/types/project';
 /**
  * Which file a session holds after the Agent switches documents.
  *
@@ -21,7 +22,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { EditorController } from '../../shared/editor/controller';
-import { createEmptyProject, type Project } from '../../shared/types/project';
+import { createEmptyProject, type Project, type ProjectOpenBaseline, type ProjectPathReportOptions } from '../../shared/types/project';
 import { useProjectStore } from '../../renderer/store/project';
 import { useTimelineStore } from '../../renderer/store/timeline';
 import { createEditorSync, type EditorSync } from '../../renderer/hooks/useEditorSync';
@@ -162,16 +163,19 @@ function session(): Session {
  */
 const windowBridge = {
   project: {
-    open: () => Promise.resolve(invoke('project:open', 1)),
-    save: (projectJson: string, filePath?: string) =>
-      Promise.resolve(invoke('project:save', 1, projectJson, filePath)),
-    setSessionPath: (filePath: string | null) =>
-      Promise.resolve(invoke('project:set-session-path', 1, filePath)),
+    open: (baseline: ProjectOpenBaseline) => Promise.resolve(invoke('project:open', 1, baseline)),
+    commitOpen: (token: string) => Promise.resolve(invoke('project:commit-open', 1, token)),
+    discardOpen: (token: string) => Promise.resolve(invoke('project:discard-open', 1, token)),
+    save: (projectJson: string, filePath?: string, witness?: ProjectSaveWitness | null) =>
+      Promise.resolve(invoke('project:save', 1, projectJson, filePath, witness)),
+    setSessionPath: (filePath: string | null, options?: ProjectPathReportOptions) =>
+      Promise.resolve(invoke('project:set-session-path', 1, filePath, options)),
     recoveryClear: async () => ({ success: true }),
   },
   editor: {
     getState: () => Promise.resolve(invoke('editor:get-state', 1)),
-    syncState: (payload: string) => Promise.resolve(invoke('editor:sync-from-renderer', 1, payload)),
+    syncState: (payload: string, filePath?: string | null, history?: unknown, documentSwitch?: true) =>
+      Promise.resolve(invoke('editor:sync-from-renderer', 1, payload, filePath, history, documentSwitch)),
     reportHistory: (registration: unknown) =>
       Promise.resolve(invoke('editor:report-history', 1, registration)),
   },
@@ -187,14 +191,20 @@ function mountWindow(): EditorSync {
         success: boolean;
         data?: unknown;
         filePath?: unknown;
+        documentEpoch?: number;
+        sequence?: number;
+        sessionPathReceipt?: number;
       };
       return {
         project: response.success ? response.data as Project : null,
         filePath: typeof response.filePath === 'string' ? response.filePath : null,
+        documentEpoch: response.documentEpoch,
+        sequence: response.sequence,
+        sessionPathReceipt: response.sessionPathReceipt,
       };
     },
-    pushSnapshot: async (payload, filePath) =>
-      invoke('editor:sync-from-renderer', target.id, payload, filePath),
+    pushSnapshot: (payload, filePath, history, documentSwitch) =>
+      windowBridge.editor.syncState(payload, filePath, history, documentSwitch),
     onApply: (listener) => {
       target.onSend = listener;
       return () => {
@@ -202,7 +212,7 @@ function mountWindow(): EditorSync {
       };
     },
     reportHistory: async (registration) => windowBridge.editor.reportHistory(registration),
-    reportSessionPath: async (filePath) => invoke('project:set-session-path', target.id, filePath),
+    reportSessionPath: (filePath, options) => windowBridge.project.setSessionPath(filePath, options),
   });
 }
 
@@ -260,9 +270,9 @@ describe('an Agent-initiated project switch', () => {
     const after = await writeVprojFile(dir, 'after.vproj', 'After project');
     const main = session();
     electronState.openPath = before;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
     expect(useProjectStore.getState().filePath).toBe(before);
 
     expect(await agent('open_project', { path: after })).toMatchObject({ success: true });
@@ -288,9 +298,9 @@ describe('an Agent-initiated project switch', () => {
     const after = await writeVprojFile(dir, 'agent-opened.vproj', 'After project');
     session();
     electronState.openPath = before;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
 
     expect(await agent('open_project', { path: after })).toMatchObject({ success: true });
     expect(await agent('set_project_settings', { fps: 48 })).toMatchObject({ success: true });
@@ -315,9 +325,9 @@ describe('an Agent-initiated project switch', () => {
     const opened = await writeVprojFile(dir, 'replaced-by-new.vproj', 'Before project');
     session();
     electronState.openPath = opened;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
 
     expect(await agent('new_project', { name: 'Agent scratch' })).toMatchObject({ success: true });
     await settle();
@@ -386,9 +396,9 @@ describe('a main-initiated switch clears both histories', () => {
     const a = await writeVprojFile(dir, 'same-path.vproj', 'Same Path Original');
     const main = session();
     electronState.openPath = a;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
 
     windowController().addTrack('video', 'Local edit');
     await delay(MIRROR_SETTLE_MS);
@@ -415,9 +425,9 @@ describe('a main-initiated switch clears both histories', () => {
     const a = await writeVprojFile(dir, 'ordinary.vproj', 'Ordinary Original');
     session();
     electronState.openPath = a;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
 
     windowController().addTrack('video', 'Local edit');
     await delay(MIRROR_SETTLE_MS);

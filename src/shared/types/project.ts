@@ -548,10 +548,29 @@ export interface ProjectSettings {
 }
 
 /** Optional ordering guard on a renderer's session path report. */
+export interface ProjectSaveWitness {
+  documentEpoch: number;
+  sessionPathReceipt: number;
+}
+
 export interface ProjectPathReportOptions {
   documentSwitch?: true;
   expectedRevision?: number;
+  /** An explicit-save receipt is distinct from acknowledging a main path announcement. */
+  saveReceipt?: 'confirm' | 'repair';
 }
+
+export interface ProjectOpenBaseline {
+  documentEpoch: number;
+  filePath: string | null;
+  data: string;
+}
+export type ProjectOpenPreparedResult =
+  | { success: false; error?: string; data?: null }
+  | { success: true; data: string; path: string; openToken: string };
+export type ProjectOpenCommitResult =
+  | { success: false; error?: string; data?: null }
+  | { success: true; data: string; path: string; documentEpoch: number; sessionPathReceipt: number; sequence: number };
 
 export interface Project {
   version: number; // schema version

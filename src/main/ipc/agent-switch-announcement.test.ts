@@ -1,3 +1,4 @@
+import type { ProjectSaveWitness } from '../../shared/types/project';
 /**
  * The announcement is consumed by a window APPLYING it, not by a push carrying it.
  *
@@ -25,7 +26,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { EditorController } from '../../shared/editor/controller';
-import { createEmptyProject, type Project } from '../../shared/types/project';
+import { createEmptyProject, type Project, type ProjectOpenBaseline, type ProjectPathReportOptions } from '../../shared/types/project';
 import { useProjectStore } from '../../renderer/store/project';
 import { useTimelineStore } from '../../renderer/store/timeline';
 import { createEditorSync, type EditorSync } from '../../renderer/hooks/useEditorSync';
@@ -163,16 +164,19 @@ function session(): Session {
 
 const windowBridge = {
   project: {
-    open: () => Promise.resolve(invoke('project:open', 1)),
-    save: (projectJson: string, filePath?: string) =>
-      Promise.resolve(invoke('project:save', 1, projectJson, filePath)),
-    setSessionPath: (filePath: string | null) =>
-      Promise.resolve(invoke('project:set-session-path', 1, filePath)),
+    open: (baseline: ProjectOpenBaseline) => Promise.resolve(invoke('project:open', 1, baseline)),
+    commitOpen: (token: string) => Promise.resolve(invoke('project:commit-open', 1, token)),
+    discardOpen: (token: string) => Promise.resolve(invoke('project:discard-open', 1, token)),
+    save: (projectJson: string, filePath?: string, witness?: ProjectSaveWitness | null) =>
+      Promise.resolve(invoke('project:save', 1, projectJson, filePath, witness)),
+    setSessionPath: (filePath: string | null, options?: ProjectPathReportOptions) =>
+      Promise.resolve(invoke('project:set-session-path', 1, filePath, options)),
     recoveryClear: async () => ({ success: true }),
   },
   editor: {
     getState: () => Promise.resolve(invoke('editor:get-state', 1)),
-    syncState: (payload: string) => Promise.resolve(invoke('editor:sync-from-renderer', 1, payload)),
+    syncState: (payload: string, filePath?: string | null, history?: unknown, documentSwitch?: true) =>
+      Promise.resolve(invoke('editor:sync-from-renderer', 1, payload, filePath, history, documentSwitch)),
   },
 };
 
@@ -186,22 +190,27 @@ function mountWindow(): EditorSync {
         success: boolean;
         data?: unknown;
         filePath?: unknown;
+        documentEpoch?: number;
+        sequence?: number;
+        sessionPathReceipt?: number;
       };
       return {
         project: response.success ? response.data as Project : null,
         filePath: typeof response.filePath === 'string' ? response.filePath : null,
+        documentEpoch: response.documentEpoch,
+        sequence: response.sequence,
+        sessionPathReceipt: response.sessionPathReceipt,
       };
     },
-    pushSnapshot: async (payload, filePath) =>
-      invoke('editor:sync-from-renderer', target.id, payload, filePath),
+    pushSnapshot: (payload, filePath, history, documentSwitch) =>
+      windowBridge.editor.syncState(payload, filePath, history, documentSwitch),
     onApply: (listener) => {
       target.onSend = listener;
       return () => {
         target.onSend = null;
       };
     },
-    reportSessionPath: async (filePath) =>
-      invoke('project:set-session-path', target.id, filePath),
+    reportSessionPath: (filePath, options) => windowBridge.project.setSessionPath(filePath, options),
   });
 }
 
@@ -278,9 +287,9 @@ async function openA(dir: string): Promise<{ a: string; mirror: EditorSync }> {
   const a = await writeVprojFile(dir, 'A.vproj', 'A Original', 30);
   session();
   electronState.openPath = a;
-  await useProjectStore.getState().openExisting();
   const mirror = mountWindow();
   await mirror.ready;
+  await useProjectStore.getState().openExisting();
   return { a, mirror };
 }
 
@@ -477,9 +486,9 @@ describe('the renderer push reconciles the record with the project it carries', 
     const bBefore = await onDisk(b);
     session();
     electronState.openPath = a;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
 
     armPendingLocalWrite();
     expect(await agent('open_project', { path: b })).toMatchObject({ success: true });
@@ -533,9 +542,9 @@ describe('the original guarantee: an external executor on a live session', () =>
     const external = new ToolExecutor(main.controller);
 
     electronState.openPath = a;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
     const aBefore = await onDisk(a);
 
     // The documented batch: open, edit, save to a path the caller chose.
@@ -565,9 +574,9 @@ describe('a window that already holds the path', () => {
     const a = await writeVprojFile(dir, 'A.vproj', 'A Original', 30);
     session();
     electronState.openPath = a;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
     await delay(MIRROR_SETTLE_MS);
 
     // `project:open` armed this path and the mount-time push spent it, so arm it
@@ -596,9 +605,9 @@ describe('a window that already holds the path', () => {
     const a = await writeVprojFile(dir, 'A.vproj', 'A Original', 30);
     const main = session();
     electronState.openPath = a;
-    await useProjectStore.getState().openExisting();
     const mirror = mountWindow();
     await mirror.ready;
+    await useProjectStore.getState().openExisting();
     await delay(MIRROR_SETTLE_MS);
 
     // A panel joins the session. It shares the session but not the store, so it
