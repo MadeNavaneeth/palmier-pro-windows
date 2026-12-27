@@ -1,10 +1,10 @@
 /**
  * Waveform peak computation for timeline audio rendering.
  *
- * The main process extracts a full-source RMS envelope (`audio-envelope.ts`)
- * and hands back a fixed number of peak buckets for display. Both steps are
- * pure here so the renderer can also slice a cached full-source curve to a
- * clip's trimmed window without re-decoding.
+ * The main process extracts full-source peaks and hands back a fixed number
+ * of display buckets (`waveform-extractor.ts`). These pure helpers reduce an
+ * envelope and slice cached full-source curves to a trimmed clip window
+ * without re-decoding.
  */
 
 /**

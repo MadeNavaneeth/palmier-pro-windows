@@ -20,7 +20,7 @@ import {
   type SilentRange,
 } from '../../shared/audio/silence-detector';
 import { loadSilenceSettings, saveSilenceSettings } from './silence-settings';
-import { bucketPeaks } from '../../shared/audio/waveform';
+import { extractWaveformPeaks } from './waveform-extractor';
 
 const SAMPLE_RATE = 16000;
 const DEFAULT_HOP_MS = 20;
@@ -136,8 +136,7 @@ export function registerAudioHandlers(): void {
     }
     const count = Math.min(512, Math.max(8, Math.floor(Number(buckets)) || 128));
     try {
-      const { envelope } = await extractRmsEnvelope(filePath);
-      return { success: true, peaks: bucketPeaks(envelope, count) };
+      return { success: true, peaks: await extractWaveformPeaks(filePath, count) };
     } catch (err: unknown) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
