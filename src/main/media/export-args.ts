@@ -587,9 +587,6 @@ export function buildFfmpegArgs(
       } else if (Number.isFinite(clip.volume) && clip.volume >= 0 && clip.volume !== 1) {
         chain += `,volume=${Math.min(1, clip.volume).toFixed(4)}`;
       }
-      if (delayMs > 0) {
-        chain += `,adelay=${delayMs}:all=1`;
-      }
       // Audio fades mirror the clip's visual fade fields so audio clips
       // sound professional without a separate mixing pass (R5).
       if (clip.fadeInFrames && clip.fadeInFrames > 0) {
@@ -600,6 +597,11 @@ export function buildFfmpegArgs(
         const st = Math.max(0, (clip.durationFrames - clip.fadeOutFrames) / fps);
         const d = clip.fadeOutFrames / fps;
         chain += `,afade=t=out:st=${st.toFixed(4)}:d=${d.toFixed(4)}`;
+      }
+      // Fades above use clip-local times. Insert the timeline silence last
+      // so the fade envelopes apply to the clip, not to the leading gap.
+      if (delayMs > 0) {
+        chain += `,adelay=${delayMs}:all=1`;
       }
       const label = `a${labels.length}`;
       filters.push(`${chain}[${label}]`);

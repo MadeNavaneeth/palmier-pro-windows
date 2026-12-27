@@ -3785,3 +3785,41 @@ describe('constant clip speed export', () => {
     }
   }, REAL_PROCESS_TIMEOUT_MS);
 });
+
+it('fades the audible part of an audio clip placed after timeline zero', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-audio-fades-'));
+  try {
+    const sourcePath = path.join(dir, 'noise.wav');
+    const outputPath = path.join(dir, 'export.m4a');
+    const pcmPath = path.join(dir, 'export.raw');
+    await execFileAsync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'anoisesrc=r=48000:d=1:a=0.25:seed=1', sourcePath,
+    ]);
+    const project = projectWithMedia(
+      [{ id: 'a', path: sourcePath, type: 'audio', duration: 30 }],
+      [{ type: 'audio', assetId: 'a', trackId: 'a1', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, fadeInFrames: 6, fadeOutFrames: 6 }],
+    );
+    await execFileAsync('ffmpeg', buildFfmpegArgs(
+      project, { outputPath, format: 'audio', quality: 'normal' }, 64, 64, 30, 60,
+    ));
+    await execFileAsync('ffmpeg', ['-y', '-i', outputPath, '-f', 's16le', '-ac', '1', '-ar', '48000', pcmPath]);
+    const pcm = await fs.readFile(pcmPath);
+    // Measure 40 ms windows away from the ends of the clip.
+    const rms = (startMs: number) => {
+      let squares = 0;
+      for (let i = 0; i < 1920; i++) squares += pcm.readInt16LE((startMs * 48 + i) * 2) ** 2;
+      return Math.sqrt(squares / 1920);
+    };
+    const plateau = rms(1450);
+    expect(plateau).toBeGreaterThan(100);
+    expect(rms(500)).toBeLessThan(plateau * 0.01);
+    for (const window of [1040, 1920]) {
+      // Both windows centre 60 ms into a 200 ms linear ramp (30% gain).
+      expect(rms(window)).toBeGreaterThan(plateau * 0.12);
+      expect(rms(window)).toBeLessThan(plateau * 0.55);
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  }
+}, REAL_PROCESS_TIMEOUT_MS);
