@@ -14,6 +14,9 @@ import { GuideOverlay } from './preview/GuideOverlay';
 import { ShapeOverlay } from './preview/ShapeOverlay';
 import { CaptionPreviewOverlay } from './preview/CaptionPreviewOverlay';
 import { useUiStore } from '../store/ui';
+import { useTimelineStore } from '../store/timeline';
+import { slipViewerIntent } from '../lib/slip-preview-request';
+import { SlipTwoUp } from './preview/SlipTwoUp';
 
 interface PreviewCanvasProps {
   /** Project canvas width in pixels */
@@ -31,6 +34,8 @@ export function PreviewCanvas({ width, height, emptyMessage }: PreviewCanvasProp
   const pendingFrameRef = useRef<Uint8ClampedArray | null>(null);
   const [displayScale, setDisplayScale] = useState(1);
   const guides = useUiStore((s) => s.guides);
+  // Boolean only: a fresh request object per Zustand snapshot would loop.
+  const slipPreviewActive = useTimelineStore(s => slipViewerIntent(s) !== null);
   // Upstream PR #511: while the caption preview is published over the
   // footage it takes the viewer's overlay slot (its transform overlay is
   // not drawn at the same time), and nothing is rendered when it is off.
@@ -130,30 +135,36 @@ export function PreviewCanvas({ width, height, emptyMessage }: PreviewCanvasProp
         }}
         className="block"
       />
-      <GuideOverlay
-        guides={guides}
-        width={width}
-        height={height}
-        displayWidth={displayWidth}
-        displayHeight={displayHeight}
-      />
-      {captionPreviewActive ? (
-        <CaptionPreviewOverlay
-          displayWidth={displayWidth}
-          displayHeight={displayHeight}
-        />
+      {slipPreviewActive && displayWidth > 0 && displayHeight > 0 ? (
+        <SlipTwoUp displayWidth={displayWidth} displayHeight={displayHeight} />
       ) : (
-        <ShapeOverlay
-          width={width}
-          height={height}
-          displayWidth={displayWidth}
-          displayHeight={displayHeight}
-        />
-      )}
-      {emptyMessage && (
-        <div className="pointer-events-none absolute text-center text-xs text-text-muted">
-          {emptyMessage}
-        </div>
+        <>
+          <GuideOverlay
+            guides={guides}
+            width={width}
+            height={height}
+            displayWidth={displayWidth}
+            displayHeight={displayHeight}
+          />
+          {captionPreviewActive ? (
+            <CaptionPreviewOverlay
+              displayWidth={displayWidth}
+              displayHeight={displayHeight}
+            />
+          ) : (
+            <ShapeOverlay
+              width={width}
+              height={height}
+              displayWidth={displayWidth}
+              displayHeight={displayHeight}
+            />
+          )}
+          {emptyMessage && (
+            <div className="pointer-events-none absolute text-center text-xs text-text-muted">
+              {emptyMessage}
+            </div>
+          )}
+        </>
       )}
     </div>
   );

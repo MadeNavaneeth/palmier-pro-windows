@@ -242,4 +242,20 @@ describe('per-session preview compositors (#137 Slice 3)', () => {
     disposePreviewCompositor('ipc-a');
     disposePreviewCompositor('ipc-b');
   });
+  it('binds the slip IPC to the sender and rejects filesystem parameters before resolving a session', async () => {
+    const resolver = vi.fn((_sender: { id: number }) => null);
+    registerPreviewHandlers(resolver);
+    const invoke = ipcHandlers.get('preview:slip-source-frames')!;
+    expect(invoke).toBeDefined();
+    const sender = { id: 77 };
+    const request = {
+      scopeId: null, clipId: 'v', assetId: 'av',
+      projectCreatedAt: 'create', projectUpdatedAt: 'update', projectFps: 30,
+      firstSourceFrame: 20, lastSourceFrame: 119, sourceIdentity: '0'.repeat(64),
+    };
+    expect(await invoke({ sender }, { ...request, path: 'C:/not-authorized.mp4' })).toEqual({ status: 'invalid' });
+    expect(resolver).not.toHaveBeenCalled();
+    expect(await invoke({ sender }, request)).toEqual({ status: 'unavailable' });
+    expect(resolver).toHaveBeenCalledExactlyOnceWith(sender);
+  });
 });

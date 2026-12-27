@@ -12,6 +12,10 @@
  */
 
 import { spawn } from 'child_process';
+import {
+  decodeSlipFrameArgs, MAX_SLIP_FRAME_SIDE, MAX_SLIP_PAM_BYTES, parseSlipPam,
+  type SlipFramePixels,
+} from './slip-frame';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -32,6 +36,10 @@ export interface DecodeRequest {
   height: number;
   /** Offset into the source file, in seconds. */
   sourceSeconds: number;
+  /** Internal-only bounded source preview; output uses actual display aspect. */
+  fit?: 'contain';
+  /** Internal file identity for transient contain dedupe across relinks. */
+  sourceVersion?: string;
 }
 
 /** Per-frame decode budget. A seek that cannot be served is dropped, not retried. */
@@ -76,6 +84,9 @@ export function decodeVideoArgs(
  * it describes.
  */
 export function decodeRequestKey(request: DecodeRequest): string {
+  if (request.fit === 'contain') {
+    return JSON.stringify([request.assetPath, request.width, request.height, 'pam', request.sourceVersion ?? null, request.sourceSeconds.toFixed(4)]);
+  }
   const ms = Math.round(request.sourceSeconds * 1000);
   return `${request.assetPath}|${request.width}x${request.height}|${ms}`;
 }
@@ -133,7 +144,7 @@ export class FrameDecoder {
   private slotWaiters: (() => void)[] = [];
 
   constructor(options?: { cacheSize?: number; concurrency?: number }) {
-    this.cache = new FrameCache(options?.cacheSize || 120);
+    this.cache = new FrameCache(options?.cacheSize ?? 120);
     this.concurrency = Math.max(1, options?.concurrency || 4);
   }
 
@@ -196,6 +207,8 @@ export class FrameDecoder {
       && Number.isInteger(request.height)
       && request.width > 0
       && request.height > 0
+      && (request.fit === undefined || (request.fit === 'contain'
+        && request.width === MAX_SLIP_FRAME_SIDE && request.height === MAX_SLIP_FRAME_SIDE))
     );
   }
 
@@ -204,33 +217,28 @@ export class FrameDecoder {
       this.activeDecodes += 1;
       return;
     }
+    // The releasing decode transfers its reserved slot directly to this waiter.
     await new Promise<void>((resolve) => this.slotWaiters.push(resolve));
-    this.activeDecodes += 1;
   }
 
   private releaseSlot(): void {
-    this.activeDecodes -= 1;
     const next = this.slotWaiters.shift();
     if (next) next();
+    else this.activeDecodes -= 1;
   }
 
   private async decode(key: string, request: DecodeRequest): Promise<DecodedFrame | null> {
     await this.acquireSlot();
     try {
-      const data = await this.runFfmpeg(
-        request.assetPath,
-        request.sourceSeconds,
-        request.width,
-        request.height,
-      );
-      if (!data) return null;
+      const pixels = await this.runFfmpeg(request);
+      if (!pixels) return null;
 
       const frame: DecodedFrame = {
         assetPath: request.assetPath,
         sourceSeconds: request.sourceSeconds,
-        width: request.width,
-        height: request.height,
-        data,
+        width: pixels.width,
+        height: pixels.height,
+        data: pixels.data,
         decodedAt: Date.now(),
       };
       this.cache.set(key, frame);
@@ -240,31 +248,50 @@ export class FrameDecoder {
     }
   }
 
-  private runFfmpeg(
-    inputPath: string,
-    timestampSec: number,
-    width: number,
-    height: number,
-  ): Promise<Buffer | null> {
+  private runFfmpeg(request: DecodeRequest): Promise<SlipFramePixels | null> {
+    const { assetPath, sourceSeconds, width, height } = request;
+    const contain = request.fit === 'contain';
     return new Promise((resolve) => {
-      const proc = spawn('ffmpeg', decodeVideoArgs(inputPath, timestampSec, width, height), {
+      const args = contain
+        ? decodeSlipFrameArgs(assetPath, sourceSeconds)
+        : decodeVideoArgs(assetPath, sourceSeconds, width, height);
+      const proc = spawn('ffmpeg', args, {
         stdio: ['ignore', 'pipe', 'ignore'],
         windowsHide: true,
       });
 
       const chunks: Buffer[] = [];
       let totalSize = 0;
-      const expectedSize = width * height * 4; // RGBA
+      const maxSize = contain ? MAX_SLIP_PAM_BYTES : width * height * 4;
       let settled = false;
+      let killingContain = false;
 
       // The timer is cleared on every exit path. Leaving it armed kept a handle
       // alive per decode and fired a kill against an already-exited process.
+      // A contain decode occupies a slot until the child actually closes.
+      // kill() requests termination; it does not prove the process exited.
+      function abortContain(): void {
+        if (settled || killingContain) return;
+        killingContain = true;
+        chunks.length = 0;
+        totalSize = 0;
+        clearTimeout(timeout);
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // Fail closed: do not free this slot while the child may be live.
+        }
+      }
+
       const timeout = setTimeout(() => {
-        proc.kill('SIGKILL');
-        finish(null);
+        if (contain) abortContain();
+        else {
+          proc.kill('SIGKILL');
+          finish(null);
+        }
       }, DECODE_TIMEOUT_MS);
 
-      function finish(result: Buffer | null): void {
+      function finish(result: SlipFramePixels | null): void {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
@@ -272,19 +299,37 @@ export class FrameDecoder {
       }
 
       proc.stdout.on('data', (chunk: Buffer) => {
+        if (settled || killingContain) return;
+        // Refuse excess before retaining it; an unexpected stream must not
+        // undermine the fixed per-frame allocation boundary.
+        if (chunk.length > maxSize - totalSize) {
+          if (contain) abortContain();
+          else {
+            finish(null);
+            proc.kill('SIGKILL');
+          }
+          return;
+        }
         chunks.push(chunk);
         totalSize += chunk.length;
       });
 
       proc.on('close', (code) => {
-        if (code !== 0 || totalSize < expectedSize) {
+        if (settled) return;
+        if (killingContain || code !== 0 || (!contain && totalSize !== maxSize)) {
           finish(null);
           return;
         }
-        finish(Buffer.concat(chunks, expectedSize));
+        const data = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalSize);
+        finish(contain ? parseSlipPam(data) : { width, height, data });
       });
 
-      proc.on('error', () => finish(null));
+      proc.on('error', () => {
+        // Spawn failure has no child to wait for. An error after a PID was
+        // assigned may instead be a failed kill; keep the occupied slot.
+        if (contain && proc.pid !== undefined) abortContain();
+        else finish(null);
+      });
     });
   }
 }

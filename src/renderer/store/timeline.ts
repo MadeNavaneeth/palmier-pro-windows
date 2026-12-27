@@ -8,6 +8,7 @@ import { create } from 'zustand';
 import { nanoid } from 'nanoid';
 import { EditorController } from '../../shared/editor/controller';
 import type { SlipPlanResult, SlipRefusal } from '../../shared/editor/slip';
+import { hasHardMainHistoryFailure } from './main-history-authority';
 import type { Clip, Track, Frame, Project, MediaAsset, Timeline } from '../../shared/types/project';
 import type { TimelineBreadcrumb } from '../../shared/editor/compound';
 import type { BlendMode } from '../../shared/types/blend-mode';
@@ -29,6 +30,7 @@ export type DragMode = 'none' | 'move' | 'trim-left' | 'trim-right' | 'slip' | '
 export type TimelineToolMode = 'pointer' | 'trim';
 
 interface SlipGesture {
+  gestureId: symbol;
   scopeId: string | null;
   historyEpoch: number;
   clips: readonly Clip[];
@@ -1401,6 +1403,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         delegateHistory('undo');
         return;
       }
+      if (hasHardMainHistoryFailure(controller)) return;
       controller.undo();
     },
     redo: () => {
@@ -1409,6 +1412,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         delegateHistory('redo');
         return;
       }
+      if (hasHardMainHistoryFailure(controller)) return;
       controller.redo();
     },
 
@@ -1501,6 +1505,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
           drag: {
             mode, clipId, startX, startFrame, singleHalf, lastX: startX,
             slip: {
+              gestureId: Symbol('slip'),
               scopeId: controller.getActiveTimelineId(),
               historyEpoch: controller.getHistoryEpoch(),
               clips: controller.getClips(),
