@@ -822,6 +822,9 @@ function broadcastRendererSync(
     contents.send('editor:apply-from-main', payload, {
       source: RENDERER_SYNC_SOURCE,
       sequence,
+      sessionFilePath: sessionProjectPathOf(session),
+      sessionPathKnown: hasSessionProjectPath(session),
+      documentEpoch: sessionDocumentEpochOf(session),
     });
   }
   return sequence;
@@ -861,10 +864,12 @@ export function registerEditorSyncHandlers(
       success: true,
       data: session.controller.getProject(),
       filePath: sessionProjectPathOf(session),
+      sessionPathKnown: hasSessionProjectPath(session),
       // The document epoch this project belongs to, so a window seeding from
       // this pull starts its switch detection at the current document
       // instead of clearing its (empty) history on the next ordinary push.
       documentEpoch: sessionDocumentEpochOf(session),
+      sequence: rendererSyncSequences.get(session) ?? 0,
     };
   });
   // `success` is the controller's real boolean, never a constant: undo/redo
@@ -1288,7 +1293,9 @@ export function attachSessionEditorPush(session: Session): void {
         ...((syntheticBroadcast || syntheticOnlyExtension) && mainEntryId !== null ? { transferredBranch: true } : {}),
         ...(mainUndoneEntryId === null ? {} : { mainUndoneEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
-        ...(documentEpoch > 0 ? { documentEpoch } : {}),
+        documentEpoch,
+        sessionFilePath: sessionProjectPathOf(session),
+        sessionPathKnown: hasSessionProjectPath(session),
       };
       collapsedKind = 'playhead';
       const payload = JSON.stringify(session.controller.getProject());
