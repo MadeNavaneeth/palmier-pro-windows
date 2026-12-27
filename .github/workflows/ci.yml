@@ -32,14 +32,15 @@ jobs:
       - name: Install FFmpeg
         shell: pwsh
         run: |
-          # Pin the full x64 build used by the last successful Windows job.
-          # SHA-256 matches the Gyan.FFmpeg 9.1 WinGet installer manifest.
-          $version = '9.1'
+          # The 9.1 release lacks FFmpeg's AAC encoder hang fix (72844226).
+          # Pin the same vendor's full x64 snapshot containing that fix until
+          # a release includes it. SHA-256 matches the exact GitHub ZIP asset.
+          $version = '2026-12-24-git-2e805fa820'
           $build = "ffmpeg-$version-full_build"
           $archive = Join-Path $env:RUNNER_TEMP "$build.zip"
           $url = "https://github.com/GyanD/codexffmpeg/releases/download/$version/$build.zip"
           Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 2
-          $expected = 'F9A83BE8F97B8989A223A15E4AF234ACCD0842BACF7C126AF5A3AAE759785E48'
+          $expected = 'C6CFDA7A3E382C079965B0AADF3475DDB6FD9E1D608C7F258B15C29A58682A36'
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
             throw "Checksum mismatch for $build.zip"
           }
