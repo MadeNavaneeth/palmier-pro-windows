@@ -227,6 +227,22 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
         fill ? 'min-h-0 flex-1' : 'min-h-[160px] shrink-0'
       }`}
       style={fill ? undefined : { height }}
+      onMouseDownCapture={() => {
+        // A new press always owns its own selection, even if the previous
+        // group mouse-up outside the timeline did not emit a click here.
+        useTimelineStore.getState().consumeCompletedHorizontalGroupClick();
+      }}
+      onClickCapture={(event) => {
+        const completed = useTimelineStore.getState().consumeCompletedHorizontalGroupClick();
+        // Chromium can synthesize a click after dragging a clip to the
+        // pointer. Do not reinterpret that completed group move as selecting
+        // just one clip (or seeking on its lane); a real next press or a
+        // keyboard/programmatic click still reaches the normal handlers.
+        if (completed && event.detail > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
     >
       <div className="panel-header flex items-center px-2">
         <div className="flex h-full items-center gap-1 border-b border-white/80 px-2 text-[10px] font-medium text-text-primary">

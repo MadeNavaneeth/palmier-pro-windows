@@ -18,6 +18,7 @@ import type {
 import { MAX_CANVAS_EDGE } from '../project/aspect-ratio';
 import { createEmptyProject } from '../types/project';
 import { clampFrame, asValidFrame } from '../utils/safe-number';
+import { horizontalGroupMoveDelta, type HorizontalGroupMove } from './horizontal-group-move';
 import {
   CommandHistory,
   AddClipCommand,
@@ -2385,6 +2386,39 @@ export class EditorController {  private project: Project;
       };
     });
     this.execute(new ReplaceClipsCommand(clips, linkedIds.size > 1 ? 'Move linked clips' : 'Move clip', this.getActiveTimelineId()));
+  }
+
+  /**
+   * Move a captured horizontal selection as one operation. Every participant
+   * stays on its own track with its source window and relative offset intact.
+   * Like the existing single-clip move, this is non-destructive placement:
+   * non-selected clips (including overlapping destinations) are untouched.
+   */
+  moveHorizontalGroup(group: HorizontalGroupMove, requestedDelta: Frame): boolean {
+    if (group.scopeId !== this.getActiveTimelineId() || group.epoch !== this.getHistoryEpoch()) return false;
+    const delta = horizontalGroupMoveDelta(group.members, requestedDelta);
+    if (delta === null || delta === 0) return false;
+    const timeline = this.scopedTimeline();
+    const expected = new Map(group.members.map(member => [member.id, member] as const));
+    const present = timeline.clips.filter(clip => expected.has(clip.id));
+    const tracks = new Map(timeline.tracks.map(track => [track.id, track] as const));
+    if (present.length !== expected.size
+      || new Set(present.map(clip => clip.id)).size !== expected.size) return false;
+    // Revalidate the fixed group after a frame collapse. Removal, a track
+    // lock, non-drag geometry/link change or new linked partner must refuse
+    // the entire operation, never send only part of the selection.
+    if (this.expandLinkedClipIds(expected.keys(), timeline.clips).length !== expected.size
+      || present.some(clip => {
+        const member = expected.get(clip.id)!;
+        const track = tracks.get(clip.trackId);
+        return !track || track.locked || clip.trackId !== member.trackId
+          || clip.startFrame !== member.startFrame || clip.durationFrames !== member.durationFrames
+          || clip.linkGroupId !== member.linkGroupId;
+      })) return false;
+    this.execute(new ReplaceClipsCommand(timeline.clips.map(clip =>
+      expected.has(clip.id) ? { ...clip, startFrame: clip.startFrame + delta } : clip,
+    ), 'Move selected clips', group.scopeId));
+    return true;
   }
 
   trimClip(clipId: string, newInPoint: Frame, newOutPoint: Frame): void {
