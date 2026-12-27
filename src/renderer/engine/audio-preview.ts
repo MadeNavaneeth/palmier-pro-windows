@@ -14,6 +14,7 @@
  */
 
 import { useTimelineStore } from '../store/timeline';
+import type { MediaAsset } from '../../shared/types/project';
 import { computeAudioPlan } from '../../shared/audio/audio-playback';
 import { resolveRenderTimeline } from '../../shared/editor/compound';
 import { eqBiquadParams } from '../../shared/audio/eq';
@@ -21,8 +22,12 @@ import { compressorPreviewParams, type CompressorConfig } from '../../shared/aud
 import { denoisePreviewParams } from '../../shared/audio/denoise';
 
 const RESYNC_THRESHOLD_SEC = 0.25;
+// Reusing one parked element per source avoids a new decoder for sequential
+// uses; bound total idle elements regardless of how many sources were edited.
+const MAX_IDLE_AUDIO_ELEMENTS = 16;
 
 type PoolEntry = {
+  readonly path: string;
   el: HTMLAudioElement;
   /** Web Audio routing for per-element pan (R5), gain, and EQ. Created lazily. */
   ctx: AudioContext | null;
@@ -50,14 +55,74 @@ type PoolEntry = {
   compressorNode: DynamicsCompressorNode | null;
   makeupNode: GainNode | null;
   sourceNode: MediaElementAudioSourceNode | null;
-  /** The plan path this element is currently serving, null when idle. */
-  activePath: string | null;
 };
 
 export class AudioPreviewManager {
-  private pool = new Map<string, PoolEntry>();
+  /** Only concurrently planned clip occurrences own active elements. */
+  private activeVoices = new Map<string, PoolEntry>();
+  /** At most one parked element per path, insertion order is LRU. */
+  private idleByPath = new Map<string, PoolEntry>();
+  private mediaSnapshot: readonly MediaAsset[] | null = null;
+  private availablePaths = new Set<string>();
   private lastPlayhead: number | null = null;
   private sharedCtx: AudioContext | null = null;
+
+  private disposeIdle(entry: PoolEntry): void {
+    // All callers already paused this element. Remove both native decoder
+    // and graph references; keep the manager's shared AudioContext alive.
+    const nodes: Array<AudioNode | null> = [
+      entry.sourceNode, ...(entry.denoiseNodes ?? []), entry.panner,
+      ...(entry.eqNodes ?? []), entry.compressorNode, entry.makeupNode, entry.gainNode,
+    ];
+    for (const node of nodes) node?.disconnect();
+    entry.el.removeAttribute('src');
+    entry.el.load();
+  }
+
+  private refreshAvailablePaths(media: readonly MediaAsset[], offline: ReadonlySet<string>): void {
+    if (this.mediaSnapshot !== media) {
+      this.mediaSnapshot = media;
+      this.availablePaths = new Set(media.map((asset) => asset.path));
+    }
+    // A relink or removed/offline file must not retain an old idle decoder.
+    for (const [path, entry] of this.idleByPath) {
+      if (this.availablePaths.has(path) && !offline.has(path)) continue;
+      this.idleByPath.delete(path);
+      this.disposeIdle(entry);
+    }
+  }
+
+  private releaseVoice(voiceId: string, entry: PoolEntry, offline: ReadonlySet<string>): void {
+    this.activeVoices.delete(voiceId);
+    entry.el.pause();
+    if (!this.availablePaths.has(entry.path) || offline.has(entry.path) || this.idleByPath.has(entry.path)) {
+      this.disposeIdle(entry);
+      return;
+    }
+    this.idleByPath.set(entry.path, entry);
+    if (this.idleByPath.size > MAX_IDLE_AUDIO_ELEMENTS) {
+      const oldest = this.idleByPath.entries().next();
+      if (!oldest.done) {
+        this.idleByPath.delete(oldest.value[0]);
+        this.disposeIdle(oldest.value[1]);
+      }
+    }
+  }
+
+  private takeElement(path: string): PoolEntry {
+    const parked = this.idleByPath.get(path);
+    if (parked) {
+      this.idleByPath.delete(path);
+      return parked;
+    }
+    const el = document.createElement('audio');
+    el.src = encodeURI(`file:///${path.replace(/\\/g, '/')}`).replace(/#/g, '%23');
+    el.preload = 'auto';
+    return {
+      path, el, ctx: null, panner: null, gainNode: null, eqNodes: null,
+      denoiseNodes: null, compressorNode: null, makeupNode: null, sourceNode: null,
+    };
+  }
 
   private ensurePanner(entry: PoolEntry, pan: number): void {
     // Route the element through a StereoPannerNode once; afterwards its
@@ -215,30 +280,21 @@ export class AudioPreviewManager {
           })
         : [];
 
-    // This pool still supports one voice per source path. Preserve the
-    // existing final-clip choice for overlaps, but reconcile that element
-    // once rather than repeatedly changing its source clock/rate every tick.
-    // Independent simultaneous voices are a separate preview mixing change.
-    const voices = new Map(plan.map((item) => [item.path, item] as const));
-    for (const entry of this.pool.values()) {
-      if (entry.activePath !== null && !voices.has(entry.activePath)) {
-        entry.el.pause();
-        entry.activePath = null;
-      }
+    // Occurrences on different rendered lanes mix independently even if
+    // they share the same physical source; path only controls idle reuse.
+    // Retain a live lease across plan order changes and ordinary ticks.
+    this.refreshAvailablePaths(store.project.media, store.offlinePaths);
+    const voices = new Map(plan.map((item) => [item.voiceId, item] as const));
+    for (const [voiceId, entry] of this.activeVoices) {
+      if (voices.get(voiceId)?.path !== entry.path) this.releaseVoice(voiceId, entry, store.offlinePaths);
     }
 
     for (const item of voices.values()) {
-      let entry = this.pool.get(item.path);
+      let entry = this.activeVoices.get(item.voiceId);
+      const entering = entry === undefined;
       if (!entry) {
-        const el = document.createElement('audio');
-        el.src = encodeURI(`file:///${item.path.replace(/\\/g, '/')}`).replace(/#/g, '%23');
-        el.preload = 'auto';
-        entry = {
-          el, ctx: null, panner: null, gainNode: null, eqNodes: null,
-          denoiseNodes: null,
-          compressorNode: null, makeupNode: null, sourceNode: null, activePath: null,
-        };
-        this.pool.set(item.path, entry);
+        entry = this.takeElement(item.path);
+        this.activeVoices.set(item.voiceId, entry);
       }
       this.connectPanner(entry);
       this.ensurePanner(entry, item.pan);
@@ -247,6 +303,13 @@ export class AudioPreviewManager {
       this.applyDenoise(entry, item.noiseReduction);
 
       const expectedSourceTime = item.sourceTimeSec;
+      // An actual short source may end before a persisted clip span. Don't
+      // restart its element at EOF every tick; a valid earlier seek can
+      // resume this voice normally without affecting another occurrence.
+      if (Number.isFinite(entry.el.duration) && expectedSourceTime >= entry.el.duration) {
+        if (!entry.el.paused) entry.el.pause();
+        continue;
+      }
       const rateChanged = entry.el.playbackRate !== item.sourcePlaybackRate;
       if (rateChanged) {
         try {
@@ -255,18 +318,16 @@ export class AudioPreviewManager {
           // Invalid imported rates may be rejected by a media element.
           // Pause it rather than playing at an unrelated rate.
           entry.el.pause();
-          entry.activePath = null;
           continue;
         }
       }
-      if (entry.activePath !== item.path || entry.el.paused) {
+      if (entering || entry.el.paused) {
         entry.el.currentTime = expectedSourceTime;
         this.applyGain(entry, item.volume);
         void entry.el.play().catch(() => {
           // Autoplay refusal: the user's next explicit Play click re-enters
           // with a gesture and succeeds.
         });
-        entry.activePath = item.path;
         continue;
       }
 
@@ -281,10 +342,9 @@ export class AudioPreviewManager {
   }
 
   stopAll(): void {
-    for (const entry of this.pool.values()) {
-      entry.el.pause();
-      entry.activePath = null;
-    }
+    const { project, offlinePaths } = useTimelineStore.getState();
+    this.refreshAvailablePaths(project.media, offlinePaths);
+    for (const [voiceId, entry] of this.activeVoices) this.releaseVoice(voiceId, entry, offlinePaths);
   }
 
   /** External jump detection: large playhead deltas force a hard resync. */
