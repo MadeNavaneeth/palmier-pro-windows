@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import { drainWrites } from '../services/project-writer';
 import { createEmptyProject, type Project } from '../../shared/types/project';
 import type { HistoryRegistration } from '../../shared/editor/history-sync';
 import type { EditorSync, createEditorSync as CreateEditorSyncType } from '../../renderer/hooks/useEditorSync';
@@ -22,18 +26,20 @@ import { addWindow, createSession, removeWindow, resetSessions, type Session, ty
 import { consumeSessionProjectPathAnnouncement, markSessionDocumentSwitch, recordSessionProjectPath } from '../session-project-path';
 
 type Handler = (event: { sender: { id: number } }, ...args: unknown[]) => unknown;
-const mocks = vi.hoisted(() => ({ handlers: new Map<string, Handler>() }));
+const mocks = vi.hoisted(() => ({ handlers: new Map<string, Handler>(), userData: '' }));
 vi.mock('electron', () => ({
   ipcMain: { handle: (channel: string, handler: Handler) => mocks.handlers.set(channel, handler) },
   BrowserWindow: { fromWebContents: () => null },
+  app: { getPath: () => mocks.userData },
 }));
 vi.mock('../ai/executor', () => ({ ToolExecutor: class {} }));
 const { attachSessionEditorPush, registerEditorSyncHandlers } = await import('./editor-sync');
+const { registerAutosaveHandlers, recoveryFileForSession } = await import('./autosave');
 
 const aPath = '/synthetic/a.vproj', bPath = '/synthetic/b.vproj';
 let session: Session, sync: EditorSync, pulls: number;
 let keepPathTag: string | undefined;
-let witnessMode: 'actual' | 'absent' | 'invalid';
+let witnessMode: 'actual' | 'absent' | 'invalid' | 'failed';
 let holdHistoryReports: boolean;
 const heldHistoryReports: Array<() => void> = [];
 const sentHistoryReports: HistoryRegistration[] = [];
@@ -93,7 +99,9 @@ function acceptedWithoutStaleWrite(expectedPulls = 2): void {
 function mountSync(): EditorSync {
   return createEditorSync({
     controller:local(),
-    pullSessionState:async()=>{ pulls++; const m=main(); return { project:m.data, filePath:m.filePath,
+    pullSessionState:async()=>{ pulls++;
+      if (witnessMode === 'failed') throw new Error('Synthetic authority transport failure');
+      const m=main(); return { project:m.data, filePath:m.filePath,
       documentEpoch:m.documentEpoch, sequence:m.sequence,
       ...(witnessMode === 'absent' ? {} : { mainHistory: witnessMode === 'invalid'
         ? { undo:[1,1], redo:[] } : m.mainHistory }) }; },
@@ -346,6 +354,92 @@ describe('same-document cursor authority preserves only retained main history', 
     return { first, second, discarded, actualRedo };
   }
 
+  // After legacy identity has armed the guard, a later genuinely modern
+  // sibling tag identifies the same path/epoch, but carries no stack witness.
+  async function modernSameDocument(): Promise<void> {
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+    keepPathTag = aPath;
+    const modern = peerCursor();
+    modern.timeline.playheadFrame = 25;
+    await sibling(modern);
+    expect(events.at(-1)).toMatchObject({ source:'renderer', sessionFilePath:aPath, documentEpoch:main().documentEpoch });
+  }
+
+  it('requires a current witness before settling a modern same-document tag with incompatible authored shadows', async () => {
+    await stageDiscardedRedo(true);
+    await modernSameDocument();
+    const expectedLocal = structuredClone(local().getProject());
+    const expectedUndo = local().getHistorySnapshot(), expectedRedo = local().getHistoryRedoSnapshot();
+    const expectedMain = structuredClone(main().data), expectedHistory = main().mainHistory;
+    const localEpoch = local().getHistoryEpoch(), mainEpoch = session.controller.getHistoryEpoch();
+    const reports = sentHistoryReports.length;
+
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(pulls).toBe(2);
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+    expect(local().getProject()).toEqual(expectedLocal);
+    expect(local().getHistorySnapshot()).toEqual(expectedUndo);
+    expect(local().getHistoryRedoSnapshot()).toEqual(expectedRedo);
+    useTimelineStore.getState().undo();
+    expect(local().getHistorySnapshot()).toEqual(expectedUndo);
+    local().addTrack('video','Attempted new author after modern tag');
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(local().getHistoryEpoch()).toBe(localEpoch);
+    expect(session.controller.getHistoryEpoch()).toBe(mainEpoch);
+    expect(main().data).toEqual(expectedMain);
+    expect(main().mainHistory).toEqual(expectedHistory);
+    expect(sentHistoryReports.length).toBe(reports);
+    expect(pushes).toHaveLength(0);
+    expect(pathReports).toHaveLength(0);
+  });
+
+  it('prunes only stale main-only shadows through a witnessed modern same-document tag', async () => {
+    const {first,second,actualRedo} = await stageDiscardedRedo();
+    await modernSameDocument();
+    const expectedMain = structuredClone(main().data), expectedHistory = main().mainHistory;
+    const localEpoch = local().getHistoryEpoch(), mainEpoch = session.controller.getHistoryEpoch();
+    const before = local().getHistorySnapshot();
+    const reports = sentHistoryReports.length;
+
+    await sync.flushPending();
+    acceptedWithoutStaleWrite(2);
+    expect(local().getHistorySnapshot()).toEqual(before.slice(0,2));
+    expect(adoptedIds()).toEqual([first,second]);
+    expect(adoptedRedoIds()).toEqual([]);
+    expect(local().getHistoryEpoch()).toBe(localEpoch);
+    expect(session.controller.getHistoryEpoch()).toBe(mainEpoch);
+    expect(main().data).toEqual(expectedMain);
+    expect(main().mainHistory).toEqual(expectedHistory);
+    expect(sentHistoryReports.length).toBe(reports + 1);
+    expect(invoke('editor:redo',2,actualRedo)).toMatchObject({success:true});
+  });
+
+  it.each([
+    ['modern','absent'], ['modern','failed'], ['legacy','failed'],
+  ] as const)('cannot turn a %s tag with existing shadows into a stale authored retry when witness is %s', async (wire, mode) => {
+    await stageDiscardedRedo(true);
+    if (wire === 'modern') await modernSameDocument();
+    witnessMode = mode;
+    const expectedLocal = structuredClone(local().getProject());
+    const expectedUndo = local().getHistorySnapshot(), expectedRedo = local().getHistoryRedoSnapshot();
+    const expectedMain = structuredClone(main().data), expectedHistory = main().mainHistory;
+    const reports = sentHistoryReports.length;
+
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(pulls).toBe(mode === 'absent' ? 3 : 2);
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+    expect(local().getProject()).toEqual(expectedLocal);
+    expect(local().getHistorySnapshot()).toEqual(expectedUndo);
+    expect(local().getHistoryRedoSnapshot()).toEqual(expectedRedo);
+    local().addTrack('video','Attempted new author without a witness');
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(main().data).toEqual(expectedMain);
+    expect(main().mainHistory).toEqual(expectedHistory);
+    expect(sentHistoryReports.length).toBe(reports);
+    expect(pushes).toHaveLength(0);
+    expect(pathReports).toHaveLength(0);
+  });
+
   it('prunes only the discarded main-only shadow when a delayed report leaves a different real redo', async () => {
     const {first,second,actualRedo} = await stageDiscardedRedo();
     const expectedProject = structuredClone(main().data);
@@ -395,6 +489,121 @@ describe('same-document cursor authority preserves only retained main history', 
     expect(sentHistoryReports.length).toBe(reports);
     expect(pushes).toHaveLength(0);
     expect(pathReports).toHaveLength(0);
+  });
+
+  it('preserves the latest retained-only branch as a separate unsaved recovery across reload of the same live session', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-hard-branch-'));
+    mocks.userData = dir;
+    registerAutosaveHandlers();
+    let releaseFirst!: () => void;
+    const heldFirst = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const checkpointWrites: Promise<unknown>[] = [];
+    let firstWrite: Promise<unknown> | undefined;
+    const autosave = vi.fn((...args: unknown[]) => {
+      const write = Promise.resolve(invoke('project:autosave', 1, ...args));
+      if (typeof args[3] === 'string') {
+        checkpointWrites.push(write);
+        if (!firstWrite) {
+          firstWrite = write;
+          return write.then(async result => { await heldFirst; return result; });
+        }
+      }
+      return write;
+    });
+    vi.stubGlobal('window', { palmier: { project: {
+      autosave,
+      recoveryClear: (id?: string) => invoke('project:recovery-clear', 1, id),
+    } } });
+    try {
+      await stageDiscardedRedo(true);
+      await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+      expect(firstWrite).toBeDefined();
+      expect(useProjectStore.getState().undoRefusal).toMatch(/keep this window open/i);
+      expect(await firstWrite).toMatchObject({success:true});
+      // Main's first atomic write really finished, but its acknowledgement is
+      // held until after a later local edit. It cannot certify newer bytes.
+      local().addTrack('video','Retained only after hard conflict');
+      const latestLocal = structuredClone(local().getProject());
+      expect(main().data.timeline.tracks.some(t=>t.name==='Retained only after hard conflict')).toBe(false);
+      expect(useProjectStore.getState().undoRefusal).toMatch(/keep this window open/i);
+      releaseFirst();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(checkpointWrites.length).toBeGreaterThanOrEqual(2);
+      expect(await checkpointWrites.at(-1)).toMatchObject({success:true});
+      await vi.waitFor(() => expect(useProjectStore.getState().undoRefusal).toContain('separate local recovery copy is saved'));
+      const saves = autosave.mock.calls;
+      expect(saves.length).toBeGreaterThanOrEqual(2);
+      expect(saves.every(call=>call[1]===null && typeof call[3]==='string')).toBe(true);
+      expect(new Set(saves.map(call=>call[3])).size).toBe(1);
+
+      sync.dispose();
+      const liveSessionId = session.id;
+      await reloadRendererModules();
+      sync = mountSync();
+      await sync.ready;
+      expect(session.id).toBe(liveSessionId);
+      expect(local().getProject().timeline.tracks.some(t=>t.name==='Retained only after hard conflict')).toBe(false);
+      type Found = { hasRecovery: true; recoveryId: string; snapshot: { savedAt:string; projectName:string; projectFilePath:string|null; data:string } };
+      const found = await invoke('project:recovery-check',1) as Found;
+      expect(found).toMatchObject({hasRecovery:true,snapshot:{projectFilePath:null}});
+      expect(found.recoveryId).not.toBe(liveSessionId);
+      expect(JSON.parse(found.snapshot.data)).toEqual(latestLocal);
+      const checkpointPath = recoveryFileForSession(path.join(dir,'recovery'),found.recoveryId);
+      const preserved = await fs.readFile(checkpointPath,'utf8');
+
+      // A fresh renderer can keep working/saving its accepted mirror without
+      // clobbering or clearing the separate unsaved checkpoint.
+      expect(await invoke('project:autosave',1,'Main A',aPath,local().serialize())).toMatchObject({success:true});
+      expect(await invoke('project:recovery-clear',1)).toMatchObject({success:true});
+      expect(await fs.readFile(checkpointPath,'utf8')).toBe(preserved);
+      expect(await invoke('project:recovery-check',1)).toMatchObject({hasRecovery:true,recoveryId:found.recoveryId});
+
+      // Restoration remains explicit and is an unsaved project, never a
+      // silent overwrite of the original on-disk path.
+      const { restoreRecoverySnapshot } = await import('../../renderer/hooks/useRecovery');
+      expect(await restoreRecoverySnapshot(found)).toBe('restored');
+      expect(local().getProject().timeline.tracks.some(t=>t.name==='Retained only after hard conflict')).toBe(true);
+      expect(useProjectStore.getState()).toMatchObject({ filePath:null, hasUnsavedChanges:true });
+      expect(await invoke('project:recovery-check',1)).toEqual({hasRecovery:false});
+    } finally {
+      releaseFirst();
+      sync.dispose();
+      await drainWrites();
+      vi.unstubAllGlobals();
+      mocks.userData='';
+      await fs.rm(dir,{recursive:true,force:true});
+    }
+  });
+
+  it('does not advise reloading while the real separate checkpoint write fails', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-hard-branch-fail-'));
+    mocks.userData = dir;
+    registerAutosaveHandlers();
+    // A file in place of the expected recovery directory makes the real
+    // writer fail; don't pretend that local work is durably recoverable.
+    await fs.writeFile(path.join(dir,'recovery'),'not a directory');
+    let preserving: Promise<unknown> | undefined;
+    vi.stubGlobal('window',{palmier:{project:{autosave:(...args:unknown[])=>{
+      preserving=Promise.resolve(invoke('project:autosave',1,...args));
+      return preserving;
+    }}}});
+    try {
+      await stageDiscardedRedo(true);
+      const expectedLocal = structuredClone(local().getProject());
+      await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+      expect(preserving).toBeDefined();
+      expect(await preserving).toMatchObject({success:false});
+      await vi.waitFor(()=>expect(useProjectStore.getState().undoRefusal).toMatch(/do not reload yet/i));
+      expect(local().getProject()).toEqual(expectedLocal);
+      expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+      expect(await invoke('project:recovery-check',1)).toEqual({hasRecovery:false});
+    } finally {
+      sync.dispose();
+      await drainWrites();
+      vi.unstubAllGlobals();
+      mocks.userData='';
+      await fs.rm(dir,{recursive:true,force:true});
+    }
   });
 
   it('does not erase retained local work when an already-open picker returns after hard history failure', async () => {
@@ -532,7 +741,7 @@ describe('same-document cursor authority preserves only retained main history', 
     await sync.flushPending();
   });
 
-  it('preserves a compatible local authored prefix through a witnessed real undo and redo', async () => {
+  it.each(['legacy','modern'] as const)('preserves a compatible local authored prefix through a witnessed real undo and redo (%s)', async wire => {
     await settleInitialCursor();
     local().addTrack('video','Local author before main');
     await sync.flushPending();
@@ -544,6 +753,7 @@ describe('same-document cursor authority preserves only retained main history', 
     expect(invoke('editor:undo',2,second)).toMatchObject({success:true});
     await vi.advanceTimersByTimeAsync(30);
     await sibling(peerCursor());
+    if (wire === 'modern') await modernSameDocument();
     const localEpoch = local().getHistoryEpoch(), mainEpoch = session.controller.getHistoryEpoch();
     await sync.flushPending();
     acceptedWithoutStaleWrite();

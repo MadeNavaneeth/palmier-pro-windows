@@ -29,6 +29,7 @@
 import { useProjectStore, type DroppedSyncConflict } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
 import { useActiveLocale, useTranslation } from '../lib/localization';
+import { hasHardMainHistoryFailure, hardMainHistoryRecoveryNotice } from '../store/main-history-authority';
 import type { SlipRefusal } from '../../shared/editor/slip';
 import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
 import { resolveMessageLocale } from '../../shared/localization/localization';
@@ -85,7 +86,7 @@ export function droppedSyncNotice(conflict: DroppedSyncConflict): string | null 
  * operation returned nothing, and a second wording here could tell the user
  * something different from what the agent surface says.
  */
-export function DroppedSyncNotice() {
+export function DroppedSyncNotice({ hardRecoveryOnly = false }: { hardRecoveryOnly?: boolean } = {}) {
   const t = useTranslation();
   const activeLocale = useActiveLocale();
   const conflict = useProjectStore((state) => state.droppedSync);
@@ -97,6 +98,27 @@ export function DroppedSyncNotice() {
   const slipRefusal = useTimelineStore((state) => state.slipRefusal);
   const clearSlipRefusal = useTimelineStore((state) => state.clearSlipRefusal);
   const slipKey = slipRefusal ? slipRefusalKeys[slipRefusal.reason] : null;
+  const controller = useTimelineStore((state) => state.controller);
+  // Detached editing windows have no RecoveryPrompt. Their own retained
+  // branch needs an explicit, persistent warning while the write is pending
+  // or failed; no unrelated conflict notices are added to their panel.
+  if (hardRecoveryOnly) {
+    if (!hasHardMainHistoryFailure(controller)) return null;
+    return (
+      <div
+        role="status"
+        className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-[380px] max-w-[calc(100vw-2rem)] flex-col gap-2"
+      >
+        <p
+          data-hard-history-recovery-notice
+          lang="en"
+          className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300"
+        >
+          {hardMainHistoryRecoveryNotice(controller, true)}
+        </p>
+      </div>
+    );
+  }
   const notice = conflict ? droppedSyncNotice(conflict) : null;
   if (!notice && !undoRefusal && !rippleRefusal && !slipKey) return null;
   return (

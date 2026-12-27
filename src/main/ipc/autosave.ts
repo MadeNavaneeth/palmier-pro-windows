@@ -28,6 +28,7 @@
 import { ipcMain, app } from 'electron';
 import path from 'path';
 import fs from 'fs/promises';
+import { createHash } from 'crypto';
 import {
   PROCESS_START_MS,
   isAtomicWriteTempName,
@@ -37,6 +38,7 @@ import {
   NO_SESSION_ERROR,
   getSessionForSender,
   listSessions,
+  type Session,
 } from '../sessions';
 
 export interface RecoverySnapshot {
@@ -68,6 +70,37 @@ const MAX_RECOVERY_NAME_LENGTH = 512;
 const MAX_RECOVERY_PATH_LENGTH = 4096;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]+$/;
 const RECOVERY_FILE_RE = /^([A-Za-z0-9_-]+)\.json$/;
+
+// A hard history failure may hold work absent from the live main mirror.
+// This separate recovery identity is scoped to a real session/window, not
+// a renderer-supplied path. The random controller token is bounded before
+// hashing. A fresh controller uses a new token; ordinary autosaves use none.
+const CHECKPOINT_TOKEN_RE = /^[A-Za-z0-9_-]{21}$/;
+const CHECKPOINT_ID_RE = /^preserved-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-([1-9][0-9]*)-([0-9a-f]{64})$/i;
+const checkpointSlots = new WeakMap<Session, Map<number, Set<string>>>();
+
+function checkpointPrefix(sessionId: string, senderId: number): string {
+  return `preserved-${sessionId}-${senderId}-`;
+}
+function checkpointId(session: Session, senderId: number, token: string): string {
+  return checkpointPrefix(session.id, senderId) + createHash('sha256').update(token).digest('hex');
+}
+function checkpointOwner(recoveryId: string): { sessionId: string; senderId: number } | undefined {
+  const match = CHECKPOINT_ID_RE.exec(recoveryId);
+  if (!match) return;
+  const senderId = Number(match[2]);
+  if (!Number.isSafeInteger(senderId)) return;
+  return { sessionId: match[1]!.toLowerCase(), senderId };
+}
+function reserveCheckpoint(session: Session, senderId: number, recoveryId: string): boolean {
+  let windows = checkpointSlots.get(session);
+  if (!windows) checkpointSlots.set(session, windows = new Map());
+  let slots = windows.get(senderId);
+  if (!slots) windows.set(senderId, slots = new Set());
+  if (!slots.has(recoveryId) && slots.size >= MAX_ORPHAN_RECOVERY_FILES) return false;
+  slots.add(recoveryId);
+  return true;
+}
 
 // Clear and autosave must be ordered per session. Without this small queue,
 // a clean-save clear can finish after a later autosave request and delete the
@@ -289,6 +322,7 @@ export async function inspectRecoveryDirectory(
   dir: string,
   activeSessionIds: Iterable<string>,
   isSessionLive: (recoveryId: string) => boolean = (() => false),
+  recoveryPriority: (recoveryId: string) => number = (() => 0),
 ): Promise<RecoveryDiscovery> {
   const initialActive = new Set(
     [...activeSessionIds].map((recoveryId) => recoveryIdKey(recoveryId)),
@@ -338,7 +372,8 @@ export async function inspectRecoveryDirectory(
     candidates.push({ recoveryId, snapshot });
   }
 
-  candidates.sort(compareCandidates);
+  candidates.sort((left, right) => recoveryPriority(right.recoveryId)
+    - recoveryPriority(left.recoveryId) || compareCandidates(left, right));
   const retained = candidates.slice(0, MAX_ORPHAN_RECOVERY_FILES);
   const overflow = candidates.slice(MAX_ORPHAN_RECOVERY_FILES);
   await Promise.all(
@@ -367,13 +402,36 @@ function hasLiveSession(recoveryId: string): boolean {
   return listSessions().some((session) => recoveryIdKey(session.id) === key);
 }
 
+/** A live branch copy is recoverable by its own reloaded window, never a
+ * different live session. A closed detached window's copy can be offered
+ * to its surviving workspace; after process restart it is an orphan. */
+function protectedRecovery(recoveryId: string, requester: Session, senderId: number): boolean {
+  if (hasLiveSession(recoveryId)) return true;
+  const owner = checkpointOwner(recoveryId);
+  if (!owner) return false;
+  const live = listSessions().find(session => session.id.toLowerCase() === owner.sessionId);
+  if (!live) return false;
+  if (live.id !== requester.id) return true;
+  if (owner.senderId === senderId) return false;
+  const window = live.windows.get(owner.senderId);
+  return window !== undefined && !window.isDestroyed();
+}
+
 export function registerAutosaveHandlers(): void {
   // Renderer pushes a debounced snapshot of the current project.
   ipcMain.handle(
     'project:autosave',
-    async (event, projectName: unknown, projectFilePath: unknown, data: unknown) => {
+    async (event, projectName: unknown, projectFilePath: unknown, data: unknown, checkpointToken?: unknown) => {
       const session = getSessionForSender(event.sender);
       if (!session) return { success: false, error: NO_SESSION_ERROR };
+      let recoveryId = session.id;
+      if (checkpointToken !== undefined) {
+        if (typeof checkpointToken !== 'string' || !CHECKPOINT_TOKEN_RE.test(checkpointToken)
+          || projectFilePath !== null || !Number.isSafeInteger(event.sender.id) || event.sender.id < 1) {
+          return { success: false, error: 'Invalid local recovery checkpoint.' };
+        }
+        recoveryId = checkpointId(session, event.sender.id, checkpointToken);
+      }
       if (
         typeof projectName !== 'string'
         || projectName.length > MAX_RECOVERY_NAME_LENGTH
@@ -400,17 +458,33 @@ export function registerAutosaveHandlers(): void {
         const snapshot: RecoverySnapshot = {
           savedAt: new Date().toISOString(),
           projectFilePath: projectFilePath as string | null,
-          projectName,
+          projectName: checkpointToken === undefined ? projectName
+            : projectName.slice(0, MAX_RECOVERY_NAME_LENGTH - ' (local recovery)'.length) + ' (local recovery)',
           data,
         };
-        // Serialized through the shared write coordinator: a debounced
-        // autosave burst can no longer collide with itself on one temp file,
-        // and each snapshot lands whole (upstream #337 / #422).
-        const filePath = recoveryFileForSession(recoveryDir(), session.id);
-        await enqueueRecoveryOperation(
-          session.id,
-          () => writeProjectFile(filePath, JSON.stringify(snapshot)),
-        );
+        const serialized = JSON.stringify(snapshot);
+        if (checkpointToken !== undefined) {
+          // Discovery reads bounded regular files. A successful checkpoint
+          // must actually be readable, including JSON escaping/UTF-8 bytes.
+          if (Buffer.byteLength(serialized, 'utf8') > MAX_RECOVERY_FILE_BYTES
+            || !reserveCheckpoint(session, event.sender.id, recoveryId)) {
+            return { success: false, error: 'Local recovery checkpoint is too large or the recovery limit was reached.' };
+          }
+        }
+        // Serialized through the shared write coordinator: each snapshot
+        // lands whole. A hard-conflict checkpoint uses a separate file and
+        // cannot be replaced or cleared by the live session's autosave.
+        const filePath = recoveryFileForSession(recoveryDir(), recoveryId);
+        await enqueueRecoveryOperation(recoveryId, async () => {
+          if (checkpointToken !== undefined) {
+            // Discovery rejects redirected recovery directories. Do not
+            // acknowledge a new checkpoint in a directory it cannot offer.
+            const dir = recoveryDir();
+            await fs.mkdir(dir, { recursive: true });
+            if (!(await fs.lstat(dir)).isDirectory()) throw new Error('Invalid recovery directory.');
+          }
+          await writeProjectFile(filePath, serialized);
+        });
         return { success: true, savedAt: snapshot.savedAt };
       } catch (err: unknown) {
         return { success: false, error: errorMessage(err) };
@@ -422,12 +496,25 @@ export function registerAutosaveHandlers(): void {
   // still belong to a live session, but the candidate may belong to a session
   // that existed in an earlier process.
   ipcMain.handle('project:recovery-check', async (event) => {
-    if (!getSessionForSender(event.sender)) return { hasRecovery: false };
+    const session = getSessionForSender(event.sender);
+    if (!session) return { hasRecovery: false };
     try {
+      // A reload retains the same WebContents id. Wait for already queued
+      // checkpoint writes from its old renderer before selecting recovery.
+      const prefix = recoveryIdKey(checkpointPrefix(session.id, event.sender.id));
+      await Promise.all([...recoveryOperations].filter(([id]) => id.startsWith(prefix))
+        .map(([, pending]) => pending));
+      const protectedForSender = (id: string) => protectedRecovery(id, session, event.sender.id);
       const discovery = await inspectRecoveryDirectory(
         recoveryDir(),
-        listSessions().map((session) => session.id),
-        hasLiveSession,
+        listSessions().map((live) => live.id),
+        protectedForSender,
+        id => {
+          const owner = checkpointOwner(id);
+          return owner?.sessionId === session.id.toLowerCase()
+            ? owner.senderId === event.sender.id ? 2 : 1
+            : 0;
+        },
       );
       const candidate = discovery.candidate;
       if (!candidate) return { hasRecovery: false };
@@ -452,7 +539,7 @@ export function registerAutosaveHandlers(): void {
     }
     const targetId = recoveryId ?? session.id;
     const ownFile = recoveryIdKey(targetId) === recoveryIdKey(session.id);
-    if (!ownFile && hasLiveSession(targetId)) {
+    if (!ownFile && protectedRecovery(targetId, session, event.sender.id)) {
       return { success: false, error: 'That recovery belongs to a live session.' };
     }
     try {
@@ -461,12 +548,16 @@ export function registerAutosaveHandlers(): void {
         // The session may have been created while this clear waited behind an
         // earlier autosave. Never remove a file that became live in the
         // meantime.
-        if (!ownFile && hasLiveSession(targetId)) return false;
+        if (!ownFile && protectedRecovery(targetId, session, event.sender.id)) return false;
         await fs.rm(filePath, { force: true });
         return true;
       });
       if (!cleared) {
         return { success: false, error: 'That recovery belongs to a live session.' };
+      }
+      const owner = checkpointOwner(targetId);
+      if (owner?.sessionId === session.id.toLowerCase()) {
+        checkpointSlots.get(session)?.get(owner.senderId)?.delete(recoveryIdKey(targetId));
       }
       return { success: true };
     } catch (err: unknown) {
