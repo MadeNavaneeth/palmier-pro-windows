@@ -215,7 +215,7 @@ import {
 import { createEmptyProject } from '../../shared/types/project';
 import type { Clip, MediaAsset, ProjectSettings } from '../../shared/types/project';
 import type { ExportEventSink, ExportOptions } from '../media/exporter';
-import { EditorController } from '../../shared/editor/controller';
+import { carriesAuthoredChange, EditorController } from '../../shared/editor/controller';
 import { markSessionDocumentSwitch, sessionDocumentEpochOf } from '../session-project-path';
 import { sessionForController } from '../sessions';
 
@@ -2296,8 +2296,12 @@ export class ToolExecutor {
         const asset = this.editor.getMedia().find((m) => m.id === clip.assetId);
         if (!asset) return { success: false, error: 'Source media for clip not found.' };
 
+        const detectionStale = this.captureSilenceDetectionGuard();
         try {
           const ranges = await detectSilenceForFile(asset.path, config);
+          if (detectionStale()) {
+            return { success: false, error: 'The timeline changed while silence was being analyzed; no cuts were applied. Run remove_silence again.' };
+          }
           if (ranges.length === 0) {
             return { success: true, data: { removed: 0, message: 'No silence detected above threshold.' } };
           }
@@ -4715,6 +4719,19 @@ export class ToolExecutor {
     };
   }
 
+  /** Source times from awaited detection must not be cut into another edit or scope. */
+  private captureSilenceDetectionGuard(): () => boolean {
+    const project = this.editor.getProject();
+    const scope = this.editor.getActiveTimelineId();
+    const historyEpoch = this.editor.getHistoryEpoch();
+    const documentEpoch = this.currentDocumentEpoch();
+    return () =>
+      this.editor.getActiveTimelineId() !== scope
+      || this.editor.getHistoryEpoch() !== historyEpoch
+      || this.currentDocumentEpoch() !== documentEpoch
+      || carriesAuthoredChange(project, this.editor.getProject());
+  }
+
   private async removeSilenceScoped(clipIds: string[], config: SilenceConfig): Promise<ToolResult> {
     let resolution: SilenceScopeResolution;
     try {
@@ -4737,6 +4754,7 @@ export class ToolExecutor {
     scopeLabel: string,
     clipIds?: string[],
   ): Promise<ToolResult> {
+    const detectionStale = this.captureSilenceDetectionGuard();
     const fps = this.editor.getProject().settings.fps;
     const initialClipsById = new Map(this.editor.getClips().map((clip) => [clip.id, clip]));
     const mediaById = new Map(this.editor.getMedia().map((asset) => [asset.id, asset]));
@@ -4766,6 +4784,12 @@ export class ToolExecutor {
         }
         sourceRangesByClip.set(clipId, detectedByPath.get(asset.path)!);
       }
+    }
+
+    // Refuse before the first mutation, not mid-sweep: our own synchronous
+    // ripples legitimately change the project after all detection has settled.
+    if (detectionStale()) {
+      return { success: false, error: 'The timeline changed while silence was being analyzed; no cuts were applied. Run remove_silence again.' };
     }
 
     let sections = 0;
