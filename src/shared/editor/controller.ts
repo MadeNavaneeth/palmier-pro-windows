@@ -17,7 +17,7 @@ import type {
 } from '../types/project';
 import { MAX_CANVAS_EDGE } from '../project/aspect-ratio';
 import { createEmptyProject } from '../types/project';
-import { clampFrame, asValidFrame } from '../utils/safe-number';
+import { clampFrame, asValidFrame, MAX_FRAME } from '../utils/safe-number';
 import {
   CommandHistory,
   AddClipCommand,
@@ -2370,17 +2370,30 @@ export class EditorController {  private project: Project;
     if (!clip) return;
 
     const targetFrame = clampFrame(newStartFrame);
-    const delta = targetFrame - clip.startFrame;
     const linkedIds = new Set(this.expandLinkedClipIds([clipId]));
     if (!this.canEditClipIds(linkedIds)) return;
     if (newTrackId && this.scopedTimeline().tracks.find((track) => track.id === newTrackId)?.locked) {
       return;
     }
-    const clips = this.scopedTimeline().clips.map((candidate) => {
+    const timelineClips = this.scopedTimeline().clips;
+    let minDelta = -MAX_FRAME;
+    let maxDelta = MAX_FRAME;
+    for (const candidate of timelineClips) {
+      if (!linkedIds.has(candidate.id)) continue;
+      // A malformed persisted start cannot supply a safe shared offset.
+      if (!Number.isInteger(candidate.startFrame) || candidate.startFrame < 0 || candidate.startFrame > MAX_FRAME) return;
+      minDelta = Math.max(minDelta, -candidate.startFrame);
+      maxDelta = Math.min(maxDelta, MAX_FRAME - candidate.startFrame);
+    }
+    // Clamp the displacement once for the group: individually clamping
+    // linked clips at a boundary breaks asymmetric J/L-cut A/V offsets.
+    const delta = Math.min(maxDelta, Math.max(minDelta, targetFrame - clip.startFrame));
+    if (delta === 0 && (!newTrackId || newTrackId === clip.trackId)) return;
+    const clips = timelineClips.map((candidate) => {
       if (!linkedIds.has(candidate.id)) return candidate;
       return {
         ...candidate,
-        startFrame: clampFrame(candidate.startFrame + delta),
+        startFrame: candidate.startFrame + delta,
         trackId: candidate.id === clipId && newTrackId ? newTrackId : candidate.trackId,
       };
     });
