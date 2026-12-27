@@ -1446,6 +1446,250 @@ function sequenceSpineBody(sequenceTag: string): string | null {
   return gap.slice(gap.indexOf('>') + 1, -close.length);
 }
 
+/**
+ * The frozen GPL Palmier writer puts its entire timeline under one named
+ * zero-origin gap, not the flat Windows spine. Such a gap has no independent
+ * time origin to compose. Never peel the first gap of an ordinary storyline:
+ * its siblings, source origin, and anchored edits may have different clocks.
+ * Keep the new path bounded before passing its children to the existing
+ * placement logic (which synthesizes every positive lane up to the maximum).
+ */
+const MAX_WRAPPED_TIMELINE_LANE = 512;
+interface RootStoryBlock { kind: string; tag: string }
+type RootTimelineGapBody = { stories: RootStoryBlock[] } | { reason: string };
+type RootSpineInput = { stories: RootStoryBlock[] } | { body: string };
+
+/**
+ * Read complete direct blocks for the newly recognized root-gap path.
+ * Unlike the old flat scanner, quoted '>' cannot break a tag, and closing
+ * names must match the stack. Comments/CDATA are never story elements.
+ */
+function rootGapChildBlocks(block: string): RootStoryBlock[] | null {
+  const token = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[[\s\S]*?\]\]>|<(\/?)([A-Za-z][\w:.-]*)(?:[^>"']|"[^"]*"|'[^']*')*?(\/?)>/g;
+  const stack: string[] = [];
+  const children: RootStoryBlock[] = [];
+  let seenRoot = false;
+  let from = -1;
+  let lastEnd = 0;
+  let match: RegExpExecArray | null;
+  while ((match = token.exec(block)) !== null) {
+    const between = block.slice(lastEnd, match.index);
+    if (between.includes('<') || (stack.length === 0 && between.trim())) return null;
+    lastEnd = token.lastIndex;
+    const [, closing, name, selfClosing] = match;
+    if (name === undefined) continue;
+    if (closing) {
+      if (selfClosing || stack.pop() !== name) return null;
+      if (stack.length === 1 && from >= 0) {
+        children.push({ kind: name, tag: block.slice(from, lastEnd) });
+        from = -1;
+      }
+    } else if (stack.length === 0) {
+      if (seenRoot) return null;
+      seenRoot = true;
+      if (!selfClosing) stack.push(name);
+    } else {
+      if (stack.length === 1) {
+        if (selfClosing) children.push({ kind: name, tag: match[0] });
+        else from = match.index;
+      }
+      if (!selfClosing) stack.push(name);
+    }
+  }
+  return seenRoot && stack.length === 0 && !block.slice(lastEnd).trim() ? children : null;
+}
+
+/** The frozen writer uses exact unprefixed names and double-quoted attributes.
+ * Compare required fields against the legacy attribute reader as well, so a
+ * misleading suffix attribute cannot validate one value and place another. */
+function wrappedOpeningTag(block: string): { kind: string; text: string; fields: Map<string, string> } | null {
+  const match = /^<([A-Za-z][\w:.-]*)((?:\s+[A-Za-z_][\w:.-]*="[^"]*")*)\s*\/?>/.exec(block);
+  if (!match) return null;
+  const fields = new Map<string, string>();
+  for (const entry of match[2].matchAll(/\s+([A-Za-z_][\w:.-]*)="([^"]*)"/g)) {
+    if (fields.has(entry[1])) return null;
+    fields.set(entry[1], entry[2]);
+  }
+  return { kind: match[1], text: match[0], fields };
+}
+
+function exactWrappedFields(
+  block: string,
+  fields: ReadonlyMap<string, string>,
+  required: readonly string[],
+): boolean {
+  return required.every((name) => fields.has(name) && fields.get(name) === attr(block, name));
+}
+
+function rootTimelineGapBody(
+  gap: string,
+  fps: number | null,
+  assetByRef: ReadonlyMap<string, ImportedAsset>,
+): RootTimelineGapBody {
+  const closeGap = '</gap>';
+  if (!fps || !gap.endsWith(closeGap)) return { reason: 'the gap has no usable frame rate or closing tag' };
+  const opening = wrappedOpeningTag(gap);
+  if (!opening || opening.kind !== 'gap' || opening.fields.get('name') !== 'Timeline'
+    || !exactWrappedFields(opening.text, opening.fields, ['name', 'offset', 'start', 'duration'])) {
+    return { reason: 'only the Palmier Timeline gap with exact timing attributes is supported' };
+  }
+  const readTime = (fields: ReadonlyMap<string, string>, name: string): number | null => {
+    const raw = fields.get(name);
+    return raw?.trim() ? parseFcpxmlTime(raw) : null;
+  };
+  if (readTime(opening.fields, 'offset') !== 0 || readTime(opening.fields, 'start') !== 0) {
+    return { reason: 'the gap must have explicit zero offset and zero start' };
+  }
+  const seconds = readTime(opening.fields, 'duration');
+  const end = seconds === null ? null : asValidFrame(Math.round(seconds * fps));
+  if (end === null || end <= 0) return { reason: 'the gap has no usable duration' };
+  const body = gap.slice(opening.text.length, -closeGap.length);
+  const children = rootGapChildBlocks(gap);
+  if (!children) return { reason: 'the gap contains malformed nested XML' };
+  const storyKinds = new Set(['asset-clip', 'video', 'title', 'ref-clip']);
+  let consumed = 0;
+  for (const child of children) {
+    const index = body.indexOf(child.tag, consumed);
+    if (index < 0 || body.slice(consumed, index).trim()) return { reason: 'the gap contains unrecognized content' };
+    consumed = index + child.tag.length;
+    // The upstream gap contains flat story nodes only, never another gap,
+    // nested storyline, or an anchored story inside one of these children.
+    const header = wrappedOpeningTag(child.tag);
+    if (!header || header.kind !== child.kind || !storyKinds.has(child.kind)
+      || /<(?:asset-clip|video|title|ref-clip|gap|spine)\b/.test(child.tag.slice(header.text.length))) {
+      return { reason: 'its children must be flat asset-clip, video, title or ref-clip story nodes' };
+    }
+    if (!exactWrappedFields(child.tag, header.fields, ['name', 'ref', 'lane', 'offset', 'duration', 'start'])) {
+      return { reason: 'a story has missing or ambiguous timing, lane, name or reference attributes' };
+    }
+    const lane = Number(header.fields.get('lane'));
+    const offset = readTime(header.fields, 'offset');
+    const span = readTime(header.fields, 'duration');
+    const start = readTime(header.fields, 'start');
+    const at = offset === null ? null : asValidFrame(Math.round(offset * fps));
+    const duration = span === null ? null : asValidFrame(Math.round(span * fps));
+    // There is no existing track-count cap; this is a defensive ceiling
+    // for the newly admitted path because the flat materializer allocates
+    // EVERY positive lane through the largest one, even when unused.
+    if (!Number.isInteger(lane) || lane === 0 || Math.abs(lane) > MAX_WRAPPED_TIMELINE_LANE) {
+      return { reason: 'wrapped story lanes must be nonzero integers with magnitude at most ' + MAX_WRAPPED_TIMELINE_LANE };
+    }
+    // The frozen producer's visual tracks use positive lanes, and audio
+    // tracks use negative lanes. Its one-sided A/V sources use ref-clip,
+    // which the existing compound materializer can place on either sign.
+    const ref = sanitizeXmlName(header.fields.get('ref'))?.value;
+    const asset = ref === undefined ? undefined : assetByRef.get(ref);
+    const wantsAudioLane = child.kind === 'asset-clip' && asset
+      ? asset.hasAudio && !asset.hasVideo
+      : undefined;
+    if (((child.kind === 'title' || child.kind === 'video') && lane < 0)
+      || (child.kind === 'video' && asset?.hasAudio && !asset.hasVideo)
+      || (wantsAudioLane !== undefined && wantsAudioLane !== (lane < 0))) {
+      return { reason: 'a story has a lane sign inconsistent with its media type' };
+    }
+    const srcEnable = child.kind === 'ref-clip' ? header.fields.get('srcEnable') : undefined;
+    if (srcEnable !== undefined
+      && (srcEnable !== 'audio' && srcEnable !== 'video' && srcEnable !== 'all'
+        || srcEnable === 'audio' && lane > 0 || srcEnable === 'video' && lane < 0)) {
+      return { reason: 'a ref-clip has an unsupported source-enable value or inconsistent lane sign' };
+    }
+    if (offset === null || offset < 0 || at === null
+      || duration === null || duration <= 0 || at + duration > end
+      || start === null || start < 0 || asValidFrame(Math.round(start * fps)) === null) {
+      return { reason: 'a story has invalid frame timing or is outside the gap duration' };
+    }
+  }
+  return body.slice(consumed).trim() ? { reason: 'the gap contains unrecognized content' } : { stories: children };
+}
+
+/** Preserve the old flat-spine parser when no root gap is involved. With a
+ * gap, consume complete direct blocks, rather than re-scanning even validated
+ * tags with the old root regex. Noncanonical gap subtrees never leak clips. */
+function rootSpineInput(
+  spine: string,
+  fps: number | null,
+  unsupported: string[],
+  assetByRef: ReadonlyMap<string, ImportedAsset>,
+  forceComplete: boolean,
+): RootSpineInput {
+  const legacy = spine.slice(spine.indexOf('>') + 1);
+  if (!forceComplete && !/<gap\b/.test(legacy)) return { body: legacy };
+  if (!spine) return { stories: [] };
+  const children = rootGapChildBlocks(spine);
+  if (!children) {
+    unsupported.push('Root spine containing a gap has malformed XML; its clips are not imported.');
+    return { stories: [] };
+  }
+  if (!children.some((child) => child.kind === 'gap')) {
+    return forceComplete ? { stories: children } : { body: legacy };
+  }
+  let reason = 'it is not the sole zero-origin Palmier Timeline gap';
+  if (children.length === 1 && children[0].kind === 'gap'
+    && legacy.slice(0, -'</spine>'.length).trim() === children[0].tag) {
+    const result = rootTimelineGapBody(children[0].tag, fps, assetByRef);
+    if ('stories' in result) {
+      for (const story of result.stories) {
+        if (story.kind !== 'ref-clip') continue;
+        const srcEnable = wrappedOpeningTag(story.tag)?.fields.get('srcEnable');
+        if (srcEnable !== undefined) {
+          unsupported.push('Wrapped ref-clip source-enable selection ("' + srcEnable
+            + '") is not independently imported; its compound lane is retained.');
+        }
+      }
+      return result;
+    }
+    reason = result.reason;
+  }
+  return { stories: children.filter((child) => {
+    if (child.kind !== 'gap') return true;
+    // Empty gaps encode spacing implicitly. Noncanonical occupied gaps
+    // are not flattened because their connected elements need a clock map.
+    if ((rootGapChildBlocks(child.tag)?.length ?? 0) > 0) {
+      unsupported.push('Connected clips inside a noncanonical spine gap are not imported; ' + reason + '.');
+    }
+    return false;
+  }) };
+}
+
+/**
+ * Comments, CDATA and processing instructions can contain text that looks
+ * like a whole <project> or <spine>. Mask only for structural project
+ * selection, preserving UTF-16 indices so the selected original XML is
+ * still read (including its title/style text).
+ */
+function gapAwareRootSpine(
+  xml: string,
+  legacyProject: string | undefined,
+  unsupported: string[],
+): { spine: string } | null {
+  if (!/<gap\b/.test(xml)) return null;
+  const masked = xml.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>/g,
+    (opaque) => opaque.replace(/[^\r\n]/g, ' '));
+  const candidates = [...masked.matchAll(tagBlockPattern('project', 'g'))].reverse();
+  const chosen = candidates.find((match) => /^<project(?=\s|>)/.test(match[0])
+    && /<spine(?=\s|\/?>)/.test(match[0]));
+  const refuse = (reason = 'no unambiguous direct spine'): { spine: string } => {
+    unsupported.push('Root project containing an apparent gap has ' + reason + '; its clips are not imported.');
+    return { spine: '' };
+  };
+  if (!chosen || chosen.index === undefined) return refuse();
+  const original = xml.slice(chosen.index, chosen.index + chosen[0].length);
+  // Resource sequences can contain real gaps but our ordinary flat root
+  // should remain untouched. Only an apparent gap in this root project or
+  // an opaque lookalike that displaced the legacy selection needs this path.
+  if (original === legacyProject && !/<gap\b/.test(original)) return null;
+  const direct = rootGapChildBlocks(original);
+  if (!direct) return refuse('malformed XML in its project structure');
+  const spines = direct.filter((child) => child.kind === 'spine');
+  const sequences = direct.filter((child) => child.kind === 'sequence');
+  if (spines.length === 1 && sequences.length === 0) return { spine: spines[0].tag };
+  if (spines.length !== 0 || sequences.length !== 1) return refuse();
+  const sequenceChildren = rootGapChildBlocks(sequences[0].tag);
+  if (!sequenceChildren) return refuse('malformed XML in its sequence structure');
+  const nested = sequenceChildren.filter((child) => child.kind === 'spine');
+  return nested.length === 1 ? { spine: nested[0].tag } : refuse();
+}
+
 export function parseFcpxml(xml: string): ParsedFcpxml {
   const unsupported: string[] = [];
 
@@ -1823,33 +2067,43 @@ export function parseFcpxml(xml: string): ParsedFcpxml {
   // ── Spine children ──────────────────────────────────────────────────────
   const projectTags = extractTagBlock(xml, 'project');
   const rootProject = [...projectTags].reverse().find((tag) => extractTagBlock(tag, 'spine')[0]);
-  const spineXml = rootProject
-    ? extractTagBlock(rootProject, 'spine')[0]!
-    : extractTagBlock(xml, 'spine').at(-1) ?? '';
+  const gapAwareRoot = gapAwareRootSpine(xml, rootProject, unsupported);
+  const spineXml = gapAwareRoot === null
+    ? (rootProject ? extractTagBlock(rootProject, 'spine')[0]! : extractTagBlock(xml, 'spine').at(-1) ?? '')
+    : gapAwareRoot.spine;
   const clips: ImportedClip[] = [];
 
   // Titles carry a body (<text>…), so scan opening tags and consume through
   // each element's closing tag rather than matching self-contained tokens.
   // Skip the outer spine's own opening tag so it is not mistaken for nested.
-  const innerXml = spineXml.slice(spineXml.indexOf('>') + 1);
+  const rootInput = rootSpineInput(spineXml, fpsForFrames, unsupported, assetByRef, gapAwareRoot !== null);
+  const innerXml = 'body' in rootInput ? rootInput.body : '';
+  const completeStories = 'stories' in rootInput ? rootInput.stories : null;
   const openRe = /<([A-Za-z][\w-]*)\b([^>]*?)(\/?)>/g;
-  // Explicit exec loop, not matchAll: matchAll clones the regex, so reading
-  // lastIndex inside the loop would always see 0 and every non-self-closed
-  // element after the first would consume from the document start instead of
-  // from its own opening tag.
-  let match: RegExpExecArray | null;
-  while ((match = openRe.exec(innerXml)) !== null) {
-    const kind = match[1];
-    const selfClosed = match[3] === '/';
-    let tag = match[0];
-    if (!selfClosed) {
-      const closeTag = `</${kind}>`;
-      const closeIdx = innerXml.indexOf(closeTag, openRe.lastIndex);
-      if (closeIdx !== -1) {
-        tag = innerXml.slice(match.index, closeIdx + closeTag.length);
-        // Continue after the consumed element so a nested lookalike cannot
-        // resync the scan into the middle of this element's children.
-        openRe.lastIndex = closeIdx + closeTag.length;
+  let storyIndex = 0;
+  while (true) {
+    let kind: string;
+    let tag: string;
+    if (completeStories) {
+      const story = completeStories[storyIndex++];
+      if (!story) break;
+      ({ kind, tag } = story);
+    } else {
+      // Retain the existing scanner for ordinary flat roots. Explicit exec
+      // advances lastIndex past the consumed child instead of resyncing inside
+      // it; matchAll would clone the regex.
+      const match = openRe.exec(innerXml);
+      if (!match) break;
+      kind = match[1];
+      const selfClosed = match[3] === '/';
+      tag = match[0];
+      if (!selfClosed) {
+        const closeTag = '</' + kind + '>';
+        const closeIdx = innerXml.indexOf(closeTag, openRe.lastIndex);
+        if (closeIdx !== -1) {
+          tag = innerXml.slice(match.index, closeIdx + closeTag.length);
+          openRe.lastIndex = closeIdx + closeTag.length;
+        }
       }
     }
 
