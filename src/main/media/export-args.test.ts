@@ -190,7 +190,7 @@ describe('videoCodecArgs (R2 hardware encoders)', () => {
     );
 
     const graph = build(project).find((arg) => arg.includes('drawtext'))!;
-    expect(graph).toContain("drawtext=text='Episode\\: \\'One\\' 100\\%\\nTake two'");
+    expect(graph).toContain("drawtext=text='Episode\\: \\'One\\' 100\\%\nTake two'");
     expect(graph).toContain('fontsize=108'); // 0.1 × 1080
     expect(graph).toContain('fontcolor=#ffcc00');
     // Shared anchor (#509): full-canvas box centre, not canvas-relative.

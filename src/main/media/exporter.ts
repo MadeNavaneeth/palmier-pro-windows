@@ -258,7 +258,7 @@ export class Exporter {
       args = prepared.args;
       filterScriptTempFile = prepared.tempFile;
       if (job.cancelled) {
-        // Cancelled while the script file was being written: no process
+        // Cancelled during script preparation or its capability probe: no render process
         // exists yet to kill, so report through the cancelled path here
         // instead of spawning a render nobody wants. Both temp dirs die
         // with the run, mirroring the settle cleanup below.

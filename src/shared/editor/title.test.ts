@@ -139,6 +139,22 @@ describe('escapeDrawtext', () => {
     expect(escapeDrawtext('two\nlines')).toBe('two\\nlines');
   });
 
+  it('preserves actual line feeds only when requested for title text', () => {
+    const options = { preserveLineBreaks: true };
+
+    expect(escapeDrawtext('two\nlines', options)).toBe('two\nlines');
+    expect(escapeDrawtext('two\nlines')).toBe('two\\nlines');
+
+    // A typed backslash followed by n is not an actual line break.
+    const literal = String.raw`two\nlines`;
+    expect(escapeDrawtext(literal, options)).toBe(String.raw`two\\nlines`);
+    expect(escapeDrawtext(literal, options)).toBe(escapeDrawtext(literal));
+
+    for (const text of ['back\\slash', 'a: b', "don't", '100%']) {
+      expect(escapeDrawtext(text, options)).toBe(escapeDrawtext(text));
+    }
+  });
+
   it('survives the round trip a filter parser would do', () => {
     // The parser splits options on ':' and unescapes '\\' sequences; the
     // escaped form must therefore contain no raw delimiters.

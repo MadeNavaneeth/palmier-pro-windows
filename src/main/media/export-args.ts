@@ -939,8 +939,12 @@ export function buildFfmpegArgs(
         project.settings.width > 0 ? width / project.settings.width : 1,
         project.settings.height > 0 ? height / project.settings.height : 1,
       );
+      const drawtextText = escapeDrawtext(
+        applyTitleFontCase(clip.text, clip.titleFontCase),
+        { preserveLineBreaks: true },
+      );
       filters.push(
-        `${currentVideo}drawtext=text='${escapeDrawtext(applyTitleFontCase(clip.text, clip.titleFontCase))}'`
+        `${currentVideo}drawtext=text='${drawtextText}'`
         + fontsizePart
         + `:fontcolor=${clip.titleColor ?? 'white'}`
         + `:x=${xExpr}:y=${yExpr}`
