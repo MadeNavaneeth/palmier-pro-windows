@@ -7,6 +7,7 @@
 import { create } from 'zustand';
 import { nanoid } from 'nanoid';
 import { EditorController } from '../../shared/editor/controller';
+import { horizontalGroupMoveDelta, type HorizontalGroupMove } from '../../shared/editor/horizontal-group-move';
 import type { Clip, Track, Frame, Project, MediaAsset, Timeline } from '../../shared/types/project';
 import type { TimelineBreadcrumb } from '../../shared/editor/compound';
 import type { BlendMode } from '../../shared/types/blend-mode';
@@ -39,6 +40,10 @@ export interface DragState {
   ripple?: boolean;
   /** Alt-trim: scope to the grabbed half of a linked pair (J/L affordance). */
   singleHalf?: boolean;
+  /** Fixed independent selection and linked companions for this body drag. */
+  horizontalGroup?: HorizontalGroupMove;
+  /** One browser click may follow a successfully committed group mouse-up. */
+  completedHorizontalGroupClick?: { scopeId: string | null; epoch: number };
   /** Pointer X of the last processed move; endDrag republishes that frame. */
   lastX?: number;
   /**
@@ -427,9 +432,10 @@ export interface TimelineState {
   updateDrag: (currentX: number) => void;
   endDrag: () => void;
   cancelDrag: () => void;
+  consumeCompletedHorizontalGroupClick: () => boolean;
 
   // Snapping
-  getSnapPoints: (excludeClipId?: string) => SnapPoint[];
+  getSnapPoints: (excludeClipId?: string | ReadonlySet<string>) => SnapPoint[];
   snapFrame: (frame: Frame, excludeClipId?: string) => Frame;
   toggleSnap: () => void;
 
@@ -473,10 +479,37 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
   function collapseStagedFrame(): void {
     const { drag } = get();
     if (drag.frameBefore === undefined || drag.frameAfter === undefined) return;
-    controller.collapsePreviewFrame(drag.frameBefore, drag.frameAfter, drag.frameScopeId ?? null);
+    // A replacement document may reuse clip IDs. Do not apply this
+    // group's old preview inverse to a completely new history epoch.
+    if (!drag.horizontalGroup || drag.horizontalGroup.epoch === controller.getHistoryEpoch()) {
+      controller.collapsePreviewFrame(drag.frameBefore, drag.frameAfter, drag.frameScopeId ?? null);
+    }
     set((state) => ({
       drag: { ...state.drag, frameBefore: undefined, frameAfter: undefined, frameScopeId: undefined },
     }));
+  }
+
+  /** Capture the membership/geometry once, after the body selected its clip. */
+  function captureHorizontalGroup(clipId: string): HorizontalGroupMove | undefined {
+    const selected = get().selectedClipIds;
+    if (!selected.has(clipId)) return undefined;
+    const clips = controller.getClips();
+    const moving = new Set(controller.expandLinkedClipIds(selected, clips));
+    const leadGroup = new Set(controller.expandLinkedClipIds([clipId], clips));
+    // A lone clip or its existing linked group follows the original path.
+    if (![...moving].some(id => !leadGroup.has(id))) return undefined;
+    const present = clips.filter(clip => moving.has(clip.id));
+    return {
+      scopeId: controller.getActiveTimelineId(),
+      epoch: controller.getHistoryEpoch(),
+      // An invalid/stale selection stays a refused GROUP, not a fallthrough
+      // that silently moves just its lead.
+      members: present.length !== moving.size
+        || new Set(present.map(clip => clip.id)).size !== moving.size ? [] : present.map(clip => ({
+        id: clip.id, trackId: clip.trackId, startFrame: clip.startFrame,
+        durationFrames: clip.durationFrames, linkGroupId: clip.linkGroupId,
+      })),
+    };
   }
 
   /**
@@ -490,9 +523,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
    * mouse-up re-runs it through the normal path so the whole gesture lands as
    * ONE history entry carrying the label the operation itself names.
    */
-  function applyDragFrame(currentX: number, commit: boolean): void {
+  function applyDragFrame(currentX: number, commit: boolean): boolean {
     const { drag, viewport, snapFrame } = get();
-    if (drag.mode === 'none' || !drag.clipId) return;
+    if (drag.mode === 'none' || !drag.clipId) return false;
     const clipId = drag.clipId;
 
     // Whatever is on screen right now is replaced by this frame, including the
@@ -502,22 +535,34 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
 
     const deltaPixels = currentX - drag.startX;
     const deltaFrames = Math.round(deltaPixels / viewport.pixelsPerFrame);
-    if (deltaFrames === 0) return;
+    if (deltaFrames === 0) return false;
 
-    const run = (): void => {
+    // Only a successful committed horizontal group can consume the browser
+    // click that follows its mouse-up; preview and the existing single/trim
+    // paths never arm that suppression.
+    const run = (): boolean => {
       if (drag.mode === 'move') {
-        controller.moveClip(clipId, snapFrame(Math.max(0, drag.startFrame + deltaFrames), clipId));
+        const group = drag.horizontalGroup;
+        if (group) {
+          if (group.scopeId !== controller.getActiveTimelineId()
+            || group.epoch !== controller.getHistoryEpoch()) return false;
+          const { snapEnabled, snapThresholdFrames, getSnapPoints } = get();
+          const targets = snapEnabled ? getSnapPoints(new Set(group.members.map(member => member.id)))
+            .map(point => point.frame) : [];
+          const delta = horizontalGroupMoveDelta(group.members, deltaFrames, targets, snapThresholdFrames);
+          return delta !== null && delta !== 0 && controller.moveHorizontalGroup(group, delta);
+        } else {
+          controller.moveClip(clipId, snapFrame(Math.max(0, drag.startFrame + deltaFrames), clipId));
+        }
       } else if (drag.mode === 'trim-left') {
         controller.trimClipEdge(clipId, 'left', deltaFrames, drag.ripple, drag.singleHalf ? 'single' : 'linked');
       } else if (drag.mode === 'trim-right') {
         controller.trimClipEdge(clipId, 'right', deltaFrames, drag.ripple, drag.singleHalf ? 'single' : 'linked');
       }
+      return false;
     };
 
-    if (commit) {
-      run();
-      return;
-    }
+    if (commit) return run();
 
     const scopeId = controller.getActiveTimelineId();
     const before = scopeTimelineOf(controller.getProject(), scopeId);
@@ -536,6 +581,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         frameScopeId: applied ? scopeId : undefined,
       },
     }));
+    return false;
   }
 
   return {
@@ -1449,6 +1495,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
           originalInPoint: clip?.inPoint,
           originalOutPoint: clip?.outPoint,
           originalDuration: clip?.durationFrames,
+          horizontalGroup: mode === 'move' && clipId ? captureHorizontalGroup(clipId) : undefined,
           ripple,
           singleHalf,
         },
@@ -1460,19 +1507,34 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
 
     endDrag: () => {
-      const { lastX, frameAfter } = get().drag;
+      const { lastX, frameAfter, horizontalGroup } = get().drag;
       // The staged frame is a preview, so mouse-up collapses it and re-runs
       // the same derivation through the normal path. Publishing here, and only
       // here, is what makes the gesture one undo step; taking the capture at
       // this moment is what lets one undo of the drag restore the project as
       // it stands now, an AI edit adopted mid-drag included.
-      if (frameAfter !== undefined && lastX !== undefined) applyDragFrame(lastX, true);
-      set({ drag: { mode: 'none', clipId: null, startX: 0, startFrame: 0 } });
+      const committedGroup = frameAfter !== undefined && lastX !== undefined
+        && applyDragFrame(lastX, true);
+      set({ drag: {
+        mode: 'none', clipId: null, startX: 0, startFrame: 0,
+        completedHorizontalGroupClick: committedGroup && horizontalGroup ? {
+          scopeId: horizontalGroup.scopeId, epoch: horizontalGroup.epoch,
+        } : undefined,
+      } });
     },
 
     cancelDrag: () => {
       collapseStagedFrame();
       set({ drag: { mode: 'none', clipId: null, startX: 0, startFrame: 0 } });
+    },
+
+    consumeCompletedHorizontalGroupClick: () => {
+      const { drag } = get();
+      const completed = drag.completedHorizontalGroupClick;
+      if (drag.mode !== 'none' || !completed) return false;
+      set({ drag: { ...drag, completedHorizontalGroupClick: undefined } });
+      return completed.scopeId === controller.getActiveTimelineId()
+        && completed.epoch === controller.getHistoryEpoch();
     },
 
     // ──── Snapping ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -1482,7 +1544,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       const points: SnapPoint[] = [{ frame: playhead, source: 'playhead' }];
 
       for (const clip of clips) {
-        if (clip.id === excludeClipId) continue;
+        if (typeof excludeClipId === 'string' ? clip.id === excludeClipId : excludeClipId?.has(clip.id)) continue;
         points.push({ frame: clip.startFrame, source: 'clip-start' });
         points.push({ frame: clip.startFrame + clip.durationFrames, source: 'clip-end' });
       }
