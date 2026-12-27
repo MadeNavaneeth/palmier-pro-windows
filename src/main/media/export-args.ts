@@ -1011,8 +1011,8 @@ export function buildFfmpegArgs(
 /**
  * Resolve a persisted clip mode to the FFmpeg spelling used by `blend`.
  * Normal, absent, and unknown values intentionally return null: the legacy
- * export path is an ordinary `overlay`, so old projects keep their exact
- * graph instead of acquiring a new filter or throwing on hand-edited data.
+ * export path is an ordinary `overlay`, so old projects do not acquire
+ * a blend filter or throw on hand-edited data.
  */
 function ffmpegBlendModeForClip(clip: Clip): string | null {
   const mode = clip.blendMode;
@@ -1052,7 +1052,7 @@ function buildBlendedOverlayGraph(
     `[${baseInputLabel}]split[${base}][${transparentSource}]`,
     `[${base}]format=rgba[${baseRgba}]`,
     `[${transparentSource}]format=rgba,colorchannelmixer=aa=0[${transparent}]`,
-    `[${transparent}][${sourceLabel}]overlay=x='${posX}':y='${posY}':eof_action=pass:enable='between(t,${inTime.toFixed(4)},${outTime.toFixed(4)})'[${layer}]`,
+    `[${transparent}][${sourceLabel}]overlay=x='${posX}':y='${posY}':eof_action=pass:enable='between(t,${inTime.toFixed(6)},${outTime.toFixed(6)})'[${layer}]`,
     `[${baseRgba}][${layer}]blend=all_mode='${mode}'${outputLabel}`,
   ];
 }
@@ -1171,8 +1171,10 @@ function buildFilterGraph(
     const asset = project.media.find((m) => m.id === clip.assetId);
     if (!asset) continue;
     const inputIdx = inputIndexByPath.get(asset.path)!;
-    const inTime = clip.startFrame / fps;
-    const outTime = (clip.startFrame + clip.durationFrames) / fps;
+    // Frames on the canvas are discrete. Half-frame bounds implement [start,end)
+    // without losing a boundary frame to decimal timestamp rounding.
+    const inTime = (clip.startFrame - 0.5) / fps;
+    const outTime = (clip.startFrame + clip.durationFrames - 0.5) / fps;
     // Rotation uses the same per-frame seconds as the overlay expressions.
     const rotSecPerFrame = 1 / fps;
     const anchorX = Number.isFinite(clip.anchorX) ? clip.anchorX : 0;
@@ -1418,12 +1420,10 @@ function buildFilterGraph(
         // one frame at the boundary; that only shifts the hold point by
         // one cloned frame.) Position below stays unclamped.
         const realFrameCount = Math.max(1, Math.round(((trimEnd - trimStart) / speed) * fps));
-        // Clone padding is needed when displayed canvas frames can run
-        // past the secondary stream: a delayed start (framesync pairs
-        // local k with canvas k, so the window ends realFrameCount
-        // frames before the canvas window does) or a source shorter
-        // than the clip (trim window clamped to asset duration).
-        const needsTpad = clip.startFrame > 0 || realFrameCount < clip.durationFrames;
+        // Once the processed stream is shifted onto the canvas clock,
+        // a delayed start alone cannot cause early EOF. Only retain the
+        // existing clone behavior for an actually short source window.
+        const needsTpad = realFrameCount < clip.durationFrames;
         const gatedBlendMode = ffmpegBlendModeForClip(clip);
         const perspectiveScaleTimeVar = needsTpad
           ? (rotateSecShift !== 0
@@ -1437,18 +1437,12 @@ function buildFilterGraph(
         const perspectiveRotDegExpr = motionExpression(clip.motionRot, rotSecPerFrame, perspectiveScaleTimeVar)
           ?? (Number.isFinite(clip.rotation) ? clip.rotation.toFixed(6) : '0.000000');
         const perspectiveAngleExpr = `(${perspectiveRotDegExpr})*PI/180`;
-        // Position tracks are keyed to absolute timeline frames, but the
-        // legacy overlay evaluates them on the CANVAS clock (t plus a
-        // range-start shift), unlike scale/rotation which evaluate on
-        // the PTS-reset secondary clock (hence rotateSecShift). The
-        // perspective stream is also PTS-reset, and overlay framesync
-        // pairs local frame k with canvas frame k by timestamp, so the
-        // baked position must equal the legacy canvas-clock value at
-        // that canvas frame: absolute frame = (on-1) + rangeStartFrame.
-        // Adding clip.startFrame here would double-count it (spike-
-        // verified: at canvas frame 30 with keys (30,40),(90,160) the
-        // double-counted form displays x=100, legacy displays x=40).
-        const perspectivePositionTimeVar = `((on-1)+(${rangeStartFrame}))/${fps}`;
+        // The warp is evaluated before timeline placement, so its local
+        // frame zero corresponds to the original clip start (the rebased
+        // start plus the range offset), just like the rotation/scale.
+        // Unlike scale and rotation, position remains live after genuine
+        // source EOF on the clone path.
+        const perspectivePositionTimeVar = `((on-1)+(${clip.startFrame + rangeStartFrame}))/${fps}`;
         const perspectiveMotionXExpr = motionExpression(clip.motionX, rotSecPerFrame, perspectivePositionTimeVar);
         const perspectiveMotionYExpr = motionExpression(clip.motionY, rotSecPerFrame, perspectivePositionTimeVar);
         // Anchor compensation follows the canvas clock (unclamped), as
@@ -1663,7 +1657,7 @@ function buildFilterGraph(
           // amplifying a 5e-7 rounding error to tens of pixels. (The
           // unrotated margin/span constants are already products, so
           // toFixed(6) there is an absolute ~5e-7 error — negligible.)
-          // Post-EOF split (delayed clips): legacy dest is
+          // Post-EOF split (genuinely short sources): legacy dest is
           // base+anchor - R_canvas(pivot_canvas-centre_canvas)
           // - R_frozen*centre_frozen + R_frozen*warp(p), with warp
           // scale/rotation frozen at the last real frame but the
@@ -1697,23 +1691,12 @@ function buildFilterGraph(
           [cornerX2, cornerY2] = rotatedCorner(0, boxHeight);
           [cornerX3, cornerY3] = rotatedCorner(boxWidth, boxHeight);
         }
-        // Delayed-start clips: overlay framesync pairs local frame k with
-        // canvas frame k, but the trimmed secondary only carries
-        // ~durationFrames frames, so past its EOF the overlay repeats the
-        // final warped frame with its position frozen — while legacy
-        // keeps evaluating position on the canvas clock over the same
-        // repeated frame. Clone-pad before the warp when the rebased
-        // start leaves a shortfall, so cloned frames flow through the
-        // perspective with advancing `on` (position keeps moving; scale/
-        // rotation expressions are clamped by their tracks at clip end
-        // in the common case). Clones past the canvas end are never
-        // pulled, and the pad pixel cap above bounds their size.
-        // Blend clips get no clones: their overlay uses eof_action=pass,
-        // so after secondary EOF the base passes through untouched
-        // (legacy parity); cloning would keep blending warped frames
-        // into that window instead.
+        // Only genuine early source EOF needs clone padding before the
+        // warp: keep the existing position motion over the held final
+        // frame while scale/rotation freeze at the last real frame.
+        // Blend clips retain their existing eof_action=pass behavior.
         const tpadFilter = needsTpad && !gatedBlendMode
-          ? `tpad=stop_mode=clone:stop_duration=${((clip.startFrame + clip.durationFrames + 2) / fps).toFixed(6)}`
+          ? `tpad=stop_mode=clone:stop_duration=${((clip.durationFrames + 2) / fps).toFixed(6)}`
           : null;
         if (boxWidth * boxHeight <= MAX_GATED_PAD_PIXELS) {
           useConstantSizePerspectiveScale = true;
@@ -1937,18 +1920,26 @@ function buildFilterGraph(
         posY = `(${posY})+(${anchorYText})-((${anchorYText})*(${positionScaleYExpr}))`;
       }
     }
+    // Placement must happen after all clip-local effects and time warps.
+    // fps= above has established the project frame cadence. Express the
+    // shift as integral ticks in that timebase, not rounded seconds, so
+    // frame N of the processed stream is sampled at canvas start + N.
+    const placedLabel = clip.startFrame > 0 ? `v${i}placed` : scaledLabel;
+    if (placedLabel !== scaledLabel) {
+      filters.push(`[${scaledLabel}]settb=expr=1/${fps},setpts=PTS+${clip.startFrame}[${placedLabel}]`);
+    }
     const ffmpegBlendMode = ffmpegBlendModeForClip(clip);
     if (ffmpegBlendMode) {
       filters.push(
         ...buildBlendedOverlayGraph(
-          i, lastLabel, scaledLabel, overlayOut, ffmpegBlendMode,
+          i, lastLabel, placedLabel, overlayOut, ffmpegBlendMode,
           posX, posY, inTime, outTime,
         ),
       );
     } else {
-      // Normal/absent/unknown modes stay on the byte-for-byte legacy path.
+      // Normal/absent/unknown modes share the same placed stream.
       filters.push(
-        `[${lastLabel}][${scaledLabel}]overlay=x='${posX}':y='${posY}':enable='between(t,${inTime.toFixed(4)},${outTime.toFixed(4)})'${overlayOut}`,
+        `[${lastLabel}][${placedLabel}]overlay=x='${posX}':y='${posY}':enable='between(t,${inTime.toFixed(6)},${outTime.toFixed(6)})'${overlayOut}`,
       );
     }
 
