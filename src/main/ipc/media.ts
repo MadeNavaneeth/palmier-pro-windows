@@ -12,6 +12,10 @@ import fsSync from 'fs';
 import crypto from 'crypto';
 import { loadPresets, savePresets } from '../media/export-presets';
 import { expandImportPaths } from '../media/import-expansion';
+import {
+  audioExtractionArgs, audioExtractionFitsSource, planAudioExtractionWindow,
+  type PlannedAudioExtractionWindow,
+} from '../../shared/media/audio-extraction';
 // Probe lives in ../media/probe (electron-free) so the Agent executor can
 // import it without pulling Electron into unit tests.
 import {
@@ -762,25 +766,18 @@ export function registerMediaHandlers(): void {
 
 
   // ─── Extract audio from a video into a library asset (upstream PR #562) ─────
-  // An optional `window` bakes a source range into the extracted file, which
-  // is how the timeline clip entry ("Save as audio") captures the clip's
-  // trim; omitted, the full source is extracted (media-panel entry).
+  // An optional window bakes a source range and (for a retimed clip)
+  // the visible timeline duration into the extracted file. Omitted, the
+  // full source is extracted (media-panel entry).
   ipcMain.handle('media:extract-audio', async (_event, sourcePath: unknown, window?: unknown) => {
     if (typeof sourcePath !== 'string' || sourcePath.length === 0) {
       return { success: false, error: 'Invalid source path' };
     }
-    let startSec: number | undefined;
-    let endSec: number | undefined;
-    if (window !== undefined && window !== null) {
-      const w = window as { startSec?: unknown; endSec?: unknown };
-      startSec = typeof w.startSec === 'number' ? w.startSec : NaN;
-      endSec = typeof w.endSec === 'number' ? w.endSec : NaN;
-      if (
-        !Number.isFinite(startSec) || !Number.isFinite(endSec)
-        || startSec < 0 || endSec <= startSec
-      ) {
-        return { success: false, error: 'Invalid extraction window' };
-      }
+    let plannedWindow: PlannedAudioExtractionWindow | undefined;
+    try {
+      plannedWindow = planAudioExtractionWindow(window);
+    } catch (err: unknown) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
     try {
       // Eligibility is decided before any FFmpeg work: the source must carry
@@ -788,6 +785,9 @@ export function registerMediaHandlers(): void {
       const probe = await probeMedia(sourcePath);
       if (!probe.audioCodec) {
         return { success: false, error: `${probe.filename} has no audio stream` };
+      }
+      if (!audioExtractionFitsSource(plannedWindow, probe.duration)) {
+        return { success: false, error: 'Invalid retimed audio source window' };
       }
 
       const outputDir = path.join(app.getPath('userData'), 'extracted-audio');
@@ -799,15 +799,7 @@ export function registerMediaHandlers(): void {
       }
 
       try {
-        // Output-side seeking: decode-then-trim is sample-accurate for a
-        // re-encode and needs no keyframe alignment.
-        const ffmpegArgs = ['-y'];
-        ffmpegArgs.push('-i', sourcePath);
-        if (startSec !== undefined && endSec !== undefined) {
-          ffmpegArgs.push('-ss', startSec.toFixed(4), '-to', endSec.toFixed(4));
-        }
-        ffmpegArgs.push('-vn', '-c:a', 'aac', '-b:a', '192k', outputPath);
-        await execFileAsync('ffmpeg', ffmpegArgs);
+        await execFileAsync('ffmpeg', audioExtractionArgs(sourcePath, outputPath, plannedWindow));
       } catch (err: unknown) {
         // A failed extraction must not leave a partial file behind to be
         // imported later as a broken asset.

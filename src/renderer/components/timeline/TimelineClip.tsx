@@ -14,7 +14,7 @@ import {
   showsTrimHandles,
 } from '../../lib/timeline-clip-hit';
 import { titleParagraphDetail, visibleClipDetail } from '../../lib/timeline-clip-detail';
-import { clipTrimSeconds } from '../../../shared/media/source-time';
+import { clipAudioExtractionWindow } from '../../../shared/media/audio-extraction';
 import { slicePeaks } from '../../../shared/audio/waveform';
 import { getWaveformPeaks } from '../../lib/waveform-cache';
 import { filmstripLayout } from '../../../shared/media/filmstrip';
@@ -474,13 +474,9 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   const handleSaveAudio = useCallback(async () => {
     setMenuPos(null);
     if (!asset) return;
-    // The clip's trimmed source window, through the same mapping export uses
-    // (#68), baked into the extracted file.
-    const trim = clipTrimSeconds(clip, fps);
-    const result = await window.palmier.media.extractAudio(asset.path, {
-      startSec: trim.start,
-      endSec: trim.end,
-    });
+    // Bake the visible source trim and constant speed, not timeline
+    // placement or effects. Unit-speed extraction keeps the old request.
+    const result = await window.palmier.media.extractAudio(asset.path, clipAudioExtractionWindow(clip, fps));
     if (result.success) {
       useTimelineStore.getState().importAssets([result.asset]);
     } else {
