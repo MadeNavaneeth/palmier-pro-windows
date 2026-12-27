@@ -68,6 +68,7 @@ import { DEFAULT_MARKER_SETTINGS } from './marker-settings';
 import { hasEmbeddedAudio, isMediaCompatibleWithTrack, placementDuration } from './placement';
 import { fileKindOf } from '../media/file-kind';
 import { assetDurationSeconds, effectiveSpeed } from '../media/source-time';
+import { planSlip, type SlipPlanResult, type SlipResult, type SlipTarget } from './slip';
 import {
   DEFAULT_TITLE_STYLE,
   narrowTitleVariationClip,
@@ -2419,6 +2420,74 @@ export class EditorController {  private project: Project;
         : clip,
     );
     this.execute(new ReplaceClipsCommand(clips, linkedIds.size > 1 ? 'Trim linked clips' : 'Trim clip', this.getActiveTimelineId()));
+  }
+
+  /**
+   * Preview-only slip plan for bounded source media in the active timeline.
+   * Static clips do not slip. Compound clip windows and the viewer's two-up
+   * gesture are separate parity slices, not approximated here.
+   */
+  planClipSlip(clipId: string, deltaFrames: Frame, propagateToLinked = true): SlipPlanResult {
+    const lead = this.findClipById(clipId);
+    if (!lead) return { status: 'refused', reason: 'clip-not-found', clipId };
+
+    const ids = propagateToLinked ? this.expandLinkedClipIds([clipId]) : [clipId];
+    const timeline = this.scopedTimeline();
+    const tracks = new Map(timeline.tracks.map((track) => [track.id, track]));
+    const wanted = new Set(ids);
+    const counts = new Map<string, number>();
+    for (const clip of timeline.clips) {
+      if (wanted.has(clip.id)) counts.set(clip.id, (counts.get(clip.id) ?? 0) + 1);
+    }
+    const media = new Map(this.project.media.map((asset) => [asset.id, asset]));
+    const targets: SlipTarget[] = [];
+    for (const id of ids) {
+      if ((counts.get(id) ?? 0) > 1) return { status: 'refused', reason: 'duplicate-target', clipId: id };
+      const clip = this.findClipById(id);
+      if (!clip) return { status: 'refused', reason: 'clip-not-found', clipId: id };
+      const asset = media.get(clip.assetId);
+      const isStatic = clip.type === 'title' || clip.type === 'image' || clip.type === 'shape'
+        || (clip.type === 'generated' && asset?.type === 'image');
+      if (isStatic && id !== clipId) continue;
+      if (isStatic || !['video', 'audio', 'generated'].includes(clip.type)) {
+        return { status: 'refused', reason: 'unsupported-clip', clipId: id };
+      }
+      const track = tracks.get(clip.trackId);
+      if (!track) return { status: 'refused', reason: 'track-not-found', clipId: id };
+      if (track.locked) return { status: 'refused', reason: 'track-locked', clipId: id };
+      if (!asset || (clip.type === 'audio'
+        ? asset.type !== 'audio' && asset.type !== 'video'
+        : asset.type !== 'video')) {
+        return { status: 'refused', reason: 'source-unavailable', clipId: id };
+      }
+      // Import and project-fps changes already express asset.duration in
+      // project frames (source-time.ts); asset.fps must not rescale it again.
+      targets.push({
+        clipId: id,
+        inPoint: clip.inPoint,
+        outPoint: clip.outPoint,
+        durationFrames: clip.durationFrames,
+        sourceDuration: asset.duration,
+        speed: clip.speed,
+      });
+    }
+    return planSlip(targets, deltaFrames);
+  }
+
+  /** Shift source windows only, once and as one undoable scoped edit. */
+  slipClip(clipId: string, deltaFrames: Frame, propagateToLinked = true): SlipResult {
+    const plan = this.planClipSlip(clipId, deltaFrames, propagateToLinked);
+    if (plan.status !== 'ready') return plan;
+
+    const windows = new Map(plan.windows.map((window) => [window.clipId, window]));
+    this.applyClipProperties(windows.keys(), windows.size > 1 ? 'Slip clips' : 'Slip clip', (draft) => {
+      const window = windows.get(draft.id);
+      if (!window) return false;
+      draft.inPoint = window.inPoint;
+      draft.outPoint = window.outPoint;
+      return true;
+    });
+    return { ...plan, status: 'applied' };
   }
 
   trimClipEdge(
