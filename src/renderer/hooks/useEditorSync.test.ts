@@ -353,7 +353,8 @@ describe('unsent cursor-only writes yield to newer accepted peer edits', () => {
       expect(controller().getHistoryEpoch()).toBeGreaterThan(epoch);
       expect(controller().getProject().timeline.playheadFrame).toBe(20);
       expect(redo).not.toHaveBeenCalled();
-      expect(useProjectStore.getState().undoRefusal).toMatch(/document changed/i);
+      // The original press is refused before delegating an old document's history.
+      expect(useProjectStore.getState().undoRefusal).toMatch(/identity is not verified/i);
     } finally { window.sync.dispose(); }
   });
 

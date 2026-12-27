@@ -31,10 +31,11 @@ import { useEffect } from 'react';
 import { nanoid } from 'nanoid';
 import { useTimelineStore } from '../store/timeline';
 import { useProjectStore, type DroppedSyncConflict } from '../store/project';
+import { hasHardMainHistoryFailure, markHardMainHistoryFailure } from '../store/main-history-authority';
 import { StateMirror } from '../../shared/editor/state-mirror';
 import { asMirroredProject } from '../../shared/ui/detached-panels';
-import { sameProjectExceptPlayhead, type EditorController } from '../../shared/editor/controller';
-import type { HistoryEntryOrigin } from '../../shared/editor/commands';
+import { carriesAuthoredChange, sameProjectExceptPlayhead, type EditorController } from '../../shared/editor/controller';
+import type { HistoryEntryOrigin, HistorySnapshotEntry } from '../../shared/editor/commands';
 import type { HistoryRegistration } from '../../shared/editor/history-sync';
 import type { Project } from '../../shared/types/project';
 
@@ -134,12 +135,23 @@ interface MainSyncMetadata {
   sequence?: number;
 }
 
+interface GuardedAuthoredRetry {
+  json: string;
+  epoch: number;
+  historyRevision: number;
+  unhistoryedWrites: number;
+  name: string;
+  path: string | null;
+}
 interface PendingLocalSync {
   /** Filled when the debounce timer captures the current serialized state. */
   json: string | null;
   /** True only when every notification in this unsent batch is a cursor move. */
   cursorOnly?: boolean;
   cursorStore?: { name: string; path: string | null; epoch: number };
+  /** A possible author notification or proven retry. The guarded send must also prove it. */
+  authored?: true;
+  guardedRetry?: GuardedAuthoredRetry;
 }
 
 function isRendererSyncMetadata(value: unknown): value is RendererSyncMetadata {
@@ -340,8 +352,26 @@ function rendererSyncWasRejected(value: unknown): boolean {
     && (value as { success?: unknown }).success === false;
 }
 
+/** Main history identity, captured with the same authoritative state reply. */
+interface MainHistoryWitness {
+  undo: number[];
+  redo: number[];
+}
+
+function narrowMainHistory(value: unknown): MainHistoryWitness | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { undo, redo } = value as { undo?: unknown; redo?: unknown };
+  const ids = (v: unknown): v is number[] => Array.isArray(v) && v.length <= 1000
+    && Array.from(v).every(n => typeof n === 'number' && Number.isSafeInteger(n) && n > 0);
+  if (!ids(undo) || !ids(redo)) return undefined;
+  const all = [...undo, ...redo];
+  if (all.length > 1000 || new Set(all).size !== all.length) return undefined;
+  return { undo: [...undo], redo: [...redo] };
+}
+
 /** What one pull of the session yields: the project, and the file holding it. */
 export interface SessionProjectState {
+  mainHistory?: MainHistoryWitness;
   /** The session's authoritative project, or null when main has none. */
   project: Project | null;
   /** The .vproj it came from, or null when the session holds no file. */
@@ -360,14 +390,16 @@ export interface SessionProjectState {
 async function pullSessionState(): Promise<SessionProjectState> {
   const response: unknown = await window.palmier.editor.getState();
   const envelope = (typeof response === 'object' && response !== null)
-    ? response as { filePath?: unknown; documentEpoch?: unknown; sequence?: unknown; sessionPathKnown?: unknown }
+    ? response as { filePath?: unknown; documentEpoch?: unknown; sequence?: unknown; sessionPathKnown?: unknown; mainHistory?: unknown }
     : {};
   const documentEpoch = envelope.documentEpoch;
   const sequence = envelope.sequence;
+  const mainHistory = narrowMainHistory(envelope.mainHistory);
   const explicitPath = envelope.sessionPathKnown !== false
     && (envelope.filePath === null || (typeof envelope.filePath === 'string' && envelope.filePath.length > 0));
   return {
     project: asMirroredProject(response),
+    ...(mainHistory ? { mainHistory } : {}),
     filePath: typeof envelope.filePath === 'string' ? envelope.filePath : null,
     ...(typeof documentEpoch === 'number'
       && Number.isSafeInteger(documentEpoch)
@@ -538,6 +570,50 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // are held behind it so a slow IPC response cannot make this window apply an
   // older state over the edit it is already sending.
   let pendingLocal: PendingLocalSync | null = null;
+  // An incompatible witnessed main-history branch with local commands
+  // cannot be trimmed or safely reasserted. Require a reload/verification,
+  // not a new purportedly authored retry against that broken identity.
+  const historyAuthorityFailed = () => hasHardMainHistoryFailure(controller);
+  if (historyAuthorityFailed() && useTimelineStore.getState().controller === controller) {
+    useProjectStore.setState({ sessionIdentityUnverified: true });
+  }
+  let settlingWitnessHistory = false;
+  let guardedAuthoredRetry: GuardedAuthoredRetry | null = null;
+  type AuthorCounters = Pick<GuardedAuthoredRetry, 'epoch' | 'historyRevision' | 'unhistoryedWrites'>;
+  const authorCounters = (): AuthorCounters => ({
+    epoch: controller.getHistoryEpoch(), historyRevision: controller.getHistoryRevision(),
+    unhistoryedWrites: controller.getUnhistoryedWrites(),
+  });
+  // On this cursor-yield path the guard is first armed with no outstanding
+  // authored local changes. Consume a fresh counter transition at actual
+  // transport dispatch, so a view-only notification cannot later retry it.
+  let guardedAuthorBaseline: AuthorCounters | null = useProjectStore.getState().sessionIdentityUnverified
+    ? authorCounters() : null;
+  function armCursorIdentityGuard(): void {
+    guardedAuthorBaseline ??= authorCounters();
+    useProjectStore.setState({ sessionIdentityUnverified: true });
+  }
+  function guardedMayAuthor(pending: PendingLocalSync): boolean {
+    if (historyAuthorityFailed()) return false;
+    if (!useProjectStore.getState().sessionIdentityUnverified) return true;
+    if (pending.authored !== true || guardedAuthorBaseline === null) return false;
+    const retry = pending.guardedRetry ?? guardedAuthoredRetry;
+    if (retry && retry === guardedAuthoredRetry && guardedAuthorCurrent(retry)) return true;
+    const now = authorCounters(), before = guardedAuthorBaseline;
+    return now.epoch !== before.epoch || now.historyRevision !== before.historyRevision
+      || now.unhistoryedWrites !== before.unhistoryedWrites;
+  }
+  function guardedAuthorCurrent(witness: GuardedAuthoredRetry): boolean {
+    const store = useProjectStore.getState();
+    if (disposed || useTimelineStore.getState().controller !== controller
+      || witness.epoch !== controller.getHistoryEpoch()
+      || witness.historyRevision !== controller.getHistoryRevision()
+      || witness.unhistoryedWrites !== controller.getUnhistoryedWrites()
+      || witness.name !== store.name || witness.path !== store.filePath) return false;
+    try {
+      return !carriesAuthoredChange(JSON.parse(witness.json) as Project, controller.getProject());
+    } catch { return false; }
+  }
   /**
    * Local transmissions sent to main whose acknowledgement has not been
    * processed yet, tracked separately from pendingLocal. The two diverge
@@ -604,6 +680,42 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
     epoch: number;
   }> = [];
   const mirror = new StateMirror();
+  // Record the author counters belonging to the accepted snapshot or a
+  // quiescent, exact-byte local settlement of that same snapshot. Unlike
+  // notification kind, these distinguish a real undo/redo or a transaction's
+  // eventual commit from review marks or scope navigation.
+  let confirmedAuthorCounters: AuthorCounters | null = null;
+  function noteConfirmedAuthorship(): void {
+    // Called only at an accepted main/sibling adoption, its known history
+    // settlement, or a quiescent exact-match local settle. A concurrently
+    // outstanding author cannot be credited by it.
+    confirmedAuthorCounters = mirror.lastConfirmed() === null
+      || pendingLocal?.authored === true || outstandingTransmissions > 0
+      ? null : authorCounters();
+  }
+  function confirmMirror(json: string): void {
+    mirror.markConfirmed(json);
+    noteConfirmedAuthorship();
+  }
+
+  // Splitting/folding a delegated main group rewrites its local representation
+  // without changing any authored project bytes. Carry the counter baseline
+  // through that synchronous rewrite ONLY if it was current beforehand.
+  // An intervening genuine local author remains unconfirmed.
+  function rewriteConfirmedMainGroup<T>(rewrite: () => T): T {
+    const before = authorCounters(), confirmed = confirmedAuthorCounters;
+    const result = rewrite();
+    const after = authorCounters();
+    if (confirmed && confirmed.epoch === before.epoch
+      && confirmed.historyRevision === before.historyRevision
+      && confirmed.unhistoryedWrites === before.unhistoryedWrites
+      && after.epoch === before.epoch
+      && after.historyRevision === before.historyRevision + 1
+      && after.unhistoryedWrites === before.unhistoryedWrites) {
+      confirmedAuthorCounters = after;
+    }
+    return result;
+  }
   // The main-history step this window is delegating right now, if any. While
   // set, inbound main pushes are held: they would otherwise publish a second
   // entry on top of the one the delegation is about to settle, and the reply
@@ -662,6 +774,9 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * fire-and-forget wrapper below.
    */
   function reportHistoryNow(): Promise<boolean> {
+    // Publish the final verified stacks once, not an intermediate replay
+    // or an incompatible authored branch.
+    if (historyAuthorityFailed() || settlingWitnessHistory) return Promise.resolve(false);
     const report = options.reportHistory;
     if (disposed || !report) return Promise.resolve(true);
     const revision = controller.getHistoryRevision();
@@ -732,6 +847,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
     project: unknown,
     incoming: string,
   ): void {
+    if (historyAuthorityFailed()) return;
     if (sequence <= rendererSequence || mirror.isEcho(incoming)) {
       rendererSequence = Math.max(rendererSequence, sequence);
       return;
@@ -745,7 +861,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
       project,
       !sameProjectExceptPlayhead(controller.getProject(), project as Project),
     );
-    mirror.markConfirmed(incoming);
+    confirmMirror(incoming);
     rendererSequence = sequence;
   }
 
@@ -985,8 +1101,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // refuses a snapshot whose document was replaced meanwhile.
     const captured = {
       filePath: useProjectStore.getState().filePath,
+      name: useProjectStore.getState().name,
       history: historyRegistration(),
       epoch: controller.getHistoryEpoch(),
+      historyRevision: controller.getHistoryRevision(),
     };
     const run = transmissionChain.then(() => transmitToMain(json, pending, captured));
     transmissionChain = run.then(
@@ -999,9 +1117,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   async function transmitToMain(
     json: string,
     pending: PendingLocalSync,
-    captured: { filePath: string | null; history: HistoryRegistration; epoch: number },
+    captured: { filePath: string | null; name: string; history: HistoryRegistration; epoch: number; historyRevision: number },
   ): Promise<void> {
-    if (disposed) return;
+    if (disposed || historyAuthorityFailed()) return;
     if (captured.epoch !== controller.getHistoryEpoch()) {
       // The document this snapshot belongs to was replaced while it waited
       // on the chain; its own replacement write is pending behind it and
@@ -1022,26 +1140,50 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // merged ledger. The snapshot that owns pendingLocal now sends on its
     // own chain slot and settles the queues.
     if (pendingLocal !== pending || pending.json !== json) return;
+    if (pending.guardedRetry && !guardedAuthorCurrent(pending.guardedRetry)) {
+      // Recheck at the actual serialized chain slot, not only when armed.
+      if (guardedAuthoredRetry === pending.guardedRetry) guardedAuthoredRetry = null;
+      pendingLocal = null;
+      drainQueuedMainPushes(true);
+      queuedRendererSyncs.clear();
+      return;
+    }
+    const guardedDispatch = useProjectStore.getState().sessionIdentityUnverified;
+    if (guardedDispatch && (!guardedMayAuthor(pending)
+      || captured.historyRevision !== controller.getHistoryRevision()
+      || captured.history.unhistoryedWrites !== controller.getUnhistoryedWrites()
+      || captured.filePath !== useProjectStore.getState().filePath
+      || captured.name !== useProjectStore.getState().name)) return;
+    const attempted: { author?: GuardedAuthoredRetry } = {};
     outstandingTransmissions += 1;
     let result: Awaited<ReturnType<typeof mirror.push>>;
     try {
       // A genuine authored batch can return to the last confirmed bytes
       // after main has accepted a different document. Only an actual new
       // acknowledgement, with its history registration, settles the guard.
-      if (pending.cursorOnly !== true && useProjectStore.getState().sessionIdentityUnverified && !mirror.needsPush(json)) {
+      if (guardedDispatch && !mirror.needsPush(json)) {
         mirror.reset();
       }
       result = await mirror.push(json, async (payload) => {
+        if (historyAuthorityFailed()) throw new Error('Could not sync the editor history. Reload the window before continuing.');
         // Path is read live (the epoch guard above proves this is still
         // the captured snapshot's document): a Save that completed while
         // this waited on the chain moved the store to the saved file, and
         // sending the captured null would make main record a path change
         // to nothing over the just-saved document.
-        const response = await pushSnapshot(
-          payload,
-          useProjectStore.getState().filePath,
-          captured.history,
-        );
+        const store = useProjectStore.getState();
+        const path = store.filePath;
+        if (guardedDispatch) {
+          // Only an actual transport attempt spends the fresh counter proof.
+          // After refusal, the exact captured witness is the only retry
+          // authorization unless a new genuine edit advances the counters.
+          guardedAuthorBaseline = {
+            epoch: captured.epoch, historyRevision: captured.historyRevision,
+            unhistoryedWrites: captured.history.unhistoryedWrites,
+          };
+          attempted.author = { json, ...guardedAuthorBaseline, path, name: store.name };
+        }
+        const response = await pushSnapshot(payload, path, captured.history);
         if (rendererSyncWasRejected(response)) {
           throw new Error('The main process rejected the renderer editor sync.');
         }
@@ -1053,6 +1195,13 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       });
     } finally {
       outstandingTransmissions -= 1;
+    }
+    if (historyAuthorityFailed()) return;
+    if (result.delivered) {
+      confirmedAuthorCounters = {
+        epoch: captured.epoch, historyRevision: captured.historyRevision,
+        unhistoryedWrites: captured.history.unhistoryedWrites,
+      };
     }
     if (result.attempted && !result.delivered) {
       console.warn(
@@ -1068,6 +1217,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // existing retry-on-next-edit behaviour, so this cannot loop: the
       // reconciled push fails with its own pending still set and stops here.
       unsentLocalEpoch = controller.getHistoryEpoch();
+      // The refused transport may have been superseded only by review marks
+      // or a cursor move. Keep its genuine author proof while all authored
+      // bytes, counters and document identity still match.
+      const attemptedAuthor = attempted.author;
+      if (useProjectStore.getState().sessionIdentityUnverified && attemptedAuthor
+        && guardedAuthorCurrent(attemptedAuthor)) guardedAuthoredRetry = attemptedAuthor;
       if (pendingLocal === pending && pending.json === json) {
         // This write is the current pending one and main refused it: no
         // acknowledgement will ever order the pushes held behind it, and
@@ -1097,7 +1252,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       return;
     }
     if (pendingLocal === pending && pending.json === json) {
-      if (result.delivered && pending.cursorOnly !== true && useProjectStore.getState().sessionIdentityUnverified) {
+      if (result.delivered && guardedDispatch && useProjectStore.getState().sessionIdentityUnverified) {
         resetCursorIdentityGuard();
       }
       pendingLocal = null;
@@ -1145,6 +1300,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * latest snapshot, the queues drain immediately.
    */
   function reconcileLatestLocalSnapshot(): void {
+    if (useProjectStore.getState().sessionIdentityUnverified) return;
     if (disposed || pendingLocal || delegating || outstandingTransmissions > 0) return;
     if (useTimelineStore.getState().isGestureFrameStaged()) return;
     const json = controller.serialize();
@@ -1219,6 +1375,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * a watermark the missing acknowledgement would have advanced.
    */
   function pushLatestLocalSnapshotIfNeeded(): boolean {
+    if (useProjectStore.getState().sessionIdentityUnverified) return false;
     if (disposed || pendingLocal || delegating || outstandingTransmissions > 0) return false;
     // Same staged-frame rule as the debounce timer: a mid-drag frame is not
     // state anyone else may hold. The gesture's closing notification arms a
@@ -1311,6 +1468,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   let cursorAuthorityFailed = useProjectStore.getState().sessionIdentityUnverified;
   let cursorIdentityFloorSequence = 0;
   let cursorIdentityFloorEpoch = 0;
+  // A crossed path or truncated/contradictory queue cannot prove retained
+  // history belongs to the same document, even if the final path matches.
+  let cursorIdentityHistoryAmbiguous = false;
 
   function identityOf(metadata: unknown): DocumentIdentity | null {
     if (typeof metadata !== 'object' || metadata === null) return null;
@@ -1324,12 +1484,13 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   function yieldedPeerPlan(): {
-    latest: YieldedSnapshot | null; sensitive: boolean; epochFloor: number; tie: boolean;
+    latest: YieldedSnapshot | null; sensitive: boolean; epochFloor: number; tie: boolean; crossedPath: boolean;
   } {
     const localPath = useProjectStore.getState().filePath;
     const localEpoch = controller.getHistoryEpoch();
     let latest: YieldedSnapshot | null = null;
     let sensitive = false, epochFloor = Math.max(lastSeenDocumentEpoch, cursorIdentityFloorEpoch), tie = false;
+    let crossedPath = false;
     const seen = new Set<number>();
     const consider = (sequence: number, project: unknown, metadata: unknown, renderer: boolean) => {
       if (sequence <= rendererSequence) return;
@@ -1338,7 +1499,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       const identity = identityOf(metadata);
       if (identity) {
         epochFloor = Math.max(epochFloor, identity.documentEpoch);
-        sensitive ||= identity.filePath !== localPath || identity.documentEpoch !== lastSeenDocumentEpoch;
+        crossedPath ||= identity.filePath !== localPath;
+        sensitive ||= crossedPath || identity.documentEpoch !== lastSeenDocumentEpoch;
       } else if (renderer) {
         sensitive = true;
       }
@@ -1364,7 +1526,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         }
       }
     }
-    return { latest, sensitive, epochFloor, tie };
+    return { latest, sensitive, epochFloor, tie, crossedPath };
   }
 
   function stillUnsentCursor(pending: PendingLocalSync): boolean {
@@ -1382,24 +1544,47 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     catch { return false; }
   }
 
+  // Default "edit" notifications also carry review marks and scope-only
+  // navigation. Such a pending view may sync normally in its own document,
+  // but it cannot win a crossed document's authored contents.
+  function stillUnsentIdentityView(pending: PendingLocalSync): boolean {
+    if (stillUnsentCursor(pending)) return true;
+    const before = confirmedAuthorCounters, confirmed = mirror.lastConfirmed();
+    if (!before || confirmed === null || !pending.cursorStore
+      || disposed || pendingLocal !== pending || outstandingTransmissions !== 0
+      || delegating || hasUnsentLocalEdit() || useTimelineStore.getState().isGestureFrameStaged()
+      || useTimelineStore.getState().controller !== controller) return false;
+    const now = authorCounters(), store = useProjectStore.getState();
+    if (before.epoch !== now.epoch || before.historyRevision !== now.historyRevision
+      || before.unhistoryedWrites !== now.unhistoryedWrites
+      || pending.cursorStore.epoch !== now.epoch || pending.cursorStore.name !== store.name
+      || pending.cursorStore.path !== store.filePath
+      || (store.hasUnsavedChanges && store.name !== controller.getProject().name)) return false;
+    try { return !carriesAuthoredChange(JSON.parse(confirmed) as Project, controller.getProject()); }
+    catch { return false; }
+  }
+
   function observeCursorIdentity(): void {
-    if (!pendingLocal || !(stillUnsentCursor(pendingLocal)
+    if (!pendingLocal || !(stillUnsentIdentityView(pendingLocal)
       || (pendingLocal.cursorOnly === true && useProjectStore.getState().sessionIdentityUnverified))) return;
     const plan = yieldedPeerPlan();
     if (!plan.sensitive && !useProjectStore.getState().sessionIdentityUnverified) return;
-    useProjectStore.setState({ sessionIdentityUnverified: true });
+    armCursorIdentityGuard();
     cursorIdentityFloorEpoch = Math.max(cursorIdentityFloorEpoch, plan.epochFloor);
     cursorIdentityFloorSequence = Math.max(cursorIdentityFloorSequence, plan.latest?.sequence ?? 0);
+    cursorIdentityHistoryAmbiguous ||= plan.crossedPath || plan.tie;
     // A prolonged legacy authority read cannot accumulate project-size
     // snapshots indefinitely. Keep the latest from each queue and the
     // monotonic document/sequence floor across the discarded snapshots.
     if (queuedRendererSyncs.size > 32) {
+      cursorIdentityHistoryAmbiguous = true;
       const newest = Math.max(...queuedRendererSyncs.keys());
       for (const sequence of queuedRendererSyncs.keys()) {
         if (sequence !== newest) queuedRendererSyncs.delete(sequence);
       }
     }
     if (queuedMainPushes.length > 32) {
+      cursorIdentityHistoryAmbiguous = true;
       const last = queuedMainPushes.reduce((best, item) =>
         (mainPushSequence(item.metadata) ?? -1) >= (mainPushSequence(best.metadata) ?? -1) ? item : best);
       queuedMainPushes.splice(0, queuedMainPushes.length, last);
@@ -1407,16 +1592,163 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   function resetCursorIdentityGuard(): void {
+    if (historyAuthorityFailed()) {
+      armCursorIdentityGuard();
+      return;
+    }
+    guardedAuthoredRetry = null;
+    guardedAuthorBaseline = null;
     cursorAuthorityFailed = false;
     cursorIdentityFloorSequence = 0;
     cursorIdentityFloorEpoch = 0;
+    cursorIdentityHistoryAmbiguous = false;
     useProjectStore.setState({ sessionIdentityUnverified: false });
   }
 
-  function settleKnownIdentity(project: Project, identity: DocumentIdentity, sequence: number): void {
+  function shadowStackIds(stack: readonly HistorySnapshotEntry[], redo = false): number[] {
+    return stack.flatMap(entry => {
+      if (entry.kind !== 'main') return [];
+      const ids = entry.mainEntryIds?.length ? [...entry.mainEntryIds] : [entry.mainEntryId];
+      return redo ? ids.reverse() : ids;
+    });
+  }
+
+  function sameIds(a: readonly number[], b: readonly number[]): boolean {
+    return a.length === b.length && a.every((v, i) => v === b[i]);
+  }
+
+  function redoSuffixMatches(redo: readonly number[], history: MainHistoryWitness): boolean {
+    return redo.length === 0 || (redo.length <= history.redo.length
+      && sameIds(redo, history.redo.slice(history.redo.length - redo.length)));
+  }
+
+  function shadowsMatchWitness(history: MainHistoryWitness): boolean {
+    const undo = shadowStackIds(controller.getHistorySnapshot());
+    return undo.length <= history.undo.length && sameIds(undo, history.undo.slice(0, undo.length))
+      && redoSuffixMatches(shadowStackIds(controller.getHistoryRedoSnapshot(), true), history);
+  }
+
+  /** Prove both resulting stacks against the authoritative ID chain. */
+  function provesRetainedPrefix(metadata: MainSyncMetadata, history: MainHistoryWitness): boolean {
+    const undo = controller.getHistorySnapshot(), redo = controller.getHistoryRedoSnapshot();
+    const adopted = shadowStackIds(undo), undoneIds = shadowStackIds(redo, true);
+    const projected = (u: readonly number[], r: readonly number[]) =>
+      sameIds(u, history.undo) && redoSuffixMatches(r, history);
+    const origin = mainOriginOf(metadata);
+    if (origin) {
+      const carried = origin.mainEntryIds?.length ? origin.mainEntryIds : [origin.mainEntryId];
+      const target = origin.mainEntryId;
+      if (history.undo.at(-1) !== target || carried.at(-1) !== target) return false;
+      const inUndo = adopted.lastIndexOf(target);
+      if (inUndo >= 0) {
+        const entryIndex = undo.findIndex(entry => entry.kind === 'main'
+          && (entry.mainEntryIds ?? [entry.mainEntryId]).includes(target));
+        if (entryIndex < 0 || undo.slice(entryIndex + 1).some(entry => entry.kind === 'local')) return false;
+        // Main settles the suffix top first onto redo. A newer publication
+        // can discard that redo tail even though the undo target is the
+        // same ID, so equality of the retained undo prefix alone is unsafe.
+        return projected(adopted.slice(0, inUndo + 1), [...undoneIds, ...adopted.slice(inUndo + 1).reverse()]);
+      }
+      if (undoneIds.includes(target)) {
+        const top = redo.at(-1);
+        // A group on redo exposes its first member, not its final member.
+        if (top?.kind !== 'main' || (top.mainEntryIds?.[0] ?? top.mainEntryId) !== target) return false;
+        return projected([...adopted, target], undoneIds.slice(0, -1));
+      }
+      // New publication clears the redo stack. A missing earlier main step
+      // must not become an invented prefix.
+      return history.redo.length === 0 && projected([...adopted, ...carried], []);
+    }
+    const undone = metadata.mainUndoneEntryId;
+    if (undone === undefined || history.redo.at(-1) !== undone) return false;
+    const single = (entry: HistorySnapshotEntry | undefined) => entry?.kind === 'main'
+      && !entry.mainEntryIds?.length && entry.mainEntryId === undone;
+    if (single(undo.at(-1))) return projected(adopted.slice(0, -1), [...undoneIds, undone]);
+    if (single(redo.at(-1))) return projected(adopted, undoneIds);
+    return false;
+  }
+
+  /**
+   * A same-document authority result can retain a real main history effect,
+   * even when the winning sibling was missing its identity tag. Replay the
+   * latest eligible main tag through the existing adoption/reconciliation
+   * path, never fabricate an entry from the authority pull itself.
+   */
+  function verifiedMainHistoryEffect(project: Project, identity: DocumentIdentity, sequence: number, history?: MainHistoryWitness) {
+    if (!history) return;
+    const plan = yieldedPeerPlan();
+    if (cursorIdentityHistoryAmbiguous || plan.crossedPath || plan.tie
+      || plan.epochFloor !== identity.documentEpoch) return;
+    const epoch = controller.getHistoryEpoch();
+    const held = queuedMainPushes.filter(item => item.epoch === epoch);
+    // A newer unsequenced or otherwise unordered main push cannot establish
+    // whether an older tag is still the live history effect.
+    if (held.some(item => {
+      const seq = mainPushSequence(item.metadata);
+      return seq === undefined || seq > sequence;
+    })) return;
+    const ordered = held.filter(item => mainPushSequence(item.metadata)! > rendererSequence)
+      .sort((a,b) => mainPushSequence(a.metadata)! - mainPushSequence(b.metadata)!);
+    const latestEdit = ordered.filter(item => isMainSyncMetadata(item.metadata)
+      && item.metadata.kind === 'edit').at(-1);
+    if (!latestEdit || !isMainSyncMetadata(latestEdit.metadata)) return;
+    const metadata = latestEdit.metadata;
+    if (!provesRetainedPrefix(metadata, history)) return;
+    const stamp = identityOf(metadata);
+    if (!stamp || stamp.filePath !== identity.filePath || stamp.documentEpoch !== identity.documentEpoch) return;
+    const origin = mainOriginOf(metadata);
+    const undoneId = metadata.mainUndoneEntryId;
+    // An undo tag without its corresponding known shadow must not fall
+    // through to the untagged local-history adoption.
+    const matchesShadow = (entry: HistoryEntryOrigin | null) =>
+      undoneId !== undefined && entry !== null && !entry.mainEntryIds && entry.mainEntryId === undoneId;
+    if (!origin && !matchesShadow(controller.undoOrigin()) && !matchesShadow(controller.redoOrigin())) return;
+
+    const retainedSequence = mainPushSequence(metadata)!;
+    const matches = (candidate: unknown): boolean => {
+      try {
+        const peer = asMirroredProject({ success:true, data:candidate });
+        return usableCursorPeer(peer) && sameProjectExceptPlayhead(peer, project);
+      } catch { return false; }
+    };
+    // Every accepted snapshot at/after the retained history effect must
+    // actually contain its authored state. Final equality alone cannot
+    // prove a tag survived an intervening authored replacement.
+    if (!matches(latestEdit.project)) return;
+    for (const item of ordered) {
+      if (mainPushSequence(item.metadata)! <= retainedSequence) continue;
+      const id = identityOf(item.metadata);
+      if (!id || id.filePath !== identity.filePath || id.documentEpoch !== identity.documentEpoch
+        || !matches(item.project)) return;
+    }
+    for (const [seq, update] of queuedRendererSyncs) {
+      if (seq <= retainedSequence) continue;
+      const id = identityOf(update.metadata);
+      if (seq > sequence || (id && (id.filePath !== identity.filePath
+        || id.documentEpoch !== identity.documentEpoch)) || !matches(update.project)) return;
+    }
+    return latestEdit;
+  }
+
+  function settleKnownIdentity(project: Project, identity: DocumentIdentity, sequence: number, history?: MainHistoryWitness): void {
+    if (historyAuthorityFailed()) return;
     const historyEpoch = controller.getHistoryEpoch();
     const old = useProjectStore.getState(), before = controller.getProject();
     const replacesDocument = identity.documentEpoch > lastSeenDocumentEpoch || identity.filePath !== old.filePath;
+    const retained = replacesDocument ? undefined : verifiedMainHistoryEffect(project, identity, sequence, history);
+    let pruned = false;
+    // When the retained tag cannot establish the witnessed transition, a
+    // stale main-only shadow can be discarded without changing the author
+    // history epoch or main's actual commands. Local commands must never
+    // be erased, even to get back to an otherwise valid prefix.
+    if (!replacesDocument && history && !retained && !shadowsMatchWitness(history)) {
+      if (!controller.pruneMainShadowsToWitness(history.undo, history.redo) || !shadowsMatchWitness(history)) {
+        failMainHistoryAuthority();
+        return;
+      }
+      pruned = true;
+    }
+    const priorPending = pendingLocal;
     pendingLocal = null;
     if (pushTimer) clearTimeout(pushTimer);
     pushTimer = null;
@@ -1430,13 +1762,37 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // the lifecycle load, then retain the actual live accepted bytes.
         controller.setProjectSilent(project);
         useTimelineStore.getState().syncFromController();
-      } else adoptRendererState(project, !sameProjectExceptPlayhead(before, project));
+      } else {
+        if (retained) {
+          const previousSuppression = suppressHeldMainFilePath;
+          suppressHeldMainFilePath = true;
+          settlingWitnessHistory = true;
+          try {
+            applyMainPush(retained.project, retained.incoming, retained.metadata);
+          } finally {
+            settlingWitnessHistory = false;
+            suppressHeldMainFilePath = previousSuppression;
+          }
+        }
+        // The usual reconciliation may conservatively decline an echo or
+        // blocked transition. Check the actual result before publishing its
+        // registration, and trim only provably stale main-only shadows.
+        if (history && !shadowsMatchWitness(history)) {
+          if (!controller.pruneMainShadowsToWitness(history.undo, history.redo) || !shadowsMatchWitness(history)) {
+            pendingLocal = priorPending;
+            failMainHistoryAuthority();
+            return;
+          }
+          pruned = true;
+        }
+        adoptRendererState(project, !sameProjectExceptPlayhead(before, project));
+      }
       useProjectStore.setState({
         name: replacesDocument || old.name === before.name ? project.name || 'Untitled Project' : old.name,
         filePath: identity.filePath, isLoaded: true,
       });
     } finally { adoptingReplyPath = false; }
-    mirror.markConfirmed(controller.serialize());
+    confirmMirror(controller.serialize());
     rendererSequence = sequence;
     queuedMainPushes.length = 0;
     queuedRendererSyncs.clear();
@@ -1447,7 +1803,16 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       useProjectStore.getState().recordUndoRefusal('History action was cancelled: the document changed before it ran.');
     }
     resetCursorIdentityGuard();
+    if (retained || pruned) reportHistory();
     if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
+  }
+
+  function failMainHistoryAuthority(): void {
+    markHardMainHistoryFailure(controller);
+    failCursorAuthority();
+    useProjectStore.getState().recordUndoRefusal(
+      'Could not verify the editor\'s undo/redo history. Reload the window before saving or opening another project.',
+    );
   }
 
   function failCursorAuthority(): void {
@@ -1459,7 +1824,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     queuedRendererSyncs.clear();
     queuedInboundPushes.length = 0;
     retainedTransferredEcho = null;
-    useProjectStore.setState({ sessionIdentityUnverified: true });
+    armCursorIdentityGuard();
     useProjectStore.getState().recordUndoRefusal(
       'Could not verify which project the editor holds. Reload the window before saving or opening another project.',
     );
@@ -1471,10 +1836,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       try { reply = await options.pullSessionState(); }
       catch (error) {
         console.warn('[useEditorSync] Could not verify document identity', error);
-        if (stillUnsentCursor(pending)) failCursorAuthority();
+        if (stillUnsentIdentityView(pending)) failCursorAuthority();
         return;
       }
-      if (!stillUnsentCursor(pending)) return;
+      if (!stillUnsentIdentityView(pending)) return;
       const current = yieldedPeerPlan();
       const floorSequence = Math.max(rendererSequence, cursorIdentityFloorSequence,
         initial.latest?.sequence ?? 0, current.latest?.sequence ?? 0);
@@ -1488,7 +1853,15 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         failCursorAuthority();
         return;
       }
-      settleKnownIdentity(reply.project, { filePath: reply.filePath, documentEpoch: epoch }, seq);
+      const history = narrowMainHistory(reply.mainHistory);
+      const sameDocument = epoch === lastSeenDocumentEpoch && reply.filePath === useProjectStore.getState().filePath;
+      if (sameDocument && !history && (shadowStackIds(controller.getHistorySnapshot()).length > 0
+        || shadowStackIds(controller.getHistoryRedoSnapshot(), true).length > 0)) {
+        if (attempt === 0) continue;
+        failMainHistoryAuthority();
+        return;
+      }
+      settleKnownIdentity(reply.project, { filePath: reply.filePath, documentEpoch: epoch }, seq, history);
       return;
     }
   }
@@ -1499,15 +1872,16 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * and by flushPending so both paths settle the queues identically.
    */
   async function sendPending(pending: PendingLocalSync): Promise<void> {
+    if (historyAuthorityFailed()) return;
     if (cursorAuthorityRead) {
       await cursorAuthorityRead;
-      if (disposed || pendingLocal !== pending) return;
+      if (disposed || historyAuthorityFailed() || pendingLocal !== pending) return;
     }
-    if (pending.cursorOnly === true && cursorAuthorityFailed) return;
-    if (stillUnsentCursor(pending)) {
+    if (cursorAuthorityFailed && (pending.cursorOnly === true || stillUnsentIdentityView(pending))) return;
+    if (stillUnsentIdentityView(pending)) {
       const plan = yieldedPeerPlan();
       if (plan.sensitive || useProjectStore.getState().sessionIdentityUnverified) {
-        useProjectStore.setState({ sessionIdentityUnverified: true });
+        armCursorIdentityGuard();
         const latest = plan.latest;
         const identity = latest && identityOf(latest.metadata);
         const project = latest && asMirroredProject({ success: true, data: latest.project });
@@ -1522,7 +1896,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         return;
       }
     }
-    if (pending.cursorOnly === true && useProjectStore.getState().sessionIdentityUnverified) return;
+    if (!guardedMayAuthor(pending)) return;
     const json = controller.serialize();
     if (!mirror.needsPush(json) && !useProjectStore.getState().sessionIdentityUnverified) {
       // Main already holds this exact snapshot: any earlier failure's
@@ -1530,6 +1904,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       unsentLocalEpoch = undefined;
       if (pendingLocal === pending) {
         pendingLocal = null;
+        // A completed net-identical local history action has no snapshot
+        // transport to acknowledge. Its counters are the settled baseline
+        // only when the same confirmed document still has no competing
+        // authority, not evidence of a future authored pending edit.
+        const store = useProjectStore.getState(), view = pending.cursorStore;
+        if (confirmedAuthorCounters?.epoch === controller.getHistoryEpoch()
+          && view && view.epoch === controller.getHistoryEpoch()
+          && view.name === store.name && view.path === store.filePath
+          && useTimelineStore.getState().controller === controller
+          && outstandingTransmissions === 0 && !delegating
+          && queuedMainPushes.length === 0 && queuedRendererSyncs.size === 0
+          && queuedInboundPushes.length === 0) noteConfirmedAuthorship();
         drainQueuedMainPushes();
         drainQueuedRendererSyncs();
         if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
@@ -1591,6 +1977,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
 
   async function flushPending(): Promise<void> {
     if (disposed) return;
+    if (historyAuthorityFailed()) {
+      armCursorIdentityGuard();
+      throw new Error('Could not sync the editor history. Reload the window before continuing.');
+    }
     if (pushTimer) {
       clearTimeout(pushTimer);
       pushTimer = null;
@@ -1611,6 +2001,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     for (;;) {
       await transmissionChain;
       if (disposed) return;
+      if (historyAuthorityFailed()) {
+        armCursorIdentityGuard();
+        throw new Error('Could not sync the editor history. Reload the window before continuing.');
+      }
       const pending = pendingLocal;
       if (pending) {
         // Same staged-frame rule as the debounce timer: a frame the user
@@ -1635,7 +2029,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         continue;
       }
       if (useProjectStore.getState().sessionIdentityUnverified) {
-        throw new Error('Could not sync the current document identity. Reload the editor before continuing.');
+        const witness = guardedAuthoredRetry;
+        if (!witness || retriedUnsent || !guardedAuthorCurrent(witness)
+          || useTimelineStore.getState().isGestureFrameStaged()) {
+          throw new Error('Could not sync the current document identity. Reload the editor before continuing.');
+        }
+        retriedUnsent = true;
+        const json = controller.serialize();
+        const retry: PendingLocalSync = { json, cursorOnly:false, authored:true, guardedRetry:witness };
+        pendingLocal = retry;
+        await pushToMain(json, retry);
+        rememberDelivered(json);
+        continue;
       }
       const json = controller.serialize();
       if (!mirror.needsPush(json)) {
@@ -1694,6 +2099,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // an agent undo in that window would run over the user's un-pushed edit.
     if (adopting) {
       adopting = false;
+      noteConfirmedAuthorship();
       reportHistory();
       return;
     }
@@ -1707,13 +2113,25 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // While a push is already armed the cursor simply rides along in that
     // snapshot, which serializes it when the timer fires.
     if (kind === 'playhead' && pushTimer) return;
-    const cursorOnly = kind === 'playhead' && (pendingLocal === null || pendingLocal.cursorOnly === true);
+    const candidate = guardedAuthoredRetry;
+    const retryWitness = candidate && guardedAuthorCurrent(candidate) ? candidate : undefined;
+    if (kind !== 'playhead' && !retryWitness) guardedAuthoredRetry = null;
+    const authored = kind !== 'playhead'
+      || (pendingLocal?.authored === true && pendingLocal.guardedRetry === undefined)
+      || retryWitness !== undefined;
+    const cursorOnly = kind === 'playhead' && !authored
+      && (pendingLocal === null || pendingLocal.cursorOnly === true);
     const store = useProjectStore.getState();
     pendingLocal = {
       json: null, cursorOnly,
-      ...(cursorOnly ? { cursorStore: pendingLocal?.cursorStore ?? {
-        name: store.name, path: store.filePath, epoch: controller.getHistoryEpoch(),
-      } } : {}),
+      ...(authored ? { authored:true as const } : {}),
+      // A default edit can be the final notification before a transaction
+      // publishes its history counter. Do not pin it to an older retry:
+      // dispatch must test either the still-current witness or the new author.
+      ...(kind === 'playhead' && retryWitness ? { guardedRetry:retryWitness } : {}),
+      cursorStore: pendingLocal?.cursorStore ?? {
+        name:store.name,path:store.filePath,epoch:controller.getHistoryEpoch(),
+      },
     };
     if (pushTimer) clearTimeout(pushTimer);
     pushTimer = setTimeout(() => {
@@ -1740,6 +2158,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   // moves, so it is adopted as a view update; a tagged sibling update is
   // renderer-origin and takes the silent branch above.
   const offApply = onApply((payload: unknown, metadata?: unknown) => {
+    if (historyAuthorityFailed()) return;
     if (cursorAuthorityFailed && (!pendingLocal || pendingLocal.cursorOnly === true)
       && outstandingTransmissions === 0) return;
     let project: unknown;
@@ -1852,6 +2271,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * exactly the same rules as one that arrives when nothing is in flight.
    */
   function applyMainPush(project: unknown, incoming: string, metadata?: unknown): void {
+    if (historyAuthorityFailed()) return;
     try {
       // A sequenced main push at or below the gate this window has already
       // accepted (or been settled past, by a delegation reply) is stale: main
@@ -1881,7 +2301,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // a later sibling edit appear to be a local-path change.
         const identity = identityOf(metadata);
         const pathChanged = identity !== null && identity.filePath !== useProjectStore.getState().filePath;
-        if (pendingLocal && stillUnsentCursor(pendingLocal)
+        if (pendingLocal && stillUnsentIdentityView(pendingLocal)
           && (pendingDocumentSwitch(metadata) !== undefined || pathChanged)) {
           queuedMainPushes.push({ project, incoming, metadata, epoch: controller.getHistoryEpoch() });
           observeCursorIdentity();
@@ -1955,6 +2375,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
             && echoRedoOrigin.mainEntryId === metadata.mainEntryId
             && controller.getHistorySnapshot().at(-1)?.kind !== 'local') {
             controller.settleDelegatedRedo();
+            noteConfirmedAuthorship();
             reportHistory();
           }
         }
@@ -1986,7 +2407,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
               adopting = false;
             }
             useTimelineStore.getState().syncFromController();
-            mirror.markConfirmed(incoming);
+            confirmMirror(incoming);
           } else {
             // Behind an outstanding local write (a cursor move is enough:
             // it arms pendingLocal without publishing an entry), or above
@@ -2065,7 +2486,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       }
 
       // Main demonstrably holds this state, so it need not be echoed back.
-      mirror.markConfirmed(incoming);
+      confirmMirror(incoming);
       // This window has just taken another editor's state, so it is back in step
       // and whatever it refused earlier is no longer the live question.
       useProjectStore.getState().clearDroppedSync();
@@ -2131,7 +2552,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
             adopting = false;
           }
           useTimelineStore.getState().syncFromController();
-          mirror.markConfirmed(incoming);
+          confirmMirror(incoming);
           return;
         }
         // Already settled to redo (this window delegated the undo, or an
@@ -2150,7 +2571,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
             adopting = false;
           }
           useTimelineStore.getState().syncFromController();
-          mirror.markConfirmed(incoming);
+          confirmMirror(incoming);
           return;
         }
       }
@@ -2182,7 +2603,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
             adopting = false;
           }
           useTimelineStore.getState().syncFromController();
-          mirror.markConfirmed(incoming);
+          confirmMirror(incoming);
           return;
         }
       }
@@ -2251,13 +2672,13 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     }
     // The pull crossed an IPC round trip: anything that happened here is a real
     // edit, and it wins over a snapshot of the session.
-    if (disposed || useProjectStore.getState().isLoaded || pendingLocal) return true;
+    if (disposed || historyAuthorityFailed() || useProjectStore.getState().isLoaded || pendingLocal) return true;
     // Main answered and has no project for this session, so mirroring this
     // window's state cannot lose anything.
     if (state.project === null) return true;
     adoptSessionProject(state.project, state.filePath);
     // Main demonstrably holds this state, so it need not be echoed back.
-    mirror.markConfirmed(controller.serialize());
+    confirmMirror(controller.serialize());
     return false;
   }
 
@@ -2273,6 +2694,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * path this window has already applied.
    */
   function confirmSessionPath(filePath: string | null): void {
+    if (historyAuthorityFailed()) return;
     void options.reportSessionPath(filePath).catch((error: unknown) => {
       console.warn(
         '[useEditorSync] Could not confirm the project path to the main process; '
@@ -2290,7 +2712,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   //     panel never changes the path (it only ever mirrors the session's), so it
   //     reports nothing and cannot clear another window's document.
   const offPathReport = useProjectStore.subscribe((state, previous) => {
-    if (adoptingReplyPath || state.sessionIdentityUnverified) return;
+    if (historyAuthorityFailed() || adoptingReplyPath || state.sessionIdentityUnverified) return;
     if (state.filePath === previous.filePath) return;
     // A window holding no project of its own has no standing to clear the
     // session's file. A reloading window's store comes back empty, and a read
@@ -2378,14 +2800,14 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     origin: HistoryEntryOrigin,
   ): Promise<void> {
     delegating = { direction, mainEntryId: origin.mainEntryId };
-    const expectedIds = controller.splitTopMainGroup(direction);
+    const expectedIds = rewriteConfirmedMainGroup(() => controller.splitTopMainGroup(direction));
     if (!expectedIds) {
       delegating = null;
       localHistory(direction);
       return;
     }
     const splitDelivered = await reportHistoryWithRetry();
-    if (disposed) {
+    if (disposed || historyAuthorityFailed()) {
       delegating = null;
       queuedInboundPushes.length = 0;
       pendingHistoryAction = null;
@@ -2396,7 +2818,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // back whole (the ledger still shows it) instead of leaving singles
       // main would refuse, and say so rather than sending an undo bound to
       // be refused as a mid-group step.
-      controller.restoreTopMainGroup(direction, [...origin.mainEntryIds!]);
+      rewriteConfirmedMainGroup(() => controller.restoreTopMainGroup(direction, [...origin.mainEntryIds!]));
       delegating = null;
       useProjectStore.getState().recordUndoRefusal(
         direction === 'undo'
@@ -2408,6 +2830,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     }
     let completed = true;
     for (const expectedId of expectedIds) {
+      if (historyAuthorityFailed()) {
+        delegating = null;
+        queuedInboundPushes.length = 0;
+        pendingHistoryAction = null;
+        return;
+      }
       const current = peekOrigin(direction);
       if (!current || current.mainEntryIds || current.mainEntryId !== expectedId) {
         completed = false;
@@ -2428,7 +2856,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           error,
         );
       }
-      if (disposed) {
+      if (disposed || historyAuthorityFailed()) {
         delegating = null;
         queuedInboundPushes.length = 0;
         pendingHistoryAction = null;
@@ -2494,7 +2922,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
             reportDroppedSync('edit');
           } else {
             useProjectStore.getState().markDirty();
-            mirror.markConfirmed(JSON.stringify(reply.data));
+            confirmMirror(JSON.stringify(reply.data));
             noteDelegatedReplySnapshot();
             gateRendererSequence(reply);
             reportHistory();
@@ -2540,11 +2968,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // again instead of one press per member. A refusal above leaves the
       // singles partitioned exactly where main stopped, and no fold happens.
       const ascendingIds = direction === 'undo' ? [...expectedIds].reverse() : expectedIds;
-      controller.collapseTopMainGroup(direction, ascendingIds);
+      rewriteConfirmedMainGroup(() => controller.collapseTopMainGroup(direction, ascendingIds));
       if (!(await reportHistoryWithRetry())) {
         // The ledger still holds the singles (flattened identical), so unfold
         // back to them rather than leave a folded group main never heard of.
-        controller.splitTopMainGroup(direction === 'undo' ? 'redo' : 'undo');
+        rewriteConfirmedMainGroup(() => controller.splitTopMainGroup(direction === 'undo' ? 'redo' : 'undo'));
       }
     }
     delegating = null;
@@ -2571,6 +2999,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * the press looking like a no-op. Both stacks stay where they are.
    */
   async function delegateHistoryAction(direction: 'undo' | 'redo'): Promise<void> {
+    if (historyAuthorityFailed()) return;
     const origin = peekOrigin(direction);
     if (!origin && !(direction === 'redo' && !controller.canRedo())) {
       // A press replayed after its delegation finished can land on an entry
@@ -2617,6 +3046,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       pendingHistoryAction = null;
       return;
     }
+    if (historyAuthorityFailed()) return;
     if (reply) applyMainHistoryReply(direction, origin, reply, generation);
     finishDelegation();
   }
@@ -2679,7 +3109,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // Main already holds this state; recording it here is what lets the push
     // that carries it be recognized as this window's own echo instead of
     // being adopted as a second undoable step.
-    mirror.markConfirmed(JSON.stringify(reply.data));
+    confirmMirror(JSON.stringify(reply.data));
     noteDelegatedReplySnapshot();
     // The settle moved the step to the other stack without notifying, so the
     // session would otherwise keep ordering against the pre-undo snapshot.
@@ -2728,7 +3158,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       useProjectStore.getState().markDirty();
       reportHistory();
     }
-    mirror.markConfirmed(JSON.stringify(reply.data));
+    confirmMirror(JSON.stringify(reply.data));
     noteDelegatedReplySnapshot();
     adoptReplyFilePath(reply);
     gateRendererSequence(reply);
@@ -2787,6 +3217,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * after it rather than dropped, so holding Ctrl+Z still walks the stack.
    */
   function requestHistoryAction(direction: 'undo' | 'redo'): void {
+    if (historyAuthorityFailed()) {
+      useProjectStore.getState().recordUndoRefusal(
+        'Could not verify the editor\'s undo/redo history. Reload the window before continuing.',
+      );
+      return;
+    }
     if (delegating) {
       pendingHistoryAction = direction;
       return;
@@ -2795,6 +3231,25 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       && options.requestMainHistory !== undefined
       && !controller.canRedo();
     const wantsMain = peekOrigin(direction) !== null || canDelegateRedo;
+    // Main history belongs to a particular session document. While its
+    // identity is unverified, neither delegate an old shadow id nor let a
+    // purely representational group split manufacture fresh author proof.
+    // A local undo/redo is still an actual authored action in this window.
+    if (wantsMain && useProjectStore.getState().sessionIdentityUnverified) {
+      useProjectStore.getState().recordUndoRefusal(direction === 'undo'
+        ? 'Cannot undo: the current project identity is not verified. Try again after it synchronizes, or reload the window.'
+        : 'Cannot redo: the current project identity is not verified. Try again after it synchronizes, or reload the window.');
+      // Only a still-untransmitted view may safely settle against main's
+      // authority here. Never retry an authored snapshot or delegate a
+      // history step as a side effect of this refused press.
+      const pending = pendingLocal;
+      if (pending && !cursorAuthorityFailed && stillUnsentIdentityView(pending)) {
+        void sendPending(pending).catch((error: unknown) => {
+          console.warn('[useEditorSync] Could not settle document identity before history action.', error);
+        });
+      }
+      return;
+    }
     // A local write is outstanding, so the stacks the session would order
     // against are about to change. Queue the press behind the push instead of
     // racing it with a snapshot main has not accepted yet.
@@ -2833,9 +3288,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   const ready = (async () => {
     // The session starts out knowing nothing about this window; one report
     // makes its (possibly empty) stacks part of the merged order.
-    if (useProjectStore.getState().sessionIdentityUnverified) return;
+    if (historyAuthorityFailed() || useProjectStore.getState().sessionIdentityUnverified) return;
     reportHistory();
-    if (disposed || !(await ownsTheProject())) return;
+    if (disposed || !(await ownsTheProject()) || historyAuthorityFailed()) return;
     const initialJson = controller.serialize();
     // An edit that arrived during the pull is already armed and owns the
     // session; a second push would only race it.
@@ -2883,6 +3338,9 @@ let activeEditorSync: EditorSync | null = null;
  * The snapshot stays eligible for the next edit or flush either way.
  */
 export function flushPendingEditorSync(): Promise<void> {
+  if (hasHardMainHistoryFailure(useTimelineStore.getState().controller)) {
+    return Promise.reject(new Error('Could not sync the editor history. Reload the window before continuing.'));
+  }
   return activeEditorSync?.flushPending() ?? Promise.resolve();
 }
 
