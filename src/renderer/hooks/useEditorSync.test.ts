@@ -19,7 +19,7 @@ import { EditorController, sameProjectExceptPlayhead } from '../../shared/editor
 import { createEmptyProject, type Project } from '../../shared/types/project';
 import { useProjectStore } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
-import { adoptRendererState, createEditorSync, type EditorSync } from './useEditorSync';
+import { adoptRendererState, createEditorSync, type EditorSync, type SessionProjectState } from './useEditorSync';
 import type { HistoryRegistration } from '../../shared/editor/history-sync';
 
 /** Same value as useEditorSync. */
@@ -28,6 +28,8 @@ const PUSH_DEBOUNCE_MS = 300;
 interface MountOptions {
   /** What the session in main answers with. Null means "no project". */
   pull?: () => Promise<Project | null>;
+  /** Authoritative envelope for identity-sensitive fallback tests. */
+  pullState?: () => Promise<SessionProjectState>;
   /** The file main has that session's project in. */
   filePath?: string;
   /** Main's reply to a renderer push. */
@@ -59,10 +61,10 @@ function mount(options: MountOptions = {}): Mounted {
   const listeners: Array<(payload: unknown, metadata?: unknown) => void> = [];
   const sync = createEditorSync({
     controller: useTimelineStore.getState().controller,
-    pullSessionState: async () => ({
+    pullSessionState: options.pullState ?? (async () => ({
       project: options.pull ? await options.pull() : null,
       filePath: options.filePath ?? null,
-    }),
+    })),
     pushSnapshot: async (payload, filePath, history) => {
       pushHistories.push(history);
       pushes.push(payload);
@@ -124,6 +126,7 @@ function resetRenderer(): void {
     filePath: null,
     isLoaded: false,
     hasUnsavedChanges: false,
+    sessionIdentityUnverified: false,
   });
 }
 
@@ -138,9 +141,143 @@ afterEach(() => {
 
 
 describe('unsent cursor-only writes yield to newer accepted peer edits', () => {
+  it('uses a guarded authoritative pull for a legacy mixed queue and blocks Save while verifying', async () => {
+    const a = projectWithWork('A');
+    const b = { ...projectWithWork('B'), timeline: { ...projectWithWork('B').timeline, playheadFrame:20 } };
+    let resolve!: (s: SessionProjectState) => void;
+    const pullState = vi.fn()
+      .mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockImplementationOnce(() => new Promise<SessionProjectState>(r => { resolve = r; }));
+    const window = mount({ pullState });
+    try {
+      await window.sync.ready;
+      window.reports.length = 0;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(b), { source:'renderer',sequence:2 });
+      expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+      await expect(useProjectStore.getState().save()).rejects.toThrow(/synchronizing/i);
+      await expect(useProjectStore.getState().openExisting()).rejects.toThrow(/synchronizing/i);
+      const flushing = window.sync.flushPending();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pullState).toHaveBeenCalledTimes(2);
+      expect(useProjectStore.getState().filePath).toBe('C:/A.vproj');
+      resolve({ project:b,filePath:'C:/B.vproj',documentEpoch:1,sequence:2 });
+      await flushing;
+      expect(window.pushes).toHaveLength(0);
+      expect(window.reports).toHaveLength(0);
+      expect(useProjectStore.getState()).toMatchObject({ name:'B',filePath:'C:/B.vproj',sessionIdentityUnverified:false });
+    } finally { window.sync.dispose(); }
+  });
+
+  it('refuses missing authority and bounded later events without ever sending the stale cursor', async () => {
+    const a = projectWithWork('A'), b = projectWithWork('B');
+    const pullState = vi.fn().mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockResolvedValue({ project:b,filePath:'C:/B.vproj',documentEpoch:1 });
+    const window = mount({ pullState });
+    try {
+      await window.sync.ready;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(b), { source:'renderer',sequence:2 });
+      await expect(window.sync.flushPending()).rejects.toThrow(/sync/i);
+      expect(pullState).toHaveBeenCalledTimes(3);
+      expect(window.pushes).toHaveLength(0);
+      expect(useProjectStore.getState()).toMatchObject({ name:'A',filePath:'C:/A.vproj',sessionIdentityUnverified:true });
+      for(let sequence=3;sequence<53;sequence++) window.apply(JSON.stringify(b),{source:'renderer',sequence});
+      await expect(window.sync.flushPending()).rejects.toThrow(/sync/i);
+      expect(pullState).toHaveBeenCalledTimes(3);
+      expect(window.pushes).toHaveLength(0);
+      await expect(useProjectStore.getState().save()).rejects.toThrow(/synchronizing/i);
+      await expect(useProjectStore.getState().openExisting()).rejects.toThrow(/synchronizing/i);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('rejects a flush during a staged frame when authority could not be verified', async () => {
+    const a = projectWithWork('A'), b = projectWithWork('B');
+    const pullState = vi.fn().mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockResolvedValue({ project:b,filePath:'C:/B.vproj',documentEpoch:1 });
+    const window = mount({ pullState });
+    const drag = useTimelineStore.getState().drag;
+    try {
+      await window.sync.ready;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(b), { source:'renderer',sequence:2 });
+      await expect(window.sync.flushPending()).rejects.toThrow(/sync/i);
+      useTimelineStore.setState({ drag: { ...drag, frameAfter: controller().getProject().timeline } });
+      expect(useTimelineStore.getState().isGestureFrameStaged()).toBe(true);
+      await expect(window.sync.flushPending()).rejects.toThrow(/sync.*identity/i);
+      expect(window.pushes).toHaveLength(0);
+      expect(pullState).toHaveBeenCalledTimes(3);
+    } finally {
+      useTimelineStore.setState({ drag });
+      window.sync.dispose();
+    }
+  });
+
+  it('retries stale authority once and adopts only the newest sequenced identity', async () => {
+    const a = projectWithWork('A'), b = projectWithWork('B'), c = projectWithWork('C');
+    const pullState = vi.fn()
+      .mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockResolvedValueOnce({ project:b,filePath:'C:/B.vproj',documentEpoch:1,sequence:1 })
+      .mockResolvedValueOnce({ project:c,filePath:'C:/C.vproj',documentEpoch:2,sequence:3 });
+    const window = mount({ pullState });
+    try {
+      await window.sync.ready;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(c), { source:'renderer',sequence:3 });
+      await window.sync.flushPending();
+      expect(window.pushes).toHaveLength(0);
+      expect(pullState).toHaveBeenCalledTimes(3);
+      expect(useProjectStore.getState()).toMatchObject({ name:'C',filePath:'C:/C.vproj',sessionIdentityUnverified:false });
+    } finally { window.sync.dispose(); }
+  });
+
+  it('does not adopt a delayed authority after genuine local authored work supersedes the cursor', async () => {
+    const a = projectWithWork('A'), b = projectWithWork('B');
+    let resolve!: (s: SessionProjectState) => void;
+    const pullState = vi.fn().mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockImplementationOnce(() => new Promise<SessionProjectState>(r => { resolve = r; }));
+    const window = mount({ pullState,reply:async()=>({success:true,sequence:3}) });
+    try {
+      await window.sync.ready;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(b), { source:'renderer',sequence:2 });
+      const flushing = window.sync.flushPending();
+      await vi.advanceTimersByTimeAsync(0);
+      controller().addClip({ assetId:'asset-2',trackId:'v1',startFrame:200 });
+      resolve({ project:b,filePath:'C:/B.vproj',documentEpoch:1,sequence:2 });
+      await flushing;
+      expect(window.pushes).toHaveLength(1);
+      expect(window.pushPaths).toEqual(['C:/A.vproj']);
+      expect(controller().getProject().name).toBe('A');
+      expect(clipCount()).toBe(2);
+      expect(useProjectStore.getState()).toMatchObject({ name:'A',filePath:'C:/A.vproj',sessionIdentityUnverified:false });
+    } finally { window.sync.dispose(); }
+  });
+
+  it('does not confuse a deliberate store-only name edit with a cursor-only batch', async () => {
+    const initial = projectWithWork('A');
+    const window = mount({ pull:async()=>initial,reply:async()=>({success:true,sequence:2}) });
+    try {
+      await window.sync.ready;
+      useProjectStore.getState().setName('Local rename');
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify({ ...initial,name:'B' }), {source:'renderer',sequence:1,sessionFilePath:null,documentEpoch:0});
+      await window.sync.flushPending();
+      expect(window.pushes).toHaveLength(1);
+      expect(useProjectStore.getState().name).toBe('Local rename');
+      expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
+    } finally {window.sync.dispose();}
+  });
+
+
   const tags = [
-    { source: 'renderer', sequence: 1 },
-    { source: 'main', kind: 'edit', sequence: 1 },
+    { source: 'renderer', sequence: 1, sessionFilePath: null, documentEpoch: 0 },
+    { source: 'main', kind: 'edit', sequence: 1, sessionFilePath: null, documentEpoch: 0 },
   ];
   function peer(project: Project): Project {
     return { ...project, timeline: {
