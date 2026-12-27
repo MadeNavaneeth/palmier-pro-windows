@@ -29,8 +29,10 @@ const api = {
      */
     setSessionPath: (filePath: string | null) =>
       ipcRenderer.invoke('project:set-session-path', filePath),
-    autosave: (name: string, filePath: string | null, data: string) =>
-      ipcRenderer.invoke('project:autosave', name, filePath, data),
+    autosave: (name: string, filePath: string | null, data: string, checkpointToken?: string) =>
+      checkpointToken === undefined
+        ? ipcRenderer.invoke('project:autosave', name, filePath, data)
+        : ipcRenderer.invoke('project:autosave', name, filePath, data, checkpointToken),
     recoveryCheck: () => ipcRenderer.invoke('project:recovery-check'),
     /** Omit the id for this session's snapshot; pass one to handle an orphan. */
     recoveryClear: (recoveryId?: string) => (

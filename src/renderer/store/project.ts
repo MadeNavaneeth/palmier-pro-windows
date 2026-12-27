@@ -10,7 +10,7 @@
 import { create } from 'zustand';
 import { useTimelineStore } from './timeline';
 import type { Project } from '../../shared/types/project';
-import { hasHardMainHistoryFailure } from './main-history-authority';
+import { hasHardMainHistoryFailure, hardMainHistoryRecoveryNotice } from './main-history-authority';
 
 interface ProjectState {
   name: string;
@@ -95,8 +95,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   createNew: () => {
     const controller = useTimelineStore.getState().controller;
     if (hasHardMainHistoryFailure(controller)) {
-      set({ sessionIdentityUnverified: true,
-        undoRefusal: 'Could not verify the editor\'s undo/redo history. Reload the window before continuing.' });
+      set({ sessionIdentityUnverified: true, undoRefusal: hardMainHistoryRecoveryNotice(controller) });
       return;
     }
     controller.reset();
@@ -115,15 +114,15 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
   openExisting: async () => {
     const controller = useTimelineStore.getState().controller;
-    if (hasHardMainHistoryFailure(controller)
-      || get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
+    if (hasHardMainHistoryFailure(controller)) throw new Error(hardMainHistoryRecoveryNotice(controller));
+    if (get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
     const result = await window.palmier.project.open();
     if (!result.success || !result.data) return;
     // The picker may have been open when an incompatible history witness
     // arrived. Never erase the failed controller's retained local work.
-    if (hasHardMainHistoryFailure(controller)
-      || hasHardMainHistoryFailure(useTimelineStore.getState().controller)) {
-      throw new Error('Could not sync the editor history. Reload the window before opening another project.');
+    const live = useTimelineStore.getState().controller;
+    if (hasHardMainHistoryFailure(controller) || hasHardMainHistoryFailure(live)) {
+      throw new Error(hardMainHistoryRecoveryNotice(hasHardMainHistoryFailure(live) ? live : controller));
     }
 
     try {
@@ -145,10 +144,10 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
 
   save: async () => {
-    if (hasHardMainHistoryFailure(useTimelineStore.getState().controller)
-      || get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
-    const { name, filePath } = get();
     const controller = useTimelineStore.getState().controller;
+    if (hasHardMainHistoryFailure(controller)) throw new Error(hardMainHistoryRecoveryNotice(controller));
+    if (get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
+    const { name, filePath } = get();
 
     // Serialize the unified project, stamping the session name onto it.
     const project = { ...controller.getProject(), name };
@@ -164,9 +163,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     // A disk write already in flight may finish after a hard history failure.
     // It saved the captured bytes, not necessarily the live retained work;
     // do not adopt its path, mark this editor clean, or clear recovery.
-    if (hasHardMainHistoryFailure(controller)
-      || hasHardMainHistoryFailure(useTimelineStore.getState().controller)) {
-      throw new Error('The file was written, but the editor could not sync its history. Reload the window before continuing.');
+    const live = useTimelineStore.getState().controller;
+    if (hasHardMainHistoryFailure(controller) || hasHardMainHistoryFailure(live)) {
+      throw new Error('The file was written. ' + hardMainHistoryRecoveryNotice(hasHardMainHistoryFailure(live) ? live : controller));
     }
 
     set({ filePath: result.path, hasUnsavedChanges: false });

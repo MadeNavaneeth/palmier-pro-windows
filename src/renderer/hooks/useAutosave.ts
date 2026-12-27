@@ -15,8 +15,46 @@
 import { useEffect, useRef } from 'react';
 import { useTimelineStore } from '../store/timeline';
 import { useProjectStore } from '../store/project';
+import type { EditorController } from '../../shared/editor/controller';
+import {
+  hasHardMainHistoryFailure, noteHardMainHistoryRecoveryChange, hardMainHistoryRecoveryNotice,
+} from '../store/main-history-authority';
+import { preserveHardMainHistoryRecovery } from '../lib/hard-history-recovery';
 
 const DEFAULT_DEBOUNCE_MS = 4000;
+
+/** Schedule for both ordinary controller notifications and silent peer adoption. */
+export function subscribeAutosaveChanges(
+  controller: EditorController,
+  scheduleAutosave: () => void,
+): () => void {
+  // An ordinary notification updates the timeline store first, then notifies
+  // this subscriber. Only the store-only signal needs the microtask fallback.
+  let controllerNotifications = 0;
+  let storeNotificationRevision = 0;
+  let fallbackQueued = false;
+  let disposed = false;
+  const unsubscribeController = controller.subscribe(() => {
+    controllerNotifications += 1;
+    scheduleAutosave();
+  });
+  const unsubscribeTimeline = useTimelineStore.subscribe((state, previous) => {
+    if (state.controller !== controller || state.project === previous.project) return;
+    storeNotificationRevision = controllerNotifications;
+    if (fallbackQueued) return;
+    fallbackQueued = true;
+    queueMicrotask(() => {
+      fallbackQueued = false;
+      if (!disposed && storeNotificationRevision === controllerNotifications
+        && useTimelineStore.getState().controller === controller) scheduleAutosave();
+    });
+  });
+  return () => {
+    disposed = true;
+    unsubscribeController();
+    unsubscribeTimeline();
+  };
+}
 
 export function useAutosave(debounceMs: number = DEFAULT_DEBOUNCE_MS) {
   const controller = useTimelineStore((s) => s.controller);
@@ -25,10 +63,21 @@ export function useAutosave(debounceMs: number = DEFAULT_DEBOUNCE_MS) {
 
   useEffect(() => {
     const scheduleAutosave = () => {
+      if (hasHardMainHistoryFailure(controller)) {
+        noteHardMainHistoryRecoveryChange(controller, useProjectStore.getState().name);
+        useProjectStore.getState().recordUndoRefusal(hardMainHistoryRecoveryNotice(controller));
+      }
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(async () => {
         timer.current = null;
         try {
+          // A failed history branch must never overwrite the live session's
+          // ordinary recovery slot. Its detached copy has its own dedup and
+          // atomic acknowledgement, even if this snapshot was saved earlier.
+          if (hasHardMainHistoryFailure(controller)) {
+            await preserveHardMainHistoryRecovery(controller);
+            return;
+          }
           // A project can become clean while a debounce timer is waiting. Do
           // not recreate a recovery file after the explicit save that caused
           // the clean transition.
@@ -58,7 +107,7 @@ export function useAutosave(debounceMs: number = DEFAULT_DEBOUNCE_MS) {
     };
 
     // Re-snapshot on every project mutation.
-    const unsubscribe = controller.subscribe(() => scheduleAutosave());
+    const unsubscribe = subscribeAutosaveChanges(controller, scheduleAutosave);
 
     // ProjectState.save() marks the project clean only after the real write
     // succeeds. This subscription closes the small timer/in-flight window in
@@ -78,6 +127,10 @@ export function useAutosave(debounceMs: number = DEFAULT_DEBOUNCE_MS) {
     // Flush a final snapshot if the window is closing.
     const handleBeforeUnload = () => {
       try {
+        if (hasHardMainHistoryFailure(controller)) {
+          void preserveHardMainHistoryRecovery(controller);
+          return;
+        }
         if (!useProjectStore.getState().hasUnsavedChanges) return;
         const data = controller.serialize();
         const { name, filePath } = useProjectStore.getState();

@@ -504,6 +504,66 @@ describe('cursor yield preserves authoritative document identity across queues',
     expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
   });
 
+
+  it.each(['main','sibling'] as const)('yields pending review marks to actual same-document %s authored changes', async source => {
+    vi.useFakeTimers();
+    try {
+      const local=initial(), epoch=local.getHistoryEpoch(), revision=local.getHistoryRevision();
+      const before=local.getProject();
+      local.setMarkedRange(10,30);
+      expect(carriesAuthoredChange(before,local.getProject())).toBe(false);
+      expect(local.getHistoryRevision()).toBe(revision);
+      let entry: number | null = null;
+      if(source==='main'){
+        session.controller.addTrack('video','Accepted main peer edit');
+        entry=session.controller.getUndoEntryId();
+        await vi.advanceTimersByTimeAsync(30);
+        expect(events.some(e=>e.metadata.source==='main'&&e.metadata.mainEntryId===entry)).toBe(true);
+      }else{
+        const peer=structuredClone(main().data);
+        peer.timeline.tracks[0]!.name='Accepted sibling peer edit';
+        peer.timeline.playheadFrame=20;
+        expect(await invoke('editor:sync-from-renderer',2,JSON.stringify(peer),aPath)).toMatchObject({success:true});
+      }
+      expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
+      const accepted=structuredClone(main().data);
+      await sync.flushPending();
+      expect(pushes).toHaveLength(0);
+      expect(pathReports).toHaveLength(0);
+      expect(main().data).toEqual(accepted);
+      expect(local.getProject()).toEqual(accepted);
+      expect(local.getHistoryEpoch()).toBe(epoch);
+      if(source==='main')expect(local.undoOrigin()).toMatchObject({origin:'main',mainEntryId:entry});
+      else expect(local.getHistoryRevision()).toBe(revision);
+      expect(useProjectStore.getState()).toMatchObject({filePath:aPath,sessionIdentityUnverified:false});
+    }finally{vi.useRealTimers();}
+  });
+
+  it('preserves ordinary local review marks when the same-document peer only moves its cursor', async () => {
+    const local=initial(), revision=local.getHistoryRevision();
+    local.setMarkedRange(10,30);
+    const peer=structuredClone(main().data);peer.timeline.playheadFrame=20;
+    expect(await invoke('editor:sync-from-renderer',2,JSON.stringify(peer),aPath)).toMatchObject({success:true});
+    await sync.flushPending();
+    expect(pushes).toHaveLength(1);
+    expect(local.getHistoryRevision()).toBe(revision);
+    expect(main()).toMatchObject({filePath:aPath,data:{timeline:{inFrame:10,outFrame:30}}});
+    expect(local.getProject()).toEqual(main().data);
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
+  });
+
+  it('keeps genuine same-document local authorship ahead of a queued peer snapshot', async () => {
+    const local=initial();
+    local.addTrack('video','Genuine A author');
+    const peer=structuredClone(main().data);peer.timeline.tracks[0]!.name='Accepted sibling peer edit';
+    expect(await invoke('editor:sync-from-renderer',2,JSON.stringify(peer),aPath)).toMatchObject({success:true});
+    await sync.flushPending();
+    expect(pushes).toHaveLength(1);
+    expect(main().data.timeline.tracks.some(t=>t.name==='Genuine A author')).toBe(true);
+    expect(local.getProject()).toEqual(main().data);
+    expect(useProjectStore.getState()).toMatchObject({filePath:aPath,sessionIdentityUnverified:false});
+  });
+
   it('still sends ordinary review marks when no peer document supersedes them', async () => {
     initial().setMarkedRange(10,30);
     await sync.flushPending();
@@ -671,6 +731,91 @@ describe('cursor yield preserves authoritative document identity across queues',
       expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
       expect(pathReports).toHaveLength(0);
     } finally {vi.useRealTimers();}
+  });
+
+
+  async function refuseAuthorBeforeRemount(): Promise<number> {
+    await crossToBWithPendingView();
+    initial().addTrack('video','Genuine A before remount');
+    refuseAuthoredPush=true;
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    const attempted=pushes.length;
+    expect(attempted).toBeGreaterThan(0);
+    expect(attempted).toBeLessThanOrEqual(2);
+    expect(main()).toMatchObject({filePath:bPath,data:{name:'B'}});
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+    refuseAuthoredPush=false;
+    return attempted;
+  }
+
+  it.each(['unchanged','view-mark'] as const)('retries an exact settled author after remounting the same live controller (%s)',async mode=>{
+    const local=initial();
+    const attempted=await refuseAuthorBeforeRemount();
+    const epoch=local.getHistoryEpoch(),revision=local.getHistoryRevision(),writes=local.getUnhistoryedWrites();
+    const before=local.getProject();
+    sync.dispose();
+    if(mode==='view-mark')local.setMarkedRange(10,30);
+    expect(carriesAuthoredChange(before,local.getProject())).toBe(false);
+    expect(local.getHistoryEpoch()).toBe(epoch);
+    expect(local.getHistoryRevision()).toBe(revision);
+    expect(local.getUnhistoryedWrites()).toBe(writes);
+    sync=mountTestSync();
+    await sync.ready;
+    expect(initial()).toBe(local);
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+    expect(pushes).toHaveLength(attempted);
+    await sync.flushPending();
+    expect(pushes).toHaveLength(attempted+1);
+    expect(attemptedPaths).toEqual(Array(attempted+1).fill(aPath));
+    expect(main()).toMatchObject({filePath:aPath,data:{name:'A'}});
+    expect(main().data.timeline.tracks.some(t=>t.name==='Genuine A before remount')).toBe(true);
+    if(mode==='view-mark')expect(main().data.timeline).toMatchObject({inFrame:10,outFrame:30});
+    expect(local.getProject()).toEqual(main().data);
+    expect(local.getHistoryRevision()).toBe(revision);
+    expect(pathReports).toHaveLength(0);
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
+  });
+
+  it.each(['name','path','replacement'] as const)('refuses remount retry when its exact %s identity changed without a new authored event in the mounted hook',async changed=>{
+    const local=initial(), attempted=await refuseAuthorBeforeRemount();
+    sync.dispose();
+    if(changed==='name')useProjectStore.getState().setName('Different store name');
+    else if(changed==='path')useProjectStore.setState({filePath:cPath});
+    else {
+      local.loadProject(createEmptyProject('Replacement'));
+      useTimelineStore.getState().syncFromController();
+    }
+    sync=mountTestSync();
+    await sync.ready;
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(pushes).toHaveLength(attempted);
+    const before=local.getProject();
+    local.setMarkedRange(10,30);
+    expect(carriesAuthoredChange(before,local.getProject())).toBe(false);
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(pushes).toHaveLength(attempted);
+    expect(pathReports).toHaveLength(0);
+    expect(main()).toMatchObject({filePath:bPath,data:{name:'B'}});
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+  });
+
+  it('does not replay a previous author proof when disposal happens during its outstanding retry',async ()=>{
+    const attempted=await refuseAuthorBeforeRemount();
+    let release!: (reply:{success:false;error:string})=>void;
+    nextPushReply=new Promise(resolve=>{release=resolve;});
+    const flushing=sync.flushPending();
+    await vi.waitFor(()=>expect(pushes).toHaveLength(attempted+1));
+    // The transport outcome is unknown at disposal: there is no settled
+    // refusal to hand to the new owner yet.
+    sync.dispose();
+    sync=mountTestSync();
+    await sync.ready;
+    release({success:false,error:'late refusal'});
+    await flushing;
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(pushes).toHaveLength(attempted+1);
+    expect(main()).toMatchObject({filePath:bPath,data:{name:'B'}});
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
   });
 
   it.each(['name','path'] as const)('does not retry a refused author under a changed %s without a new authored event', async changed => {
