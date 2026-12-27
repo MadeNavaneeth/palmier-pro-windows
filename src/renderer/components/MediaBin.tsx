@@ -21,7 +21,9 @@ import {
   Subtitles,
   Upload,
 } from 'lucide-react';
-import { useProjectStore } from '../store/project';
+import { useProjectStore, type ProjectOpenCoordinator } from '../store/project';
+import { hasHardMainHistoryFailure } from '../store/main-history-authority';
+import type { EditorController } from '../../shared/editor/controller';
 import { useTimelineStore } from '../store/timeline';
 import { useUiStore } from '../store/ui';
 import { canExtractAudio, useMediaPanelStore } from '../store/media-panel';
@@ -103,6 +105,57 @@ export interface ImportResultState {
 }
 
 const NO_IMPORT_RESULT: ImportResultState = { error: '', summary: '', notes: [] };
+
+interface MediaImportDocument {
+  controller: EditorController;
+  coordinator: ProjectOpenCoordinator | null;
+  historyEpoch: number;
+  documentSwitchRevision: number;
+}
+
+/** An asynchronous probe is authorized for its starting document only.
+ * Ordinary edits (and a same-document Save As) do not invalidate it. */
+function captureImportDocument(): MediaImportDocument | null {
+  const controller = useTimelineStore.getState().controller;
+  const project = useProjectStore.getState();
+  if (project.sessionIdentityUnverified || hasHardMainHistoryFailure(controller)
+    || (project.openCoordinator?.asyncDocumentAuthority?.() ?? true) !== true) return null;
+  return {
+    controller,
+    coordinator: project.openCoordinator,
+    historyEpoch: controller.getHistoryEpoch(),
+    documentSwitchRevision: project.documentSwitchRevision,
+  };
+}
+
+function importDocumentGenerationCurrent(start: MediaImportDocument): boolean {
+  const controller = useTimelineStore.getState().controller;
+  const project = useProjectStore.getState();
+  return controller === start.controller
+    && project.openCoordinator === start.coordinator
+    && controller.getHistoryEpoch() === start.historyEpoch
+    && project.documentSwitchRevision === start.documentSwitchRevision
+    && !project.sessionIdentityUnverified
+    && !hasHardMainHistoryFailure(controller);
+}
+
+async function waitForImportDocument(start: MediaImportDocument): Promise<boolean> {
+  if (!importDocumentGenerationCurrent(start)) return false;
+  const authority = start.coordinator?.asyncDocumentAuthority?.() ?? true;
+  if (authority === false) return false;
+  if (authority !== true) {
+    // Only a dispatched open's existing settlement, not the file chooser.
+    // A refused/canceled open may leave this generation valid.
+    try { await authority; } catch { return false; }
+  }
+  return true;
+}
+
+function importDocumentStillCurrent(start: MediaImportDocument): boolean {
+  // Synchronous last check: a new commit may have started during the await.
+  return importDocumentGenerationCurrent(start)
+    && (start.coordinator?.asyncDocumentAuthority?.() ?? true) === true;
+}
 
 /** "1 clip", "0 titles" — a count that reads as English. */
 function countOf(
@@ -235,11 +288,17 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
   }
 
   async function handleImport() {
-    addImportedFiles(await window.palmier.media.import());
+    const document = captureImportDocument();
+    if (!document) return;
+    const result = await window.palmier.media.import();
+    if (!await waitForImportDocument(document) || !importDocumentStillCurrent(document)) return;
+    addImportedFiles(result);
   }
 
   /** FCPXML import (#154): main parses+probes; we materialize the plan. */
   const handleImportXml = useCallback(async () => {
+    const document = captureImportDocument();
+    if (!document) return;
     setImportResult(NO_IMPORT_RESULT);
     const res = await window.palmier.media.openFcpxml() as {
       success: boolean;
@@ -252,6 +311,9 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
         probe: MediaAsset | null;
       }>;
     };
+    // Neither an old success nor an old error belongs to the newly opened
+    // project. In particular, do not register assets or apply an XML plan.
+    if (!await waitForImportDocument(document) || !importDocumentStillCurrent(document)) return;
     if (!res.success || !res.plan) {
       if (!res.canceled) {
         setImportResult({ ...NO_IMPORT_RESULT, error: res.error || t('Could not import the XML file.') });
@@ -311,7 +373,11 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
       return;
     }
 
-    addImportedFiles(await window.palmier.media.importPaths(paths));
+    const document = captureImportDocument();
+    if (!document) return;
+    const result = await window.palmier.media.importPaths(paths);
+    if (!await waitForImportDocument(document) || !importDocumentStillCurrent(document)) return;
+    addImportedFiles(result);
   }
 
   return (

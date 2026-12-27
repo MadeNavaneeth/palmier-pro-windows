@@ -3969,6 +3969,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   const openCoordinator: ProjectOpenCoordinator = {
+    // Do not treat a completed asynchronous media probe as a deliberate local
+    // edit while a selected document has committed but is not yet adopted.
+    asyncDocumentAuthority: () => disposed || uncertainOpen || historyAuthorityFailed()
+      ? false : openSettlement ?? true,
     rememberSessionPathReceipt: rememberPathAuthority,
     beforeSave: () => initialReadySettled ? prepareSaveBarrier() : ready.then(() => prepareSaveBarrier()),
     captureSaveWitness: () => {
