@@ -48,6 +48,47 @@ describe('source-window placement (three-point editing)', () => {
     expect(clip.startFrame).toBe(45);
   });
 
+  it('append retains explicit source In/Out for linked video and audio, while default append starts at zero', () => {
+    const ctrl = controllerWithMedia();
+    ctrl.addMedia({
+      id: 'asset-av', path: '/test/av.mov', filename: 'av.mov', type: 'video',
+      duration: 300, fps: 60, audioCodec: 'aac', channels: 2, sampleRate: 48000,
+      fileSize: 1, addedAt: '2026-12-27T00:00:00Z',
+    });
+    ctrl.addMedia({
+      id: 'asset-audio', path: '/test/a.wav', filename: 'a.wav', type: 'audio',
+      duration: 300, fileSize: 1, addedAt: '2026-12-27T00:00:00Z',
+    });
+    ctrl.addClip({ assetId: 'asset-av', trackId: 'v1', startFrame: 80, durationFrames: 20 });
+    const before = ctrl.getHistoryRevision();
+    const marked = ctrl.placeClipWithMode({
+      assetId: 'asset-av', trackId: 'v1', mode: 'append', startFrame: 5, source: [2,3],
+    })!;
+    const pair = marked.clipIds.map(id => ctrl.getClips().find(clip => clip.id === id)!);
+    expect(pair.map(c => c.type)).toEqual(['video','audio']);
+    expect(pair[0]!.linkGroupId).toBeTruthy();
+    expect(pair[1]!.linkGroupId).toBe(pair[0]!.linkGroupId);
+    for (const clip of pair) expect([clip.startFrame, clip.inPoint, clip.outPoint, clip.durationFrames])
+      .toEqual([100,60,90,30]);
+    expect(ctrl.getHistoryRevision()).toBe(before + 1);
+    const unmarked = ctrl.placeClipWithMode({
+      assetId: 'asset-av', trackId: 'v1', mode: 'append', durationFrames: 15,
+    })!;
+    for (const id of unmarked.clipIds) {
+      const clip = ctrl.getClips().find(c => c.id === id)!;
+      expect([clip.startFrame, clip.inPoint, clip.outPoint, clip.durationFrames])
+        .toEqual([130,0,15,15]);
+    }
+    ctrl.addClip({ assetId:'asset-audio', trackId:'a1', startFrame:200, durationFrames:30 });
+    const audio = ctrl.placeClipWithMode({
+      assetId:'asset-audio', trackId:'a1', mode:'append', source:[1.5,2.5],
+    })!;
+    const clip = ctrl.getClips().find(c => c.id === audio.clipIds[0])!;
+    expect(audio.clipIds).toHaveLength(1);
+    expect([clip.startFrame, clip.inPoint, clip.outPoint, clip.durationFrames])
+      .toEqual([230,45,75,30]);
+  });
+
   it('insert mode pushes later clips by only the trimmed span', () => {
     const ctrl = controllerWithMedia();
     ctrl.addClip({

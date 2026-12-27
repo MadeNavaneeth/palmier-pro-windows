@@ -1923,14 +1923,14 @@ export class EditorController {  private project: Project;
         : undefined;
     const mainClip = this.createPlacedClip(
       asset, asset.type, params.trackId, start, duration, linkGroupId,
-      mode === 'append' ? 0 : inPoint,
+      inPoint,
     );
     const createdClips = [mainClip];
     let audioClip: Clip | undefined;
     if (linkGroupId) {
       const audioTrack = this.resolveAudioPlacementTrack(start, duration, createdClips, newTracks);
       audioClip = this.createPlacedClip(asset, 'audio', audioTrack.id, start, duration, linkGroupId,
-        mode === 'append' ? 0 : inPoint);
+        inPoint);
       createdClips.push(audioClip);
     }
     const finalClips = [...clips, ...createdClips];
