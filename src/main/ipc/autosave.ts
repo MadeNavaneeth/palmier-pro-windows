@@ -12,8 +12,8 @@
  * before they cross the IPC boundary, and files belonging to any live session
  * in this process are neither offered nor pruned. The newest valid orphan is
  * returned for one explicit Restore/Discard decision. A bounded number of
- * other valid orphans is retained for later launches; invalid, stale, and
- * overflow files are removed.
+ * other valid orphans is retained for later launches; invalid, proven
+ * redundant, and overflow files are removed.
  *
  * The same pass also collects the recovery directory's abandoned atomic-write
  * staging files. They match no recovery name and hold no validated snapshot, so
@@ -28,10 +28,13 @@
 import { ipcMain, app } from 'electron';
 import path from 'path';
 import fs from 'fs/promises';
+import type { Stats } from 'fs';
 import { createHash } from 'crypto';
 import {
   PROCESS_START_MS,
   isAtomicWriteTempName,
+  enqueueWrite,
+  pendingWriteCount,
   writeProjectFile,
 } from '../services/project-writer';
 import {
@@ -42,6 +45,7 @@ import {
 } from '../sessions';
 import { hasPendingSessionProjectSave } from '../session-project-path';
 import { sameProjectExceptPlayhead } from '../../shared/editor/controller';
+import { isUsableProjectSnapshot } from '../../shared/project/usable-snapshot';
 import type { Project } from '../../shared/types/project';
 
 export interface RecoverySnapshot {
@@ -71,6 +75,9 @@ export const MAX_ORPHAN_RECOVERY_FILES = 10;
 
 /** Recovery documents are project metadata, not media payloads. */
 const MAX_RECOVERY_FILE_BYTES = 128 * 1024 * 1024;
+// Redundant-snapshot proof is optional; don't allocate another huge project
+// at startup just to remove a recovery that could safely be offered instead.
+const MAX_SAVED_COMPARISON_BYTES = 16 * 1024 * 1024;
 const MAX_RECOVERY_NAME_LENGTH = 512;
 const MAX_RECOVERY_PATH_LENGTH = 4096;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]+$/;
@@ -246,23 +253,135 @@ function compareCandidates(left: RecoveryCandidate, right: RecoveryCandidate): n
   return left.recoveryId.localeCompare(right.recoveryId);
 }
 
+function sameSavedFileStamp(a: Stats, b: Stats): boolean {
+  return a.isFile() && b.isFile()
+    && !a.isSymbolicLink() && !b.isSymbolicLink()
+    && a.dev === b.dev && a.ino === b.ino && a.size === b.size
+    && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+/** Only compare a normal absolute project path through real directories.
+ * Checking ancestors by lstat also handles Windows short-name aliases
+ * without following a directory symlink/junction to another file. */
+async function plainSavedProjectParents(filePath: string): Promise<boolean> {
+  const root = path.parse(filePath).root;
+  let dir = path.dirname(filePath);
+  // A very deep or redirected path need not be read to preserve recovery.
+  for (let depth = 0; dir !== root && depth < 64; depth++) {
+    const stat = await fs.lstat(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    const next = path.dirname(dir);
+    if (next === dir) return false;
+    dir = next;
+  }
+  return dir === root;
+}
+
 /**
- * A snapshot is useful when it is newer than the real project file it names.
- * A missing/deleted/non-file path is treated as an unsaved project: the
- * recovery is more valuable than silently discarding it.
+ * A later mtime is only evidence that a file changed, not that this
+ * recovery's work was saved. A separate session may have saved another
+ * branch to the same destination. Prove redundancy using a bounded, stable
+ * ordinary project read; no disk content is returned to the renderer.
  */
-async function isNewerThanLastSave(snapshot: RecoverySnapshot): Promise<boolean> {
-  // A newer edit may have been captured before an older explicit write
-  // advanced the file's mtime. Keep it even across a crash before save ack.
-  if (snapshot.racingExplicitSave === true || snapshot.projectFilePath === null) return true;
+function ordinarySavedProjectPath(filePath: string): string | null {
+  if (!path.isAbsolute(filePath) || path.extname(filePath).toLowerCase() !== '.vproj'
+    || filePath.split(/[\\/]/).some(part => part === '.' || part === '..')) return null;
+  const target = path.resolve(filePath);
+  // No new read of UNC/device paths. They can still be offered as copies.
+  if (process.platform === 'win32' && !/^[a-z]:\\$/i.test(path.parse(target).root)) return null;
+  return target;
+}
+
+interface SavedProjectEvidence {
+  project: Project;
+  modified: number;
+}
+
+/** This runs inside the caller's per-destination writer queue. No recursive
+ * readProjectFile/writeProjectFile/enqueueWrite call is permitted here. */
+async function readStableSavedProject(target: string): Promise<SavedProjectEvidence | null> {
+  if (!(await plainSavedProjectParents(target))) return null;
+  const before = await fs.lstat(target);
+  if (!before.isFile() || before.isSymbolicLink() || before.size > MAX_SAVED_COMPARISON_BYTES) return null;
+  const handle = await fs.open(target, 'r');
   try {
-    const stat = await fs.stat(snapshot.projectFilePath);
-    if (!stat.isFile()) return true;
-    // ISO timestamps have millisecond precision, while mtime may contain
-    // fractions. Equal-ms ordering is ambiguous; retain rather than discard.
-    return Date.parse(snapshot.savedAt) >= Math.floor(stat.mtimeMs);
+    const opened = await handle.stat();
+    if (!sameSavedFileStamp(before, opened)) return null;
+    const bytes = Buffer.alloc(opened.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    // Overflow, truncation, replacement and ordinary concurrent writes
+    // invalidate the proof. No unbounded read of a growing file.
+    if (offset !== opened.size || !sameSavedFileStamp(opened, await handle.stat())
+      || !(await plainSavedProjectParents(target))
+      || !sameSavedFileStamp(opened, await fs.lstat(target))) return null;
+    const saved: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset)));
+    if (!isUsableProjectSnapshot(saved)) return null;
+    return { project: saved, modified: Math.floor(opened.mtimeMs) };
+  } finally {
+    await handle.close();
+  }
+}
+
+function unsavedRecoveryCopy(snapshot: RecoverySnapshot): RecoverySnapshot {
+  const suffix = ' (recovery copy)';
+  return {
+    ...snapshot,
+    projectFilePath: null,
+    projectName: snapshot.projectName.slice(0, MAX_RECOVERY_NAME_LENGTH - suffix.length) + suffix,
+  };
+}
+
+/**
+ * A file mtime is not proof of ancestry, even when the recovery is newer.
+ * The snapshot has no persisted disk-content lineage and another session
+ * may save before the user acts on the recovery prompt. Every named
+ * survivor is therefore offered as an explicitly unsaved copy; remove only
+ * a strictly older unmarked recovery proved redundant by stable contents.
+ */
+async function recoveryAgainstLastSave(
+  snapshot: RecoverySnapshot,
+  pruneRedundant: () => Promise<boolean>,
+): Promise<RecoverySnapshot | null> {
+  if (snapshot.projectFilePath === null) return snapshot;
+  const target = ordinarySavedProjectPath(snapshot.projectFilePath);
+  if (target === null) return unsavedRecoveryCopy(snapshot);
+  try {
+    // Classify the source only inside the existing target queue. An older
+    // file observed before a queued write is not the file Restore will
+    // encounter. Both the keep-path and redundant-content decisions use the
+    // same stable, bounded project read after earlier writes have settled.
+    return await enqueueWrite(target, async () => {
+      const saved = await readStableSavedProject(target);
+      if (!saved) return unsavedRecoveryCopy(snapshot);
+      const time = Date.parse(snapshot.savedAt);
+      // Retain the established newer/equal and flagged save-race policy,
+      // but do not attach a surviving orphan to a path that can change
+      // while the recovery prompt is open.
+      if (snapshot.racingExplicitSave === true || time >= saved.modified
+        || Buffer.byteLength(snapshot.data, 'utf8') > MAX_SAVED_COMPARISON_BYTES) {
+        return unsavedRecoveryCopy(snapshot);
+      }
+      const recovered: unknown = JSON.parse(snapshot.data);
+      if (!isUsableProjectSnapshot(recovered)) return unsavedRecoveryCopy(snapshot);
+      // Same exact comparison as the successful explicit-save clear:
+      // preserve marks and all authored data, ignore only playhead/time.
+      const identical = sameProjectExceptPlayhead({
+        ...recovered, name: snapshot.projectName, updatedAt: saved.project.updatedAt,
+      }, saved.project);
+      // A second same-target operation queued during the stable read may
+      // replace this exact disk copy. Retain recovery in that case. Even
+      // when no one is waiting, complete removal while this queue is held:
+      // releasing it before unlink would let an already-queued save win.
+      if (!identical || pendingWriteCount(target) !== 1) return unsavedRecoveryCopy(snapshot);
+      return await pruneRedundant() ? null : unsavedRecoveryCopy(snapshot);
+    });
   } catch {
-    return true;
+    return unsavedRecoveryCopy(snapshot);
   }
 }
 
@@ -286,15 +405,17 @@ async function removeIfStillOrphan(
   filePath: string,
   recoveryId: string,
   isSessionLive: (recoveryId: string) => boolean,
-): Promise<void> {
+): Promise<boolean> {
   // Re-check immediately before removal: a session may have been created
   // while the directory was being read.
-  if (isSessionLive(recoveryId)) return;
+  if (isSessionLive(recoveryId)) return false;
   try {
     await fs.rm(filePath, { force: true });
+    return true;
   } catch {
     // Pruning is best effort; an unreadable/hostile file must not make launch
     // fail, and a later check can try again.
+    return false;
   }
 }
 
@@ -368,15 +489,18 @@ export async function inspectRecoveryDirectory(
       continue;
     }
 
-    const snapshot = await readSnapshotFile(dir, recoveryId);
-    if (snapshot === null || !(await isNewerThanLastSave(snapshot))) {
-      await removeIfStillOrphan(
-        recoveryFileForSession(dir, recoveryId),
-        recoveryId,
-        isSessionLive,
-      );
+    const rawSnapshot = await readSnapshotFile(dir, recoveryId);
+    const prune = () => removeIfStillOrphan(
+      recoveryFileForSession(dir, recoveryId),
+      recoveryId,
+      isSessionLive,
+    );
+    if (rawSnapshot === null) {
+      await prune();
       continue;
     }
+    const snapshot = await recoveryAgainstLastSave(rawSnapshot, prune);
+    if (snapshot === null) continue;
 
     // A new window can have claimed this id while the file was being read.
     if (isSessionLive(recoveryId)) continue;

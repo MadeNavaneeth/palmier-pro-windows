@@ -8,7 +8,9 @@
 
 import React from 'react';
 import { useRecovery } from '../hooks/useRecovery';
-import { useTranslation } from '../lib/localization';
+import { useActiveLocale, useTranslation } from '../lib/localization';
+import { resolveMessageLocale } from '../../shared/localization/localization';
+import { MESSAGES } from '../../shared/localization/messages';
 
 /**
  * A notice for the case where there is no candidate left to attach an error to.
@@ -30,6 +32,7 @@ export function recoveryNotice(hasCandidate: boolean, error: string | null): str
 
 export function RecoveryPrompt() {
   const t = useTranslation();
+  const locale = useActiveLocale();
   const { candidate, busy, error, restore, discard } = useRecovery();
   const notice = recoveryNotice(candidate !== null, error);
   if (!candidate) {
@@ -67,6 +70,15 @@ export function RecoveryPrompt() {
         <p className="mt-2 text-xs leading-5 text-text-secondary">
           {t('Palmier found a crash-recovery snapshot. It may contain edits that are not in the last saved project. Restore it to continue from the snapshot, or discard it to start from the current project.')}
         </p>
+        {candidate.snapshot.projectFilePath === null && (
+          <p
+            data-recovery-copy-destination
+            lang={resolveMessageLocale(MESSAGES, locale, 'Restore opens an unsaved copy. Choose a destination when saving; Restore does not replace the original project file.')}
+            className="mt-2 text-xs leading-5 text-text-secondary"
+          >
+            {t('Restore opens an unsaved copy. Choose a destination when saving; Restore does not replace the original project file.')}
+          </p>
+        )}
         <p className="mt-3 truncate text-[10px] text-text-muted">
           {candidate.snapshot.projectName || t('Untitled Project')} ·{' '}
           {new Date(candidate.snapshot.savedAt).toLocaleString()}
