@@ -20,10 +20,20 @@ import {
   type MediaSelectionState,
 } from '../../shared/media-panel/selection';
 import { formatImportErrors } from '../../shared/media/import-summary';
-import type { Clip } from '../../shared/types/project';
+import type { Clip, Project, Timeline } from '../../shared/types/project';
+import { carriesAuthoredChange, type EditorController } from '../../shared/editor/controller';
 import { useTimelineStore } from './timeline';
 import { useProjectStore } from './project';
 import type { MediaProbeResult } from '../../main/ipc/media';
+
+interface ArmedMediaSwap {
+  clipId: string;
+  fingerprint: string;
+  controller: EditorController;
+  scopeId: string | null;
+  historyEpoch: number;
+  editContext: Project;
+}
 
 export interface MediaPanelState {
   selection: MediaSelectionState;
@@ -39,7 +49,7 @@ export interface MediaPanelState {
    * state at arm time; if the timeline changes the clip underneath, the arm
    * is stale and completes as a cancellation rather than a swap.
    */
-  armedSwap: { clipId: string; fingerprint: string } | null;
+  armedSwap: ArmedMediaSwap | null;
   /**
    * Whether audio clips shade their detected dead-air spans (#426's "Mark
    * Silence"). Session-scoped view state; the spans are advisory until one is
@@ -97,6 +107,35 @@ function swapFingerprint(clip: Clip): string {
   return [clip.trackId, clip.startFrame, clip.durationFrames, clip.assetId].join(':');
 }
 
+/** Solo is transient audition state, including the legacy in-place toggle. */
+function swapTimelineContext(timeline: Timeline): Timeline {
+  return {
+    ...timeline,
+    tracks: timeline.tracks.map(track => {
+      const copy = { ...track };
+      delete copy.soloed;
+      return copy;
+    }),
+  };
+}
+
+/** Compare editorial state and the current source, not view state or unrelated library additions. */
+function swapEditContext(controller: EditorController, clip: Clip): Project {
+  const project = controller.getProject();
+  return {
+    version: project.version,
+    name: '',
+    settings: project.settings,
+    media: project.media.filter(asset => asset.id === clip.assetId),
+    timeline: swapTimelineContext(project.timeline),
+    ...(project.timelines ? { timelines: Object.fromEntries(
+      Object.entries(project.timelines).map(([id, timeline]) => [id, swapTimelineContext(timeline)]),
+    ) } : {}),
+    createdAt: '',
+    updatedAt: '',
+  };
+}
+
 /** A video asset is an extraction candidate only when it carries audio. */
 export function canExtractAudio(asset: {
   type: string;
@@ -122,12 +161,17 @@ export const useMediaPanelStore = create<MediaPanelState>((set, get) => ({
     set((state) => {
       // Tapping the same clip's menu item again disarms it.
       if (state.armedSwap?.clipId === clipId) return { armedSwap: null };
-      const clip = useTimelineStore
-        .getState()
-        .controller.getClips()
-        .find((candidate) => candidate.id === clipId);
+      const { controller } = useTimelineStore.getState();
+      const clip = controller.getClips().find(candidate => candidate.id === clipId);
       if (!clip) return { armedSwap: null };
-      return { armedSwap: { clipId, fingerprint: swapFingerprint(clip) } };
+      return {
+        armedSwap: {
+          clipId, fingerprint: swapFingerprint(clip), controller,
+          scopeId: controller.getActiveTimelineId(),
+          historyEpoch: controller.getHistoryEpoch(),
+          editContext: swapEditContext(controller, clip),
+        },
+      };
     });
   },
 
@@ -145,7 +189,11 @@ export const useMediaPanelStore = create<MediaPanelState>((set, get) => ({
 
     // The timeline moved under the arm (moved, trimmed, split, deleted):
     // upstream cancels the armed swap rather than swapping a stale target.
-    if (!clip || swapFingerprint(clip) !== armed.fingerprint) {
+    if (!clip || swapFingerprint(clip) !== armed.fingerprint
+      || timeline.controller !== armed.controller
+      || timeline.controller.getActiveTimelineId() !== armed.scopeId
+      || timeline.controller.getHistoryEpoch() !== armed.historyEpoch
+      || carriesAuthoredChange(armed.editContext, swapEditContext(timeline.controller, clip))) {
       set({ armedSwap: null, notice: 'Media swap cancelled — the clip changed on the timeline.' });
       return { swapped: false };
     }
