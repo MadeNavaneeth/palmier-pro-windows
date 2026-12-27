@@ -18,7 +18,7 @@ import {
   type ToolName,
 } from './tools';
 import { defaultSkillsDir, loadSkillBody } from './skills';
-import { clampFrame } from '../../shared/utils/safe-number';
+import { clampFrame, MAX_FRAME } from '../../shared/utils/safe-number';
 import type { TrimEdge } from '../../shared/editor/controller';
 import type { BlendMode } from '../../shared/types/blend-mode';
 import { detectSilenceForFile } from '../media/audio-envelope';
@@ -55,6 +55,7 @@ import {
 } from '../../shared/editor/silence-scoping';
 import { mergeRippleRanges, type RippleRange } from '../../shared/editor/ripple';
 import { diffMarkers } from '../../shared/editor/markers';
+import { timelineContentEnd } from '../../shared/editor/edit-points';
 import { sanitizeCrop } from '../../shared/media/source-crop';
 import { sanitizeMotion } from '../../shared/media/motion';
 import {
@@ -213,7 +214,7 @@ import {
   resolutionForQuality,
 } from '../../shared/project/aspect-ratio';
 import { createEmptyProject } from '../../shared/types/project';
-import type { Clip, MediaAsset, ProjectSettings } from '../../shared/types/project';
+import type { Clip, MediaAsset, ProjectSettings, Timeline } from '../../shared/types/project';
 import type { ExportEventSink, ExportOptions } from '../media/exporter';
 import { EditorController } from '../../shared/editor/controller';
 import { markSessionDocumentSwitch, sessionDocumentEpochOf } from '../session-project-path';
@@ -223,6 +224,64 @@ export interface ToolResult {
   success: boolean;
   data?: unknown;
   error?: string;
+}
+
+/**
+ * Scope a timeline inspection, not its editable state. Windows keeps its
+ * flat clip/track representation (including both linked A/V halves).
+ * Match full half-open intervals; do not trim, rebase, or mutate anything.
+ */
+function readTimelineWindow(timeline: Timeline, start: number, end: number | undefined, fps: number) {
+  const totalFrames = timelineContentEnd(timeline.clips);
+  // A legacy project (or a placement whose independently bounded start and
+  // duration sum past the limit) can otherwise report an unroundtrippable
+  // window or non-finite extent. Even an explicit in-range window reports
+  // the whole scope's extent, so refuse rather than clamp or hide bad clips.
+  if (!Number.isSafeInteger(totalFrames) || totalFrames < 0 || totalFrames > MAX_FRAME + 1
+    || timeline.clips.some((clip) => !Number.isSafeInteger(clip.startFrame)
+      || clip.startFrame < 0 || clip.startFrame > MAX_FRAME
+      || !Number.isSafeInteger(clip.durationFrames) || clip.durationFrames < 1
+      || clip.durationFrames > MAX_FRAME
+      || clip.startFrame + clip.durationFrames > MAX_FRAME + 1)) {
+    throw new Error('Invalid timeline window: scope contains unsupported clip frame geometry. Omit window bounds to inspect the scope.');
+  }
+  // Point markers may sit at or beyond the last clip. An open-ended read
+  // must include those too, and its effective window must not invert.
+  const validMarkerTimes = (marker: NonNullable<Timeline['markers']>[number]) =>
+    Number.isSafeInteger(marker?.startFrame) && marker.startFrame >= 0
+    && Number.isSafeInteger(marker.durationFrames) && marker.durationFrames >= 0
+    && marker.startFrame + marker.durationFrames <= MAX_FRAME;
+  const windowEnd = end ?? (timeline.markers ?? []).reduce(
+    (extent, marker) => validMarkerTimes(marker)
+      ? Math.max(extent, marker.startFrame + Math.max(1, marker.durationFrames))
+      : extent,
+    Math.max(start, totalFrames),
+  );
+  const overlaps = (at: number, duration: number) => duration > 0 && at < windowEnd && at + duration > start;
+  const totals = new Map<string, number>();
+  const truncated = new Set<string>();
+  const clips = timeline.clips.filter((clip) => {
+    totals.set(clip.trackId, (totals.get(clip.trackId) ?? 0) + 1);
+    const visible = overlaps(clip.startFrame, clip.durationFrames);
+    if (!visible) truncated.add(clip.trackId);
+    return visible;
+  });
+  const tracks = timeline.tracks.map((track) => truncated.has(track.id)
+    ? { ...track, totalClips: totals.get(track.id)! }
+    : track);
+  const markers = timeline.markers?.filter((marker) => validMarkerTimes(marker) && (marker.durationFrames === 0
+    ? marker.startFrame >= start && marker.startFrame < windowEnd
+    : overlaps(marker.startFrame, marker.durationFrames)));
+
+  return {
+    ...timeline, tracks, clips,
+    ...(markers === undefined ? {} : { markers }),
+    // Explicit end bounds describe the actual requested window, even beyond
+    // content. totalFrames separately reports the scope's true clip extent.
+    window: [start, windowEnd] as [number, number],
+    totalFrames,
+    durationSeconds: totalFrames / (Number.isFinite(fps) && fps > 0 ? fps : 1),
+  };
 }
 
 /**
@@ -915,6 +974,10 @@ export class ToolExecutor {
       // ── Read operations ───────────────────────────────────────────────────
       case 'get_timeline': {
         const args = toolArgs('get_timeline', rawArgs);
+        const startFrame = args.startFrame ?? 0;
+        if (args.endFrame !== undefined && args.endFrame <= startFrame) {
+          return { success: false, error: 'Invalid timeline window: endFrame must be greater than startFrame.' };
+        }
         // The tool contract promises project settings alongside the timeline, and
         // set_project_settings is only useful if the agent can read the canvas
         // back (upstream #417).
@@ -935,15 +998,19 @@ export class ToolExecutor {
           }
         }
         const nested = project.timelines ?? {};
+        // Omitted bounds (or start=0 alone) keep the legacy full response.
+        const view = args.endFrame !== undefined || startFrame > 0
+          ? readTimelineWindow(timeline, startFrame, args.endFrame, project.settings.fps)
+          : timeline;
         return {
           success: true,
           data: {
-            ...timeline,
+            ...view,
             // Title readback carries the normalized alignment-relative
             // anchor (#509) alongside the raw pixel box, so agents can
             // read back exactly the x/y they set. Copies only — the
             // project clips themselves are never annotated.
-            clips: timeline.clips.map((clip) => {
+            clips: view.clips.map((clip) => {
               if (clip.type !== 'title') return clip;
               const anchor = titleAnchorNormalized(clip, project.settings.width, project.settings.height);
               return { ...clip, anchorX: anchor.x, anchorY: anchor.y };

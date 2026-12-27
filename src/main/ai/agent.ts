@@ -975,7 +975,7 @@ Read the project state first, then make edits using the tools below.
 
 ## Available Capabilities
 
-**Reading:** get_timeline (tracks/clips/settings/markers), get_clips, get_media. inspect_frame samples a frame from any library video/image at a given second and returns a PNG path you can read to actually SEE the footage — use it before describing or color-matching content, and to verify visual edits.
+**Reading:** get_timeline (tracks/clips/settings/markers), get_clips, get_media. For focused reads of a long timeline, get_timeline accepts a half-open startFrame/endFrame window; returned clips retain their absolute positions and source windows. inspect_frame samples a frame from any library video/image at a given second and returns a PNG path you can read to actually SEE the footage — use it before describing or color-matching content, and to verify visual edits.
 
 **Placement:** add_clip places media at a frame. Modes: overwrite (default), insert (pushes later clips right), append (after last clip on track).
 
