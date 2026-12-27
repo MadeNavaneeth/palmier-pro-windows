@@ -13,6 +13,7 @@
 import { BrowserWindow, ipcMain } from 'electron';
 import { getFrameDecoder, type DecodeRequest } from './frame-decoder';
 import { blendModeToIndex } from '../../shared/types/blend-mode';
+import { hasShapeContent } from '../../shared/editor/shape';
 import { effectiveAnimatedOpacity } from '../../shared/editor/fade';
 import { wipeParamsFor, wipeParamsForRaster, slideOffsetFor } from '../../shared/editor/transition';
 import type { Project, Clip, Frame } from '../../shared/types/project';
@@ -228,14 +229,14 @@ export class PreviewCompositor {
     );
     if (composited === null || !this.requests.isCurrent(request)) return;
 
-    this.renderCache.set(cacheKey, composited, composited.length);
-    this.sendFrame(win, request, composited);
+    if (composited.cacheable) this.renderCache.set(cacheKey, composited.rgba, composited.rgba.length);
+    this.sendFrame(win, request, composited.rgba);
   }
 
   /**
    * Decode every visible layer at a frame and run the native composition.
-   * Returns null when nothing could be composed or a newer request for the
-   * same window superseded this one.
+   * Returns actual RGBA and whether all visible renderer raster layers were
+   * supplied, or null if a newer request superseded this one.
    */
   private async composeToBuffer(
     project: Project,
@@ -245,7 +246,7 @@ export class PreviewCompositor {
     request: RequestToken<number>,
     isCurrent: () => boolean,
     titles: TitleRasterInput[] = [],
-  ): Promise<Buffer | null> {
+  ): Promise<{ rgba: Buffer; cacheable: boolean } | null> {
     // Compound clips expand to ordinary clips with composed transforms
     // (shared/editor/compound.ts), so visibility, layering, grade, motion,
     // and decode below all run on one flat shape — identical to export.
@@ -255,7 +256,7 @@ export class PreviewCompositor {
     // per-clip asset scans as well.
     const visibleClips = visualClipsAtFrame(view, frameIndex);
     if (visibleClips.length === 0) {
-      return Buffer.alloc(width * height * 4);
+      return { rgba: Buffer.alloc(width * height * 4), cacheable: true };
     }
     const mediaById = new Map(project.media.map((asset) => [asset.id, asset] as const));
     const titleByClipId = new Map(titles.map((title) => [title.clipId, title] as const));
@@ -264,6 +265,7 @@ export class PreviewCompositor {
     const decoder = getFrameDecoder();
     const layerDescs: GpuLayerDesc[] = [];
     const buffers: Buffer[] = [];
+    let cacheable = true;
 
     for (const clip of visibleClips) {
       // Title clips carry no decodable media asset -- the renderer already
@@ -273,7 +275,12 @@ export class PreviewCompositor {
       // empty text) contributes no layer rather than blocking the frame.
       if (clip.type === 'title') {
         const raster = titleByClipId.get(clip.id);
-        if (!raster) continue;
+        if (!raster) {
+          // A nonempty title may not have arrived from the renderer yet.
+          // Do not poison this frame key with the incomplete composition.
+          if (clip.text) cacheable = false;
+          continue;
+        }
         const slide = slideOffsetFor(clip, frameIndex);
         // Nested titles: the renderer rasterizes box content from the STORED
         // (inner) fields, while this layer resolves the composed placement —
@@ -356,7 +363,10 @@ export class PreviewCompositor {
       // branch, and export's shape overlay applies the same expressions.
       if (clip.type === 'shape') {
         const raster = titleByClipId.get(clip.id);
-        if (!raster) continue;
+        if (!raster) {
+          if (hasShapeContent(clip)) cacheable = false;
+          continue;
+        }
         const wipe = wipeParamsFor(clip, frameIndex);
         const slide = slideOffsetFor(clip, frameIndex);
         // Same raster/box split as titles: with no motion track the layer
@@ -516,7 +526,7 @@ export class PreviewCompositor {
     }
 
     if (layerDescs.length === 0) {
-      return Buffer.alloc(width * height * 4);
+      return { rgba: Buffer.alloc(width * height * 4), cacheable };
     }
 
     // Superseded while decoding: skip the concat + native dispatch (the
@@ -534,10 +544,10 @@ export class PreviewCompositor {
     const addon = this.nativeAddon;
     if (addon?.compositeFrameGpu && !this.nativeCompositeFailed) {
       const composed = await this.composeNative(addon, layerDescs, concatenated, width, height);
-      if (composed) return composed;
+      if (composed) return { rgba: composed, cacheable };
     }
     // Fallback: the bottom visible layer alone, on a correctly sized canvas.
-    return firstLayerOnCanvas(layerDescs[0]!, buffers[0]!, width, height);
+    return { rgba: firstLayerOnCanvas(layerDescs[0]!, buffers[0]!, width, height), cacheable };
   }
 
   /**
@@ -633,10 +643,12 @@ export class PreviewCompositor {
     const result = {
       width: target.width,
       height: target.height,
-      rgba: Buffer.from(downscaleRgba(composited, width, height, target.width, target.height)),
+      rgba: Buffer.from(downscaleRgba(composited.rgba, width, height, target.width, target.height)),
     };
-    if (this.thumbnailCache.size >= 256) this.thumbnailCache.clear();
-    this.thumbnailCache.set(key, result);
+    if (composited.cacheable) {
+      if (this.thumbnailCache.size >= 256) this.thumbnailCache.clear();
+      this.thumbnailCache.set(key, result);
+    }
     return result;
   }
 
