@@ -65,6 +65,52 @@ describe('expandImportPaths', () => {
     expect(errors).toEqual(['stray.txt is not a supported media file']);
   });
 
+  it('reports an inaccessible supported pick rather than silently dropping or probing it', async () => {
+    const good = await touch('present.mp4');
+    const missing = path.join(root, 'missing.mp4');
+    const { files, errors } = await expandImportPaths([good, missing]);
+    expect(files).toEqual([good]);
+    expect(errors).toEqual(['Could not access file missing.mp4']);
+    const alone = await expandImportPaths([missing]);
+    expect(alone).toEqual({ files: [], errors: ['Could not access file missing.mp4'] });
+
+    const denied: ImportExpansionIo = {
+      stat: async () => { throw new Error('EACCES'); },
+      readdir: vi.fn(),
+    };
+    expect(await expandImportPaths([path.join(root,'locked.wav')], denied))
+      .toEqual({ files: [], errors: ['Could not access file locked.wav'] });
+    expect(denied.readdir).not.toHaveBeenCalled();
+  });
+
+  it('names a nested unsupported file when no media was discovered', async () => {
+    await touch('only-nonmedia','nested','ignored.txt');
+    const folder = path.join(root,'only-nonmedia');
+    expect(await expandImportPaths([folder])).toEqual({
+      files: [], errors: ['ignored.txt is not a supported media file'],
+    });
+    // Like upstream's scanner, look across the whole drop, not each
+    // folder independently: sidecars remain quiet if media was discovered.
+    const good = await touch('separate.mp4');
+    expect(await expandImportPaths([folder,good])).toEqual({ files:[good], errors:[] });
+  });
+
+  it('counts nested unsupported files while retaining only bounded examples', async () => {
+    const entries = Array.from({ length:1000 }, (_,i) => ({
+      name: `${String(i).padStart(4,'0')}.txt`,
+      isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false,
+    })).reverse();
+    const io: ImportExpansionIo = {
+      stat: async () => ({ isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false }),
+      readdir: async () => entries,
+    };
+    const result = await expandImportPaths([path.join(root,'unsupported-many')],io);
+    expect(result).toEqual({
+      files: [],
+      errors:['1000 files in dropped folders are not supported media files (0000.txt, 0001.txt, 0002.txt, +997 more)'],
+    });
+  });
+
   it('skips and reports a top-level link without following it', async () => {
     const linked = path.join(root, 'linked-folder');
     const readdir = vi.fn();
@@ -139,9 +185,10 @@ describe('expandImportPaths', () => {
       ],
     };
 
-    const { files } = await expandImportPaths([path.join(root, 'src')], io);
+    const { files, errors } = await expandImportPaths([path.join(root, 'src')], io);
 
     expect(files).toEqual([]);
+    expect(errors).toEqual([]); // links are not unsupported file candidates
   });
 
   it('deduplicates repeated paths like the previous Set-based pass did', async () => {
