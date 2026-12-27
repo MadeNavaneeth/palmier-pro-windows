@@ -10,6 +10,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { SilenceConfig } from '../shared/audio/silence-detector';
 import type { MarkerSettings } from '../shared/editor/marker-settings';
 import type { FcpxmlExportResult } from '../shared/fcpxml/exporter';
+import type { TimecodeSyncRequest, TimecodeSyncPrepared, TimecodeSyncFinalized } from '../shared/editor/timecode-sync-ipc';
 
 // ─── Type-safe API exposed to the renderer as `window.palmier` ───────────────
 
@@ -196,6 +197,12 @@ const api = {
     undo: (entryId?: number) => ipcRenderer.invoke('editor:undo', entryId),
     redo: (entryId?: number) => ipcRenderer.invoke('editor:redo', entryId),
     getState: () => ipcRenderer.invoke('editor:get-state'),
+    prepareTimecodeSync: (request: TimecodeSyncRequest): Promise<TimecodeSyncPrepared> =>
+      ipcRenderer.invoke('editor:prepare-timecode-sync', request),
+    finalizeTimecodeSync: (ticket: string): Promise<TimecodeSyncFinalized> =>
+      ipcRenderer.invoke('editor:finalize-timecode-sync', ticket),
+    cancelTimecodeSync: (): Promise<{ cancelled: boolean }> =>
+      ipcRenderer.invoke('editor:cancel-timecode-sync'),
     // Index Transcript mode's primary rows: grouped phrases from the
     // remembered transcript session (empty with a reason when none/
     // stale). Read-only; see shared/captions/transcript-document.ts.

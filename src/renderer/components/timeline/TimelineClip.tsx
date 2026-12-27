@@ -22,6 +22,7 @@ import { getFilmstrip } from '../../lib/filmstrip-cache';
 import { normalizeGain } from '../../../shared/audio/normalize';
 import { frameToTimecode } from '../../../shared/utils/time';
 import { useMediaPanelStore } from '../../store/media-panel';
+import { canTimecodeSyncFrom, startTimecodeSync } from '../../store/timecode-sync';
 import { useProjectStore } from '../../store/project';
 import { silenceSpanRects } from '../../../shared/editor/silence-scoping';
 import { getSilenceSpans } from '../../lib/silence-spans-cache';
@@ -376,6 +377,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   const handleMouseDown = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
+      if (e.button !== 0) return;
 
       // Determine if clicking on a trim handle
       const rect = clipRef.current?.getBoundingClientRect();
@@ -816,6 +818,19 @@ export function TimelineClip({ clip }: TimelineClipProps) {
                 className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
               >
                 {t('Link selected clips')}
+              </button>
+            )}
+            {selectedCount > 1 && (clip.type === 'video' || clip.type === 'audio') && canTimecodeSyncFrom(clip.id) && (
+              <button
+                role="menuitem"
+                lang={messageLang('Synchronize by source timecode to this clip')}
+                onClick={() => {
+                  setMenuPos(null);
+                  void startTimecodeSync(clip.id);
+                }}
+                className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
+              >
+                {t('Synchronize by source timecode to this clip')}
               </button>
             )}
             {canArmSwap && (
