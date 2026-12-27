@@ -29,7 +29,7 @@ type MockChildProcess = {
 /** The `ipcMain.handle` listener shape the registrar stores. */
 type IpcHandler = (...args: unknown[]) => unknown;
 
-const { spawned, ipcHandlers, fromWebContents, spawn } = vi.hoisted(() => {
+const { spawned, ipcHandlers, fromWebContents, spawn, probeExecFile } = vi.hoisted(() => {
   const spawned: MockChildProcess[] = [];
   const ipcHandlers = new Map<string, IpcHandler>();
   const fromWebContents = vi.fn();
@@ -54,10 +54,10 @@ const { spawned, ipcHandlers, fromWebContents, spawn } = vi.hoisted(() => {
     spawned.push(proc);
     return proc;
   };
-  return { spawned, ipcHandlers, fromWebContents, spawn };
+  return { spawned, ipcHandlers, fromWebContents, spawn, probeExecFile: vi.fn() };
 });
 
-vi.mock('child_process', () => ({ spawn }));
+vi.mock('child_process', () => ({ spawn, execFile: probeExecFile }));
 vi.mock('electron', () => ({
   ipcMain: {
     handle: (channel: string, listener: IpcHandler) => {
@@ -160,57 +160,84 @@ describe('Exporter per-owner jobs (#137 Slice 3)', () => {
     );
   });
 
-  it('does not spawn when cancelled during oversized-graph preparation', async () => {
-    const exporter = new Exporter();
-    const project = projectWithClip();
-    // Enough clips that the joined command line passes the script-file
-    // threshold, so preparation awaits a real temp-file write. The
-    // cancel below runs synchronously right after export() suspends at
-    // that await, so it lands while no process exists yet.
-    const first = project.timeline.clips[0]!;
-    project.timeline.clips = Array.from({ length: 260 }, (_, i) => ({
-      ...first,
-      id: `cx-${i}`,
-      startFrame: i * 10,
-      durationFrames: 10,
-      inPoint: 0,
-      outPoint: 10,
-    }));
-    const out = path.join(TMP, 'cancel-prep.mp4');
-    const baked = path.join(TMP, 'baked-cancel-prep');
-    await fsp.mkdir(baked, { recursive: true });
-    const sink = { send: vi.fn() };
-    const base = spawned.length;
-    // Track only the temp dirs THIS export creates (the prepare helper
-    // reaches fs.mkdtemp through the same promises object), instead of
-    // snapshotting the shared os.tmpdir() — parallel test workers create
-    // palmier-filter-* dirs of their own between snapshots.
-    const mkdtempSpy = vi.spyOn(fsp, 'mkdtemp');
-    try {
-      const run = exporter.export(
-        project,
-        { ...optionsFor(out), bakedTempDir: baked },
-        sink,
-        'own-cancel-prep',
-      );
-      exporter.cancel('own-cancel-prep');
-      await run;
+  it.each(['before probe', 'during probe'] as const)(
+    'does not spawn when cancelled %s in oversized preparation',
+    async (phase) => {
+      const exporter = new Exporter();
+      const project = projectWithClip();
+      // Enough clips that the joined command line passes the script-file
+      // threshold, so preparation awaits a real temp-file write. The
+      // cancel below runs synchronously right after export() suspends at
+      // that await, so it lands while no process exists yet.
+      const first = project.timeline.clips[0]!;
+      project.timeline.clips = Array.from({ length: 260 }, (_, i) => ({
+        ...first,
+        id: `cx-${i}`,
+        startFrame: i * 10,
+        durationFrames: 10,
+        inPoint: 0,
+        outPoint: 10,
+      }));
+      const out = path.join(TMP, 'cancel-prep.mp4');
+      const baked = path.join(TMP, 'baked-cancel-prep');
+      await fsp.mkdir(baked, { recursive: true });
+      const sink = { send: vi.fn() };
+      const base = spawned.length;
+      // Track only the temp dirs THIS export creates (the prepare helper
+      // reaches fs.mkdtemp through the same promises object), instead of
+      // snapshotting the shared os.tmpdir() — parallel test workers create
+      // palmier-filter-* dirs of their own between snapshots.
+      const mkdtempSpy = vi.spyOn(fsp, 'mkdtemp');
+      let releaseProbe: (() => void) | undefined;
+      const probeStarted = new Promise<void>((resolve) => {
+        probeExecFile.mockImplementationOnce(
+          (
+            _program,
+            _args,
+            _options,
+            callback: (error: Error | null, stdout: string, stderr: string) => void,
+          ) => {
+            let released = false;
+            releaseProbe = () => {
+              if (released) return;
+              released = true;
+              callback(null, '-filter_complex <graph_description>\n', '');
+            };
+            resolve();
+          },
+        );
+      });
+      try {
+        const run = exporter.export(
+          project,
+          { ...optionsFor(out), bakedTempDir: baked },
+          sink,
+          'own-cancel-prep',
+        );
+        if (phase === 'during probe') await probeStarted;
+        expect(spawned.length - base).toBe(0);
+        exporter.cancel('own-cancel-prep');
+        await probeStarted;
+        releaseProbe!();
+        await run;
 
-      expect(spawned.length - base).toBe(0);
-      expect(sink.send).toHaveBeenCalledWith('export:error', 'Export cancelled');
-      await expect(fsp.stat(out)).rejects.toThrow();
-      await expect(fsp.stat(baked)).rejects.toThrow();
-      const createdDirs = await Promise.all(
-        mkdtempSpy.mock.results.map((result) => result.value),
-      );
-      expect(createdDirs.length).toBeGreaterThan(0);
-      for (const dir of createdDirs) {
-        await expect(fsp.stat(dir)).rejects.toThrow();
+        expect(spawned.length - base).toBe(0);
+        expect(sink.send).toHaveBeenCalledWith('export:error', 'Export cancelled');
+        await expect(fsp.stat(out)).rejects.toThrow();
+        await expect(fsp.stat(baked)).rejects.toThrow();
+        const createdDirs = await Promise.all(
+          mkdtempSpy.mock.results.map((result) => result.value),
+        );
+        expect(createdDirs.length).toBeGreaterThan(0);
+        for (const dir of createdDirs) {
+          await expect(fsp.stat(dir)).rejects.toThrow();
+        }
+      } finally {
+        releaseProbe?.();
+        mkdtempSpy.mockRestore();
       }
-    } finally {
-      mkdtempSpy.mockRestore();
-    }
-  });
+    },
+  );
 
   it('resolves export:cancel from the sender’s session only', async () => {
     const project = projectWithClip();

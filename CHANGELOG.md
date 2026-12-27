@@ -155,6 +155,13 @@ This project follows a lightweight form of Keep a Changelog and uses semantic ve
 
 ### Fixed
 
+- Oversized FFmpeg filter graphs now select the installed executable’s supported
+  file option, avoiding the removed legacy script flag on FFmpeg 9. Short
+  exports still spawn directly.
+- Plain titles and burned-in captions now preserve actual line breaks in
+  FFmpeg exports; a typed backslash+n is not turned into a line break. This
+  fixes the Windows port export path without changing the separate paragraph
+  alignment behavior or baked titles.
 - Blurry preview of proxied media (upstream #573 investigation). Three
   compounding softness sources removed: the proxy width cap was 960 px, so
   full-frame clips on a 1920 canvas previewed a 2x upscale (4x for 4K

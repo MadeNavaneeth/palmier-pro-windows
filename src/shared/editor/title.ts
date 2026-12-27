@@ -239,17 +239,22 @@ export function sanitizeTitleText(raw: string): string | null {
 }
 
 /**
- * Escape sanitized text for FFmpeg drawtext. Order matters: backslashes
- * first, then the delimiters. Newlines become literal \n escapes, which
- * drawtext renders as line breaks.
+ * Escape text for FFmpeg drawtext. Preserve literal line feeds when
+ * rendering title text; other callers retain their existing escaping.
  */
-export function escapeDrawtext(text: string): string {
-  return text
+export function escapeDrawtext(
+  text: string,
+  { preserveLineBreaks = false }: { preserveLineBreaks?: boolean } = {},
+): string {
+  const escaped = text
     .replace(/\\/g, '\\\\')
     .replace(/:/g, '\\:')
     .replace(/'/g, "\\'")
-    .replace(/%/g, '\\%')
-    .replace(/\n/g, '\\n');
+    .replace(/%/g, '\\%');
+
+  return preserveLineBreaks
+    ? escaped
+    : escaped.replace(/\n/g, '\\n');
 }
 
 
