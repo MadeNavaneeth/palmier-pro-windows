@@ -827,9 +827,7 @@ function broadcastRendererSync(
   return sequence;
 }
 
-export function registerEditorSyncHandlers(
-  onRendererSync?: (project: Project, win: BrowserWindow | null) => Promise<void> | void,
-): void {
+export function registerEditorSyncHandlers(): void {
   ipcMain.handle(
     'editor:execute',
     async (event, commandName: string, args: Record<string, unknown>) => {
@@ -1037,10 +1035,25 @@ export function registerEditorSyncHandlers(
       // received (an asset imported and selected inside the push debounce);
       // publish it now that the filter can see it (media-selection-sync).
       republishMediaSelection(session);
-      await onRendererSync?.(
-        project,
-        BrowserWindow.fromWebContents(event.sender),
-      );
+      // The accepted mirror may be newer than the project used by the
+      // renderer's immediate preview request. Ask its Preview to refresh
+      // using the current root cursor and renderer-owned title/shape rasters.
+      // Compositing here without those rasters would replace a complete frame
+      // with a partial/blank one, or supersede a newer renderer seek. This
+      // signal carries no cursor or pixels and never writes the project back.
+      // A detached sender has no Preview; the sibling workspace already
+      // receives the accepted project through broadcastRendererSync above.
+      const previewWindow = BrowserWindow.fromWebContents(event.sender);
+      if (previewWindow && !previewWindow.isDestroyed()
+        && !previewWindow.webContents.isDestroyed()) {
+        try {
+          previewWindow.webContents.send('preview:refresh');
+        } catch (err) {
+          // The mirror is already accepted; a window closing during this
+          // best-effort redraw cannot turn its accepted write into a refusal.
+          console.warn('[editor-sync] Could not request preview refresh:', err);
+        }
+      }
       return { success: true, sequence };
     } catch (err: unknown) {
       return {

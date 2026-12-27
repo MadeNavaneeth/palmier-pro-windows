@@ -119,6 +119,14 @@ export function Preview() {
     if (!isPlaying) engine.current.seek(playhead);
   }, [playhead, isPlaying, projectUpdatedAt]);
 
+  // A renderer snapshot has been accepted in main. Refresh the current root
+  // frame through the same raster/composite coalescer as ordinary seeks;
+  // never move the cursor or echo the accepted snapshot.
+  useEffect(() => {
+    const playback = engine.current;
+    return window.palmier.on('preview:refresh', () => playback.refreshAfterMirror());
+  }, []);
+
   useEffect(() => () => engine.current.dispose(), []);
 
   // Sync loop state to engine (upstream #428)
