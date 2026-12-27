@@ -203,7 +203,7 @@ export class AudioPreviewManager {
     // volume/pan/mute, so the plan below needs no nest awareness.
     const view = resolveRenderTimeline(store.project);
     const plan =
-      playing && Math.abs(rate) === 1
+      playing && store.isPlaying && rate === 1
         ? computeAudioPlan({
             clips: view.clips,
             tracks: view.tracks,
@@ -215,16 +215,19 @@ export class AudioPreviewManager {
           })
         : [];
 
-    // Elements whose path dropped out of the plan go quiet.
-    const plannedPaths = new Set(plan.map((e) => e.path));
+    // This pool still supports one voice per source path. Preserve the
+    // existing final-clip choice for overlaps, but reconcile that element
+    // once rather than repeatedly changing its source clock/rate every tick.
+    // Independent simultaneous voices are a separate preview mixing change.
+    const voices = new Map(plan.map((item) => [item.path, item] as const));
     for (const entry of this.pool.values()) {
-      if (entry.activePath !== null && !plannedPaths.has(entry.activePath)) {
+      if (entry.activePath !== null && !voices.has(entry.activePath)) {
         entry.el.pause();
         entry.activePath = null;
       }
     }
 
-    for (const item of plan) {
+    for (const item of voices.values()) {
       let entry = this.pool.get(item.path);
       if (!entry) {
         const el = document.createElement('audio');
@@ -244,6 +247,18 @@ export class AudioPreviewManager {
       this.applyDenoise(entry, item.noiseReduction);
 
       const expectedSourceTime = item.sourceTimeSec;
+      const rateChanged = entry.el.playbackRate !== item.sourcePlaybackRate;
+      if (rateChanged) {
+        try {
+          entry.el.playbackRate = item.sourcePlaybackRate;
+        } catch {
+          // Invalid imported rates may be rejected by a media element.
+          // Pause it rather than playing at an unrelated rate.
+          entry.el.pause();
+          entry.activePath = null;
+          continue;
+        }
+      }
       if (entry.activePath !== item.path || entry.el.paused) {
         entry.el.currentTime = expectedSourceTime;
         this.applyGain(entry, item.volume);
@@ -257,7 +272,7 @@ export class AudioPreviewManager {
 
       this.applyGain(entry, item.volume);
       const drift = Math.abs(entry.el.currentTime - expectedSourceTime);
-      if (drift > RESYNC_THRESHOLD_SEC) {
+      if (rateChanged || drift > RESYNC_THRESHOLD_SEC) {
         entry.el.currentTime = expectedSourceTime;
       }
     }
