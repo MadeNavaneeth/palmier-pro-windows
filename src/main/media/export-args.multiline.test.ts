@@ -15,6 +15,86 @@ const HEIGHT = 180;
 const FPS = 30;
 const PROCESS_TIMEOUT = 30_000;
 
+
+function fontconfigPath(value: string): string {
+  return path.resolve(value).replace(/\\/g, '/');
+}
+
+function xmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+async function windowsFontFixture(tmpDir: string): Promise<{
+  family?: string;
+  env?: NodeJS.ProcessEnv;
+}> {
+  if (process.platform !== 'win32') return {};
+
+  const readEnv = (name: string) =>
+    Object.entries(process.env).find(([key]) => key.toUpperCase() === name)?.[1];
+  const windowsRoot = readEnv('SYSTEMROOT') ?? readEnv('WINDIR');
+  if (!windowsRoot || !path.isAbsolute(windowsRoot)) {
+    throw new Error('Cannot locate the Windows system font directory');
+  }
+
+  const systemFonts = path.join(windowsRoot, 'Fonts');
+  const candidates = [
+    { file: 'arial.ttf', family: 'Arial' },
+    { file: 'segoeui.ttf', family: 'Segoe UI' },
+    { file: 'tahoma.ttf', family: 'Tahoma' },
+  ];
+  let selected: { file: string; family: string; source: string } | undefined;
+  for (const candidate of candidates) {
+    const source = path.join(systemFonts, candidate.file);
+    try {
+      if ((await fs.stat(source)).isFile()) {
+        selected = { ...candidate, source };
+        break;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+  }
+  if (!selected) {
+    throw new Error(`No expected test font found in ${systemFonts}`);
+  }
+
+  // Isolate the real renderer's font config from the Windows runner's global
+  // setup. No fonts are downloaded or committed, or system settings changed.
+  const fontDir = path.join(tmpDir, 'fonts');
+  const cacheDir = path.join(tmpDir, 'font-cache');
+  const configPath = path.join(tmpDir, 'fonts.conf');
+  await fs.mkdir(fontDir);
+  await fs.mkdir(cacheDir);
+  await fs.copyFile(selected.source, path.join(fontDir, selected.file));
+  await fs.writeFile(
+    configPath,
+    [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<fontconfig>',
+      `  <dir>${xmlText(fontconfigPath(fontDir))}</dir>`,
+      `  <cachedir>${xmlText(fontconfigPath(cacheDir))}</cachedir>`,
+      '</fontconfig>',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  // Windows env keys are case-insensitive. Keep these overrides child-local.
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^FONTCONFIG_(FILE|PATH|SYSROOT)$/i.test(key)) delete env[key];
+  }
+  env.FONTCONFIG_FILE = fontconfigPath(configPath);
+  env.FONTCONFIG_PATH = fontconfigPath(tmpDir);
+  return { family: selected.family, env };
+}
+
 function occupiedRowBands(pixels: Buffer): Array<{ first: number; last: number; left: number; right: number }> {
   expect(pixels.length).toBe(WIDTH * HEIGHT);
   const bands: Array<{ first: number; last: number; left: number; right: number }> = [];
@@ -55,6 +135,7 @@ it.each(cases)(
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-multiline-export-'));
     let scriptDir: string | undefined;
     try {
+      const fontFixture = await windowsFontFixture(tmpDir);
       const project = createEmptyProject();
       project.settings.width = WIDTH;
       project.settings.height = HEIGHT;
@@ -80,6 +161,7 @@ it.each(cases)(
         draft.titleSizeRatio = 24 / HEIGHT;
         draft.titleColor = '#ffffff';
         draft.titleLineSpacing = 12;
+        if (fontFixture.family !== undefined) draft.titleFontFamily = fontFixture.family;
         return true;
       });
       const outputPath = path.join(tmpDir, 'title.mp4');
@@ -104,7 +186,8 @@ it.each(cases)(
       const childOptions = { timeout: PROCESS_TIMEOUT, killSignal: 'SIGKILL' as const };
       // Render the actual app-generated export, not a hand-written graph.
       await execFileAsync(
-        'ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', ...prepared.args], childOptions,
+        'ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', ...prepared.args],
+        { ...childOptions, ...(fontFixture.env ? { env: fontFixture.env } : {}) },
       );
       const rawPath = path.join(tmpDir, 'frame.gray');
       await execFileAsync('ffmpeg', [
