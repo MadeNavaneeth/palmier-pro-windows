@@ -9,12 +9,11 @@
  */
 
 import { ipcMain, dialog, BrowserWindow } from 'electron';
-import fs from 'fs/promises';
 import path from 'path';
 import { EditorController } from '../../shared/editor/controller';
 import { migrateProject } from '../../shared/editor/migrations';
 import type { Project } from '../../shared/types/project';
-import { writeProjectFile, pruneAbandonedWriteTemps } from '../services/project-writer';
+import { readProjectFile, writeProjectFile, pruneAbandonedWriteTemps } from '../services/project-writer';
 import { loadRecentProjects, recordRecentProject } from '../services/recent-projects';
 import {
   NO_SESSION_ERROR,
@@ -104,7 +103,7 @@ export function registerProjectHandlers(): void {
 
     const filePath = result.filePaths[0];
     try {
-      const content = await fs.readFile(filePath, 'utf-8');
+      const content = await readProjectFile(filePath);
       // Do not associate unreadable project data with the live session. The
       // renderer otherwise fails to load it after main has already remembered
       // the new path, so a later Save could target the wrong file.
