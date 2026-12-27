@@ -10,6 +10,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { SilenceConfig } from '../shared/audio/silence-detector';
 import type { MarkerSettings } from '../shared/editor/marker-settings';
 import type { FcpxmlExportResult } from '../shared/fcpxml/exporter';
+import type { AudioExtractionWindow } from '../shared/media/audio-extraction';
 
 // ─── Type-safe API exposed to the renderer as `window.palmier` ───────────────
 
@@ -149,11 +150,12 @@ const api = {
     }) => ipcRenderer.invoke('media:describe', payload),
     /**
      * Extract a video's audio into a standalone library asset (upstream PR
-     * #562). The optional window bakes a source range in (timeline clip entry).
+     * #562). The optional window bakes a source range and clip speed in
+     * (timeline clip entry).
      */
     extractAudio: (
       sourcePath: string,
-      window?: { startSec: number; endSec: number },
+      window?: AudioExtractionWindow,
     ) => ipcRenderer.invoke('media:extract-audio', sourcePath, window),
     /**
      * LUT picker (upstream #157 LUTs): .cube file dialog with boundary
