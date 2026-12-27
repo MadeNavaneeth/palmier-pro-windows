@@ -918,7 +918,7 @@ function MediaGrid({ items, fps }: { items: MediaAsset[]; fps: number }) {
  * land it on a compatible track via insert/overwrite/append. The timeline
  * playhead is the default landing frame.
  */
-function SourcePlaceStrip() {
+export function SourcePlaceStrip() {
   const t = useTranslation();
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
@@ -939,8 +939,7 @@ function SourcePlaceStrip() {
   const [mode, setMode] = useState<'overwrite' | 'insert' | 'append'>('overwrite');
   const [trackId, setTrackId] = useState('');
   const activeTrackId = trackId || compatibleTracks[0]?.id || '';
-  if (!placeable) return null;
-  const maxSeconds = asset.duration > 0 ? asset.duration / fps : Infinity;
+  const maxSeconds = asset && asset.duration > 0 ? asset.duration / fps : Infinity;
   const videoRef = useRef<HTMLVideoElement>(null);
 
   // Source-monitor In/Out: capture the <video> element's current playhead.
@@ -955,6 +954,8 @@ function SourcePlaceStrip() {
     }
     setOutSec(t.toFixed(2));
   }, [inSec, maxSeconds]);
+
+  if (!placeable) return null;
 
   function fileUrl(p: string): string {
     return encodeURI(`file:///${p.replace(/\\/g, '/')}`).replace(/#/g, '%23');
