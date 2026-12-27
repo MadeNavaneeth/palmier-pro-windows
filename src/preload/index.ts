@@ -10,6 +10,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { SilenceConfig } from '../shared/audio/silence-detector';
 import type { MarkerSettings } from '../shared/editor/marker-settings';
 import type { FcpxmlExportResult } from '../shared/fcpxml/exporter';
+import type { ScopePaintReport } from '../shared/preview/histogram-wire';
 
 // ─── Type-safe API exposed to the renderer as `window.palmier` ───────────────
 
@@ -268,6 +269,8 @@ const api = {
 
   // ── Preview (Phase 3+) ──────────────────────────────────────────────────────
   preview: {
+    histogramSubscribe: (enabled: boolean, subscriptionId?: number): Promise<boolean> => ipcRenderer.invoke('preview:histogram-subscribe', enabled, subscriptionId),
+    histogramPainted: (report: ScopePaintReport): Promise<boolean> => ipcRenderer.invoke('preview:histogram-painted', report),
     /**
      * `titles` carries renderer-rasterized title-clip RGBA (title clips
      * have no decodable media asset, so only the renderer's canvas/font
@@ -356,6 +359,7 @@ const api = {
       'editor:state-changed',
       'editor:apply-from-main',
       'preview:frame',
+      'preview:histogram',
       'export:progress',
       'export:complete',
       'export:error',

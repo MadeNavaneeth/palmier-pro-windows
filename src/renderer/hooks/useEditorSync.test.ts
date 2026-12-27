@@ -21,11 +21,15 @@ import { useProjectStore } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
 import { adoptRendererState, createEditorSync, type EditorSync } from './useEditorSync';
 import type { HistoryRegistration } from '../../shared/editor/history-sync';
+import { bindPreviewHistogram } from '../lib/preview-histogram-subscription';
+import { HistogramRelay } from '../../main/media/histogram-relay';
+import type { PreviewFrameStamp, PreviewHistogramEvent } from '../../shared/preview/histogram-wire';
 
 /** Same value as useEditorSync. */
 const PUSH_DEBOUNCE_MS = 300;
 
 interface MountOptions {
+  onPreviewMirrorReady?: () => void;
   /** What the session in main answers with. Null means "no project". */
   pull?: () => Promise<Project | null>;
   /** The file main has that session's project in. */
@@ -57,6 +61,7 @@ function mount(options: MountOptions = {}): Mounted {
   const listeners: Array<(payload: unknown, metadata?: unknown) => void> = [];
   const sync = createEditorSync({
     controller: useTimelineStore.getState().controller,
+    onPreviewMirrorReady: options.onPreviewMirrorReady,
     pullSessionState: async () => ({
       project: options.pull ? await options.pull() : null,
       filePath: options.filePath ?? null,
@@ -130,6 +135,180 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('confirmed paused preview refresh', () => {
+  it('replays accepted scope after delayed sibling adoption and fences previous subscription events', async () => {
+    let resolve!: (value: unknown) => void;
+    let onReady: (() => void) | undefined;
+    let onScope: ((event: unknown, id: unknown) => void) | undefined;
+    const initial = projectWithWork('Scope replay');
+    initial.settings = { ...initial.settings, width: 1, height: 1 };
+    const window = mount({
+      pull: async () => initial,
+      reply: () => new Promise(done => { resolve = done; }),
+      onPreviewMirrorReady: () => onReady?.(),
+    });
+    let current: PreviewFrameStamp | null = null;
+    let pixels: Uint8Array = Uint8Array.of(255, 0, 0, 255);
+    let latest: PreviewHistogramEvent = null;
+    const relay = new HistogramRelay({
+      isProducer: id => id === 1,
+      isMember: id => id === 1 || id === 2,
+      isCurrent: (_id, stamp) => stamp.generation === current?.generation,
+      readPixels: () => pixels,
+    });
+    const subscribe = vi.fn(async (enabled: boolean, id?: number) => {
+      if (!enabled) { relay.unsubscribe(2); return true; }
+      return relay.subscribe({ id: 2, isDestroyed: () => false, receive: e => onScope?.(e, id) });
+    });
+    const stop = bindPreviewHistogram({
+      subscribe,
+      listen: cb => { onScope = cb; return () => { onScope = undefined; }; },
+      isReady: window.sync.isPreviewMirrorReady,
+      onReady: cb => { onReady = cb; return () => { onReady = undefined; }; },
+      publish: event => { latest = event; },
+    });
+    const publish = (generation: number, color: Uint8Array, project: Project) => {
+      current = { generation, projectToken: generation, frameIndex: 0, width: 1, height: 1,
+        createdAt: project.createdAt, updatedAt: project.updatedAt };
+      pixels = color;
+      expect(relay.notePublished(1, current, 'frame', generation)).toBe(true);
+      expect(relay.reportPainted(1, current)).toBe(true);
+    };
+    try {
+      expect(subscribe).not.toHaveBeenCalled();
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      const firstId = subscribe.mock.calls[0]![1];
+      publish(1, Uint8Array.of(255, 0, 0, 255), initial);
+      expect((latest as PreviewHistogramEvent)?.bins?.r[255]).toBe(1);
+      controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      const peer = { ...initial, timeline: {
+        ...initial.timeline, clips: initial.timeline.clips.map(c => ({ ...c, opacity: 0.5 })),
+      } };
+      window.apply(JSON.stringify(peer), { source: 'renderer', sequence: 2 });
+      publish(2, Uint8Array.of(0, 255, 0, 255), peer);
+      expect(latest).toBeNull();
+      resolve({ success: true, sequence: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(0.5);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+      const secondId = subscribe.mock.calls[1]![1];
+      expect(secondId).not.toBe(firstId);
+      expect((latest as PreviewHistogramEvent)?.bins?.g[255]).toBe(1);
+      const accepted = latest as PreviewHistogramEvent;
+      onScope?.(null, firstId);
+      onScope?.({ ...accepted, stamp: { ...accepted?.stamp, generation: 999 } }, firstId);
+      expect(latest).toEqual(accepted);
+      onScope?.({ ...accepted, stamp: { ...accepted?.stamp, generation: 1 } }, secondId);
+      expect(latest).toEqual(accepted);
+      for (let i = 0; i < 10; i++) onReady?.();
+      expect(subscribe).toHaveBeenCalledTimes(2);
+      controller().setPlayhead(10);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+    } finally { stop(); window.sync.dispose(); }
+    expect(subscribe.mock.calls.at(-1)).toEqual([false]);
+    expect(onScope).toBeUndefined();
+    expect(onReady).toBeUndefined();
+  });
+
+  it.each([
+    { source: 'renderer', sequence: 1 },
+    { source: 'main', kind: 'edit', sequence: 1 },
+  ])('blocks preview while a newer %s snapshot is held behind cursor drift', async (metadata) => {
+    const window = mount({
+      pull: async () => projectWithWork('Held peer'),
+      reply: async () => ({ success: true, sequence: 2 }),
+    });
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      const before = controller().getProject();
+      controller().setPlayhead(42);
+      expect(window.sync.canRenderPreview()).toBe(true);
+      const peer = {
+        ...before,
+        timeline: { ...before.timeline, clips: before.timeline.clips.map(c => ({ ...c, opacity: 0.5 })) },
+      };
+      window.apply(JSON.stringify(peer), metadata);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(before.timeline.clips[0]?.opacity);
+      expect(window.sync.canRenderPreview()).toBe(false);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      expect(window.sync.canRenderPreview()).toBe(true);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('allows immediate cursor-only preview but blocks authored edits and ambiguous in-flight snapshots', async () => {
+    let resolve!: (value: unknown) => void;
+    const window = mount({
+      pull: async () => projectWithWork('Cursor'),
+      reply: () => new Promise(done => { resolve = done; }),
+    });
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      const confirmed = controller().getProject();
+      expect(window.sync.canRenderPreview()).toBe(true);
+      controller().setPlayhead(42);
+      expect(window.pushes).toHaveLength(0);
+      expect(window.sync.isPreviewMirrorReady()).toBe(false);
+      expect(window.sync.canRenderPreview()).toBe(true);
+      await vi.advanceTimersByTimeAsync(299);
+      expect(window.sync.canRenderPreview()).toBe(true);
+      controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+      expect(window.sync.canRenderPreview()).toBe(false);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      controller().setProjectAnnounced({ ...confirmed, timeline: { ...confirmed.timeline, playheadFrame: 42 } });
+      expect(window.sync.canRenderPreview()).toBe(false);
+      resolve({ success: true, sequence: 1 });
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(2);
+      expect(window.sync.canRenderPreview()).toBe(false);
+      resolve({ success: true, sequence: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.sync.canRenderPreview()).toBe(true);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('notifies after accepted writes and sibling adoption, without extra pushes or accepting an unconfirmed snapshot', async () => {
+    const ready = vi.fn();
+    let resolve!: (value: unknown) => void;
+    const window = mount({
+      pull: async () => projectWithWork('Initial'),
+      onPreviewMirrorReady: ready,
+      reply: () => new Promise(done => { resolve = done; }),
+    });
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.sync.isPreviewMirrorReady()).toBe(true);
+      expect(ready).toHaveBeenCalledTimes(1);
+      controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+      expect(window.sync.isPreviewMirrorReady()).toBe(false);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      expect(ready).toHaveBeenCalledTimes(1);
+      resolve({ success: true, sequence: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.sync.isPreviewMirrorReady()).toBe(true);
+      expect(ready).toHaveBeenCalledTimes(2);
+      const local = controller().getProject();
+      const sibling = { ...local, timeline: { ...local.timeline, clips: local.timeline.clips.map(c => ({ ...c, opacity: 0.5 })) } };
+      window.apply(JSON.stringify(sibling), { source: 'renderer', sequence: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(0.5);
+      expect(ready).toHaveBeenCalledTimes(3);
+      expect(window.pushes).toHaveLength(1);
+      expect(window.sync.isPreviewMirrorReady()).toBe(true);
+    } finally { window.sync.dispose(); }
+  });
 });
 
 describe('renderer-origin adoption', () => {

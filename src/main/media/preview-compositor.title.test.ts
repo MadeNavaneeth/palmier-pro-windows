@@ -18,6 +18,8 @@ import { createEmptyProject } from '../../shared/types/project';
 import { samplePreviewHistogram } from '../../shared/preview/histogram';
 import type { Clip, Project } from '../../shared/types/project';
 import { PreviewCompositor, type TitleRasterInput } from './preview-compositor';
+import { addWindow, createSession, removeSession, type SessionWindow } from '../sessions';
+import type { PreviewFrameStamp, PreviewHistogramEvent } from '../../shared/preview/histogram-wire';
 
 interface CapturedLayerDesc {
   width: number;
@@ -411,4 +413,150 @@ it('distinguishes no-layer preview from straight-alpha and opaque-black pixels',
   await compositor.compositeFrame(0, win, [{ ...raster, rgba: Buffer.from([0, 0, 0, 255]) }]);
   expect(samplePreviewHistogram(sent.at(-1)!, 2, 2)?.y[0]).toBe(1);
   expect(sent).toHaveLength(3);
+});
+
+describe('PreviewCompositor renderer raster cache completeness', () => {
+  function tinyRasterProject(...clips: Clip[]): Project {
+    const project = createEmptyProject();
+    project.settings.width = 2; project.settings.height = 2;
+    project.timeline.clips = clips;
+    if (clips.some(c => c.trackId === 'v2')) {
+      project.timeline.tracks.push({ ...project.timeline.tracks.find(t => t.id === 'v1')!, id: 'v2', name: 'Top', order: 2 });
+    }
+    return project;
+  }
+  function tile(clipId: string, r: number, g: number): TitleRasterInput {
+    return { clipId, width: 2, height: 2, x: 0, y: 0,
+      rgba: Buffer.from(Array.from({ length: 4 }, () => [r, g, 0, 255]).flat()) };
+  }
+  function capturePreview() {
+    const sent: Buffer[] = [];
+    const win = {
+      webContents: { id: 1, send: (channel: string, frame: Buffer) => {
+        if (channel === 'preview:frame') sent.push(frame);
+      } },
+      isDestroyed: () => false,
+    } as unknown as Parameters<PreviewCompositor['compositeFrame']>[1];
+    return { sent, win };
+  }
+  it.each(['title', 'shape'] as const)('does not cache a frame missing its visible %s raster', async type => {
+    const compositor = new PreviewCompositor(); // actual CPU fallback, no addon
+    const clip = titleClip({ id: type, type, assetId: type === 'title' ? '__title__' : '__shape__',
+      text: type === 'title' ? 'Probe' : undefined, shapeKind: type === 'shape' ? 'rect' : undefined, shapeFillColor: type === 'shape' ? '#ff0000ff' : undefined,
+      x: 0, y: 0, width: 2, height: 2, rotation: 0, scaleX: 1, scaleY: 1, anchorX: 0, anchorY: 0 });
+    compositor.setProject(tinyRasterProject(clip));
+    const { win, sent } = capturePreview();
+    const red = tile(clip.id, 255, 0);
+    await compositor.compositeFrame(0, win); // main sync path has no renderer rasters
+    expect(sent[0]).toEqual(Buffer.alloc(16));
+    await compositor.compositeFrame(0, win, [red]); // same project token/frame/dimensions, actual raster now supplied
+    expect(sent[1]).toEqual(red.rgba);
+    await compositor.compositeFrame(0, win); // complete cache remains reusable
+    expect(sent[2]).toBe(sent[1]);
+    expect(sent).toHaveLength(3);
+  });
+  it('does not cache a partially supplied raster list when a bottom shape is missing', async () => {
+    const compositor = new PreviewCompositor();
+    const shape = titleClip({id:'shape',type:'shape',assetId:'__shape__',shapeKind:'rect',shapeFillColor:'#ff0000ff',text:undefined,
+      trackId:'v1',x:0,y:0,width:2,height:2,rotation:0,scaleX:1,scaleY:1,anchorX:0,anchorY:0});
+    const title = titleClip({id:'title',trackId:'v2',x:0,y:0,width:2,height:2});
+    compositor.setProject(tinyRasterProject(shape,title));
+    const { win, sent } = capturePreview();
+    const green = tile(title.id, 0, 255), red = tile(shape.id, 255, 0);
+    // CPU fallback deliberately publishes the first/bottom available layer.
+    await compositor.compositeFrame(0, win, [green]);
+    expect(sent[0]).toEqual(green.rgba);
+    await compositor.compositeFrame(0, win, [green, red]);
+    expect(sent[1]).toEqual(red.rgba); // now the actual bottom layer is available
+    expect(sent).toHaveLength(2);
+  });
+  it('does not cache a thumbnail missing its title raster', async () => {
+    const compositor = new PreviewCompositor();
+    const clip = titleClip({ x: 0, y: 0, width: 2, height: 2 });
+    compositor.setProject(tinyRasterProject(clip));
+    const red = tile(clip.id, 255, 0);
+    const first = await compositor.renderThumbnail(0, 2, 2);
+    expect(first?.rgba).toEqual(Buffer.alloc(16));
+    const next = await compositor.renderThumbnail(0, 2, 2, [red]);
+    expect(next?.rgba).toEqual(red.rgba);
+    expect(await compositor.renderThumbnail(0, 2, 2)).toBe(next);
+  });
+  it('intentionally invisible shapes still allow transparent preview and thumbnail cache hits', async () => {
+    const compositor = new PreviewCompositor();
+    const clip = titleClip({ type: 'shape', assetId: '__shape__', text: undefined,
+      shapeKind: 'rect', shapeStrokeWidth: 0, shapeFillColor: undefined,
+      x: 0, y: 0, width: 2, height: 2 });
+    compositor.setProject(tinyRasterProject(clip));
+    const { win, sent } = capturePreview();
+    await compositor.compositeFrame(0, win);
+    await compositor.compositeFrame(0, win);
+    expect(sent[0]).toEqual(Buffer.alloc(16));
+    expect(sent[1]).toBe(sent[0]);
+    const thumbnail = await compositor.renderThumbnail(0, 2, 2);
+    expect(thumbnail?.rgba).toEqual(Buffer.alloc(16));
+    expect(await compositor.renderThumbnail(0, 2, 2)).toBe(thumbnail);
+  });
+  it('intentionally empty titles still permit a transparent cached frame', async () => {
+    const compositor = new PreviewCompositor();
+    compositor.setProject(tinyRasterProject(titleClip({ text: '', x: 0, y: 0, width: 2, height: 2 })));
+    const { win, sent } = capturePreview();
+    await compositor.compositeFrame(0, win);
+    await compositor.compositeFrame(0, win);
+    expect(sent[0]).toEqual(Buffer.alloc(16));
+    expect(sent[1]).toBe(sent[0]);
+  });
+});
+
+function scopeWindow(id: number) {
+  const messages: Array<[string, ...unknown[]]> = [];
+  const contents: SessionWindow = { id, isDestroyed: () => false, send: (channel, ...args) => { messages.push([channel, ...args]); } };
+  const win = { webContents: contents, isDestroyed: () => false } as unknown as Parameters<PreviewCompositor['compositeFrame']>[1];
+  return { contents, win, frames: () => messages.filter(([channel]) => channel === 'preview:frame') };
+}
+it('never samples a replacement cache entry when a detached request reuses the painted frame key', async () => {
+  const session = createSession();
+  const primary = scopeWindow(1), detached = scopeWindow(2);
+  addWindow(session.id, primary.contents, 'primary'); addWindow(session.id, detached.contents);
+  const compositor = new PreviewCompositor(session.id, 16); // one 2×2 RGBA entry
+  try {
+    const clip = titleClip({ x: 0, y: 0, width: 2, height: 2 });
+    const p = projectWithTitle(clip); p.settings.width = 2; p.settings.height = 2;
+    const tile = (r: number, g: number): TitleRasterInput => ({ clipId: clip.id, x: 0, y: 0, width: 2, height: 2,
+      rgba: Buffer.from(Array.from({ length: 4 }, () => [r, g, 0, 255]).flat()) });
+    const red = tile(255, 0), green = tile(0, 255);
+    const events: PreviewHistogramEvent[] = [];
+    compositor.setProject(p);
+    expect(compositor.subscribeHistogram(p, { id: 2, isDestroyed: () => false, receive: e => { events.push(e); } })).toBe(true);
+    await compositor.compositeFrame(0, primary.win, [red]);
+    const original = primary.frames()[0]!;
+    const firstStamp = original[2] as PreviewFrameStamp;
+    expect(original[1]).toEqual(red.rgba); expect(firstStamp.frameIndex).toBe(0);
+    expect(events).toEqual([null]);
+    await compositor.compositeFrame(1, detached.win, [green]); // evicts key0
+    await compositor.compositeFrame(0, detached.win, [green]); // same key0, distinct insertion id
+    const replacement = detached.frames()[1]!;
+    expect(replacement[1]).toEqual(green.rgba); expect(replacement).toHaveLength(2);
+    expect(compositor.reportHistogramPaint(p, 1, { kind: 'painted', stamp: firstStamp })).toBe(true);
+    expect(events.at(-1)).toEqual({ stamp: firstStamp, bins: null });
+    await compositor.compositeFrame(0, primary.win, [green]);
+    const hit = primary.frames()[1]!;
+    const secondStamp = hit[2] as PreviewFrameStamp;
+    expect(hit[1]).toBe(replacement[1]);
+    expect(secondStamp.generation).toBeGreaterThan(firstStamp.generation);
+    expect(secondStamp).not.toHaveProperty('entryId'); expect(secondStamp).not.toHaveProperty('cacheKey');
+    expect(compositor.reportHistogramPaint(p, 1, { kind: 'painted', stamp: firstStamp })).toBe(false);
+    expect(compositor.reportHistogramPaint(p, 1, { kind: 'painted', stamp: secondStamp })).toBe(true);
+    expect(events.at(-1)?.bins?.y[182]).toBe(1);
+  } finally { compositor.disposeHistogram(); removeSession(session.id); }
+});
+it('still delivers normal preview for scope-unsupported project metadata', async () => {
+  const session = createSession(); const primary = scopeWindow(1);
+  addWindow(session.id, primary.contents, 'primary');
+  const compositor = new PreviewCompositor(session.id);
+  try {
+    const p = createEmptyProject(); p.settings.width = 2; p.settings.height = 2;
+    p.updatedAt = 'x'.repeat(65);
+    compositor.setProject(p); await compositor.compositeFrame(0, primary.win);
+    expect(primary.frames()).toEqual([['preview:frame', Buffer.alloc(16)]]);
+  } finally { compositor.disposeHistogram(); removeSession(session.id); }
 });

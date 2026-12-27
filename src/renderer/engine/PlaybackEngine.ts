@@ -88,7 +88,7 @@ export class PlaybackEngine {
   // Prefetch lookahead (frames ahead of playhead to decode)
   private prefetchAhead = 15;
 
-  constructor() {}
+  constructor(private readonly mayDispatchPaused?: (frame: number) => boolean) {}
 
   start(): void {
     if (this.state === 'playing') return;
@@ -112,6 +112,12 @@ export class PlaybackEngine {
     for (const listener of this.tickListeners) listener(frame);
     // Detached on purpose: a seek must not block the caller on a decode.
     void this.requestComposite(frame);
+  }
+
+  /** Refresh a settled paused root frame without writing the playhead or mirror. */
+  refreshRootFrame(): void {
+    if (this.disposed || useTimelineStore.getState().isPlaying) return;
+    void this.requestComposite(useTimelineStore.getState().project.timeline.playheadFrame);
   }
 
   setLoopRange(enabled: boolean, start?: number, end?: number): void {
@@ -287,6 +293,7 @@ export class PlaybackEngine {
    */
   private async dispatchComposite(frame: number): Promise<void> {
     const store = useTimelineStore.getState();
+    if (!store.isPlaying && this.mayDispatchPaused && !this.mayDispatchPaused(frame)) return;
     const startedAt = this.state === 'playing' ? performance.now() : null;
     try {
       // Title and shape clips have no decodable media asset, so only the

@@ -366,6 +366,8 @@ async function pullSessionState(): Promise<SessionProjectState> {
 
 export interface EditorSyncOptions {
   controller: EditorController;
+  /** Notify the owning preview only after an accepted local/peer snapshot. */
+  onPreviewMirrorReady?: () => void;
   /** Pull the session's project and the file it is held in. */
   pullSessionState: () => Promise<SessionProjectState>;
   /**
@@ -410,6 +412,10 @@ export interface EditorSyncOptions {
 }
 
 export interface EditorSync {
+  /** Read-only guard before reporting a paused preview paint. */
+  isPreviewMirrorReady: () => boolean;
+  /** A paused preview may use a cursor that has not been mirrored yet. */
+  canRenderPreview: () => boolean;
   /** Stop pushing, listening, and drain nothing further. */
   dispose: () => void;
   /**
@@ -589,6 +595,50 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
     epoch: number;
   }> = [];
   const mirror = new StateMirror();
+  let previewReadyQueued = false;
+
+  function isPreviewMirrorReady(): boolean {
+    return !disposed && !pendingLocal && outstandingTransmissions === 0 && !delegating
+      && !hasUnsentLocalEdit() && !useTimelineStore.getState().isGestureFrameStaged()
+      && !mirror.needsPush(controller.serialize());
+  }
+
+
+  // A cursor-only change can be rendered immediately: main composes the supplied
+  // frame against its confirmed editorial snapshot. Do not debounce scrubbing,
+  // but never generate rasters against an outstanding or unconfirmed edit.
+  let previewConfirmedJson: string | null = null;
+  let previewConfirmedProject: Project | null = null;
+  function canRenderPreview(): boolean {
+    if (disposed || outstandingTransmissions !== 0 || delegating || hasUnsentLocalEdit()
+      || queuedRendererSyncs.size > 0 || queuedMainPushes.length > 0
+      || useTimelineStore.getState().isGestureFrameStaged()) return false;
+    const json = mirror.lastConfirmed();
+    if (json === null) return false;
+    const current = controller.getProject();
+    if (json === previewConfirmedJson && previewConfirmedProject) {
+      if (!sameProjectExceptPlayhead(previewConfirmedProject, current)) return false;
+      previewConfirmedProject = current;
+      return true;
+    }
+    previewConfirmedJson = null;
+    previewConfirmedProject = null;
+    try {
+      if (!sameProjectExceptPlayhead(JSON.parse(json) as Project, current)) return false;
+    } catch { return false; }
+    previewConfirmedJson = json;
+    previewConfirmedProject = current;
+    return true;
+  }
+
+  function schedulePreviewMirrorReady(): void {
+    if (previewReadyQueued || disposed || !options.onPreviewMirrorReady) return;
+    previewReadyQueued = true;
+    queueMicrotask(() => {
+      previewReadyQueued = false;
+      if (isPreviewMirrorReady()) options.onPreviewMirrorReady?.();
+    });
+  }
   // The main-history step this window is delegating right now, if any. While
   // set, inbound main pushes are held: they would otherwise publish a second
   // entry on top of the one the delegation is about to settle, and the reply
@@ -719,6 +769,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   ): void {
     if (sequence <= rendererSequence || mirror.isEcho(incoming)) {
       rendererSequence = Math.max(rendererSequence, sequence);
+      schedulePreviewMirrorReady();
       return;
     }
     // setProjectSilent preserves the receiving controller's history and does
@@ -732,6 +783,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
     );
     mirror.markConfirmed(incoming);
     rendererSequence = sequence;
+    schedulePreviewMirrorReady();
   }
 
   function drainQueuedRendererSyncs(): void {
@@ -979,6 +1031,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       () => undefined,
     );
     await run;
+    schedulePreviewMirrorReady();
   }
 
   async function transmitToMain(
@@ -1154,6 +1207,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       delegatedReplySnapshot = undefined;
     }
     dispatchQueuedHistoryAction();
+    schedulePreviewMirrorReady();
   }
 
   /**
@@ -1225,6 +1279,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         drainQueuedRendererSyncs();
         if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
       }
+      schedulePreviewMirrorReady();
       return;
     }
     pending.json = json;
@@ -1839,6 +1894,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       adoptIntoStore(project, mainOriginOf(metadata));
     } catch {
       /* ignore malformed payloads */
+    } finally {
+      schedulePreviewMirrorReady();
     }
   }
 
@@ -1906,6 +1963,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     adoptSessionProject(state.project, state.filePath);
     // Main demonstrably holds this state, so it need not be echoed back.
     mirror.markConfirmed(controller.serialize());
+    schedulePreviewMirrorReady();
     return false;
   }
 
@@ -1996,6 +2054,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     if (!pendingLocal && outstandingTransmissions === 0) {
       dispatchQueuedHistoryAction();
     }
+    schedulePreviewMirrorReady();
   }
 
   /**
@@ -2495,6 +2554,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   return {
     ready,
     flushPending,
+    isPreviewMirrorReady,
+    canRenderPreview,
     dispose: () => {
       disposed = true;
       if (pushTimer) clearTimeout(pushTimer);
@@ -2519,6 +2580,20 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
  * mounted per window; a later mount replaces it and teardown only clears
  * the holder when it is still its own. */
 let activeEditorSync: EditorSync | null = null;
+const previewMirrorListeners = new Set<() => void>();
+
+export function isPreviewMirrorReady(): boolean {
+  return activeEditorSync?.isPreviewMirrorReady() ?? false;
+}
+
+export function canRenderPreview(): boolean {
+  return activeEditorSync?.canRenderPreview() ?? false;
+}
+
+export function subscribePreviewMirrorReady(listener: () => void): () => void {
+  previewMirrorListeners.add(listener);
+  return () => { previewMirrorListeners.delete(listener); };
+}
 
 /**
  * Settle the armed mirror push now. Resolves immediately when no sync is
@@ -2538,6 +2613,7 @@ export function useEditorSync() {
   useEffect(() => {
     const sync = createEditorSync({
       controller,
+      onPreviewMirrorReady: () => { for (const listener of [...previewMirrorListeners]) listener(); },
       pullSessionState,
       pushSnapshot: (payload, filePath, history) =>
         window.palmier.editor.syncState(payload, filePath, history),

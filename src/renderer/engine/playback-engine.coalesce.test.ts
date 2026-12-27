@@ -82,6 +82,25 @@ afterEach(() => {
 });
 
 describe('composite coalescing', () => {
+  it('rechecks paused editorial readiness before draining a queued composite', async () => {
+    const store = useTimelineStore.getState();
+    store.controller.addClip({ assetId: 'asset-1', trackId: 'v1', startFrame: 0, durationFrames: 90 });
+    let allowed = true;
+    engine = new PlaybackEngine(frame => allowed && useTimelineStore.getState().project.timeline.playheadFrame === frame);
+    store.setPlayhead(1);
+    engine.refreshRootFrame();
+    expect(compositeFrame).toHaveBeenCalledTimes(1);
+    store.setPlayhead(2);
+    engine.refreshRootFrame();
+    allowed = false;
+    releaseComposite.shift()!();
+    await flush();
+    expect(compositeFrame).toHaveBeenCalledTimes(1);
+    allowed = true;
+    engine.refreshRootFrame();
+    expect(compositeFrame.mock.calls.map(call => call[0])).toEqual([1, 2]);
+  });
+
   it('keeps one composite in flight and dispatches only the newest queued frame', async () => {
     startPlayback(0);
 
