@@ -8,10 +8,16 @@ import { carriesAuthoredChange, type EditorController } from '../../shared/edito
 import type { Project, Timeline } from '../../shared/types/project';
 import { MAX_FRAME } from '../../shared/utils/safe-number';
 import type { TimecodeSyncRequest, TimecodeSyncPrepared, TimecodeSyncFinalized, TimecodeSyncReceipt,
-  TimecodeSyncErrorCode } from '../../shared/editor/timecode-sync-ipc';
+  TimecodeSyncErrorCode, TimecodeDocumentWitness } from '../../shared/editor/timecode-sync-ipc';
+
+import { isTimecodeDocumentWitness, sameTimecodeDocumentWitness } from '../../shared/editor/timecode-sync-ipc';
 
 export interface TimecodeIntentState {
   controller: EditorController;
+  documentVerified: boolean;
+  filePath: string | null;
+  documentName: string;
+  localDocumentRevision?: number;
   scopeTimelineId: string | null;
   selectedClipIds: ReadonlySet<string>;
   /** Staged authored or selection gesture; playhead-only movement is allowed. */
@@ -26,7 +32,7 @@ export type TimecodeSyncNoticeState =
 export interface TimecodeIntentDependencies {
   read: () => TimecodeIntentState;
   subscribe: (listener: () => void) => () => void;
-  flush: () => Promise<void>;
+  flush: () => Promise<TimecodeDocumentWitness>;
   prepare: (request: TimecodeSyncRequest) => Promise<TimecodeSyncPrepared>;
   finalize: (ticket: string) => Promise<TimecodeSyncFinalized>;
   cancel: () => Promise<{ cancelled: boolean }>;
@@ -45,7 +51,7 @@ function selectionEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean
 
 /** Right-clicked selected clip anchors the operation; do not send its linked halves as targets. */
 export function timecodeSyncRequest(state: TimecodeIntentState, referenceClipId: string): TimecodeSyncRequest | null {
-  if (state.gestureActive || state.controller.getActiveTimelineId() !== state.scopeTimelineId
+  if (!state.documentVerified || state.gestureActive || state.controller.getActiveTimelineId() !== state.scopeTimelineId
       || !state.selectedClipIds.has(referenceClipId)) return null;
   const timeline = scopeOf(state.controller.getProject(), state.scopeTimelineId);
   const reference = timeline?.clips.find(clip => clip.id === referenceClipId);
@@ -71,6 +77,9 @@ function mainHistoryIds(controller: EditorController): Set<number> {
 interface Intent {
   controller: EditorController;
   project: Project;
+  filePath: string | null;
+  documentName: string;
+  localDocumentRevision?: number;
   scope: string | null;
   selection: ReadonlySet<string>;
   epoch: number;
@@ -89,7 +98,9 @@ interface Intent {
 }
 
 function sameOwner(intent: Intent, state: TimecodeIntentState): boolean {
-  return state.controller === intent.controller && state.scopeTimelineId === intent.scope
+  return state.documentVerified && state.filePath === intent.filePath && state.documentName === intent.documentName
+    && state.localDocumentRevision === intent.localDocumentRevision
+    && state.controller === intent.controller && state.scopeTimelineId === intent.scope
     && state.controller.getActiveTimelineId() === intent.scope
     && state.controller.getHistoryEpoch() === intent.epoch
     && state.controller.getUnhistoryedWrites() === intent.unhistoryedWrites
@@ -176,6 +187,10 @@ export function createTimecodeIntentRunner(deps: TimecodeIntentDependencies) {
   async function start(referenceClipId: string): Promise<void> {
     if (active) return;
     const state = deps.read();
+    if (!state.documentVerified) {
+      deps.notice({ kind: 'error', code: 'mirror-failed' });
+      return;
+    }
     const request = timecodeSyncRequest(state, referenceClipId);
     if (!request) {
       deps.notice({ kind: 'error', code: 'no-targets' });
@@ -184,6 +199,7 @@ export function createTimecodeIntentRunner(deps: TimecodeIntentDependencies) {
     const controller = state.controller;
     const job: Intent = {
       controller, project: controller.getProject(), scope: state.scopeTimelineId,
+      filePath: state.filePath, documentName: state.documentName, localDocumentRevision: state.localDocumentRevision,
       selection: new Set(state.selectedClipIds), epoch: controller.getHistoryEpoch(),
       revision: controller.getHistoryRevision(), unhistoryedWrites: controller.getUnhistoryedWrites(),
       priorMainIds: mainHistoryIds(controller), phase: 'preparing', cancelled: null,
@@ -204,8 +220,9 @@ export function createTimecodeIntentRunner(deps: TimecodeIntentDependencies) {
     const abortNotice = () => deps.notice({ kind: 'error',
       code: job.finalizeDispatched ? 'adoption-unconfirmed' : job.cancelled ?? 'stale' });
     try {
-      await deps.flush();
-      if (job.cancelled || !sameIntent(job, deps.read())) { abortNotice(); return; }
+      const document = await deps.flush();
+      if (job.cancelled || !sameIntent(job, deps.read())
+          || !isTimecodeDocumentWitness(document) || document.filePath !== job.filePath) { abortNotice(); return; }
       phase = 'ipc';
       job.prepareDispatched = true;
       const prepared = await deps.prepare(request);
@@ -215,7 +232,8 @@ export function createTimecodeIntentRunner(deps: TimecodeIntentDependencies) {
       // Another window may have changed main after our first flush but
       // before prepare captured its baseline. Check the full authorized
       // authored snapshot, not just the clips' proposed start frames.
-      if (carriesAuthoredChange(job.project, prepared.baseline)) { abortNotice(); return; }
+      if (!sameTimecodeDocumentWitness(document, prepared.document)
+          || carriesAuthoredChange(job.project, prepared.baseline)) { abortNotice(); return; }
 
       job.receipt = prepared.receipt;
       const expected = expectedProject(job, prepared.receipt);
@@ -224,8 +242,9 @@ export function createTimecodeIntentRunner(deps: TimecodeIntentDependencies) {
       // Flush AGAIN before redeeming the ticket. This settles the renderer's
       // true latest mirror and its history registration after the long probe.
       phase = 'flush';
-      await deps.flush();
-      if (job.cancelled || !sameIntent(job, deps.read())) { abortNotice(); return; }
+      const latestDocument = await deps.flush();
+      if (job.cancelled || !sameIntent(job, deps.read())
+          || !sameTimecodeDocumentWitness(document, latestDocument)) { abortNotice(); return; }
       phase = 'ipc';
       job.phase = 'finalizing';
       job.finalizeDispatched = true;

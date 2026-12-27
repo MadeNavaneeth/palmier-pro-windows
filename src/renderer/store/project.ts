@@ -10,12 +10,15 @@
 import { create } from 'zustand';
 import { useTimelineStore } from './timeline';
 import type { Project } from '../../shared/types/project';
+import { hasHardMainHistoryFailure } from './main-history-authority';
 
 interface ProjectState {
   name: string;
   filePath: string | null;
   isLoaded: boolean;
   hasUnsavedChanges: boolean;
+  /** An accepted remote identity is being verified before local file operations. */
+  sessionIdentityUnverified: boolean;
   /**
    * A change from another editor this window refused to apply, or null.
    *
@@ -85,11 +88,18 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   filePath: null,
   isLoaded: false,
   hasUnsavedChanges: false,
+  sessionIdentityUnverified: false,
   droppedSync: null,
   undoRefusal: null,
 
   createNew: () => {
-    useTimelineStore.getState().controller.reset();
+    const controller = useTimelineStore.getState().controller;
+    if (hasHardMainHistoryFailure(controller)) {
+      set({ sessionIdentityUnverified: true,
+        undoRefusal: 'Could not verify the editor\'s undo/redo history. Reload the window before continuing.' });
+      return;
+    }
+    controller.reset();
     useTimelineStore.setState({ rippleRefusal: null });
     // A refusal recorded against the previous document says nothing about this
     // one, so it does not follow the user into it.
@@ -104,8 +114,17 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
 
   openExisting: async () => {
+    const controller = useTimelineStore.getState().controller;
+    if (hasHardMainHistoryFailure(controller)
+      || get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
     const result = await window.palmier.project.open();
     if (!result.success || !result.data) return;
+    // The picker may have been open when an incompatible history witness
+    // arrived. Never erase the failed controller's retained local work.
+    if (hasHardMainHistoryFailure(controller)
+      || hasHardMainHistoryFailure(useTimelineStore.getState().controller)) {
+      throw new Error('Could not sync the editor history. Reload the window before opening another project.');
+    }
 
     try {
       const project: Project = JSON.parse(result.data);
@@ -126,6 +145,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
 
   save: async () => {
+    if (hasHardMainHistoryFailure(useTimelineStore.getState().controller)
+      || get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
     const { name, filePath } = get();
     const controller = useTimelineStore.getState().controller;
 
@@ -139,6 +160,13 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       // than returning normally and leaving a failed save looking like a clean
       // one (upstream #89).
       throw new Error(result.error || 'Could not write the project file.');
+    }
+    // A disk write already in flight may finish after a hard history failure.
+    // It saved the captured bytes, not necessarily the live retained work;
+    // do not adopt its path, mark this editor clean, or clear recovery.
+    if (hasHardMainHistoryFailure(controller)
+      || hasHardMainHistoryFailure(useTimelineStore.getState().controller)) {
+      throw new Error('The file was written, but the editor could not sync its history. Reload the window before continuing.');
     }
 
     set({ filePath: result.path, hasUnsavedChanges: false });

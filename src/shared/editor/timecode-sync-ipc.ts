@@ -3,6 +3,32 @@ import type { TimecodeSyncMove, TimecodeSyncRefusalCode, TimecodeSyncRequest } f
 
 export type { TimecodeSyncRequest };
 
+/** Already-authorized session document, never a renderer-supplied path. */
+export interface TimecodeDocumentWitness {
+  filePath: string | null;
+  documentEpoch: number;
+  /** Prepared-open/save-receipt transport supplies this when integrated. */
+  pathReceipt?: number;
+}
+
+export function isTimecodeDocumentWitness(value: unknown): value is TimecodeDocumentWitness {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<TimecodeDocumentWitness>;
+  return (candidate.filePath === null || (typeof candidate.filePath === 'string'
+      && candidate.filePath.length > 0 && candidate.filePath.length <= 4096 && !candidate.filePath.includes('\0')))
+    && typeof candidate.documentEpoch === 'number'
+    && Number.isSafeInteger(candidate.documentEpoch) && candidate.documentEpoch >= 0
+    && (candidate.pathReceipt === undefined
+      || (Number.isSafeInteger(candidate.pathReceipt) && candidate.pathReceipt >= 0));
+}
+
+export function sameTimecodeDocumentWitness(left: unknown, right: unknown): boolean {
+  return isTimecodeDocumentWitness(left) && isTimecodeDocumentWitness(right)
+    && left.filePath === right.filePath && left.documentEpoch === right.documentEpoch
+    && left.pathReceipt === right.pathReceipt;
+}
+
+
 export type TimecodeSyncErrorCode = TimecodeSyncRefusalCode
   | 'invalid-request' | 'no-session' | 'busy' | 'stale' | 'cancelled' | 'failed';
 
@@ -24,6 +50,7 @@ export type TimecodeSyncPrepared = TimecodeSyncWireFailure | {
   ticket: string;
   /** Same existing session project snapshot as editor:get-state, for local authored-baseline checking. */
   baseline: Project;
+  document: TimecodeDocumentWitness;
   receipt: TimecodeSyncReceipt;
 };
 

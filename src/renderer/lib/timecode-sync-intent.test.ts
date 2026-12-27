@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { EditorController } from '../../shared/editor/controller';
 import { createEmptyProject, type Clip, type Project } from '../../shared/types/project';
-import type { TimecodeSyncPrepared, TimecodeSyncFinalized, TimecodeSyncReceipt } from '../../shared/editor/timecode-sync-ipc';
+import type { TimecodeSyncPrepared, TimecodeSyncFinalized, TimecodeSyncReceipt, TimecodeDocumentWitness } from '../../shared/editor/timecode-sync-ipc';
 import { createTimecodeIntentRunner, timecodeSyncRequest, type TimecodeIntentState,
   type TimecodeSyncNoticeState } from './timecode-sync-intent';
 
@@ -34,6 +34,7 @@ function harness(changed = true, failFlush = false, cancelGate?: Promise<{ cance
   const notify = () => { for (const listener of [...listeners]) listener(); };
   controller.subscribe(notify);
   const state: TimecodeIntentState = { controller, scopeTimelineId: null,
+    documentVerified: true, filePath: null, documentName: controller.getProject().name,
     selectedClipIds: new Set(['r', 'ra', 't', 'ta']), gestureActive: false };
   const prepared = deferred<TimecodeSyncPrepared>(), finalized = deferred<TimecodeSyncFinalized>();
   const notices: TimecodeSyncNoticeState[] = [];
@@ -44,17 +45,19 @@ function harness(changed = true, failFlush = false, cancelGate?: Promise<{ cance
       { clipId: 'ta', fromFrame: 190, toFrame: 340 }] : [],
   };
   const baseline = controller.getProject();
+  const initialDocument: TimecodeDocumentWitness = { filePath: null, documentEpoch: 0, pathReceipt: 1 };
+  let liveDocument = initialDocument;
   const runner = createTimecodeIntentRunner({
     read: () => state,
     subscribe: callback => { listeners.add(callback); return () => { listeners.delete(callback); }; },
-    flush: async () => { calls.push('flush'); if (failFlush) throw new Error('main refused'); await flushGate; },
+    flush: async () => { calls.push('flush'); if (failFlush) throw new Error('main refused'); await flushGate; return liveDocument; },
     prepare: req => { calls.push({ prepare: req }); return prepared.promise; },
     finalize: ticket => { calls.push({ finalize: ticket }); return finalized.promise; },
     cancel: async () => { calls.push('cancel'); return cancelGate ?? { cancelled: true }; },
     notice: value => notices.push(value),
     adoptionTimeoutMs: 30,
   });
-  const prepare = (p = baseline) => prepared.resolve({ success: true, ticket: 'ticket', baseline: p, receipt });
+  const prepare = (p = baseline, document = initialDocument) => prepared.resolve({ success: true, ticket: 'ticket', baseline: p, document, receipt });
   const finalize = (mainEntryId: number | null = 7) => finalized.resolve({ success: true, mainEntryId, receipt });
   const adopt = (mainEntryId = 7) => {
     const current = controller.getProject();
@@ -64,7 +67,7 @@ function harness(changed = true, failFlush = false, cancelGate?: Promise<{ cance
     } };
     controller.adoptProject(next, 'Synchronize', { origin: 'main', mainEntryId });
   };
-  return { state, controller, calls, notices, runner, prepared, finalized, prepare, finalize, adopt, baseline, notify };
+  return { state, controller, calls, notices, runner, prepared, finalized, prepare, finalize, adopt, baseline, notify, initialDocument, setDocument: (value: TimecodeDocumentWitness) => { liveDocument = value; } };
 }
 
 describe('timecode source sync local intent', () => {
@@ -119,6 +122,62 @@ describe('timecode source sync local intent', () => {
     await pending;
     expect(h.calls).not.toContainEqual({ finalize: 'ticket' });
     expect(h.notices.at(-1)).toEqual({ kind: 'error', code: 'stale' });
+  });
+
+  it('refuses an unverified document before even flushing', async () => {
+    const h = harness();
+    h.state.documentVerified = false;
+    expect(timecodeSyncRequest(h.state, 'r')).toBeNull();
+    await h.runner.start('r');
+    expect(h.calls).toEqual([]);
+    expect(h.notices.at(-1)).toEqual({ kind: 'error', code: 'mirror-failed' });
+  });
+
+  it('rejects a different main document witness even when the prepared project bytes match', async () => {
+    for (const document of [
+      { filePath: '/another.vproj', documentEpoch: 0, pathReceipt: 1 },
+      { filePath: null, documentEpoch: 1, pathReceipt: 1 },
+      { filePath: null, documentEpoch: 0, pathReceipt: 2 },
+    ]) {
+      const h = harness();
+      const pending = h.runner.start('r');
+      await tick();
+      h.prepare(h.baseline, document);
+      await pending;
+      expect(h.calls).not.toContainEqual({ finalize: 'ticket' });
+      expect(h.calls).toContain('cancel');
+      expect(h.notices.at(-1)).toEqual({ kind: 'error', code: 'stale' });
+    }
+  });
+
+  it('rejects a newer path receipt on the second flush with unchanged path and epoch', async () => {
+    const h = harness();
+    const pending = h.runner.start('r');
+    await tick();
+    h.setDocument({ ...h.initialDocument, pathReceipt: 3 });
+    h.prepare();
+    await pending;
+    expect(h.calls).not.toContainEqual({ finalize: 'ticket' });
+    expect(h.notices.at(-1)).toEqual({ kind: 'error', code: 'stale' });
+  });
+
+  it('cancels a path-only ABA, rename, or picker local document generation change during probing', async () => {
+    for (const change of [
+      (h: ReturnType<typeof harness>) => { h.state.filePath = '/changed.vproj'; h.notify(); h.state.filePath = null; h.notify(); },
+      (h: ReturnType<typeof harness>) => { h.state.documentName = 'New name'; h.notify(); },
+      (h: ReturnType<typeof harness>) => { h.state.localDocumentRevision = 1; h.notify(); },
+      (h: ReturnType<typeof harness>) => { h.state.documentVerified = false; h.notify(); },
+    ]) {
+      const h = harness();
+      const pending = h.runner.start('r');
+      await tick();
+      change(h);
+      h.prepare();
+      await pending;
+      expect(h.calls).toContain('cancel');
+      expect(h.calls).not.toContainEqual({ finalize: 'ticket' });
+      expect(h.notices.at(-1)).toEqual({ kind: 'error', code: 'stale' });
+    }
   });
 
   it('no finalize after changed selection, scope, staged gesture or byte-identical reopen', async () => {

@@ -830,6 +830,9 @@ function broadcastRendererSync(
     contents.send('editor:apply-from-main', payload, {
       source: RENDERER_SYNC_SOURCE,
       sequence,
+      sessionFilePath: sessionProjectPathOf(session),
+      sessionPathKnown: hasSessionProjectPath(session),
+      documentEpoch: sessionDocumentEpochOf(session),
     });
   }
   return sequence;
@@ -842,8 +845,14 @@ export function registerEditorSyncHandlers(
     readAuthority: (session, sender) => {
       const ledger = currentLedger(session);
       const registration = ledger.windows.get(sender.id);
-      if (!registration || ledger.transferred.has(sender.id)) return null;
-      return JSON.stringify([rendererAuthoredRevisions.get(session) ?? 0, registration]);
+      if (!registration || ledger.transferred.has(sender.id) || ledger.diverged !== null
+        || !reportLinesUpWithMain(session, registration)) return null;
+      // A fresh report acknowledges receipt, not correctness of a stale
+      // main-history prefix. A timecode command must remain undoable in the
+      // actual merged ledger; never append over an already-refused order.
+      const tip = mergedUndoTip(session, ledger);
+      if (tip.kind === 'refused') return null;
+      return JSON.stringify([rendererAuthoredRevisions.get(session) ?? 0, registration, tip]);
     },
   });
   ipcMain.handle('editor:prepare-timecode-sync', (event, request: unknown) =>
@@ -883,10 +892,13 @@ export function registerEditorSyncHandlers(
       success: true,
       data: session.controller.getProject(),
       filePath: sessionProjectPathOf(session),
+      sessionPathKnown: hasSessionProjectPath(session),
       // The document epoch this project belongs to, so a window seeding from
       // this pull starts its switch detection at the current document
       // instead of clearing its (empty) history on the next ordinary push.
       documentEpoch: sessionDocumentEpochOf(session),
+      sequence: rendererSyncSequences.get(session) ?? 0,
+      mainHistory: { undo: mainUndoIds(session), redo: mainRedoIds(session) },
     };
   });
   // `success` is the controller's real boolean, never a constant: undo/redo
@@ -1322,7 +1334,9 @@ export function attachSessionEditorPush(session: Session): void {
         ...((syntheticBroadcast || syntheticOnlyExtension) && mainEntryId !== null ? { transferredBranch: true } : {}),
         ...(mainUndoneEntryId === null ? {} : { mainUndoneEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
-        ...(documentEpoch > 0 ? { documentEpoch } : {}),
+        documentEpoch,
+        sessionFilePath: sessionProjectPathOf(session),
+        sessionPathKnown: hasSessionProjectPath(session),
       };
       collapsedKind = 'playhead';
       const payload = JSON.stringify(session.controller.getProject());

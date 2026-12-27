@@ -14,7 +14,8 @@ import type {
 } from '../../shared/editor/timecode-sync-ipc';
 import { probeSourceClockEvidence, verifySourceClockEvidence, type VerifiedSourceClock } from '../media/source-clock-probe';
 import { getSessionForSender, type Session, type SessionWindow } from '../sessions';
-import { sessionDocumentEpochOf, sessionProjectPathOf } from '../session-project-path';
+import { hasSessionProjectPath, sessionDocumentEpochOf, sessionProjectPathOf } from '../session-project-path';
+import { isTimecodeDocumentWitness, sameTimecodeDocumentWitness, type TimecodeDocumentWitness } from '../../shared/editor/timecode-sync-ipc';
 
 const MAX_TARGETS = 32;
 const MAX_LINKED_MEMBERS = 256;
@@ -99,11 +100,10 @@ interface Job {
   project: Project;
   request: TimecodeSyncRequest;
   authority: string;
-  documentEpoch: number;
+  document: TimecodeDocumentWitness;
   historyEpoch: number;
   historyRevision: number;
   unhistoryedWrites: number;
-  filePath: string | null;
   ticket: string;
   phase: 'probing' | 'prepared' | 'finalizing';
   abort: AbortController;
@@ -119,6 +119,7 @@ interface TimecodeSyncDependencies {
    * windows. View-only snapshots do not change this stamp.
    */
   readAuthority: (session: Session, sender: SessionWindow) => string | null;
+  readPathReceipt?: (session: Session) => number;
   probe?: typeof probeSourceClockEvidence;
   verify?: typeof verifySourceClockEvidence;
 }
@@ -154,12 +155,20 @@ export function createTimecodeSyncService(deps: TimecodeSyncDependencies) {
     return session && session.windows.get(sender.id) === sender && !sender.isDestroyed() ? session : null;
   }
 
+  function readDocument(session: Session): TimecodeDocumentWitness | null {
+    if (!hasSessionProjectPath(session)) return null;
+    const witness: TimecodeDocumentWitness = {
+      filePath: sessionProjectPathOf(session), documentEpoch: sessionDocumentEpochOf(session),
+      ...(deps.readPathReceipt ? { pathReceipt: deps.readPathReceipt(session) } : {}),
+    };
+    return isTimecodeDocumentWitness(witness) ? witness : null;
+  }
+
   function current(job: Job): boolean {
     const controller = job.controller;
     return active === job && job.session.controller === controller && !job.abort.signal.aborted && owner(job.sender) === job.session
       && deps.readAuthority(job.session, job.sender) === job.authority
-      && sessionDocumentEpochOf(job.session) === job.documentEpoch
-      && sessionProjectPathOf(job.session) === job.filePath
+      && sameTimecodeDocumentWitness(readDocument(job.session), job.document)
       && controller.getHistoryEpoch() === job.historyEpoch
       && controller.getHistoryRevision() === job.historyRevision
       && controller.getUnhistoryedWrites() === job.unhistoryedWrites
@@ -177,16 +186,17 @@ export function createTimecodeSyncService(deps: TimecodeSyncDependencies) {
     if (!request) return failure('invalid-request');
     if (active) return failure('busy');
     const authority = deps.readAuthority(session, sender);
-    if (authority === null) return failure('stale');
+    const document = readDocument(session);
+    if (authority === null || !document) return failure('stale');
     const controller = session.controller;
     const project = controller.getProject();
     const assets = sourceAssets(project, request);
     if (!Array.isArray(assets)) return assets;
     const job: Job = {
       sender, session, controller, project, request, authority,
-      documentEpoch: sessionDocumentEpochOf(session), historyEpoch: controller.getHistoryEpoch(),
+      document, historyEpoch: controller.getHistoryEpoch(),
       historyRevision: controller.getHistoryRevision(), unhistoryedWrites: controller.getUnhistoryedWrites(),
-      filePath: sessionProjectPathOf(session), ticket: randomUUID(), phase: 'probing',
+      ticket: randomUUID(), phase: 'probing',
       abort: new AbortController(), cancelCode: null, timer: null, evidence: new Map(),
     };
     active = job;
@@ -210,7 +220,7 @@ export function createTimecodeSyncService(deps: TimecodeSyncDependencies) {
       if (!plan.ok) return failure(plan.code);
       job.phase = 'prepared';
       armTimeout(job, TICKET_TIMEOUT_MS);
-      return { success: true, ticket: job.ticket, baseline: job.project, receipt: receiptOf(plan) };
+      return { success: true, ticket: job.ticket, baseline: job.project, document: job.document, receipt: receiptOf(plan) };
     } catch {
       return job.abort.signal.aborted ? stale(job) : failure('failed');
     } finally {

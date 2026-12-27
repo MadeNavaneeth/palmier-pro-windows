@@ -6,7 +6,7 @@ import os from 'os';
 import path from 'path';
 import { createTimecodeSyncService } from './timecode-sync';
 import { createSession, addWindow, resetSessions, removeWindow, type SessionWindow } from '../sessions';
-import { markSessionDocumentSwitch } from '../session-project-path';
+import { markSessionDocumentSwitch, recordSessionProjectPath } from '../session-project-path';
 import { createEmptyProject, type Project, type Clip, type MediaAsset } from '../../shared/types/project';
 import { sourceClockFromFrameCount } from '../../shared/media/source-clock';
 import type { VerifiedSourceClock } from '../media/source-clock-probe';
@@ -46,6 +46,7 @@ function evidence(asset: Pick<MediaAsset, 'path' | 'type'>): VerifiedSourceClock
 function windowWith(p = project()) {
   const session = createSession();
   session.controller.loadProject(p);
+  recordSessionProjectPath(session, null);
   const sender: SessionWindow = { id: ++senderId, isDestroyed: () => false, send: () => {} };
   addWindow(session.id, sender);
   return { session, sender };
@@ -59,6 +60,19 @@ function deferred<T>() {
 beforeEach(() => resetSessions());
 
 describe('sender-bound timecode prepare/finalize', () => {
+  it('refuses an unverified session document rather than treating it as known untitled', async () => {
+    const session = createSession();
+    session.controller.loadProject(project());
+    const sender = { id: ++senderId, isDestroyed: () => false, send: () => {} };
+    addWindow(session.id, sender);
+    let reads = 0;
+    const service = createTimecodeSyncService({ readAuthority: () => 'stable', probe: async a => {
+      reads++; return evidence(a);
+    } });
+    expect(await service.prepare(sender, request)).toEqual({ success: false, code: 'stale' });
+    expect(reads).toBe(0);
+  });
+
   it('rejects unregistered senders, arbitrary paths, invalid scope and unverified separate audio before probing', async () => {
     const { session, sender } = windowWith();
     let reads = 0;

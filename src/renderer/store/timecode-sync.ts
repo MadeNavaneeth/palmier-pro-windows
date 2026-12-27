@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { useTimelineStore } from './timeline';
+import { useProjectStore } from './project';
+import { hasHardMainHistoryFailure } from './main-history-authority';
 import { createTimecodeIntentRunner, timecodeSyncRequest, type TimecodeIntentState,
   type TimecodeSyncNoticeState } from '../lib/timecode-sync-intent';
 
@@ -9,7 +11,11 @@ export const useTimecodeSyncStore = create<{ notice: TimecodeSyncNoticeState }>(
 
 function readIntent(): TimecodeIntentState {
   const state = useTimelineStore.getState();
+  const project = useProjectStore.getState();
   return {
+    documentVerified: project.isLoaded && !project.sessionIdentityUnverified
+      && !hasHardMainHistoryFailure(state.controller),
+    filePath: project.filePath, documentName: project.name,
     controller: state.controller, scopeTimelineId: state.activeTimelineId,
     selectedClipIds: state.selectedClipIds,
     gestureActive: state.isGestureFrameStaged()
@@ -19,11 +25,15 @@ function readIntent(): TimecodeIntentState {
 
 const runner = createTimecodeIntentRunner({
   read: readIntent,
-  subscribe: listener => useTimelineStore.subscribe(listener),
+  subscribe: listener => {
+    const stopTimeline = useTimelineStore.subscribe(listener);
+    const stopProject = useProjectStore.subscribe(listener);
+    return () => { stopTimeline(); stopProject(); };
+  },
   // Lazy import avoids mounting/initializing editor transport from clip render.
   flush: async () => {
-    const { flushPendingEditorSync } = await import('../hooks/useEditorSync');
-    await flushPendingEditorSync();
+    const { flushTimecodeEditorSync } = await import('../hooks/useEditorSync');
+    return flushTimecodeEditorSync();
   },
   prepare: request => window.palmier.editor.prepareTimecodeSync(request),
   finalize: ticket => window.palmier.editor.finalizeTimecodeSync(ticket),
