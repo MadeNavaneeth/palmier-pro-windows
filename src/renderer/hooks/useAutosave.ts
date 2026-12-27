@@ -12,91 +12,115 @@
  * by a subsequent edit.
  */
 
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
+import type { EditorController } from '../../shared/editor/controller';
 import { useTimelineStore } from '../store/timeline';
 import { useProjectStore } from '../store/project';
+import type { Project } from '../../shared/types/project';
 
 const DEFAULT_DEBOUNCE_MS = 4000;
+type Snapshot = { name: string; filePath: string | null; data: string; epoch: number };
 
 export function useAutosave(debounceMs: number = DEFAULT_DEBOUNCE_MS) {
   const controller = useTimelineStore((s) => s.controller);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastSerialized = useRef<string>('');
+  useEffect(() => startAutosave(controller, debounceMs), [controller, debounceMs]);
+}
 
-  useEffect(() => {
-    const scheduleAutosave = () => {
-      if (timer.current) clearTimeout(timer.current);
-      timer.current = setTimeout(async () => {
-        timer.current = null;
-        try {
-          // A project can become clean while a debounce timer is waiting. Do
-          // not recreate a recovery file after the explicit save that caused
-          // the clean transition.
-          if (!useProjectStore.getState().hasUnsavedChanges) {
-            lastSerialized.current = controller.serialize();
-            return;
-          }
+/** Own one autosave subscription lifetime; the hook mounts this unchanged. */
+export function startAutosave(controller: EditorController, debounceMs: number): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastSnapshot: Snapshot | null = null;
+  let disposed = false;
+  const getSnapshot = (): Snapshot => {
+    const { name, filePath } = useProjectStore.getState();
+    return { name, filePath, data: controller.serialize(), epoch: controller.getHistoryEpoch() };
+  };
+  const sameSnapshot = (a: Snapshot | null, b: Snapshot) => a !== null
+    && a.name === b.name && a.filePath === b.filePath && a.data === b.data && a.epoch === b.epoch;
+  const clearSnapshot = (snapshot: Snapshot) => window.palmier.project.recoveryClear(
+    undefined, JSON.stringify({ ...(JSON.parse(snapshot.data) as Project), name: snapshot.name }, null, 2), snapshot.filePath,
+  );
 
-          const data = controller.serialize();
-          // Skip writes when nothing actually changed since the last snapshot.
-          if (data === lastSerialized.current) return;
-          const { name, filePath } = useProjectStore.getState();
-          const result = await window.palmier.project.autosave(name, filePath, data);
-          if (result?.success === false) return;
-          lastSerialized.current = data;
-
-          // The save may have completed while this IPC write was in flight.
-          // Re-check dirty state before removing its destination; a later edit
-          // must remain recoverable.
-          if (!useProjectStore.getState().hasUnsavedChanges) {
-            await window.palmier.project.recoveryClear();
-          }
-        } catch {
-          // Autosave is best-effort; never surface errors to the user mid-edit.
-        }
-      }, debounceMs);
-    };
-
-    // Re-snapshot on every project mutation.
-    const unsubscribe = controller.subscribe(() => scheduleAutosave());
-
-    // ProjectState.save() marks the project clean only after the real write
-    // succeeds. This subscription closes the small timer/in-flight window in
-    // which an old autosave could otherwise recreate the cleared snapshot.
-    const unsubscribeProject = useProjectStore.subscribe((state, previous) => {
-      if (!previous.hasUnsavedChanges || state.hasUnsavedChanges) return;
-      if (timer.current) {
-        clearTimeout(timer.current);
-        timer.current = null;
-      }
-      lastSerialized.current = controller.serialize();
-      void window.palmier.project.recoveryClear().catch((error: unknown) => {
-        console.warn('[autosave] Could not clear the recovery snapshot:', error);
-      });
-    });
-
-    // Flush a final snapshot if the window is closing.
-    const handleBeforeUnload = () => {
+  const scheduleAutosave = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(async () => {
+      timer = null;
       try {
-        if (!useProjectStore.getState().hasUnsavedChanges) return;
-        const data = controller.serialize();
-        const { name, filePath } = useProjectStore.getState();
-        // Cannot be awaited: `beforeunload` handlers must be synchronous, so the
-        // write is dispatched and the page is allowed to go. The main process
-        // completes it. Marked `void` because there is no one left to catch.
-        void window.palmier.project.autosave(name, filePath, data).catch(() => {});
-      } catch {
-        /* best effort */
-      }
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
+        // A project can become clean while a debounce timer is waiting. Do
+        // not recreate a recovery file after the explicit save that caused
+        // the clean transition.
+        if (!useProjectStore.getState().hasUnsavedChanges) {
+          lastSnapshot = getSnapshot();
+          return;
+        }
 
-    return () => {
-      if (timer.current) clearTimeout(timer.current);
-      timer.current = null;
-      unsubscribe();
-      unsubscribeProject();
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-    };
-  }, [controller, debounceMs]);
+        const snapshot = getSnapshot();
+        // Name/path can change independently of serialized controller data.
+        if (sameSnapshot(lastSnapshot, snapshot)) return;
+        const result = await window.palmier.project.autosave(snapshot.name, snapshot.filePath, snapshot.data);
+        if (disposed || result?.success === false) return;
+        const now = getSnapshot();
+        if (snapshot.epoch === now.epoch) lastSnapshot = snapshot;
+
+        // The save may have completed while this write was in flight. Clear
+        // only the proven snapshot, never a differing newer sibling write.
+        if (!useProjectStore.getState().hasUnsavedChanges) {
+          await clearSnapshot(snapshot.epoch === now.epoch ? now : snapshot);
+        }
+      } catch {
+        // Autosave is best-effort; never surface errors to the user mid-edit.
+      }
+    }, debounceMs);
+  };
+
+  // Re-snapshot on every project mutation.
+  const unsubscribe = controller.subscribe(() => scheduleAutosave());
+
+  // ProjectState.save() marks the project clean only after the real write
+  // succeeds. This subscription closes the small timer/in-flight window in
+  // which an old autosave could otherwise recreate the cleared snapshot.
+  const unsubscribeProject = useProjectStore.subscribe((state, previous) => {
+    if (state.hasUnsavedChanges) {
+      if (!previous.hasUnsavedChanges || state.name !== previous.name || state.filePath !== previous.filePath) {
+        scheduleAutosave();
+      }
+      return;
+    }
+    if (!previous.hasUnsavedChanges) return;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const now = getSnapshot();
+    const prior = lastSnapshot;
+    lastSnapshot = now;
+    void clearSnapshot(prior && prior.epoch !== now.epoch ? prior : now).catch((error: unknown) => {
+      console.warn('[autosave] Could not clear the recovery snapshot:', error);
+    });
+  });
+
+  // Flush a final snapshot if the window is closing.
+  const handleBeforeUnload = () => {
+    try {
+      if (!useProjectStore.getState().hasUnsavedChanges) return;
+      const data = controller.serialize();
+      const { name, filePath } = useProjectStore.getState();
+      // Cannot be awaited: `beforeunload` handlers must be synchronous, so the
+      // write is dispatched and the page is allowed to go. The main process
+      // completes it. Marked `void` because there is no one left to catch.
+      void window.palmier.project.autosave(name, filePath, data).catch(() => {});
+    } catch {
+      /* best effort */
+    }
+  };
+  window.addEventListener('beforeunload', handleBeforeUnload);
+
+  return () => {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    unsubscribe();
+    unsubscribeProject();
+    window.removeEventListener('beforeunload', handleBeforeUnload);
+  };
 }

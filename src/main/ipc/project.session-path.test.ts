@@ -23,11 +23,13 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { EditorController } from '../../shared/editor/controller';
-import { createEmptyProject, type Project } from '../../shared/types/project';
+import { createEmptyProject, type Project, type ProjectPathReportOptions } from '../../shared/types/project';
 import { useProjectStore } from '../../renderer/store/project';
 import { useTimelineStore } from '../../renderer/store/timeline';
 import { createEditorSync } from '../../renderer/hooks/useEditorSync';
 import { drainWrites } from '../services/project-writer';
+import type * as ProjectWriter from '../services/project-writer';
+import { markSessionDocumentSwitch, takeSessionProjectPathAnnouncement } from '../session-project-path';
 import {
   addWindow,
   createSession,
@@ -49,6 +51,7 @@ const electronState = vi.hoisted(() => ({
   savePath: null as string | null,
   openDialogCalls: 0,
   saveDialogCalls: 0,
+  gate: { target: null as string | null, started: null as (() => void) | null, wait: null as Promise<void> | null },
 }));
 
 vi.mock('electron', () => ({
@@ -74,6 +77,26 @@ vi.mock('electron', () => ({
   },
   BrowserWindow: { fromWebContents: () => null, getFocusedWindow: () => null },
 }));
+
+vi.mock('../services/project-writer', async importOriginal => {
+  const actual = await importOriginal<typeof ProjectWriter>();
+  return {
+    ...actual,
+    writeProjectFile: async (filePath: string, contents: string) => {
+      const gate = electronState.gate;
+      if (filePath === gate.target && gate.wait) {
+        gate.started?.();
+        await gate.wait;
+      }
+      return actual.writeProjectFile(filePath, contents);
+    },
+  };
+});
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(finish => { resolve = finish; });
+  return { promise, resolve };
+}
 
 const { attachSessionEditorPush, registerEditorSyncHandlers } = await import('./editor-sync');
 const { registerProjectHandlers } = await import('./project');
@@ -132,8 +155,8 @@ const windowBridge = {
     open: () => Promise.resolve(invoke('project:open', 1)),
     save: (projectJson: string, filePath?: string) =>
       Promise.resolve(invoke('project:save', 1, projectJson, filePath)),
-    setSessionPath: (filePath: string | null) =>
-      Promise.resolve(invoke('project:set-session-path', 1, filePath)),
+    setSessionPath: (filePath: string | null, options?: ProjectPathReportOptions) =>
+      Promise.resolve(invoke('project:set-session-path', 1, filePath, options)),
     recoveryClear: async () => ({ success: true }),
   },
   editor: {
@@ -165,7 +188,7 @@ function mountWindow() {
         target.onSend = null;
       };
     },
-    reportSessionPath: (filePath) => windowBridge.project.setSessionPath(filePath),
+    reportSessionPath: (filePath, options) => windowBridge.project.setSessionPath(filePath, options),
   });
 }
 
@@ -204,6 +227,7 @@ beforeEach(async () => {
   electronState.savePath = null;
   electronState.openDialogCalls = 0;
   electronState.saveDialogCalls = 0;
+  electronState.gate = { target: null, started: null, wait: null };
   vi.stubGlobal('window', { palmier: windowBridge });
   simulateReload();
 });
@@ -496,5 +520,154 @@ describe('the path report is validated at the boundary', () => {
 
     // A window with no session cannot name a document at all.
     expect(invoke('project:set-session-path', 999, 'C:\\a.vproj')).toMatchObject({ success: false });
+  });
+});
+
+describe('explicit save path receipt ordering', () => {
+  it.each(['different path', 'same path reopened', 'agent switch', 'A-B-A'] as const)(
+    'cannot install an old path after %s',
+    async (kind) => {
+      const dir = scratchDirs[scratchDirs.length - 1]!;
+      const target = path.join(dir, 'old.vproj');
+      const replacement = path.join(dir, 'replacement.vproj');
+      const current = session();
+      invoke('project:set-session-path', 1, target);
+      const oldData = JSON.stringify(createEmptyProject('Old'));
+      const started = deferred();
+      const release = deferred();
+      electronState.gate = { target, started: started.resolve, wait: release.promise };
+      const saving = Promise.resolve(invoke('project:save', 1, oldData, target));
+      // The write is genuinely in flight while a separate IPC/agent action
+      // replaces the session's path/document. Only the writer is gated.
+      try {
+        await started.promise;
+        if (kind === 'same path reopened') {
+          invoke('project:set-session-path', 1, target, { documentSwitch: true });
+        } else if (kind === 'agent switch') {
+          markSessionDocumentSwitch(current, replacement);
+        } else {
+          invoke('project:set-session-path', 1, replacement);
+          if (kind === 'A-B-A') invoke('project:set-session-path', 1, target);
+        }
+      } finally {
+        release.resolve();
+      }
+      expect(await saving).toMatchObject({ success: true, path: target, sessionPathSuperseded: true });
+      expect(await fs.readFile(target, 'utf8')).toBe(oldData);
+      expect(sessionFilePath(1)).toBe(kind === 'different path' || kind === 'agent switch' ? replacement : target);
+    },
+  );
+
+  it('allows a repair only for the exact path receipt, never a newer path', async () => {
+    const dir = scratchDirs[scratchDirs.length - 1]!;
+    const target = path.join(dir, 'saved.vproj');
+    const current = session();
+    const reply = await invoke('project:save', 1, JSON.stringify(createEmptyProject()), target) as { sessionPathReceipt: number };
+    expect(Number.isSafeInteger(reply.sessionPathReceipt)).toBe(true);
+    expect(takeSessionProjectPathAnnouncement(current)).toBeUndefined();
+    expect(invoke('project:set-session-path', 1, null, { expectedRevision: reply.sessionPathReceipt })).toMatchObject({ success: true });
+    expect(sessionFilePath(1)).toBeNull();
+    const replacement = path.join(dir, 'new.vproj');
+    markSessionDocumentSwitch(current, replacement);
+    expect(invoke('project:set-session-path', 1, target, { expectedRevision: reply.sessionPathReceipt })).toMatchObject({ success: false });
+    expect(sessionFilePath(1)).toBe(replacement);
+  });
+
+
+  it('does not overwrite an agent path switched after writing but before the save reply', async () => {
+    const dir = scratchDirs[scratchDirs.length - 1]!;
+    const target = path.join(dir, 'saved.vproj');
+    const replacement = path.join(dir, 'replacement.vproj');
+    const current = session();
+    const mirror = mountWindow();
+    try {
+      await mirror.ready;
+      useProjectStore.getState().createNew();
+      await mirror.flushPending();
+      electronState.savePath = target;
+      const wrote = deferred();
+      const deliver = deferred();
+      const spy = vi.spyOn(windowBridge.project, 'save').mockImplementation(async (json, filePath) => {
+        const result = await invoke('project:save', 1, json, filePath);
+        wrote.resolve();
+        await deliver.promise;
+        return result;
+      });
+      try {
+        const saving = useProjectStore.getState().save();
+        await wrote.promise;
+        markSessionDocumentSwitch(current, replacement);
+        deliver.resolve();
+        await saving;
+        expect(sessionFilePath(1)).toBe(replacement);
+        expect(useProjectStore.getState().filePath).toBeNull();
+        await expect(fs.access(target)).resolves.toBeUndefined();
+      } finally {
+        deliver.resolve();
+        spy.mockRestore();
+      }
+    } finally {
+      mirror.dispose();
+    }
+  });
+
+  it('does not re-report a confirmed save path unguarded after a later main switch', async () => {
+    const dir = scratchDirs[scratchDirs.length - 1]!;
+    const target = path.join(dir, 'saved.vproj');
+    const replacement = path.join(dir, 'replacement.vproj');
+    const current = session();
+    const mirror = mountWindow();
+    try {
+      await mirror.ready;
+      useProjectStore.getState().createNew();
+      await mirror.flushPending();
+      electronState.savePath = target;
+      const spy = vi.spyOn(windowBridge.project, 'setSessionPath').mockImplementation(async (filePath, options) => {
+        const result = invoke('project:set-session-path', 1, filePath, options);
+        if (options?.expectedRevision !== undefined) {
+          // The actual CAS succeeded, but another document was selected
+          // before the asynchronous IPC acknowledgement reached the renderer.
+          markSessionDocumentSwitch(current, replacement);
+        }
+        return result;
+      });
+      try {
+        await useProjectStore.getState().save();
+        expect(sessionFilePath(1)).toBe(replacement);
+        expect(spy.mock.calls.filter(([, options]) => options?.expectedRevision === undefined)).toHaveLength(0);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      mirror.dispose();
+    }
+  });
+
+  it('reports an untitled-to-untitled replacement before an older Save As can complete', async () => {
+    const dir = scratchDirs[scratchDirs.length - 1]!;
+    const target = path.join(dir, 'old.vproj');
+    session();
+    const mirror = mountWindow();
+    try {
+      await mirror.ready;
+      useProjectStore.getState().createNew();
+      electronState.savePath = target;
+      const started = deferred();
+      const release = deferred();
+      electronState.gate = { target, started: started.resolve, wait: release.promise };
+      const saving = useProjectStore.getState().save();
+      try {
+        await started.promise;
+        useProjectStore.getState().createNew();
+      } finally {
+        release.resolve();
+      }
+      await saving;
+      expect(useProjectStore.getState().filePath).toBeNull();
+      expect(sessionFilePath(1)).toBeNull();
+      expect(useProjectStore.getState().hasUnsavedChanges).toBe(false);
+    } finally {
+      mirror.dispose();
+    }
   });
 });

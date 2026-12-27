@@ -10,6 +10,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { SilenceConfig } from '../shared/audio/silence-detector';
 import type { MarkerSettings } from '../shared/editor/marker-settings';
 import type { FcpxmlExportResult } from '../shared/fcpxml/exporter';
+import type { ProjectPathReportOptions } from '../shared/types/project';
 
 // ─── Type-safe API exposed to the renderer as `window.palmier` ───────────────
 
@@ -26,16 +27,20 @@ const api = {
      * main-owned channel; the session keeps it so a reloaded window can save to
      * the same file instead of asking for one over a project already on disk.
      */
-    setSessionPath: (filePath: string | null) =>
-      ipcRenderer.invoke('project:set-session-path', filePath),
+    setSessionPath: (filePath: string | null, options?: ProjectPathReportOptions) =>
+      options === undefined
+        ? ipcRenderer.invoke('project:set-session-path', filePath)
+        : ipcRenderer.invoke('project:set-session-path', filePath, options),
     autosave: (name: string, filePath: string | null, data: string) =>
       ipcRenderer.invoke('project:autosave', name, filePath, data),
     recoveryCheck: () => ipcRenderer.invoke('project:recovery-check'),
     /** Omit the id for this session's snapshot; pass one to handle an orphan. */
-    recoveryClear: (recoveryId?: string) => (
-      recoveryId === undefined
-        ? ipcRenderer.invoke('project:recovery-clear')
-        : ipcRenderer.invoke('project:recovery-clear', recoveryId)
+    recoveryClear: (recoveryId?: string, savedProjectData?: string, savedFilePath?: string | null) => (
+      savedProjectData !== undefined
+        ? ipcRenderer.invoke('project:recovery-clear', recoveryId, savedProjectData, savedFilePath)
+        : recoveryId === undefined
+          ? ipcRenderer.invoke('project:recovery-clear')
+          : ipcRenderer.invoke('project:recovery-clear', recoveryId)
     ),
   },
 

@@ -36,7 +36,7 @@ import { asMirroredProject } from '../../shared/ui/detached-panels';
 import { sameProjectExceptPlayhead, type EditorController } from '../../shared/editor/controller';
 import type { HistoryEntryOrigin } from '../../shared/editor/commands';
 import type { HistoryRegistration } from '../../shared/editor/history-sync';
-import type { Project } from '../../shared/types/project';
+import type { Project, ProjectPathReportOptions } from '../../shared/types/project';
 
 const PUSH_DEBOUNCE_MS = 300;
 
@@ -396,7 +396,7 @@ export interface EditorSyncOptions {
   /** Listen for main -> renderer pushes; returns an unsubscribe. */
   onApply: (listener: (payload: unknown, metadata?: unknown) => void) => () => void;
   /** Report the renderer's project path to the session that owns the window. */
-  reportSessionPath: (filePath: string | null) => Promise<unknown>;
+  reportSessionPath: (filePath: string | null, options?: ProjectPathReportOptions) => Promise<unknown>;
   /**
    * Ask the session's main-process history to undo/redo one entry.
    *
@@ -1939,7 +1939,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   //     reports nothing and cannot clear another window's document.
   const offPathReport = useProjectStore.subscribe((state, previous) => {
     if (adoptingReplyPath) return;
-    if (state.filePath === previous.filePath) return;
+    // Save already confirmed this receipt with main; an unguarded second
+    // path report could overwrite a document switched since confirmation.
+    const documentSwitch = state.documentSwitchRevision !== previous.documentSwitchRevision;
+    if (!documentSwitch && state.confirmedSavePathRevision !== previous.confirmedSavePathRevision) return;
+    if (state.filePath === previous.filePath && !documentSwitch) return;
     // A window holding no project of its own has no standing to clear the
     // session's file. A reloading window's store comes back empty, and a read
     // of that emptiness must not be reported as "this session has no document
@@ -1948,7 +1952,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // empty store. New project and a restored snapshot both mark the project
     // loaded in the same update, so both still report.
     if (state.filePath === null && !state.isLoaded) return;
-    void options.reportSessionPath(state.filePath).catch((error: unknown) => {
+    const report = documentSwitch
+      ? options.reportSessionPath(state.filePath, { documentSwitch: true })
+      : options.reportSessionPath(state.filePath);
+    void report.catch((error: unknown) => {
       console.warn(
         '[useEditorSync] Could not report the project path to the main process; '
         + 'a reload would lose it and Save would ask for a file again.',
@@ -2543,7 +2550,7 @@ export function useEditorSync() {
         window.palmier.editor.syncState(payload, filePath, history),
       reportHistory: (registration) => window.palmier.editor.reportHistory(registration),
       onApply: (listener) => window.palmier.on('editor:apply-from-main', listener),
-      reportSessionPath: (filePath) => window.palmier.project.setSessionPath(filePath),
+      reportSessionPath: (filePath, reportOptions) => window.palmier.project.setSessionPath(filePath, reportOptions),
       requestMainHistory: (direction, mainEntryId) => direction === 'undo'
         ? window.palmier.editor.undo(mainEntryId)
         : window.palmier.editor.redo(mainEntryId),

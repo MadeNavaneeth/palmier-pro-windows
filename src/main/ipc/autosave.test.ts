@@ -132,6 +132,16 @@ describe('orphaned recovery discovery', () => {
     expect(fresh.candidate?.recoveryId).toBe('newer-than-save');
   });
 
+  it('keeps recovery when its millisecond timestamp cannot order it against the real file', async () => {
+    const dir = await scratchDir();
+    const projectPath = path.join(dir, 'saved.vproj');
+    const timestamp = new Date('2026-01-03T00:00:00.000Z');
+    await fs.writeFile(projectPath, '{}', 'utf-8');
+    await fs.utimes(projectPath, timestamp, timestamp);
+    await writeSnapshot(dir, 'equal-millisecond', snapshot(timestamp.toISOString(), 'Later edit', projectPath));
+    expect((await inspectRecoveryDirectory(dir, [])).candidate?.recoveryId).toBe('equal-millisecond');
+  });
+
   it('never prunes a live session while another window discovers recovery', async () => {
     const dir = await scratchDir();
     await writeSnapshot(dir, 'live-session', snapshot('2026-01-01T00:00:00.000Z'));

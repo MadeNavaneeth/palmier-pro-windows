@@ -10,6 +10,8 @@ import os from 'os';
 import path from 'path';
 import { createEmptyProject } from '../../shared/types/project';
 import { drainWrites } from '../services/project-writer';
+import type * as ProjectWriter from '../services/project-writer';
+import { hasPendingSessionProjectSave } from '../session-project-path';
 import {
   addWindow,
   createSession,
@@ -25,6 +27,7 @@ type MockHandler = (
 const electronState = vi.hoisted(() => ({
   handlers: new Map<string, MockHandler>(),
   userData: '',
+  gate: { target: null as string | null, started: null as (() => void) | null, wait: null as Promise<void> | null },
 }));
 
 vi.mock('electron', () => ({
@@ -36,9 +39,33 @@ vi.mock('electron', () => ({
   app: {
     getPath: () => electronState.userData,
   },
+  dialog: { showSaveDialog: async () => ({ canceled: true }) },
+  BrowserWindow: { getFocusedWindow: () => null },
+
 }));
 
-const { registerAutosaveHandlers, recoveryFileForSession } = await import('./autosave');
+vi.mock('../services/project-writer', async (importOriginal) => {
+  const actual = await importOriginal<typeof ProjectWriter>();
+  return {
+    ...actual,
+    writeProjectFile: async (filePath: string, contents: string) => {
+      const gate = electronState.gate;
+      if (filePath === gate.target && gate.wait) {
+        gate.started?.();
+        await gate.wait;
+      }
+      return actual.writeProjectFile(filePath, contents);
+    },
+  };
+});
+const { registerAutosaveHandlers, recoveryFileForSession, parseRecoverySnapshot, inspectRecoveryDirectory } = await import('./autosave');
+const { registerProjectHandlers } = await import('./project');
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(finish => { resolve = finish; });
+  return { promise, resolve };
+}
 
 const scratchDirs: string[] = [];
 let nextWindowId = 1;
@@ -78,6 +105,8 @@ beforeEach(async () => {
   // Re-register after clearing the mock map; the real application registers
   // once, while each test gets a clean handler table.
   registerAutosaveHandlers();
+  registerProjectHandlers();
+  electronState.gate = { target: null, started: null, wait: null };
   await makeUserData();
   nextWindowId = 1;
 });
@@ -168,5 +197,91 @@ describe('recovery IPC session routing', () => {
 
     expect(result.success).toBe(true);
     await expect(fs.access(oldPath)).rejects.toThrow();
+  });
+});
+
+describe('recovery racing a real explicit save', () => {
+  it('retains newer same-session recovery even when the older explicit file finishes later', async () => {
+    const main = createSession();
+    const separate = createSession();
+    addWindow(main.id, fakeWindow(1));
+    addWindow(main.id, fakeWindow(2));
+    addWindow(separate.id, fakeWindow(3));
+    const target = path.join(electronState.userData, 'saved.vproj');
+    const old = createEmptyProject('Original');
+    const newer = {
+      ...old,
+      timeline: { ...old.timeline, tracks: [...old.timeline.tracks, { ...old.timeline.tracks[0]!, id: 'v2', name: 'Later edit' }] },
+    };
+    const originalData = JSON.stringify(old);
+    const newerData = JSON.stringify(newer);
+    const started = deferred();
+    const release = deferred();
+    electronState.gate = { target, started: started.resolve, wait: release.promise };
+    const pending = invoke('project:save', 1, originalData, target);
+    const recoveryPath = recoveryFileForSession(path.join(electronState.userData, 'recovery'), main.id);
+    const separatePath = recoveryFileForSession(path.join(electronState.userData, 'recovery'), separate.id);
+    let recoveredAt = 0;
+    try {
+      await started.promise;
+      expect(hasPendingSessionProjectSave(main)).toBe(true);
+      expect(hasPendingSessionProjectSave(separate)).toBe(false);
+      await invoke('project:autosave', 2, 'Original', target, newerData);
+      await invoke('project:autosave', 3, 'Original', path.join(electronState.userData, 'separate.vproj'), newerData);
+      const snapshot = parseRecoverySnapshot(await fs.readFile(recoveryPath, 'utf8'))!;
+      recoveredAt = Date.parse(snapshot.savedAt);
+      expect(snapshot.racingExplicitSave).toBe(true);
+      expect(parseRecoverySnapshot(await fs.readFile(separatePath, 'utf8'))?.racingExplicitSave).toBeUndefined();
+      expect(await invoke('project:recovery-clear', 1, undefined, originalData, target)).toMatchObject({ success: true });
+      expect(await fs.readFile(recoveryPath, 'utf8')).toContain('Later edit');
+    } finally {
+      release.resolve();
+      await pending;
+    }
+    expect(hasPendingSessionProjectSave(main)).toBe(false);
+    expect(await fs.readFile(target, 'utf8')).toBe(originalData);
+    // Simulate a crash after the older atomic write advances file mtime, but
+    // before the renderer receives/acts on its save acknowledgement.
+    const later = new Date(recoveredAt + 1000);
+    await fs.utimes(target, later, later);
+    resetSessions();
+    const next = createSession();
+    addWindow(next.id, fakeWindow(4));
+    const discovery = await inspectRecoveryDirectory(path.join(electronState.userData, 'recovery'), [next.id]);
+    expect(discovery.retained).toEqual(expect.arrayContaining([
+      expect.objectContaining({ recoveryId: main.id, snapshot: expect.objectContaining({ data: newerData, racingExplicitSave: true }) }),
+      expect.objectContaining({ recoveryId: separate.id }),
+    ]));
+    await expect(fs.access(separatePath)).resolves.toBeUndefined();
+  });
+
+  it('clears only matching content, including an untitled recovery just saved as a file', async () => {
+    const live = createSession();
+    addWindow(live.id, fakeWindow(1));
+    addWindow(live.id, fakeWindow(2));
+    const target = path.join(electronState.userData, 'saved.vproj');
+    const original = dataFor('Original');
+    const newer = dataFor('Newer');
+    const recoveryPath = recoveryFileForSession(path.join(electronState.userData, 'recovery'), live.id);
+    await invoke('project:autosave', 2, 'Newer', null, newer);
+    expect(await invoke('project:recovery-clear', 1, undefined, original, target)).toMatchObject({ success: true });
+    await expect(fs.access(recoveryPath)).resolves.toBeUndefined();
+    expect(await invoke('project:recovery-clear', 1, undefined, newer, target)).toMatchObject({ success: true });
+    await expect(fs.access(recoveryPath)).rejects.toThrow();
+  });
+
+  it('does not leave a pending marker after a cancelled or invalid save', async () => {
+    const live = createSession();
+    addWindow(live.id, fakeWindow(1));
+    const pathName = path.join(electronState.userData, 'saved.vproj');
+    expect(await invoke('project:save', 1, dataFor('Original'))).toMatchObject({ success: false });
+    expect(hasPendingSessionProjectSave(live)).toBe(false);
+    expect(await invoke('project:save', 1, 'invalid', pathName)).toMatchObject({ success: false });
+    expect(hasPendingSessionProjectSave(live)).toBe(false);
+    await invoke('project:autosave', 1, 'Original', null, dataFor('Original'));
+    const recovered = parseRecoverySnapshot(await fs.readFile(recoveryFileForSession(
+      path.join(electronState.userData, 'recovery'), live.id,
+    ), 'utf8'));
+    expect(recovered?.racingExplicitSave).toBeUndefined();
   });
 });

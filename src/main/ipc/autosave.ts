@@ -38,12 +38,17 @@ import {
   getSessionForSender,
   listSessions,
 } from '../sessions';
+import { hasPendingSessionProjectSave } from '../session-project-path';
+import { sameProjectExceptPlayhead } from '../../shared/editor/controller';
+import type { Project } from '../../shared/types/project';
 
 export interface RecoverySnapshot {
   savedAt: string; // ISO timestamp
   projectFilePath: string | null; // the .vproj this snapshot belongs to (if any)
   projectName: string;
   data: string; // serialized project JSON
+  /** An older explicit save may finish after this snapshot was captured. */
+  racingExplicitSave?: boolean;
 }
 
 export interface RecoveryCandidate {
@@ -179,6 +184,7 @@ export function parseRecoverySnapshot(raw: string): RecoverySnapshot | null {
   ) {
     return null;
   }
+  if (value.racingExplicitSave !== undefined && typeof value.racingExplicitSave !== 'boolean') return null;
   if (typeof value.data !== 'string' || value.data.length > MAX_RECOVERY_FILE_BYTES) {
     return null;
   }
@@ -196,6 +202,7 @@ export function parseRecoverySnapshot(raw: string): RecoverySnapshot | null {
     projectFilePath: value.projectFilePath as string | null,
     projectName: value.projectName,
     data: value.data,
+    ...(value.racingExplicitSave === true ? { racingExplicitSave: true } : {}),
   };
 }
 
@@ -212,11 +219,15 @@ function compareCandidates(left: RecoveryCandidate, right: RecoveryCandidate): n
  * recovery is more valuable than silently discarding it.
  */
 async function isNewerThanLastSave(snapshot: RecoverySnapshot): Promise<boolean> {
-  if (snapshot.projectFilePath === null) return true;
+  // A newer edit may have been captured before an older explicit write
+  // advanced the file's mtime. Keep it even across a crash before save ack.
+  if (snapshot.racingExplicitSave === true || snapshot.projectFilePath === null) return true;
   try {
     const stat = await fs.stat(snapshot.projectFilePath);
     if (!stat.isFile()) return true;
-    return Date.parse(snapshot.savedAt) > stat.mtimeMs;
+    // ISO timestamps have millisecond precision, while mtime may contain
+    // fractions. Equal-ms ordering is ambiguous; retain rather than discard.
+    return Date.parse(snapshot.savedAt) >= Math.floor(stat.mtimeMs);
   } catch {
     return true;
   }
@@ -402,6 +413,7 @@ export function registerAutosaveHandlers(): void {
           projectFilePath: projectFilePath as string | null,
           projectName,
           data,
+          ...(hasPendingSessionProjectSave(session) ? { racingExplicitSave: true } : {}),
         };
         // Serialized through the shared write coordinator: a debounced
         // autosave burst can no longer collide with itself on one temp file,
@@ -444,11 +456,28 @@ export function registerAutosaveHandlers(): void {
   // Clear the current file after a clean save, or a specifically named orphan
   // after the user restores/discards it. A renderer can never clear a live
   // session's file through the explicit-id form.
-  ipcMain.handle('project:recovery-clear', async (event, recoveryId?: unknown) => {
+  ipcMain.handle('project:recovery-clear', async (event, recoveryId?: unknown, savedProjectData?: unknown, savedFilePath?: unknown) => {
     const session = getSessionForSender(event.sender);
     if (!session) return { success: false, error: NO_SESSION_ERROR };
     if (recoveryId !== undefined && !isRecoverySessionId(recoveryId)) {
       return { success: false, error: 'Invalid recovery id.' };
+    }
+    let proof: Project | undefined;
+    if (savedProjectData !== undefined) {
+      // Explicit automatic clears must identify the content that was saved;
+      // named orphan recovery/discard keeps its separate existing contract.
+      if (recoveryId !== undefined || typeof savedProjectData !== 'string' || savedProjectData.length > MAX_RECOVERY_FILE_BYTES
+        || (savedFilePath !== null && (typeof savedFilePath !== 'string'
+          || savedFilePath.length > MAX_RECOVERY_PATH_LENGTH || savedFilePath.includes('\0')))) {
+        return { success: false, error: 'Invalid saved project proof.' };
+      }
+      try {
+        const value: unknown = JSON.parse(savedProjectData);
+        if (!isProjectDocument(value)) return { success: false, error: 'Invalid saved project proof.' };
+        proof = value as Project;
+      } catch {
+        return { success: false, error: 'Invalid saved project proof.' };
+      }
     }
     const targetId = recoveryId ?? session.id;
     const ownFile = recoveryIdKey(targetId) === recoveryIdKey(session.id);
@@ -462,6 +491,21 @@ export function registerAutosaveHandlers(): void {
         // earlier autosave. Never remove a file that became live in the
         // meantime.
         if (!ownFile && hasLiveSession(targetId)) return false;
+        if (proof) {
+          // Compare inside the same ordered queue as autosave. An older clean
+          // save cannot delete differing newer recovery from a sibling window.
+          const snapshot = await readSnapshotFile(recoveryDir(), targetId);
+          if (!snapshot) return true; // Nothing we can safely prove superseded.
+          try {
+            const recovered = JSON.parse(snapshot.data) as Project;
+            if ((snapshot.projectFilePath !== null && snapshot.projectFilePath !== savedFilePath)
+              || !sameProjectExceptPlayhead({
+                ...recovered, name: snapshot.projectName, updatedAt: proof.updatedAt,
+              }, proof)) return true;
+          } catch {
+            return true;
+          }
+        }
         await fs.rm(filePath, { force: true });
         return true;
       });
