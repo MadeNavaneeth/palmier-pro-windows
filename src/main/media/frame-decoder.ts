@@ -204,14 +204,14 @@ export class FrameDecoder {
       this.activeDecodes += 1;
       return;
     }
+    // The releasing decode transfers its reserved slot directly to this waiter.
     await new Promise<void>((resolve) => this.slotWaiters.push(resolve));
-    this.activeDecodes += 1;
   }
 
   private releaseSlot(): void {
-    this.activeDecodes -= 1;
     const next = this.slotWaiters.shift();
     if (next) next();
+    else this.activeDecodes -= 1;
   }
 
   private async decode(key: string, request: DecodeRequest): Promise<DecodedFrame | null> {
