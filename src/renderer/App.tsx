@@ -262,7 +262,7 @@ function SyncedPanelBody({
   // Follow the session's media selection so a detached Inspector (or MediaBin)
   // tracks clicks made in the sibling windows (PR #491 follow-up).
   useMediaSelectionSync();
-  return <PanelBody panel={panel} onCloseExport={onMoveBack} />;
+  return <PanelBody panel={panel} centralPreviewAvailable={false} onCloseExport={onMoveBack} />;
 }
 
 function MainWorkspace() {
@@ -631,7 +631,7 @@ function PanelRegion({
               className="flex min-h-0 flex-1 flex-col"
               style={activeMember === panel ? undefined : { display: 'none' }}
             >
-              <PanelBody panel={panel} active={activeMember === panel} onCloseExport={onCloseExport} />
+              <PanelBody panel={panel} active={activeMember === panel} centralPreviewAvailable onCloseExport={onCloseExport} />
             </div>
           ))}
       </div>
@@ -640,7 +640,7 @@ function PanelRegion({
 }
 
 /** Panel chrome inside a tab panel. The Agent is owned by AgentPanelRegion. */
-function PanelBody({ panel, active, onCloseExport }: {
+function PanelBody({ panel, active, centralPreviewAvailable, onCloseExport }: {
   panel: PanelKey;
   /**
    * Whether this panel is the active tab of its region. Tabbed panels stay
@@ -650,11 +650,13 @@ function PanelBody({ panel, active, onCloseExport }: {
    * render through SyncedPanelBody without it and get the shown default.
    */
   active?: boolean;
+  /** Central Preview is owned by the main workspace, never this detached renderer. */
+  centralPreviewAvailable: boolean;
   onCloseExport: () => void;
 }) {
   switch (panel) {
     case 'media':
-      return <MediaBin panelVisible={active ?? true} />;
+      return <MediaBin panelVisible={active ?? true} centralPreviewAvailable={centralPreviewAvailable} />;
     case 'inspector':
       return <Inspector />;
     case 'export':

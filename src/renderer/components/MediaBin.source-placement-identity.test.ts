@@ -8,6 +8,9 @@ import { useTimelineStore } from '../store/timeline';
 import { useMediaPanelStore } from '../store/media-panel';
 import { useUiStore } from '../store/ui';
 import { createEmptyProject } from '../../shared/types/project';
+import {
+  activeSourcePreviewTab, emptySourcePreviewState, openSourcePreview, selectLiveSourcePreview, useSourcePreviewStore,
+} from '../lib/source-preview';
 
 interface Props {
   children?: React.ReactNode;
@@ -27,8 +30,8 @@ function elements(node: React.ReactNode, predicate: (element: Element) => boolea
   return [...(predicate(node) ? [node] : []), ...elements(node.props.children, predicate)];
 }
 
-async function withStrip(run: (strip: ReturnType<typeof mountStrip>) => void): Promise<void> {
-  const strip = mountStrip();
+async function withStrip(run: (strip: ReturnType<typeof mountStrip>) => void, centralPreviewAvailable = true): Promise<void> {
+  const strip = mountStrip(centralPreviewAvailable);
   try {
     run(strip);
   } finally {
@@ -36,12 +39,14 @@ async function withStrip(run: (strip: ReturnType<typeof mountStrip>) => void): P
   }
 }
 
-function mountStrip() {
+function mountStrip(centralPreviewAvailable: boolean) {
   const controller = useTimelineStore.getState().controller;
   const beforeProject = controller.getProject();
   const beforeSelection = useMediaPanelStore.getState().selection;
   const beforeNotice = useMediaPanelStore.getState().notice;
   const beforeLocale = useUiStore.getState().languagePreference;
+  const beforeSourcePreview = useSourcePreviewStore.getState();
+  useSourcePreviewStore.setState(emptySourcePreviewState(), true);
   const doc = {
     nodeType: 9, addEventListener: vi.fn(), removeEventListener: vi.fn(),
     activeElement: null, body: {}, documentElement: {}, defaultView: null as unknown,
@@ -70,7 +75,7 @@ function mountStrip() {
 
   let tree: React.ReactNode = null;
   function Harness() {
-    tree = SourcePlaceStrip();
+    tree = SourcePlaceStrip({ centralPreviewAvailable });
     return null;
   }
   function render(action?: () => void) {
@@ -94,15 +99,19 @@ function mountStrip() {
   function place() { render(() => button().props.onClick!()); }
   function notice() { return useMediaPanelStore.getState().notice; }
   function videoKey() { return elements(tree, (e) => e.type === 'video')[0]?.key; }
+  function previewButton(label: string) {
+    return elements(tree, (e) => e.type === 'button' && e.props.children === label)[0]!;
+  }
   render();
 
   return {
-    controller, render, select, marks, values, track, placementMode, options, button, place, notice, videoKey,
+    controller, render, select, marks, values, track, placementMode, options, button, place, notice, videoKey, previewButton,
     dispose: async () => {
       flushSync(() => root.unmount());
       useTimelineStore.getState().loadProject(beforeProject);
       useMediaPanelStore.setState({ selection: beforeSelection, notice: beforeNotice });
       useUiStore.setState({ languagePreference: beforeLocale });
+      useSourcePreviewStore.setState(beforeSourcePreview, true);
       await new Promise<void>((resolve) => setImmediate(resolve));
       await new Promise<void>((resolve) => setImmediate(resolve));
       vi.unstubAllGlobals();
@@ -269,3 +278,68 @@ it('refuses stale same-source placement callbacks after changing the marks or co
   const placed = strip.controller.getClips().find((c) => c.assetId === 'A')!;
   expect([placed.trackId, placed.inPoint, placed.outPoint]).toEqual([second, 90, 120]);
 }));
+
+it('opens the selected video in the central tab and releases the inline player without losing manual marks', () => withStrip((strip) => {
+  strip.marks('1', '2');
+  expect(strip.videoKey()).toBeTruthy();
+  const before = strip.controller.getProject();
+  const revision = strip.controller.getHistoryRevision();
+  strip.render(() => strip.previewButton('Open in Preview').props.onClick!());
+  const openedA = activeSourcePreviewTab(useSourcePreviewStore.getState())!;
+  expect(openedA.assetId).toBe('A');
+  expect(strip.videoKey()).toBeUndefined();
+  expect(strip.values()).toEqual(['1', '2']);
+  expect(strip.controller.getProject()).toBe(before);
+  expect(strip.controller.getHistoryRevision()).toBe(revision);
+
+  strip.select('B');
+  expect(strip.videoKey()).toBeUndefined();
+  expect(strip.values()).toEqual(['0', '']);
+  expect(strip.previewButton('Set In here').props.disabled).toBe(true);
+  expect(strip.previewButton('Set Out here').props.disabled).toBe(true);
+  strip.marks('2', '3');
+  strip.render(() => strip.previewButton('Open in Preview').props.onClick!());
+  expect(activeSourcePreviewTab(useSourcePreviewStore.getState())?.assetId).toBe('B');
+  expect(strip.values()).toEqual(['2', '3']);
+  expect(useSourcePreviewStore.getState().tabs).toHaveLength(2);
+  strip.render(() => strip.previewButton('Open in Preview').props.onClick!());
+  expect(useSourcePreviewStore.getState().tabs).toHaveLength(2);
+  strip.render(() => selectLiveSourcePreview(null));
+  expect(strip.videoKey()).toBeTruthy();
+  expect(strip.values()).toEqual(['2', '3']);
+  expect(strip.controller.getProject()).toBe(before);
+  expect(strip.controller.getHistoryRevision()).toBe(revision);
+}));
+
+it('retains the detached inline monitor and never offers an unavailable central tab', () => withStrip((strip) => {
+  expect(strip.previewButton('Open in Preview')).toBeUndefined();
+  const initialVideo = strip.videoKey();
+  expect(initialVideo).toBeTruthy();
+  expect(strip.previewButton('Set In here').props.disabled).toBe(false);
+  expect(strip.previewButton('Set Out here').props.disabled).toBe(false);
+  strip.marks('1', '2');
+
+  // Even if a window-local tab state were left behind, it may not steal
+  // the only native transport from a renderer without central Preview.
+  const before = strip.controller.getProject();
+  const revision = strip.controller.getHistoryRevision();
+  strip.render(() => {
+    useSourcePreviewStore.setState(openSourcePreview(useSourcePreviewStore.getState(),
+      strip.controller, before, strip.controller.getHistoryEpoch(), 'A'), true);
+  });
+  expect(activeSourcePreviewTab(useSourcePreviewStore.getState())?.assetId).toBe('A');
+  expect(strip.videoKey()).toBe(initialVideo);
+  expect(strip.values()).toEqual(['1', '2']);
+  expect(strip.previewButton('Set In here').props.disabled).toBe(false);
+  expect(strip.previewButton('Set Out here').props.disabled).toBe(false);
+
+  strip.select('B');
+  expect(strip.videoKey()).toBeTruthy();
+  expect(strip.videoKey()).not.toBe(initialVideo);
+  expect(strip.previewButton('Open in Preview')).toBeUndefined();
+  expect(strip.previewButton('Set In here').props.disabled).toBe(false);
+  expect(strip.previewButton('Set Out here').props.disabled).toBe(false);
+  expect(strip.values()).toEqual(['0', '']);
+  expect(strip.controller.getProject()).toBe(before);
+  expect(strip.controller.getHistoryRevision()).toBe(revision);
+}, false));
