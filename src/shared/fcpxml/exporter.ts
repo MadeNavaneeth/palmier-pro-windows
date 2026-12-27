@@ -176,8 +176,16 @@ function fileUrl(path: string): string {
   // After normalization a UNC path is the one shape starting `//` with a
   // non-empty first segment: authority, then the share and the rest as path.
   const unc = /^\/\/([^/]+)(\/.*)?$/.exec(normalized);
-  if (unc) return encodeURI(`file://${unc[1]}${unc[2] ?? ''}`).replace(/#/g, '%23');
-  return encodeURI(`file:///${normalized.replace(/^\/+/, '')}`).replace(/#/g, '%23');
+  if (unc) return encodeMediaFileUrl(`file://${unc[1]}${unc[2] ?? ''}`);
+  return encodeMediaFileUrl(`file:///${normalized.replace(/^\/+/, '')}`);
+}
+
+/** Match public upstream's Resolve-compatible media URL escaping. */
+function encodeMediaFileUrl(url: string): string {
+  // Upstream percent-encodes URI sub-delimiters because Resolve cannot
+  // relink them when encoded as XML entities. Preserve existing # escape.
+  return encodeURI(url).replace(/[#!$&'()*+,;=]/g, (char) =>
+    `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
 function assetHasAudio(asset: MediaAsset): boolean {
