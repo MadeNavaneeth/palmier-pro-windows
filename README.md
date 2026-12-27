@@ -73,6 +73,13 @@ The native compositor gives GPU-accelerated multi-track preview through D3D12 or
 - [FFmpeg](https://ffmpeg.org/) 6+ on your `PATH` (developed on 8.x)
 - [Rust](https://rustup.rs/) stable, for the native compositor addon
 
+> **FFmpeg 9.1 compatibility:** Stock FFmpeg 9.1 can stall during some exports
+> at Palmier's 192 kb/s AAC preset. The [upstream AAC encoder hang fix](https://github.com/FFmpeg/FFmpeg/commit/72844226eb8c7fc76bc71ce81f8343d09332f1a1)
+> is separate from Palmier's timeline fade-order fix. If affected, use a
+> maintained FFmpeg build containing that fix and include the output of
+> `ffmpeg -version` when reporting an export issue. Palmier uses FFmpeg from
+> your `PATH`; the CI-pinned build is not bundled.
+
 ### Run
 
 ```bash
