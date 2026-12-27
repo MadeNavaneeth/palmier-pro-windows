@@ -870,6 +870,7 @@ export function registerEditorSyncHandlers(
       // instead of clearing its (empty) history on the next ordinary push.
       documentEpoch: sessionDocumentEpochOf(session),
       sequence: rendererSyncSequences.get(session) ?? 0,
+      mainHistory: { undo: mainUndoIds(session), redo: mainRedoIds(session) },
     };
   });
   // `success` is the controller's real boolean, never a constant: undo/redo
