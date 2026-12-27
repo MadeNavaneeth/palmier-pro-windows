@@ -4,8 +4,10 @@
  * caching. Stubs OffscreenCanvas like the title cache tests do.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import type { Clip } from '../../shared/types/project';
-import { rasterizeShape, clearShapeRasterCache } from './shape-raster-cache';
+import { createEmptyProject, type Clip } from '../../shared/types/project';
+import { EditorController } from '../../shared/editor/controller';
+import { buildFfmpegArgs } from '../../main/media/export-args';
+import { rasterizeShape, clearShapeRasterCache, visibleShapeRasters } from './shape-raster-cache';
 
 interface ImageDataCall {
   x: number;
@@ -114,13 +116,58 @@ describe('rasterizeShape geometry contract', () => {
     expect(rasterizeShape(shapeClip({ shapeStrokeWidth: 0 }))).toBeNull();
   });
 
+  it('moves cached shape placement with the edit and keeps bitmap identity through undo/redo', () => {
+    const project = createEmptyProject();
+    Object.assign(project.settings, { width: 160, height: 96, fps: 30 });
+    const editor = new EditorController(project);
+    const id = editor.addShapeClip({
+      trackId: 'v1', startFrame: 0, durationFrames: 30, x: 10, y: 20,
+      width: 12, height: 10, shapeKind: 'rect', fillColor: '#ff0000ff', strokeWidth: 0,
+    });
+    expect(id).toBeTruthy();
+    const initial = editor.getProject();
+    const first = visibleShapeRasters(initial, 0)[0]!;
+    const firstClip = initial.timeline.clips.find((c) => c.id === id)!;
+    const cached = rasterizeShape(firstClip)!;
+    expect([first.x, first.y]).toEqual([10, 20]);
+    expect(editor.applyClipProperties([id!], 'Move shape', (clip) => {
+      clip.x = 42.4;
+      clip.y = 35.8;
+      return true;
+    })).toEqual({ changedClipIds: [id], skippedClipIds: [] });
+    const moved = editor.getProject();
+    const next = visibleShapeRasters(moved, 0)[0]!;
+    const args = buildFfmpegArgs(moved, {
+      outputPath: 'unused.mp4', format: 'mp4', quality: 'draft',
+      bakedTitles: [{ clipId: id!, path: 'C:/baked.png' }],
+    }, 160, 96, 30, 30);
+    expect(args[args.indexOf('-filter_complex') + 1]).toContain("overlay=x='42':y='36'");
+    expect([next.x, next.y]).toEqual([42, 36]);
+    expect(Object.is(next.rgba, first.rgba)).toBe(true);
+    expect([first.x, first.y]).toEqual([10, 20]);
+    expect([cached.x, cached.y]).toEqual([10, 20]);
+    editor.undo();
+    const undo = visibleShapeRasters(editor.getProject(), 0)[0]!;
+    expect([undo.x, undo.y]).toEqual([10, 20]);
+    expect(Object.is(undo.rgba, first.rgba)).toBe(true);
+    editor.redo();
+    const redo = visibleShapeRasters(editor.getProject(), 0)[0]!;
+    expect([redo.x, redo.y]).toEqual([42, 36]);
+    expect(Object.is(redo.rgba, first.rgba)).toBe(true);
+    expect(firstCanvas!.ctx.getImageDataCalls).toHaveLength(1);
+  });
+
   it('caches by content and invalidates on style or box change', () => {
     const first = rasterizeShape(shapeClip());
     const second = rasterizeShape(shapeClip());
     expect(second).toBe(first);
     expect(firstCanvas!.ctx.getImageDataCalls).toHaveLength(1);
 
-    expect(rasterizeShape(shapeClip({ shapeStrokeColor: '#00ff00' }))).not.toBe(first);
-    expect(rasterizeShape(shapeClip({ width: 401 }))).not.toBe(first);
+    const restyled = rasterizeShape(shapeClip({ shapeStrokeColor: '#00ff00' }));
+    const resized = rasterizeShape(shapeClip({ width: 401 }));
+    expect(restyled).not.toBeNull();
+    expect(resized?.width).toBe(401);
+    expect(Object.is(restyled, first)).toBe(false);
+    expect(Object.is(resized, first)).toBe(false);
   });
 });

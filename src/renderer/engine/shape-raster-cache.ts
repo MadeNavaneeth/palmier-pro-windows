@@ -69,10 +69,15 @@ export function rasterizeShape(clip: Clip): RasterizedShape | null {
   const key = cacheKey(clip);
   const cached = cache.get(key);
   if (cached) {
+    // Placement is metadata, not painted box content; keep the bitmap but
+    // publish current coordinates without mutating a previously returned raster.
+    const x = Math.round(clip.x);
+    const y = Math.round(clip.y);
+    const positioned = cached.x === x && cached.y === y ? cached : { ...cached, x, y };
     // Re-insert to mark most-recently-used.
     cache.delete(key);
-    cache.set(key, cached);
-    return cached;
+    cache.set(key, positioned);
+    return positioned;
   }
 
   const boxWidth = Math.max(1, Math.round(clip.width));
