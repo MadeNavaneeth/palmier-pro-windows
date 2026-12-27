@@ -164,6 +164,43 @@ describe('computeAudioPlan (preview audio)', () => {
     expect(entries[0].volume).toBeCloseTo(1, 5);
   });
 
+  it('applies head and tail fades to an active clip at absolute timeline frames', () => {
+    const faded = clip({ inPoint: 30, outPoint: 130, volume: 0.8, fadeInFrames: 20, fadeOutFrames: 20 });
+    const at = (playhead: number) => computeAudioPlan({ ...base, clips: [faded], playhead });
+    expect(at(299)).toEqual([]);
+    expect(at(300)[0].volume).toBe(0);
+    expect(at(300)[0].sourceTimeSec).toBe(1);
+    expect(at(310)[0].volume).toBeCloseTo(0.4, 6);
+    expect(at(320)[0].volume).toBe(0.8);
+    expect(at(380)[0].volume).toBe(0.8);
+    expect(at(390)[0].volume).toBeCloseTo(0.4, 6);
+    expect(at(399)[0].volume).toBeCloseTo(0.04, 6);
+    expect(at(400)).toEqual([]);
+  });
+
+  it.each([0.5, 1, 2])('uses the same timeline fade at clip speed %s regardless of source trim', (speed) => {
+    const faded = clip({ inPoint: 90, outPoint: 90 + Math.round(100 * speed), speed,
+      fadeInFrames: 20, fadeOutFrames: 20 });
+    expect(computeAudioPlan({ ...base, clips: [faded], playhead: 310 })[0].volume).toBeCloseTo(0.5, 6);
+    expect(computeAudioPlan({ ...base, clips: [faded], playhead: 390 })[0].volume).toBeCloseTo(0.5, 6);
+  });
+
+  it('fades the authoritative dB track without clamping a boosted gain or reviving the static field', () => {
+    const faded = clip({ volume: 0.1, volumeDb: [{ frame: 300, value: 12 }, { frame: 400, value: 12 }],
+      fadeInFrames: 20, fadeOutFrames: 20 });
+    const at = (playhead: number) => computeAudioPlan({ ...base, clips: [faded], playhead })[0].volume;
+    expect(at(300)).toBe(0);
+    expect(at(310)).toBeCloseTo(Math.pow(10, 12 / 20) * 0.5, 6);
+    expect(at(310)).toBeGreaterThan(1);
+    expect(at(350)).toBeCloseTo(Math.pow(10, 12 / 20), 6);
+    expect(at(390)).toBeCloseTo(Math.pow(10, 12 / 20) * 0.5, 6);
+  });
+
+  it('multiplies warned legacy overlapping audio fades, matching serial export afade filters', () => {
+    const faded = clip({ durationFrames: 30, outPoint: 30, volume: 0.8, fadeInFrames: 24, fadeOutFrames: 24 });
+    expect(computeAudioPlan({ ...base, clips: [faded], playhead: 315 })[0].volume).toBeCloseTo(0.3125, 6);
+  });
+
   it('allows the resolved gain to exceed 1 for a positive-dB boost track', () => {
     const entries = computeAudioPlan({
       ...base,

@@ -78,6 +78,18 @@ export function computeAudioPlan(input: AudioPlanInput): AudioPlaybackEntry[] {
     if (!path) continue;
     if (offline?.has(path)) continue;
 
+    // Audio fades are on the clip's timeline clock, not its source trim or
+    // playback speed. Apply both linear ramps after volume automation, as
+    // export's serial afade filters do. For ordinary non-overlapping fades
+    // this is the same envelope as the visual fade math; warned legacy
+    // overlaps multiply here to match the Windows audio export.
+    const localFrame = input.playhead - clip.startFrame;
+    const fadeIn = clip.fadeInFrames ?? 0;
+    const fadeOut = clip.fadeOutFrames ?? 0;
+    const headGain = fadeIn > 0 ? Math.min(1, localFrame / fadeIn) : 1;
+    const tailStart = Math.max(0, clip.durationFrames - fadeOut);
+    const tailGain = fadeOut > 0 ? Math.max(0, 1 - Math.max(0, localFrame - tailStart) / fadeOut) : 1;
+
     entries.push({
       path,
       sourceTimeSec: sourceSecondsForTimelineFrame(clip, input.playhead, input.fps),
@@ -87,7 +99,7 @@ export function computeAudioPlan(input: AudioPlanInput): AudioPlaybackEntry[] {
       // deliberately not re-clamped here; the consumer (audio-preview.ts)
       // applies gain > 1 through a Web Audio GainNode rather than the
       // [0,1]-only HTMLMediaElement.volume.
-      volume: resolveClipVolumeLinear(clip, input.playhead),
+      volume: resolveClipVolumeLinear(clip, input.playhead) * headGain * tailGain,
       pan: clampPan(clip.pan ?? 0),
       eq: eqOf(clip),
       compressor: compressorOf(clip),
