@@ -155,6 +155,8 @@ This project follows a lightweight form of Keep a Changelog and uses semantic ve
 
 ### Fixed
 
+- Audio export applies clip fades before adding timeline silence. A clip placed
+  later in the timeline no longer skips its fade-in or fades out too early.
 - Blurry preview of proxied media (upstream #573 investigation). Three
   compounding softness sources removed: the proxy width cap was 960 px, so
   full-frame clips on a 1920 canvas previewed a 2x upscale (4x for 4K

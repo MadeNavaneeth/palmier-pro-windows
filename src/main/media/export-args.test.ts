@@ -3785,3 +3785,64 @@ describe('constant clip speed export', () => {
     }
   }, REAL_PROCESS_TIMEOUT_MS);
 });
+
+it('fades the audible part of an audio clip placed after timeline zero', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-audio-fades-'));
+  try {
+    const sourcePath = path.join(dir, 'tone.wav');
+    const outputPath = path.join(dir, 'export.m4a');
+    // A one-second mono PCM WAV avoids a third FFmpeg startup on Windows CI.
+    // The steady 1 kHz tone gives every 40 ms RMS window 40 complete cycles.
+    const sampleRate = 48_000;
+    const dataSize = sampleRate * 2;
+    const wav = Buffer.alloc(44 + dataSize);
+    wav.write('RIFF', 0);
+    wav.writeUInt32LE(36 + dataSize, 4);
+    wav.write('WAVE', 8);
+    wav.write('fmt ', 12);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(sampleRate, 24);
+    wav.writeUInt32LE(sampleRate * 2, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write('data', 36);
+    wav.writeUInt32LE(dataSize, 40);
+    for (let i = 0; i < sampleRate; i++) {
+      wav.writeInt16LE(Math.round(8192 * Math.sin(2 * Math.PI * i / 48)), 44 + i * 2);
+    }
+    await fs.writeFile(sourcePath, wav);
+    const project = projectWithMedia(
+      [{ id: 'a', path: sourcePath, type: 'audio', duration: 30 }],
+      [{ type: 'audio', assetId: 'a', trackId: 'a1', startFrame: 30, durationFrames: 30,
+        inPoint: 0, outPoint: 30, fadeInFrames: 6, fadeOutFrames: 6 }],
+    );
+    // Bound both subprocesses independently so a timeout reports the actual
+    // FFmpeg command rather than leaving work running after Vitest times out.
+    await execFileAsync('ffmpeg', [
+      '-nostdin', '-hide_banner', '-loglevel', 'error', '-filter_complex_threads', '1',
+      ...buildFfmpegArgs(project, { outputPath, format: 'audio', quality: 'normal' }, 64, 64, 30, 60),
+    ], { timeout: REAL_PROCESS_TIMEOUT_MS });
+    const { stdout: pcm } = await execFileAsync('ffmpeg', [
+      '-nostdin', '-hide_banner', '-loglevel', 'error', '-i', outputPath,
+      '-f', 's16le', '-ac', '1', '-ar', '48000', 'pipe:1',
+    ], { encoding: 'buffer', timeout: REAL_PROCESS_TIMEOUT_MS });
+    // Measure 40 ms windows away from the ends of the clip.
+    const rms = (startMs: number) => {
+      let squares = 0;
+      for (let i = 0; i < 1920; i++) squares += pcm.readInt16LE((startMs * 48 + i) * 2) ** 2;
+      return Math.sqrt(squares / 1920);
+    };
+    const plateau = rms(1450);
+    expect(plateau).toBeGreaterThan(100);
+    expect(rms(500)).toBeLessThan(plateau * 0.01);
+    for (const window of [1040, 1920]) {
+      // Both windows centre 60 ms into a 200 ms linear ramp (30% gain).
+      expect(rms(window)).toBeGreaterThan(plateau * 0.12);
+      expect(rms(window)).toBeLessThan(plateau * 0.55);
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  }
+}, 2 * REAL_PROCESS_TIMEOUT_MS + 5_000);
