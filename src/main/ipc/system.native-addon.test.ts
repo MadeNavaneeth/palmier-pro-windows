@@ -163,15 +163,32 @@ describe('system:gpu-init', () => {
     const { registerSystemHandlers, loadNativeAddon } = await import('./system');
     const addon = await loadNativeAddon();
 
-    registerSystemHandlers();
-    const result = (await ipcHandlers.get('system:gpu-init')!({})) as GpuInitResult;
+    // A loadable addon does not guarantee a usable GPU (e.g. a headless
+    // developer machine). Observe the real call once rather than assuming
+    // success or re-initializing the driver just to determine the expectation.
+    const gpuInit = addon ? vi.spyOn(addon, 'gpuInit') : null;
+    try {
+      registerSystemHandlers();
+      const result = (await ipcHandlers.get('system:gpu-init')!({})) as GpuInitResult;
 
-    expect(result).toHaveProperty('success');
-    if (addon) {
-      expect(result.success).toBe(true);
-    } else {
-      expect(result.success).toBe(false);
-      expect((result as Extract<GpuInitResult, { success: false }>).error.length).toBeGreaterThan(0);
+      if (!gpuInit) {
+        expect(result).toEqual({ success: false, error: 'Native addon not available' });
+        return;
+      }
+      expect(gpuInit).toHaveBeenCalledTimes(1);
+      const nativeResult = gpuInit.mock.results[0]!;
+      if (nativeResult.type === 'return') {
+        expect(result).toEqual({ success: true, info: JSON.parse(nativeResult.value) });
+      } else if (nativeResult.type === 'throw') {
+        expect(nativeResult.value).toBeInstanceOf(Error);
+        const { message } = nativeResult.value as Error;
+        expect(message).toMatch(/^GPU init failed: .+/);
+        expect(result).toEqual({ success: false, error: message });
+      } else {
+        expect.fail('GPU initialization did not complete synchronously');
+      }
+    } finally {
+      gpuInit?.mockRestore();
     }
   }, 30_000);
 });
