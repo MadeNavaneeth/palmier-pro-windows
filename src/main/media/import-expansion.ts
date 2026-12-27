@@ -5,7 +5,8 @@
  * because it has no media extension, silently importing none of the media
  * inside. This module expands directories recursively — bounded, so a huge
  * or cyclic tree cannot hang the IPC handler — and reports every top-level
- * item it had to skip, so nothing disappears without a readable reason.
+ * item it had to skip, and reports unsupported folder contents when no
+ * importable media was found.
  */
 
 import path from 'path';
@@ -16,6 +17,8 @@ import { fileKindOf } from '../../shared/media/file-kind';
 export const IMPORT_MAX_DEPTH = 8;
 /** Hard ceiling on supported files one import may probe (ffprobe per file). */
 export const IMPORT_MAX_FILES = 500;
+/** Keep only a few nested names, even for a large unsupported folder. */
+const MAX_NESTED_UNSUPPORTED_NAMES = 3;
 
 /** Structural subset of node Dirent / Stats the walker relies on. */
 interface EntryInfo {
@@ -42,9 +45,9 @@ export interface ExpandedImportPaths {
   /**
    * One readable reason per skipped *top-level* item, plus one notice each
    * for unreadable folders, depth and file-count truncation. Unsupported
-   * files found *inside* a dropped folder are ignored quietly — a bin of
-   * videos always travels with sidecars (.srt, thumbs.db) that are not
-   * import failures.
+   * files found *inside* dropped folders are reported only when the
+   * selection contains no supported media. Camera sidecars should stay
+   * quiet when a selection has media to probe (upstream #453/#454).
    */
   errors: string[];
 }
@@ -54,6 +57,8 @@ interface WalkState {
   errors: string[];
   truncatedByCount: boolean;
   truncatedByDepth: boolean;
+  nestedUnsupportedCount: number;
+  nestedUnsupportedNames: string[];
 }
 
 /**
@@ -66,7 +71,10 @@ export async function expandImportPaths(
   filePaths: string[],
   io: ImportExpansionIo = defaultIo,
 ): Promise<ExpandedImportPaths> {
-  const state: WalkState = { files: [], errors: [], truncatedByCount: false, truncatedByDepth: false };
+  const state: WalkState = {
+    files: [], errors: [], truncatedByCount: false, truncatedByDepth: false,
+    nestedUnsupportedCount: 0, nestedUnsupportedNames: [],
+  };
 
   for (const filePath of [...new Set(filePaths)]) {
     let info: EntryInfo | null = null;
@@ -77,9 +85,11 @@ export async function expandImportPaths(
     }
 
     if (info === null) {
-      // Not reachable from here: leave extension-supported paths to ffprobe,
-      // which reports "Could not import X" honestly; refuse the rest.
-      if (!fileKindOf(filePath)) {
+      // lstat failed. Do not silently lose a selected media file or send an
+      // unclassified path to the probe (which could follow a link).
+      if (fileKindOf(filePath)) {
+        state.errors.push(`Could not access file ${path.basename(filePath)}`);
+      } else {
         state.errors.push(`${path.basename(filePath)} is not a supported media file`);
       }
     } else if (info.isSymbolicLink()) {
@@ -98,6 +108,21 @@ export async function expandImportPaths(
   }
   if (state.truncatedByDepth) {
     state.errors.push(`Skipped folders deeper than ${IMPORT_MAX_DEPTH} levels`);
+  }
+
+  // The public #454 scanner reports nested unsupported items only when
+  // no supported media was discovered. Keep the count exact and the
+  // examples bounded so a large sidecar-only folder cannot flood the UI.
+  if (state.files.length === 0 && state.nestedUnsupportedCount > 0) {
+    if (state.nestedUnsupportedCount === 1) {
+      state.errors.push(`${state.nestedUnsupportedNames[0]} is not a supported media file`);
+    } else {
+      const remaining = state.nestedUnsupportedCount - state.nestedUnsupportedNames.length;
+      const examples = state.nestedUnsupportedNames.join(', ');
+      state.errors.push(
+        `${state.nestedUnsupportedCount} files in dropped folders are not supported media files (${examples}${remaining > 0 ? `, +${remaining} more` : ''})`,
+      );
+    }
   }
 
   return { files: state.files, errors: state.errors };
@@ -128,7 +153,14 @@ async function walkFolder(
         continue;
       }
       await walkFolder(full, depth + 1, io, state);
-    } else if (entry.isFile() && fileKindOf(full)) {
+    } else if (entry.isFile()) {
+      if (!fileKindOf(full)) {
+        state.nestedUnsupportedCount += 1;
+        if (state.nestedUnsupportedNames.length < MAX_NESTED_UNSUPPORTED_NAMES) {
+          state.nestedUnsupportedNames.push(entry.name);
+        }
+        continue;
+      }
       if (state.files.length >= IMPORT_MAX_FILES) {
         state.truncatedByCount = true;
         return;
