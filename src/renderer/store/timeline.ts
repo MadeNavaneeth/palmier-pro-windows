@@ -613,13 +613,13 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         } else {
           for (const id of clipIds) next.add(id);
         }
-        return { selectedClipIds: next, selectedGap: null };
+        return { selectedClipIds: next, selectedGap: null, selectedMarkerIds: new Set() };
       });
     },
 
     selectAllClips: () => {
       const clips = get().getClips();
-      set({ selectedClipIds: new Set(clips.map((clip) => clip.id)), selectedGap: null });
+      set({ selectedClipIds: new Set(clips.map((clip) => clip.id)), selectedGap: null, selectedMarkerIds: new Set() });
     },
 
     selectAllClipsOnTrack: (trackId) => {
@@ -635,6 +635,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       set({
         selectedClipIds: new Set(get().controller.expandLinkedClipIds(ids)),
         selectedGap: null,
+        selectedMarkerIds: new Set(),
       });
       return true;
     },
@@ -656,6 +657,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       set({
         selectedClipIds: new Set(get().controller.expandLinkedClipIds(ids)),
         selectedGap: null,
+        selectedMarkerIds: new Set(),
       });
     },
 
@@ -1440,6 +1442,11 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     startDrag: (mode, clipId, startX, startFrame, ripple = false, singleHalf = false) => {
       const clip = clipId ? get().getClips().find((c) => c.id === clipId) : null;
       set({
+        // A pressed clip already in the selection may enter move/trim
+        // without selectClip (including a selected group). Retire any
+        // marker target without changing the captured clip membership.
+        ...(clip && (mode === 'move' || mode === 'trim-left' || mode === 'trim-right')
+          && get().selectedMarkerIds.size > 0 ? { selectedMarkerIds: new Set<string>() } : {}),
         drag: {
           mode,
           clipId,

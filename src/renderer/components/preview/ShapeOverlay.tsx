@@ -204,6 +204,18 @@ function cursorForHit(hit: OverlayHit | null): string {
   return hit.kind === 'nw' || hit.kind === 'se' ? 'nwse-resize' : 'nesw-resize';
 }
 
+/** A preview body press selects a clip, not any previously selected marker. */
+export function selectPreviewOverlayClip(clipId: string): void {
+  const state = useTimelineStore.getState();
+  if (state.selectedClipIds.size === 1 && state.selectedClipIds.has(clipId)) {
+    // Keep the existing already-selected fast path, but retire a stale
+    // marker even when there is no need to republish clip selection.
+    if (state.selectedMarkerIds.size > 0) state.clearMarkerSelection();
+    return;
+  }
+  state.selectClip(clipId);
+}
+
 export function ShapeOverlay({
   width,
   height,
@@ -429,10 +441,7 @@ export function ShapeOverlay({
     if (hit.kind === 'body') {
       const hitClip = project.timeline.clips.find((clip) => clip.id === hit.clipId);
       if (hitClip?.type === 'title') {
-        const state = useTimelineStore.getState();
-        if (!(state.selectedClipIds.size === 1 && state.selectedClipIds.has(hit.clipId))) {
-          state.selectClip(hit.clipId);
-        }
+        selectPreviewOverlayClip(hit.clipId);
         return;
       }
     }
@@ -441,10 +450,7 @@ export function ShapeOverlay({
     event.currentTarget.setPointerCapture(event.pointerId);
 
     if (hit.kind === 'body') {
-      const state = useTimelineStore.getState();
-      if (!(state.selectedClipIds.size === 1 && state.selectedClipIds.has(hit.clipId))) {
-        state.selectClip(hit.clipId);
-      }
+      selectPreviewOverlayClip(hit.clipId);
       const startBox =
         bodies.find((body) => body.clipId === hit.clipId)?.box ?? null;
       if (!startBox) return;
@@ -462,6 +468,7 @@ export function ShapeOverlay({
 
     // Handle hits act on the chrome (the single selected shape).
     if (!chromeBox || !chromeClip) return;
+    selectPreviewOverlayClip(chromeClip.id);
     gestureRef.current =
       hit.kind === 'rotate'
         ? {
