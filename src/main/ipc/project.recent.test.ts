@@ -12,6 +12,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { createEmptyProject } from '../../shared/types/project';
+import { addWindow, createSession, resetSessions } from '../sessions';
+import { sessionProjectPathOf } from '../session-project-path';
 import { PROCESS_START_MS, isAtomicWriteTempName } from '../services/project-writer';
 
 type MockHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
@@ -100,10 +103,10 @@ function save(projectJson: string, filePath: string): Promise<{ success: boolean
   return handler(null, projectJson, filePath) as Promise<{ success: boolean; path?: string; error?: string }>;
 }
 
-function open(): Promise<{ success: boolean; path?: string; error?: string }> {
+function open(sender?: { id: number }): Promise<{ success: boolean; path?: string; data?: string; error?: string }> {
   const handler = electronState.handlers.get('project:open');
   if (!handler) throw new Error('project:open was never registered');
-  return handler(null) as Promise<{ success: boolean; path?: string; error?: string }>;
+  return handler(sender ? { sender } : null) as Promise<{ success: boolean; path?: string; data?: string; error?: string }>;
 }
 
 function recent(): Promise<string[]> {
@@ -124,6 +127,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  resetSessions();
   while (scratchDirs.length > 0) {
     await fs.rm(scratchDirs.pop()!, { recursive: true, force: true });
   }
@@ -145,11 +149,43 @@ describe('project:get-recent returns what this app actually opened or saved', ()
   it('records an opened project, through the real handler', async () => {
     const dir = await scratchDir();
     const target = path.join(dir, 'opened.vproj');
-    await fs.writeFile(target, PROJECT_JSON, 'utf-8');
+    const legacy = createEmptyProject('cut');
+    legacy.version = 1;
+    // Valid older projects can exceed modern settings UI edit caps.
+    legacy.settings = { ...legacy.settings, width: 9000, height: 4500, fps: 300 };
+    const original = JSON.stringify(legacy, null, 2);
+    await fs.writeFile(target, original, 'utf-8');
     electronState.openPaths = [target];
 
-    expect(await open()).toMatchObject({ success: true, path: target });
+    expect(await open()).toMatchObject({ success: true, path: target, data: original });
     expect(await recent()).toEqual([target]);
+  });
+
+  it.each([
+    ['broken JSON', '{'],
+    ['empty object', '{}'],
+    ['null', 'null'],
+    ['null track', JSON.stringify({ ...createEmptyProject(), timeline: { ...createEmptyProject().timeline, tracks: [null] } })],
+    ['zero frame rate', JSON.stringify({ ...createEmptyProject(), settings: { ...createEmptyProject().settings, fps: 0 } })],
+    ['missing settings', JSON.stringify({ ...createEmptyProject(), settings: {} })],
+  ])('preserves the open session and recents when the selected file contains %s', async (_kind, invalid) => {
+    const dir = await scratchDir();
+    const prior = path.join(dir, 'prior.vproj');
+    const candidate = path.join(dir, 'candidate.vproj');
+    const session = createSession();
+    const sender = { id: 1 };
+    addWindow(session.id, { ...sender, isDestroyed: () => false, send: () => {} });
+    const original = JSON.stringify(createEmptyProject('previous'));
+    await fs.writeFile(prior, original, 'utf-8');
+    electronState.openPaths = [prior];
+    expect(await open(sender)).toMatchObject({ success: true, data: original, path: prior });
+    expect(sessionProjectPathOf(session)).toBe(prior);
+    expect(await recent()).toEqual([prior]);
+    await fs.writeFile(candidate, invalid, 'utf-8');
+    electronState.openPaths = [candidate];
+    expect(await open(sender)).toMatchObject({ success: false, error: expect.any(String) });
+    expect(sessionProjectPathOf(session)).toBe(prior);
+    expect(await recent()).toEqual([prior]);
   });
 
   it('records nothing when the file I/O failed', async () => {
