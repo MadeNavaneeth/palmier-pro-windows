@@ -28,7 +28,10 @@ export interface AudioPlanInput {
 }
 
 export interface AudioPlaybackEntry {
-  /** Source file path — the pool key for HTMLMediaElements. */
+  /** Rendered clip occurrence, not asset identity: compound expansion keeps
+   * leaf IDs but namespaces track IDs by each carrier instance. */
+  voiceId: string;
+  /** Source path used to load an element, not to identify an audible voice. */
   path: string;
   /** Where in the source the element's currentTime belongs, seconds. */
   sourceTimeSec: number;
@@ -91,6 +94,7 @@ export function computeAudioPlan(input: AudioPlanInput): AudioPlaybackEntry[] {
     const tailGain = fadeOut > 0 ? Math.max(0, 1 - Math.max(0, localFrame - tailStart) / fadeOut) : 1;
 
     entries.push({
+      voiceId: JSON.stringify([clip.trackId, clip.id]),
       path,
       sourceTimeSec: sourceSecondsForTimelineFrame(clip, input.playhead, input.fps),
       sourcePlaybackRate: effectiveSpeed(clip.speed),

@@ -31,10 +31,25 @@ describe('computeAudioPlan (preview audio)', () => {
     // inPoint 30f (1s) + 1s into the clip = 2s of source.
     expect(entries).toEqual([
       {
-        path: 'C:/m/a.mp3', sourceTimeSec: 2, sourcePlaybackRate: 1, volume: 1, pan: 0, eq: null,
+        voiceId: JSON.stringify(['a1', 'c']), path: 'C:/m/a.mp3',
+        sourceTimeSec: 2, sourcePlaybackRate: 1, volume: 1, pan: 0, eq: null,
         compressor: null, noiseReduction: null,
       },
     ]);
+  });
+
+  it('keeps simultaneous source-file uses distinct by rendered occurrence, including repeated leaf IDs', () => {
+    const first = clip({ id: 'leaf', trackId: 'outer-a/#a1', inPoint: 30, speed: 1, volume: .25, pan: -1 });
+    const second = clip({ id: 'leaf', trackId: 'outer-b/#a1', inPoint: 90, speed: 2, volume: .75, pan: 1 });
+    const tracks = [first, second].map(({ trackId: id }) => ({ id, visible: true }));
+    const plan = computeAudioPlan({ ...base, clips: [first, second], tracks, playhead: 330 });
+    expect(plan.map(({ voiceId, path, sourceTimeSec, sourcePlaybackRate, volume, pan }) =>
+      [voiceId, path, sourceTimeSec, sourcePlaybackRate, volume, pan])).toEqual([
+      [JSON.stringify([first.trackId, first.id]), base.assets[0].path, 2, 1, .25, -1],
+      [JSON.stringify([second.trackId, second.id]), base.assets[0].path, 5, 2, .75, 1],
+    ]);
+    expect(computeAudioPlan({ ...base, clips: [second, first], tracks, playhead: 330 })
+      .map(({ voiceId }) => voiceId)).toEqual([plan[1].voiceId, plan[0].voiceId]);
   });
 
   it.each([[2, 3], [0.5, 1.5], [1, 2], [0, 2], [Number.NaN, 2]])(
