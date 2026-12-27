@@ -1959,8 +1959,8 @@ describe('buildFfmpegArgs input consolidation (#546)', () => {
     const graph = buildWithRange(project, 150, 250).find((arg) => arg.includes('trim='))!;
     // Source window shifts by the 50-frame head offset.
     expect(graph).toContain('trim=start=2.0000'); // (10+50)/30fps
-    // Overlay enable window is rebased to zero.
-    expect(graph).toContain("enable='between(t,0.0000,3.3333)'");
+    // Overlay enable window is rebased to [0,100) frame centers.
+    expect(graph).toContain("enable='between(t,-0.016667,3.316667)'");
   });
 
   it('drops clips entirely outside the range', () => {
@@ -2153,18 +2153,18 @@ describe('rotation export (static + keyframes v1)', () => {
 });
 
 describe('media anchor, opacity, and pipeline order', () => {
-  it('keeps the default-anchor graph byte-identical and falls back for absent fields', () => {
+  it('keeps the default-anchor geometry and falls back for absent fields', () => {
     const project = projectWithMedia(
       [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900 }],
       [{ type: 'video', assetId: 'v', startFrame: 0, x: 42, y: 17 }],
     );
     const graph = build(project).find((arg) => arg.includes('trim='))!;
-    // This is the pre-anchor default-anchor graph, including its old filter
-    // spelling. A zero anchor must not acquire a pivot expression.
+    // A zero anchor must not acquire a pivot expression; the enable
+    // window is half-open on actual canvas timestamps.
     expect(graph).toBe(
       "[1:v]trim=start=0.0000:end=3.3333,setpts=PTS-STARTPTS[v0trimmed];"
       + "[v0trimmed]fps=30,format=rgba,scale='1920':'1080':flags=bicubic[v0scaled];"
-      + "[0:v][v0scaled]overlay=x='42':y='17':enable='between(t,0.0000,3.3333)'[vout]",
+      + "[0:v][v0scaled]overlay=x='42':y='17':enable='between(t,-0.016667,3.316667)'[vout]",
     );
 
     const explicitZero = projectWithMedia(
@@ -2260,11 +2260,12 @@ describe('media anchor, opacity, and pipeline order', () => {
       }],
     );
     const graph = build(project).find((arg) => arg.includes('perspective='))!;
-    // Clamped at the real frame count entering perspective (trim window
-    // is 100 frames here) so post-EOF clones hold scale/rotation.
-    expect(graph).toContain('tpad=stop_mode=clone');
-    expect(graph).toContain('((min(on,100)-1)/30)+(3.000000)');
-    expect(graph).toContain('if(lte(((min(on,100)-1)/30)+(3.000000),3.500000)');
+    // The source is long enough. Delay belongs after the perspective
+    // stage, not in its EOF clone logic.
+    expect(graph).not.toContain('tpad=stop_mode=clone');
+    expect(graph).toContain('((on-1)/30)+(3.000000)');
+    expect(graph).toContain('if(lte(((on-1)/30)+(3.000000),3.500000)');
+    expect(graph).toContain('settb=expr=1/30,setpts=PTS+90[v0placed]');
   });
 
   it('keeps animated custom-anchor scale on the legacy path outside the #65 gate', () => {
@@ -2536,7 +2537,7 @@ describe('media anchor, opacity, and pipeline order', () => {
     expect(graph).not.toContain('scale=1920:1080');
   });
 
-  it('bounds rotated delayed pads by the combined frozen radius (#68 review)', () => {
+  it('bounds rotated delayed pads by the affine anchor radius (#68 review)', () => {
     const project = projectWithMedia(
       [{ id: 'v', path: 'C:/media/v.mp4', type: 'video', duration: 900, width: 3840, height: 2160 }],
       [{
@@ -2553,8 +2554,8 @@ describe('media anchor, opacity, and pipeline order', () => {
       8192, 8192, 30, 60,
     );
     const graph = args.find((arg) => arg.includes('trim='))!;
-    // Frozen centre+warp share R_frozen*S_frozen: combined radius is
-    // hypot(1.3*1920, 1080) = 2719.6, not centre+warp separately summed.
+    // The full-length source needs no clone padding. The anchor radius
+    // hypot(1.3*1920, 1080) = 2719.6 bounds the rotating rectangle.
     // Extent right 1920+2719.6 -> pad 4640x3800 (~17.6M px), gated — not
     // the 8224x8224 canvas-capped square that tripped the 64M fallback.
     expect(graph).toContain('perspective=');
@@ -3024,12 +3025,9 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
   });
 
   it('lands motionX at the keyframed position for a clip starting at frame 30 (#68 review)', async () => {
-    // Regression for the signed position time-var: the perspective chain
-    // is PTS-reset and overlay framesync pairs local frame k with canvas
-    // frame k, so at canvas frame 30 the displayed position must equal
-    // the legacy canvas-clock value (motionX=40 at absolute frame 30).
-    // Including clip.startFrame in the var would double-count it and
-    // display x=100 here (spike-verified against the legacy graph).
+    // Perspective runs on local source frames, so its first frame
+    // samples absolute keyframe 30. Overlay placement happens after
+    // the warp with the same 30-frame timestamp offset.
     const solidPath = path.join(tmpDir, 'solid-red-motion30.mp4');
     await execFileAsync('ffmpeg', [
       '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
@@ -3053,8 +3051,9 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
       { outputPath, format: 'mp4', quality: 'draft' },
       320, 240, 30, 60,
     );
-    expect(args.join(' ')).toContain('((on-1)+(0))/30');
-    expect(args.join(' ')).toContain('tpad=stop_mode=clone:stop_duration=2.066667');
+    expect(args.join(' ')).toContain('((on-1)+(30))/30');
+    expect(args.join(' ')).not.toContain('tpad=stop_mode=clone');
+    expect(args.join(' ')).toContain('settb=expr=1/30,setpts=PTS+30[v0placed]');
     await execFileAsync('ffmpeg', args);
 
     const frameRedAt = async (frame: number, x: number, y: number) => {
@@ -3070,14 +3069,13 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     // First clip frame: content left edge is exactly x=40 (sx=1 there).
     expect(await frameRedAt(30, 50, 50)).toBeGreaterThan(150);
     expect(await frameRedAt(30, 10, 50)).toBeLessThan(80);
-    // Frame 45 (motionX=70, sx=1.1): legacy keeps evaluating position on
-    // the canvas clock, so the left edge is ~67.5 even after the
-    // 30-frame secondary stream EOFs and its last frame repeats.
+    // Frame 45 displays local frame 15 (motionX=70, sx=1.1), so
+    // the left edge is ~67.5 while the actual source is still playing.
     expect(await frameRedAt(45, 60, 50)).toBeLessThan(80);
     expect(await frameRedAt(45, 90, 50)).toBeGreaterThan(150);
   });
 
-  it('holds scale at the last real frame after secondary EOF on delayed clips (#68 review)', async () => {
+  it('samples scale and position together throughout a delayed clip (#68 review)', async () => {
     const solidPath = path.join(tmpDir, 'solid-red-delayed.mp4');
     await execFileAsync('ffmpeg', [
       '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
@@ -3107,22 +3105,19 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
       const raw = await fs.readFile(rawPath);
       return raw[(50 * 320 + x) * 3]!;
     };
-    // Legacy at canvas 30: left edge 40 (compensation scale = warp scale
-    // at the first frame). Frozen-compensation would put it at ~27.9.
+    // Canvas 30 is local frame zero; sx=1 and the left edge is 40.
     expect(await redAtFrame(30, 35)).toBeLessThan(80);
     expect(await redAtFrame(30, 50)).toBeGreaterThan(150);
-    // Canvas 45: warp scale holds at last real (abs 59: sx=89/60) but
-    // anchor compensation evaluates on the canvas clock (abs 45:
-    // sx=1.25), so left edge ~63.8. Frozen compensation would put it
-    // at ~57.9; unclamped warp at ~51.3.
+    // Canvas 45 is local frame 15: both the warp and the anchor
+    // use sx=1.25, motionX=70, so left edge ~63.75.
     expect(await redAtFrame(45, 60)).toBeLessThan(80);
     expect(await redAtFrame(45, 90)).toBeGreaterThan(150);
-    // Canvas 59: both clocks reach abs 59, left edge ~85.9 either way.
+    // Canvas 59 is the final real frame, left edge ~85.9.
     expect(await redAtFrame(59, 80)).toBeLessThan(80);
     expect(await redAtFrame(59, 110)).toBeGreaterThan(150);
   });
 
-  it('holds scale/rotation at last real frame while anchor compensation follows canvas clock (#68 review)', async () => {
+  it('samples scale and rotation on the same delayed clip frame (#68 review)', async () => {
     const solidPath = path.join(tmpDir, 'solid-red-delayed-rot.mp4');
     await execFileAsync('ffmpeg', [
       '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
@@ -3153,15 +3148,15 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     ]);
     const raw = await fs.readFile(rawPath);
     const redAt = (x: number, y: number) => raw[(y * 320 + x) * 3]!;
-    // Canvas 45 via legacy affine (frozen warp sx=89/60, theta=43.5deg;
-    // canvas compensation sx=1.25, theta=22.5deg): (215,90) is inside
-    // the legacy rect but outside the frozen-compensation rect, and
-    // (20,235) is the converse — both >32px from every edge.
+    // Canvas 45 samples local frame 15: sx=1.25, theta=22.5deg
+    // and x=70 all describe the same frame. The former frozen-EOF
+    // transform left (20,235) black and incorrectly covered (130,20).
     expect(redAt(215, 90)).toBeGreaterThan(150);
-    expect(redAt(20, 235)).toBeLessThan(80);
+    expect(redAt(20, 235)).toBeGreaterThan(150);
+    expect(redAt(130, 20)).toBeLessThan(80);
   });
 
-  it('holds fade alpha after secondary EOF on delayed clips (#68 review)', async () => {
+  it('applies the local fade to the placed delayed clip (#68 review)', async () => {
     const solidPath = path.join(tmpDir, 'solid-red-delayed.mp4');
     await execFileAsync('ffmpeg', [
       '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=1:r=30',
@@ -3173,7 +3168,7 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
       [{
         type: 'video', assetId: 'v', startFrame: 30, durationFrames: 30,
         inPoint: 0, outPoint: 30, width: 320, height: 240,
-        x: 40, y: 30, anchorX: 25, anchorY: 20, fadeOutFrames: 1,
+        x: 40, y: 30, anchorX: 25, anchorY: 20, fadeOutFrames: 15,
         motionScaleX: [{ frame: 30, value: 1 }, { frame: 45, value: 1.1 }],
       }],
     );
@@ -3190,11 +3185,11 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
       const raw = await fs.readFile(rawPath);
       return raw[(50 * 320 + x) * 3]!;
     };
-    // fadeOutFrames=1: last real frame (local 29) is still opaque, and
-    // legacy repeats it opaque. Clones through a post-tpad fade would
-    // reach the fade end state (transparent) instead.
+    // The fade starts at local 15 (canvas 45), rather than reaching
+    // the end state when the delayed clip first becomes visible.
     expect(await redAtFrame(30, 100)).toBeGreaterThan(150);
     expect(await redAtFrame(45, 100)).toBeGreaterThan(150);
+    expect(await redAtFrame(58, 100)).toBeLessThan(80);
   });
 
   it('keeps moving after source EOF on frame-zero clips with short sources (#68 review)', async () => {
@@ -3237,7 +3232,7 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
     expect(await redAtFrame(59, 150)).toBeGreaterThan(150);
   });
 
-  it('passes the base through after EOF for delayed blend clips (no tpad) (#68 review)', async () => {
+  it('does not drop a delayed blend before its real source EOF (no tpad) (#68 review)', async () => {
     const grayPath = path.join(tmpDir, 'solid-gray60.mp4');
     const redPath = path.join(tmpDir, 'solid-red-delayed-blend.mp4');
     await execFileAsync('ffmpeg', [
@@ -3284,18 +3279,11 @@ describe('media geometry/order end to end (real ffmpeg)', { timeout: REAL_PROCES
       const off = (y * 320 + x) * 3;
       return { r: raw[off]!, g: raw[off + 1]!, b: raw[off + 2]! };
     };
-    // After secondary EOF the blend overlay passes its main input (the
-    // transparent canvas) through, so inside the top clip's would-be
-    // rect the pixel must equal the base-only pixel outside it — the
-    // legacy eof_action=pass equivalence (the blend filter still
-    // plane-blends the whole frame, as it does outside the rect too).
+    // Canvas 45 is local frame 15, so the top clip must still affect
+    // the pixels in its rect; eof_action=pass should not act early.
     const inside = pixelAt(100, 100);
     const outside = pixelAt(10, 10);
-    expect(Math.abs(inside.r - outside.r)).toBeLessThanOrEqual(2);
-    expect(Math.abs(inside.g - outside.g)).toBeLessThanOrEqual(2);
-    expect(Math.abs(inside.b - outside.b)).toBeLessThanOrEqual(2);
-    // And it is no longer the red top clip (which would be red-dominant).
-    expect(inside.r).toBeLessThan(inside.g + 40);
+    expect(Math.abs(inside.g - outside.g)).toBeGreaterThan(20);
   });
 
   it('encodes animated custom-anchor scale at constant size with correct pixels (#65)', async () => {
@@ -3637,7 +3625,7 @@ describe('constant clip speed export', () => {
       `trim=start=${expectedWindow.start.toFixed(4)}:end=${expectedWindow.end.toFixed(4)}`,
     );
     expect(graph).toContain('setpts=(PTS-STARTPTS)/2.000000');
-    expect(graph).toContain("enable='between(t,0.0000,2.0000)'");
+    expect(graph).toContain("enable='between(t,-0.016667,1.983333)'");
     expect(args[args.indexOf('-t') + 1]).toBe('2.0000');
   });
 
