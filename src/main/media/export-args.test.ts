@@ -3789,22 +3789,45 @@ describe('constant clip speed export', () => {
 it('fades the audible part of an audio clip placed after timeline zero', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-audio-fades-'));
   try {
-    const sourcePath = path.join(dir, 'noise.wav');
+    const sourcePath = path.join(dir, 'tone.wav');
     const outputPath = path.join(dir, 'export.m4a');
-    const pcmPath = path.join(dir, 'export.raw');
-    await execFileAsync('ffmpeg', [
-      '-y', '-f', 'lavfi', '-i', 'anoisesrc=r=48000:d=1:a=0.25:seed=1', sourcePath,
-    ]);
+    // A one-second mono PCM WAV avoids a third FFmpeg startup on Windows CI.
+    // The steady 1 kHz tone gives every 40 ms RMS window 40 complete cycles.
+    const sampleRate = 48_000;
+    const dataSize = sampleRate * 2;
+    const wav = Buffer.alloc(44 + dataSize);
+    wav.write('RIFF', 0);
+    wav.writeUInt32LE(36 + dataSize, 4);
+    wav.write('WAVE', 8);
+    wav.write('fmt ', 12);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(sampleRate, 24);
+    wav.writeUInt32LE(sampleRate * 2, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write('data', 36);
+    wav.writeUInt32LE(dataSize, 40);
+    for (let i = 0; i < sampleRate; i++) {
+      wav.writeInt16LE(Math.round(8192 * Math.sin(2 * Math.PI * i / 48)), 44 + i * 2);
+    }
+    await fs.writeFile(sourcePath, wav);
     const project = projectWithMedia(
       [{ id: 'a', path: sourcePath, type: 'audio', duration: 30 }],
       [{ type: 'audio', assetId: 'a', trackId: 'a1', startFrame: 30, durationFrames: 30,
         inPoint: 0, outPoint: 30, fadeInFrames: 6, fadeOutFrames: 6 }],
     );
-    await execFileAsync('ffmpeg', buildFfmpegArgs(
-      project, { outputPath, format: 'audio', quality: 'normal' }, 64, 64, 30, 60,
-    ));
-    await execFileAsync('ffmpeg', ['-y', '-i', outputPath, '-f', 's16le', '-ac', '1', '-ar', '48000', pcmPath]);
-    const pcm = await fs.readFile(pcmPath);
+    // Bound both subprocesses independently so a timeout reports the actual
+    // FFmpeg command rather than leaving work running after Vitest times out.
+    await execFileAsync('ffmpeg', [
+      '-nostdin', '-hide_banner', '-loglevel', 'error', '-filter_complex_threads', '1',
+      ...buildFfmpegArgs(project, { outputPath, format: 'audio', quality: 'normal' }, 64, 64, 30, 60),
+    ], { timeout: REAL_PROCESS_TIMEOUT_MS });
+    const { stdout: pcm } = await execFileAsync('ffmpeg', [
+      '-nostdin', '-hide_banner', '-loglevel', 'error', '-i', outputPath,
+      '-f', 's16le', '-ac', '1', '-ar', '48000', 'pipe:1',
+    ], { encoding: 'buffer', timeout: REAL_PROCESS_TIMEOUT_MS });
     // Measure 40 ms windows away from the ends of the clip.
     const rms = (startMs: number) => {
       let squares = 0;
@@ -3822,4 +3845,4 @@ it('fades the audible part of an audio clip placed after timeline zero', async (
   } finally {
     await fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
-}, REAL_PROCESS_TIMEOUT_MS);
+}, 2 * REAL_PROCESS_TIMEOUT_MS + 5_000);
