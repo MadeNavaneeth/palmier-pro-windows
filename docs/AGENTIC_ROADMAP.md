@@ -5,7 +5,7 @@ further with research-backed agentic layers that make this port better in an
 agent-first world without changing the editor's core contract.
 
 Track 1 is parity. Track 2 is ours. Track 1 items follow
-[`UPSTREAM_PARITY.md`](./UPSTREAM_PARITY.md); this file sequences Track 2 and
+[`UPSTREAM_PARITY.md`](./UPSTREAM_PARITY.md) and the two-tier [release capability ledger](./UPSTREAM_RELEASE_PARITY.md); this file sequences Track 2 and
 records the acceptance criteria for both.
 
 ## Ground rules
@@ -22,7 +22,7 @@ records the acceptance criteria for both.
 
 ## Track 1 — Parity to the frozen baseline
 
-Baseline: upstream `23ea305` (v1.0.1 appcast, 2026-12-07; source retired via PR #578); snapshot `23ea305`. The `2b62304` → `23ea305` move is `appcast.xml` only (v1.0.1 appcast and a critical-update marker), like `64b55e3` → `1f64f28` → `2b62304` and `eeafde2` → `64b55e3`. Previous source-era baselines: `b4b1333` (v0.9.0) and `8805801f` (v0.7.7+). Remaining work is the closed backlog in the ledger, not future commits.
+Reference: final GPL source `8805801f` (v0.7.6 / `last-gpl-source`); current public main `4b4bd1d` is the v1.1.0 appcast, not the later proprietary source. The earlier source-era and appcast ledgers remain valid for their individually verified slices. Current documented feature workflows are tracked separately in the [release capability ledger](./UPSTREAM_RELEASE_PARITY.md); a closed issue backlog is not total release parity.
 
 | Phase | Items | Exit criterion |
 |---|---|---|
