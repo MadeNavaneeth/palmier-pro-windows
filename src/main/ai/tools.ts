@@ -17,7 +17,7 @@ import { MEDIA_FOLDER_NAME_MAX_LENGTH } from '../../shared/media/folders';
 import { titleStylePatchSchema } from './title-style-patch';
 
 // ─── Shared numeric schemas ──────────────────────────────────────────────────
-// Every frame-typed argument is bounded: finite, integer, non-negative, and
+// Editable frame indices are bounded: finite, integer, non-negative, and
 // capped at MAX_FRAME. This closes the overflow crash class (upstream #200)
 // at the validation boundary, before any value reaches loop/array math.
 
@@ -94,9 +94,12 @@ export const tools = {
   // ── Timeline inspection ──────────────────────────────────────────────────────
   getTimeline: {
     name: 'get_timeline',
-    description: 'Read the current timeline state: tracks, clips, playhead position, and project settings. Title clips also carry anchorX/anchorY: the normalized (0-1) alignment-relative anchor (x = left edge / centre / right edge per titleAlign, y = vertical centre) that add_texts/set_title_text write.',
+    description: 'Read the current timeline state: tracks, clips, playhead position, and project settings. Optional [startFrame, endFrame) limits the read to intersecting clips and markers without trimming or rebasing them; tracks with omitted clips report totalClips. Omit both for the whole timeline. Title clips also carry anchorX/anchorY: the normalized (0-1) alignment-relative anchor (x = left edge / centre / right edge per titleAlign, y = vertical centre) that add_texts/set_title_text write.',
     parameters: z.object({
       scopeTimelineId: z.string().optional().describe('Nested timeline id to read instead of the main timeline. Omit for the main timeline.'),
+      startFrame: frameSchema.optional().describe('Inclusive window start, a nonnegative integer project frame. Defaults to 0.'),
+      // A read-only exclusive bound can sit one past the last legal frame/point.
+      endFrame: z.number().finite().int().min(0).max(MAX_FRAME + 1).optional().describe('Exclusive window end, greater than startFrame; may be one past the maximum project frame. Omit to read through the end of the scope.'),
     }),
   },
 
