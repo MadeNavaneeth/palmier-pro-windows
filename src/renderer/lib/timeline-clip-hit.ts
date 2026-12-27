@@ -10,6 +10,8 @@
  * by zooming in, which is also how the user can see what they are trimming to.
  */
 
+import type { TimelineToolMode } from '../store/timeline';
+
 /** Trim-zone half-width in pixels on each side of a clip. */
 export const TRIM_HANDLE_WIDTH = 6;
 
@@ -27,6 +29,19 @@ export function resolveClipHitZone(localX: number, clipWidth: number): ClipHitZo
   if (localX <= TRIM_HANDLE_WIDTH) return 'trim-left';
   if (localX >= clipWidth - TRIM_HANDLE_WIDTH) return 'trim-right';
   return 'body';
+}
+
+/** Trim keeps existing Shift-ripple / Alt-single edge gestures; only
+ * the body changes from move to slip. The domain decides slip eligibility. */
+export function resolveClipDragIntent(
+  localX: number, clipWidth: number, tool: TimelineToolMode, shift: boolean, alt: boolean, ctrl = false,
+): { mode: 'move' | 'slip' | 'select' | 'trim-left' | 'trim-right'; ripple: boolean; singleHalf: boolean } {
+  const zone = resolveClipHitZone(localX, clipWidth);
+  if (zone !== 'body') return { mode: zone, ripple: shift, singleHalf: alt };
+  if (tool === 'trim' && (ctrl || shift)) return { mode: 'select', ripple: false, singleHalf: alt };
+  return tool === 'trim'
+    ? { mode: 'slip', ripple: false, singleHalf: alt }
+    : { mode: 'move', ripple: false, singleHalf: false };
 }
 
 /** Whether the visual trim handles should render for this clip width. */

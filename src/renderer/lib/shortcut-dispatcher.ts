@@ -15,7 +15,7 @@ import { useUiStore } from '../store/ui';
 import { shuttleForward, shuttleReverse } from '../../shared/editor/playback-rate';
 import type { ShortcutId } from '../../shared/editor/shortcuts';
 
-export function dispatchShortcut(id: ShortcutId): void {
+export function dispatchShortcut(id: ShortcutId, escape = false): void {
   const timeline = useTimelineStore.getState();
   const project = useProjectStore.getState();
   const ui = useUiStore.getState();
@@ -63,6 +63,12 @@ export function dispatchShortcut(id: ShortcutId): void {
       return;
 
     // ── Editing ────────────────────────────────────────────────────────────
+    case 'pointerTool':
+      timeline.setToolMode('pointer');
+      return;
+    case 'trimTool':
+      timeline.setToolMode('trim');
+      return;
     case 'splitAtPlayhead':
       timeline.splitAtPlayhead();
       return;
@@ -133,6 +139,11 @@ export function dispatchShortcut(id: ShortcutId): void {
       timeline.selectAllClips();
       return;
     case 'deselectAll':
+      if (escape && timeline.drag?.mode === 'slip') {
+        timeline.cancelDrag();
+        timeline.setToolMode('pointer');
+        return;
+      }
       if (ui.commandPaletteOpen) {
         ui.closeCommandPalette();
         return;
@@ -144,6 +155,10 @@ export function dispatchShortcut(id: ShortcutId): void {
       if (ui.panels.export) {
         ui.togglePanel('export');
         return;
+      }
+      if (escape && timeline.toolMode === 'trim') {
+        timeline.cancelDrag();
+        timeline.setToolMode('pointer');
       }
       timeline.clearMarkerSelection();
       timeline.deselectAll();

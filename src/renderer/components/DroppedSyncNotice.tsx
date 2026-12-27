@@ -28,7 +28,21 @@
 
 import { useProjectStore, type DroppedSyncConflict } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
-import { useTranslation } from '../lib/localization';
+import { useActiveLocale, useTranslation } from '../lib/localization';
+import type { SlipRefusal } from '../../shared/editor/slip';
+import { MESSAGES, type MessageKey } from '../../shared/localization/messages';
+import { resolveMessageLocale } from '../../shared/localization/localization';
+
+const slipRefusalKeys: Record<SlipRefusal['reason'], MessageKey> = {
+  'invalid-delta': 'Cannot slip: invalid source displacement.',
+  'clip-not-found': 'Cannot slip: the clip or track is no longer available.',
+  'unsupported-clip': 'Slip editing requires a clip with timed media.',
+  'track-not-found': 'Cannot slip: the clip or track is no longer available.',
+  'track-locked': 'Cannot slip a clip on a locked track.',
+  'source-unavailable': 'Cannot slip: valid source media bounds are required.',
+  'invalid-source-window': 'Cannot slip: valid source media bounds are required.',
+  'duplicate-target': 'Cannot slip: the clip or track is no longer available.',
+};
 
 /**
  * The one line the user reads about a refused inbound push, or null when there
@@ -73,14 +87,18 @@ export function droppedSyncNotice(conflict: DroppedSyncConflict): string | null 
  */
 export function DroppedSyncNotice() {
   const t = useTranslation();
+  const activeLocale = useActiveLocale();
   const conflict = useProjectStore((state) => state.droppedSync);
   const undoRefusal = useProjectStore((state) => state.undoRefusal);
   const clearDroppedSync = useProjectStore((state) => state.clearDroppedSync);
   const clearUndoRefusal = useProjectStore((state) => state.clearUndoRefusal);
   const rippleRefusal = useTimelineStore((state) => state.rippleRefusal);
   const clearRippleRefusal = useTimelineStore((state) => state.clearRippleRefusal);
+  const slipRefusal = useTimelineStore((state) => state.slipRefusal);
+  const clearSlipRefusal = useTimelineStore((state) => state.clearSlipRefusal);
+  const slipKey = slipRefusal ? slipRefusalKeys[slipRefusal.reason] : null;
   const notice = conflict ? droppedSyncNotice(conflict) : null;
-  if (!notice && !undoRefusal && !rippleRefusal) return null;
+  if (!notice && !undoRefusal && !rippleRefusal && !slipKey) return null;
   return (
     // The live region is the container, not the button, so the button keeps its
     // own semantics: `role="status"` on the button itself would replace them and
@@ -109,6 +127,18 @@ export function DroppedSyncNotice() {
           className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
         >
           {undoRefusal}
+        </button>
+      ) : null}
+      {slipKey ? (
+        <button
+          type="button"
+          lang={resolveMessageLocale(MESSAGES, activeLocale, slipKey)}
+          data-slip-refusal-notice
+          onClick={clearSlipRefusal}
+          title={t('Click to dismiss')}
+          className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300 hover:bg-amber-500/20"
+        >
+          {t(slipKey)}
         </button>
       ) : null}
       {rippleRefusal ? (

@@ -11,6 +11,7 @@ import {
   MIN_PRECISION_CLIP_WIDTH,
   TRIM_HANDLE_WIDTH,
   resolveClipHitZone,
+  resolveClipDragIntent,
   showsTrimHandles,
 } from './timeline-clip-hit';
 
@@ -46,6 +47,28 @@ describe('resolveClipHitZone', () => {
     expect(resolveClipHitZone(MIN_PRECISION_CLIP_WIDTH, MIN_PRECISION_CLIP_WIDTH))
       .toBe('trim-right');
     expect(resolveClipHitZone(8, MIN_PRECISION_CLIP_WIDTH)).toBe('body');
+  });
+});
+
+describe('resolveClipDragIntent', () => {
+  it('changes only the body in Trim mode, including narrow clips, preserving edge modifiers', () => {
+    expect(resolveClipDragIntent(100, 200, 'pointer', true, true))
+      .toEqual({ mode: 'move', ripple: false, singleHalf: false });
+    expect(resolveClipDragIntent(100, 200, 'trim', true, true))
+      .toEqual({ mode: 'select', ripple: false, singleHalf: true });
+    expect(resolveClipDragIntent(100, 200, 'trim', false, true))
+      .toEqual({ mode: 'slip', ripple: false, singleHalf: true });
+    expect(resolveClipDragIntent(100, 200, 'trim', false, false, true).mode).toBe('select');
+    expect(resolveClipDragIntent(100, 200, 'trim', false, false))
+      .toEqual({ mode: 'slip', ripple: false, singleHalf: false });
+    for (const tool of ['pointer', 'trim'] as const) {
+      expect(resolveClipDragIntent(2, 200, tool, true, true))
+        .toEqual({ mode: 'trim-left', ripple: true, singleHalf: true });
+      expect(resolveClipDragIntent(198, 200, tool, false, true))
+        .toEqual({ mode: 'trim-right', ripple: false, singleHalf: true });
+    }
+    expect(resolveClipDragIntent(1, 4, 'trim', false, false).mode).toBe('slip');
+    expect(resolveClipDragIntent(1, 4, 'pointer', false, false).mode).toBe('move');
   });
 });
 

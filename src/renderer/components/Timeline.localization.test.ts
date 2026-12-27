@@ -48,6 +48,7 @@ const timelineState = vi.hoisted(() => {
     setInFrame: noop, setOutFrame: noop, extractMarkedRange: noop, clearMarkedRange: noop,
     canUndo: () => false, canRedo: () => false, undo: noop, redo: noop,
     toggleSnap: noop, rippleMarkers: false, setRippleMarkers: noop, loadRippleMarkers: noop,
+    toolMode: 'pointer' as 'pointer' | 'trim', setToolMode: noop,
     deselectAll: noop, timelinePath: [] as readonly { id: string | null; name: string }[], navigateScopeTo: noop, fitToViewport: noop,
     setTrackLocked: noop, setTrackVisible: noop, toggleTrackSolo: noop, setTrackSyncLocked: noop, setTrackName: noop, selectAllClipsOnTrack: noop,
     getTracks: () => [track], getClips: () => [],
@@ -92,6 +93,7 @@ const originalNavigator = (globalThis as unknown as { navigator?: unknown }).nav
 
 beforeEach(() => {
   uiState.languagePreference = 'system';
+  timelineState.toolMode = 'pointer';
   Object.defineProperty(globalThis, 'navigator', {
     value: { languages: ['en-US'], language: 'en-US' },
     configurable: true,
@@ -153,6 +155,16 @@ describe('Timeline pieces in English (golden)', () => {
     expect(html).toContain('title="Ripple markers with edits (off)"');
   });
 
+  it('exposes pointer and trim as real buttons with active states and live chords', () => {
+    const pointer = renderToolbar();
+    expect(pointer).toMatch(/<button[^>]*aria-pressed="true"[^>]*title="Pointer \(V\)"/);
+    expect(pointer).toMatch(/<button[^>]*aria-pressed="false"[^>]*title="Trim tool \(T\)"/);
+    timelineState.toolMode = 'trim';
+    const trim = renderToolbar();
+    expect(trim).toMatch(/<button[^>]*aria-pressed="false"[^>]*title="Pointer \(V\)"/);
+    expect(trim).toMatch(/<button[^>]*aria-pressed="true"[^>]*title="Trim tool \(T\)"/);
+  });
+
   it('renders the marker editor byte-identically', () => {
     const html = renderMarkerEditor();
     expect(html).toContain('aria-label="Edit marker Intro"');
@@ -191,6 +203,7 @@ describe('Timeline pieces in an explicit locale', () => {
     expect(html).toMatch(/<button[^>]*lang="fr"[^>]*title="Annuler \(/);
     expect(html).toMatch(/<button[^>]*lang="fr"[^>]*title="Rétablir \(/);
     expect(html).toContain('title="Annuler (');
+    expect(html).toMatch(/<button[^>]*lang="en"[^>]*title="Trim tool \(T\)"/);
     expect(html).toContain('title="Rétablir (');
     expect(html).toContain('title="Zoom in');
     expect(html).toContain('aria-label="Timeline zoom"');

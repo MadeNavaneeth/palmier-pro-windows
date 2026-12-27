@@ -130,6 +130,13 @@ describe('shortcut presets (#579)', () => {
     expect(matchShortcut({ key: '\\' }, fcp)).toBeUndefined();
   });
 
+  it('matches FCP Select A and Trim T without intercepting Ctrl+A', () => {
+    const fcp = shortcutsForPreset('fcp');
+    expect(matchShortcut({ key: 'a' }, fcp)?.id).toBe('pointerTool');
+    expect(matchShortcut({ key: 't' }, fcp)?.id).toBe('trimTool');
+    expect(matchShortcut({ key: 'a', ctrlKey: true }, fcp)?.id).toBe('selectAll');
+  });
+
   it('leaves commands FCP has no chord for unbound', () => {
     const fcp = shortcutsForPreset('fcp');
     const unbound: ShortcutId[] = [
@@ -205,6 +212,8 @@ describe('matchesBinding', () => {
 describe('matchShortcut', () => {
   const cases: [string, Parameters<typeof matchShortcut>[0], ShortcutId][] = [
     ['space plays', { key: ' ' }, 'playPause'],
+    ['V selects pointer mode', { key: 'v' }, 'pointerTool'],
+    ['T selects trim mode', { key: 't' }, 'trimTool'],
     ['C razors', { key: 'c' }, 'splitAtPlayhead'],
     ['Delete lifts', { key: 'Delete' }, 'deleteSelected'],
     ['Shift+Delete ripples', { key: 'Delete', shiftKey: true }, 'rippleDeleteSelected'],

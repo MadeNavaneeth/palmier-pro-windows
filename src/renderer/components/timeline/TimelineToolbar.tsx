@@ -12,6 +12,7 @@ import {
   ListCollapse,
   Maximize2,
   Minimize2,
+  MoveHorizontal,
   MoveLeft,
   MoveRight,
   MousePointer2,
@@ -64,7 +65,8 @@ export function TimelineToolbar() {
   const loadRippleMarkers = useTimelineStore((state) => state.loadRippleMarkers);
   const duplicateSelected = useTimelineStore((state) => state.duplicateSelected);
   const openPalette = useUiStore((state) => state.openCommandPalette);
-  const deselectAll = useTimelineStore((state) => state.deselectAll);
+  const toolMode = useTimelineStore((state) => state.toolMode);
+  const setToolMode = useTimelineStore((state) => state.setToolMode);
   const timelinePath = useTimelineStore((state) => state.timelinePath);
   const navigateScopeTo = useTimelineStore((state) => state.navigateScopeTo);  const fitToViewport = useTimelineStore((state) => state.fitToViewport);
   const openShortcutHelp = useUiStore((state) => state.openShortcutHelp);
@@ -180,8 +182,18 @@ export function TimelineToolbar() {
 
       <Divider />
 
-      <ToolButton label={t('Pointer')} onClick={deselectAll} active>
-        <MousePointer2 size={14} />
+      {/* Narrow lanes retain the single Trim toggle instead of dropping
+          existing toolbar controls. Toggle Trim off to return to Pointer. */}
+      <div className="flex @max-md:hidden">
+        <ToolButton lang={messageLang('Pointer')} label={withChord(t('Pointer'), 'pointerTool')}
+          onClick={() => setToolMode('pointer')} active={toolMode === 'pointer'} pressed={toolMode === 'pointer'}>
+          <MousePointer2 size={14} />
+        </ToolButton>
+      </div>
+      <ToolButton lang={messageLang('Trim tool')} label={withChord(t('Trim tool'), 'trimTool')}
+        onClick={() => setToolMode(toolMode === 'trim' ? 'pointer' : 'trim')}
+        active={toolMode === 'trim'} pressed={toolMode === 'trim'}>
+        <MoveHorizontal size={14} />
       </ToolButton>
       <ToolButton label={withChord(t('Split at playhead'), 'splitAtPlayhead')} onClick={splitAtPlayhead}>
         <Scissors size={14} />

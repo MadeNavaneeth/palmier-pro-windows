@@ -11,6 +11,7 @@
 
 import { useEffect, useCallback } from 'react';
 import { dispatchShortcut } from '../lib/shortcut-dispatcher';
+import { useUiStore } from '../store/ui';
 import { matchShortcut, shortcutsForPreset, type ShortcutId } from '../../shared/editor/shortcuts';
 
 /**
@@ -60,8 +61,7 @@ export function useKeyboardShortcuts() {
       if (event.key !== 'Escape') return;
     }
 
-    const { useUiStore } = require('../store/ui');
-    const ui = useUiStore.getState() as ReturnType<typeof useUiStore.getState>;
+    const ui = useUiStore.getState();
 
     // The preset is resolved per event rather than cached, so a switch takes
     // effect on the next keypress without re-binding the listener.
@@ -75,7 +75,7 @@ export function useKeyboardShortcuts() {
     if (modalOpen && !MODAL_SAFE_SHORTCUTS.has(shortcut.id)) return;
 
     event.preventDefault();
-    dispatchShortcut(shortcut.id);
+    dispatchShortcut(shortcut.id, event.key === 'Escape');
   }, []);
 
   useEffect(() => {
