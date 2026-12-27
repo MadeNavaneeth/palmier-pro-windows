@@ -11,6 +11,9 @@
 import { ipcMain, dialog, BrowserWindow } from 'electron';
 import fs from 'fs/promises';
 import path from 'path';
+import { EditorController } from '../../shared/editor/controller';
+import { migrateProject } from '../../shared/editor/migrations';
+import type { Project } from '../../shared/types/project';
 import { writeProjectFile, pruneAbandonedWriteTemps } from '../services/project-writer';
 import { loadRecentProjects, recordRecentProject } from '../services/recent-projects';
 import {
@@ -102,11 +105,14 @@ export function registerProjectHandlers(): void {
     const filePath = result.filePaths[0];
     try {
       const content = await fs.readFile(filePath, 'utf-8');
+      // Do not associate unreadable project data with the live session. The
+      // renderer otherwise fails to load it after main has already remembered
+      // the new path, so a later Save could target the wrong file.
+      validateOpenedProject(content);
       // Read the file here, so the session's path is known from this call alone
       // even if the window that asked dies before it can report anything.
       rememberSessionPath(event?.sender, filePath);
-      // A read that succeeded is the strongest evidence available that this is
-      // a project the user works in, so it is recorded for the same reasons.
+      // Record a successfully decoded project, not just a readable file.
       recordRecentProject(filePath);
       return { success: true, data: content, path: filePath };
     } catch (err: unknown) {
@@ -157,4 +163,35 @@ function isParsableProject(projectJson: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Check the current core document shape and exercise the editor's load path.
+ * Do not rewrite original bytes or apply edit-time caps to legacy projects.
+ * Optional feature fields remain the responsibility of the normalizers.
+ */
+function validateOpenedProject(content: string): void {
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
+  const positive = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0;
+  const records = (value: unknown): boolean => Array.isArray(value) && value.every(isRecord);
+  const raw: unknown = JSON.parse(content);
+  if (!isRecord(raw)) throw new Error('Invalid Palmier project document.');
+  const project = migrateProject(raw);
+  const { settings, timeline } = project;
+  if (
+    typeof project.name !== 'string' || !isRecord(settings) ||
+    !positive(settings.width) || !positive(settings.height) ||
+    !positive(settings.fps) || !positive(settings.sampleRate) ||
+    typeof settings.backgroundColor !== 'string' ||
+    !records(project.media) || !isRecord(timeline) ||
+    !records(timeline.tracks) || !records(timeline.clips) ||
+    typeof timeline.playheadFrame !== 'number' ||
+    !Number.isFinite(timeline.playheadFrame) || timeline.playheadFrame < 0
+  ) {
+    throw new Error('Invalid Palmier project document.');
+  }
+  // This isolated controller uses the same normalizers as an actual load,
+  // without mutating the live editor or registering a new session.
+  new EditorController(project as unknown as Project);
 }
