@@ -1,4 +1,5 @@
 import { useTimelineStore } from '../store/timeline';
+import { useProjectStore } from '../store/project';
 import { carriesAuthoredChange } from '../../shared/editor/controller';
 import type { PreviewHistogramEvent } from '../../shared/preview/histogram-wire';
 import { readHistogramEvent } from './preview-scope-view';
@@ -7,6 +8,8 @@ interface HistogramSubscriptionOptions {
   subscribe(enabled: boolean, id?: number): Promise<boolean>;
   listen(callback: (event: unknown, subscriptionId: unknown) => void): () => void;
   isReady(): boolean;
+  /** Can the local confirmed editorial snapshot accept live scope events? */
+  canAccept?(): boolean;
   onReady(callback: () => void): () => void;
   publish(event: PreviewHistogramEvent): void;
 }
@@ -24,7 +27,8 @@ export function bindPreviewHistogram(options: HistogramSubscriptionOptions): () 
   let latestGeneration = 0;
 
   function requestReplay(): void {
-    if (!active || inFlight || !needsReplay || !options.isReady()) return;
+    if (!active || inFlight || !needsReplay || !options.isReady()
+      || (options.canAccept && !options.canAccept())) return;
     const id = subscriptionId;
     needsReplay = false;
     inFlight = true;
@@ -39,19 +43,38 @@ export function bindPreviewHistogram(options: HistogramSubscriptionOptions): () 
     catch { settle(false); }
   }
 
+  function invalidate(): void {
+    subscriptionId = ++nextSubscriptionId;
+    needsReplay = true;
+    options.publish(null);
+    queueMicrotask(requestReplay);
+  }
+
+  let historyEpoch = useTimelineStore.getState().controller.getHistoryEpoch();
   const offLocal = useTimelineStore.subscribe((state, previous) => {
-    if (state.controller !== previous.controller
-      || (state.project !== previous.project && carriesAuthoredChange(previous.project, state.project))) {
-      subscriptionId = ++nextSubscriptionId;
-      needsReplay = true;
-      options.publish(null);
-      queueMicrotask(requestReplay);
-    }
+    const epoch = state.controller.getHistoryEpoch();
+    const documentChanged = state.controller !== previous.controller || epoch !== historyEpoch;
+    historyEpoch = epoch;
+    if (documentChanged
+      || (state.project !== previous.project && carriesAuthoredChange(previous.project, state.project))) invalidate();
+  });
+  const offIdentity = useProjectStore.subscribe((state, previous) => {
+    // A known-unknown document identity can clear without changing project
+    // bytes (e.g. an exact-echo switch). Don't show that window's old scope.
+    if (state.sessionIdentityUnverified && !previous.sessionIdentityUnverified) invalidate();
   });
   const off = options.listen((raw, eventId) => {
     if (!active || eventId !== subscriptionId) return;
     const next = readHistogramEvent(raw);
     if (next && next.stamp.generation < latestGeneration) return;
+    // The producer can accept a newer frame while this detached consumer
+    // still holds its old editorial snapshot. Timestamp/frame equality is
+    // not proof of adoption. Keep immediate confirmed cursor scrubbing,
+    // but discard and replay an event received during an editorial/identity hold.
+    if (next && options.canAccept && !options.canAccept()) {
+      invalidate();
+      return;
+    }
     if (next) latestGeneration = next.stamp.generation;
     options.publish(next);
   });
@@ -61,6 +84,7 @@ export function bindPreviewHistogram(options: HistogramSubscriptionOptions): () 
   return () => {
     active = false;
     offReady();
+    offIdentity();
     offLocal();
     off();
     try { void options.subscribe(false).catch(() => {}); }

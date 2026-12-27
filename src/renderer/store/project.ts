@@ -16,6 +16,8 @@ interface ProjectState {
   filePath: string | null;
   isLoaded: boolean;
   hasUnsavedChanges: boolean;
+  /** An accepted remote identity is being verified before local file operations. */
+  sessionIdentityUnverified: boolean;
   /**
    * A change from another editor this window refused to apply, or null.
    *
@@ -85,6 +87,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   filePath: null,
   isLoaded: false,
   hasUnsavedChanges: false,
+  sessionIdentityUnverified: false,
   droppedSync: null,
   undoRefusal: null,
 
@@ -104,6 +107,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
 
   openExisting: async () => {
+    if (get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
     const result = await window.palmier.project.open();
     if (!result.success || !result.data) return;
 
@@ -126,6 +130,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
 
   save: async () => {
+    if (get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
     const { name, filePath } = get();
     const controller = useTimelineStore.getState().controller;
 

@@ -63,6 +63,9 @@ function historyInstanceId(controller: EditorController): string {
 interface RendererSyncMetadata {
   source: 'renderer';
   sequence: number;
+  sessionFilePath?: string | null;
+  sessionPathKnown?: boolean;
+  documentEpoch?: number;
 }
 
 /**
@@ -108,6 +111,9 @@ interface MainSyncMetadata {
    */
   transferredBranch?: boolean;
   filePath?: string | null;
+  /** The actual path paired with this snapshot, separate from the one-time announcement. */
+  sessionFilePath?: string | null;
+  sessionPathKnown?: boolean;
   /**
    * The session's document epoch: how many main-initiated document switches
    * (the agent's new_project / open_project) main has drawn against this
@@ -131,6 +137,9 @@ interface MainSyncMetadata {
 interface PendingLocalSync {
   /** Filled when the debounce timer captures the current serialized state. */
   json: string | null;
+  /** True only when every notification in this unsent batch is a cursor move. */
+  cursorOnly?: boolean;
+  cursorStore?: { name: string; path: string | null; epoch: number };
 }
 
 function isRendererSyncMetadata(value: unknown): value is RendererSyncMetadata {
@@ -344,15 +353,19 @@ export interface SessionProjectState {
    * mistaken for a switch.
    */
   documentEpoch?: number;
+  sequence?: number;
 }
 
 /** Narrow the session-state reply the same way the detached windows do (#286). */
 async function pullSessionState(): Promise<SessionProjectState> {
   const response: unknown = await window.palmier.editor.getState();
   const envelope = (typeof response === 'object' && response !== null)
-    ? response as { filePath?: unknown; documentEpoch?: unknown }
+    ? response as { filePath?: unknown; documentEpoch?: unknown; sequence?: unknown; sessionPathKnown?: unknown }
     : {};
   const documentEpoch = envelope.documentEpoch;
+  const sequence = envelope.sequence;
+  const explicitPath = envelope.sessionPathKnown !== false
+    && (envelope.filePath === null || (typeof envelope.filePath === 'string' && envelope.filePath.length > 0));
   return {
     project: asMirroredProject(response),
     filePath: typeof envelope.filePath === 'string' ? envelope.filePath : null,
@@ -361,6 +374,8 @@ async function pullSessionState(): Promise<SessionProjectState> {
       && documentEpoch >= 0
       ? { documentEpoch }
       : {}),
+    ...(explicitPath && typeof sequence === 'number' && Number.isSafeInteger(sequence) && sequence >= 0
+      ? { sequence } : {}),
   };
 }
 
@@ -577,7 +592,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
    * whatever main accepted in between.
    */
   let transmissionChain: Promise<void> = Promise.resolve();
-  const queuedRendererSyncs = new Map<number, { project: unknown; incoming: string }>();
+  const queuedRendererSyncs = new Map<number, { project: unknown; incoming: string; metadata: RendererSyncMetadata }>();
   /**
    * Main pushes held while a local write is outstanding, in arrival order —
    * the main-source counterpart of queuedRendererSyncs, and the mirror of
@@ -598,7 +613,9 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   let previewReadyQueued = false;
 
   function isPreviewMirrorReady(): boolean {
-    return !disposed && !pendingLocal && outstandingTransmissions === 0 && !delegating
+    return !disposed && useTimelineStore.getState().controller === controller && !pendingLocal && outstandingTransmissions === 0 && !delegating
+      && !useProjectStore.getState().sessionIdentityUnverified
+      && queuedRendererSyncs.size === 0 && queuedMainPushes.length === 0
       && !hasUnsentLocalEdit() && !useTimelineStore.getState().isGestureFrameStaged()
       && !mirror.needsPush(controller.serialize());
   }
@@ -610,7 +627,8 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   let previewConfirmedJson: string | null = null;
   let previewConfirmedProject: Project | null = null;
   function canRenderPreview(): boolean {
-    if (disposed || outstandingTransmissions !== 0 || delegating || hasUnsentLocalEdit()
+    if (disposed || useTimelineStore.getState().controller !== controller || outstandingTransmissions !== 0 || delegating || hasUnsentLocalEdit()
+      || useProjectStore.getState().sessionIdentityUnverified
       || queuedRendererSyncs.size > 0 || queuedMainPushes.length > 0
       || useTimelineStore.getState().isGestureFrameStaged()) return false;
     const json = mirror.lastConfirmed();
@@ -1063,6 +1081,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     outstandingTransmissions += 1;
     let result: Awaited<ReturnType<typeof mirror.push>>;
     try {
+      // A genuine authored batch can return to the last confirmed bytes
+      // after main has accepted a different document. Only an actual new
+      // acknowledgement, with its history registration, settles the guard.
+      if (pending.cursorOnly !== true && useProjectStore.getState().sessionIdentityUnverified && !mirror.needsPush(json)) {
+        mirror.reset();
+      }
       result = await mirror.push(json, async (payload) => {
         // Path is read live (the epoch guard above proves this is still
         // the captured snapshot's document): a Save that completed while
@@ -1129,6 +1153,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       return;
     }
     if (pendingLocal === pending && pending.json === json) {
+      if (result.delivered && pending.cursorOnly !== true && useProjectStore.getState().sessionIdentityUnverified) {
+        resetCursorIdentityGuard();
+      }
       pendingLocal = null;
       // This ack confirmed the latest local snapshot, so an earlier
       // failure's unsent state is settled — clear it BEFORE the drains:
@@ -1262,14 +1289,300 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     return true;
   }
 
+
+  function usableCursorPeer(peer: Project | null): peer is Project {
+    // Only yield for structurally usable live peer snapshots. This is a
+    // narrow precondition for changing settlement, not a global file validator.
+    const record = (v: unknown): v is Record<string, unknown> =>
+      typeof v === 'object' && v !== null && !Array.isArray(v);
+    const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+    const positive = (v: unknown): boolean => finite(v) && v > 0;
+    const nonnegative = (v: unknown): boolean => finite(v) && v >= 0;
+    const named = (v: Record<string, unknown>): boolean =>
+      typeof v.id === 'string' && typeof v.name === 'string';
+    const records = (v: unknown, check: (item: Record<string, unknown>) => boolean): boolean =>
+      Array.isArray(v) && v.every(item => record(item) && check(item));
+    const clip = (v: Record<string, unknown>): boolean =>
+      typeof v.id === 'string' && typeof v.assetId === 'string'
+      && typeof v.trackId === 'string' && typeof v.type === 'string'
+      && nonnegative(v.startFrame) && nonnegative(v.durationFrames)
+      && nonnegative(v.inPoint) && nonnegative(v.outPoint);
+    const track = (v: Record<string, unknown>): boolean =>
+      named(v) && typeof v.type === 'string' && finite(v.order);
+    const asset = (v: Record<string, unknown>): boolean =>
+      typeof v.id === 'string' && typeof v.path === 'string' && typeof v.filename === 'string'
+      && typeof v.type === 'string' && nonnegative(v.duration);
+    const marker = (v: Record<string, unknown>): boolean =>
+      named(v) && nonnegative(v.startFrame) && nonnegative(v.durationFrames)
+      && typeof v.color === 'string' && typeof v.comment === 'string';
+    const timeline = (v: unknown): boolean =>
+      record(v) && records(v.clips, clip) && records(v.tracks, track)
+      && (v.markers === undefined || records(v.markers, marker))
+      && nonnegative(v.playheadFrame);
+    if (!peer || typeof peer.name !== 'string' || typeof peer.createdAt !== 'string'
+      || typeof peer.updatedAt !== 'string' || !record(peer.settings)
+      || !positive(peer.settings.width) || !positive(peer.settings.height)
+      || !positive(peer.settings.fps) || !positive(peer.settings.sampleRate)
+      || typeof peer.settings.backgroundColor !== 'string'
+      || !records(peer.media, asset) || !timeline(peer.timeline)
+      || (peer.mediaFolders !== undefined && !records(peer.mediaFolders, named))
+      || (peer.timelines !== undefined
+        && (!record(peer.timelines) || !Object.values(peer.timelines).every(timeline)))) return false;
+    return true;
+  }
+
+  /** A real local edit still owns the mirror. An unsent cursor alone must
+   * not re-publish pre-edit content over a newer accepted peer edit. */
+  function shouldYieldPendingCursor(pending: PendingLocalSync): boolean {
+    if (!stillUnsentCursor(pending)) return false;
+    const current = controller.getProject();
+
+    const candidates: Array<{ project: unknown; documentSwitch: boolean }> = [];
+    for (const [sequence, update] of queuedRendererSyncs) {
+      if (sequence > rendererSequence) candidates.push({ project: update.project, documentSwitch: false });
+    }
+    for (const held of queuedMainPushes) {
+      const sequence = mainPushSequence(held.metadata);
+      if (held.epoch === controller.getHistoryEpoch() && sequence !== undefined && sequence > rendererSequence) {
+        candidates.push({
+          project: held.project, documentSwitch: pendingDocumentSwitch(held.metadata) !== undefined,
+        });
+      }
+    }
+    let yieldCursor = false;
+    for (const candidate of candidates) {
+      const peer = asMirroredProject({ success: true, data: candidate.project });
+      if (!usableCursorPeer(peer)) return false;
+      try {
+        yieldCursor ||= candidate.documentSwitch || !sameProjectExceptPlayhead(current, peer);
+      } catch { return false; }
+    }
+    return yieldCursor;
+  }
+
+
+  type DocumentIdentity = { filePath: string | null; documentEpoch: number };
+  type YieldedSnapshot = { sequence: number; project: unknown; metadata: unknown };
+
+  let cursorAuthorityRead: Promise<void> | null = null;
+  let cursorAuthorityFailed = useProjectStore.getState().sessionIdentityUnverified;
+  let cursorIdentityFloorSequence = 0;
+  let cursorIdentityFloorEpoch = 0;
+
+  function identityOf(metadata: unknown): DocumentIdentity | null {
+    if (typeof metadata !== 'object' || metadata === null) return null;
+    const m = metadata as { source?: unknown; sessionFilePath?: unknown; sessionPathKnown?: unknown; filePath?: unknown; documentEpoch?: unknown };
+    const authoritativePath = m.sessionPathKnown === false ? undefined : m.sessionFilePath;
+    const path = authoritativePath === undefined && m.source === 'main' ? m.filePath : authoritativePath;
+    const epoch = m.documentEpoch;
+    if (!(path === null || (typeof path === 'string' && path.length > 0))
+      || typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0) return null;
+    return { filePath: path, documentEpoch: epoch };
+  }
+
+  function yieldedPeerPlan(): {
+    latest: YieldedSnapshot | null; sensitive: boolean; epochFloor: number; tie: boolean;
+  } {
+    const localPath = useProjectStore.getState().filePath;
+    const localEpoch = controller.getHistoryEpoch();
+    let latest: YieldedSnapshot | null = null;
+    let sensitive = false, epochFloor = Math.max(lastSeenDocumentEpoch, cursorIdentityFloorEpoch), tie = false;
+    const seen = new Set<number>();
+    const consider = (sequence: number, project: unknown, metadata: unknown, renderer: boolean) => {
+      if (sequence <= rendererSequence) return;
+      if (seen.has(sequence)) { tie = true; sensitive = true; }
+      seen.add(sequence);
+      const identity = identityOf(metadata);
+      if (identity) {
+        epochFloor = Math.max(epochFloor, identity.documentEpoch);
+        sensitive ||= identity.filePath !== localPath || identity.documentEpoch !== lastSeenDocumentEpoch;
+      } else if (renderer) {
+        sensitive = true;
+      }
+      if (!renderer) {
+        const epoch = pendingDocumentSwitch(metadata);
+        if (epoch !== undefined) { epochFloor = Math.max(epochFloor, epoch); sensitive = true; }
+      }
+      if (!latest || sequence > latest.sequence) latest = { sequence, project, metadata };
+    };
+    for (const [sequence, update] of queuedRendererSyncs) consider(sequence, update.project, update.metadata, true);
+    for (const held of queuedMainPushes) {
+      if (held.epoch !== localEpoch) continue;
+      const sequence = mainPushSequence(held.metadata);
+      if (sequence !== undefined) {
+        consider(sequence, held.project, held.metadata, false);
+      } else {
+        // Legacy identity without an ordering watermark cannot win directly.
+        const epoch = pendingDocumentSwitch(held.metadata), identity = identityOf(held.metadata);
+        if (epoch !== undefined || (identity && identity.filePath !== localPath)) {
+          tie = true;
+          sensitive = true;
+          epochFloor = Math.max(epochFloor, epoch ?? 0, identity?.documentEpoch ?? 0);
+        }
+      }
+    }
+    return { latest, sensitive, epochFloor, tie };
+  }
+
+  function stillUnsentCursor(pending: PendingLocalSync): boolean {
+    if (disposed || pendingLocal !== pending || pending.cursorOnly !== true
+      || outstandingTransmissions !== 0 || delegating || hasUnsentLocalEdit()
+      || useTimelineStore.getState().isGestureFrameStaged()
+      || useTimelineStore.getState().controller !== controller) return false;
+    const confirmed = mirror.lastConfirmed();
+    if (confirmed === null) return false;
+    const current = controller.getProject(), store = useProjectStore.getState();
+    if ((store.hasUnsavedChanges && store.name !== current.name)
+      || (pending.cursorStore && (pending.cursorStore.name !== store.name
+        || pending.cursorStore.path !== store.filePath || pending.cursorStore.epoch !== controller.getHistoryEpoch()))) return false;
+    try { return sameProjectExceptPlayhead(JSON.parse(confirmed) as Project, current); }
+    catch { return false; }
+  }
+
+  function observeCursorIdentity(): void {
+    if (!pendingLocal || !(stillUnsentCursor(pendingLocal)
+      || (pendingLocal.cursorOnly === true && useProjectStore.getState().sessionIdentityUnverified))) return;
+    const plan = yieldedPeerPlan();
+    if (!plan.sensitive && !useProjectStore.getState().sessionIdentityUnverified) return;
+    useProjectStore.setState({ sessionIdentityUnverified: true });
+    cursorIdentityFloorEpoch = Math.max(cursorIdentityFloorEpoch, plan.epochFloor);
+    cursorIdentityFloorSequence = Math.max(cursorIdentityFloorSequence, plan.latest?.sequence ?? 0);
+    // A prolonged legacy authority read cannot accumulate project-size
+    // snapshots indefinitely. Keep the latest from each queue and the
+    // monotonic document/sequence floor across the discarded snapshots.
+    if (queuedRendererSyncs.size > 32) {
+      const newest = Math.max(...queuedRendererSyncs.keys());
+      for (const sequence of queuedRendererSyncs.keys()) {
+        if (sequence !== newest) queuedRendererSyncs.delete(sequence);
+      }
+    }
+    if (queuedMainPushes.length > 32) {
+      const last = queuedMainPushes.reduce((best, item) =>
+        (mainPushSequence(item.metadata) ?? -1) >= (mainPushSequence(best.metadata) ?? -1) ? item : best);
+      queuedMainPushes.splice(0, queuedMainPushes.length, last);
+    }
+  }
+
+  function resetCursorIdentityGuard(): void {
+    cursorAuthorityFailed = false;
+    cursorIdentityFloorSequence = 0;
+    cursorIdentityFloorEpoch = 0;
+    useProjectStore.setState({ sessionIdentityUnverified: false });
+  }
+
+  function settleKnownIdentity(project: Project, identity: DocumentIdentity, sequence: number): void {
+    const historyEpoch = controller.getHistoryEpoch();
+    const old = useProjectStore.getState(), before = controller.getProject();
+    const replacesDocument = identity.documentEpoch > lastSeenDocumentEpoch || identity.filePath !== old.filePath;
+    pendingLocal = null;
+    if (pushTimer) clearTimeout(pushTimer);
+    pushTimer = null;
+    // This is the accepted main-owned identity, never a local path choice.
+    adoptingReplyPath = true;
+    try {
+      if (replacesDocument) {
+        adoptDocumentSwitch(project, identity.documentEpoch);
+        // A live accepted snapshot can carry transient audition state that a
+        // durable-file load intentionally clears. Reset history/selection via
+        // the lifecycle load, then retain the actual live accepted bytes.
+        controller.setProjectSilent(project);
+        useTimelineStore.getState().syncFromController();
+      } else adoptRendererState(project, !sameProjectExceptPlayhead(before, project));
+      useProjectStore.setState({
+        name: replacesDocument || old.name === before.name ? project.name || 'Untitled Project' : old.name,
+        filePath: identity.filePath, isLoaded: true,
+      });
+    } finally { adoptingReplyPath = false; }
+    mirror.markConfirmed(controller.serialize());
+    rendererSequence = sequence;
+    queuedMainPushes.length = 0;
+    queuedRendererSyncs.clear();
+    retainedTransferredEcho = null;
+    delegatedReplySnapshot = undefined;
+    if (controller.getHistoryEpoch() !== historyEpoch && pendingHistoryAction) {
+      pendingHistoryAction = null;
+      useProjectStore.getState().recordUndoRefusal('History action was cancelled: the document changed before it ran.');
+    }
+    resetCursorIdentityGuard();
+    if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
+    schedulePreviewMirrorReady();
+  }
+
+  function failCursorAuthority(): void {
+    cursorAuthorityFailed = true;
+    // Terminal fail-closed until a fresh reload or an acknowledged genuine
+    // authored local edit. Do not keep unbounded unverified payloads or
+    // replay a potentially obsolete cursor. The action fails through flush.
+    queuedMainPushes.length = 0;
+    queuedRendererSyncs.clear();
+    queuedInboundPushes.length = 0;
+    retainedTransferredEcho = null;
+    useProjectStore.setState({ sessionIdentityUnverified: true });
+    useProjectStore.getState().recordUndoRefusal(
+      'Could not verify which project the editor holds. Reload the window before saving or opening another project.',
+    );
+  }
+
+  async function settleCursorAuthority(pending: PendingLocalSync, initial: ReturnType<typeof yieldedPeerPlan>): Promise<void> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let reply: SessionProjectState;
+      try { reply = await options.pullSessionState(); }
+      catch (error) {
+        console.warn('[useEditorSync] Could not verify document identity', error);
+        if (stillUnsentCursor(pending)) failCursorAuthority();
+        return;
+      }
+      if (!stillUnsentCursor(pending)) return;
+      const current = yieldedPeerPlan();
+      const floorSequence = Math.max(rendererSequence, cursorIdentityFloorSequence,
+        initial.latest?.sequence ?? 0, current.latest?.sequence ?? 0);
+      const floorEpoch = Math.max(initial.epochFloor, current.epochFloor, lastSeenDocumentEpoch);
+      const seq = reply.sequence, epoch = reply.documentEpoch;
+      if (!usableCursorPeer(reply.project)
+        || !(reply.filePath === null || typeof reply.filePath === 'string' && reply.filePath.length > 0)
+        || typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < floorSequence
+        || typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < floorEpoch) {
+        if (attempt === 0) continue;
+        failCursorAuthority();
+        return;
+      }
+      settleKnownIdentity(reply.project, { filePath: reply.filePath, documentEpoch: epoch }, seq);
+      return;
+    }
+  }
+
   /**
    * Send the armed pending snapshot if main does not already hold it,
    * exactly as the debounce timer does when it fires. Shared by the timer
    * and by flushPending so both paths settle the queues identically.
    */
   async function sendPending(pending: PendingLocalSync): Promise<void> {
+    if (cursorAuthorityRead) {
+      await cursorAuthorityRead;
+      if (disposed || pendingLocal !== pending) return;
+    }
+    if (pending.cursorOnly === true && cursorAuthorityFailed) return;
+    if (stillUnsentCursor(pending)) {
+      const plan = yieldedPeerPlan();
+      if (plan.sensitive || useProjectStore.getState().sessionIdentityUnverified) {
+        useProjectStore.setState({ sessionIdentityUnverified: true });
+        const latest = plan.latest;
+        const identity = latest && identityOf(latest.metadata);
+        const project = latest && asMirroredProject({ success: true, data: latest.project });
+        if (!plan.tie && latest && latest.sequence >= cursorIdentityFloorSequence
+          && identity && identity.documentEpoch >= plan.epochFloor && usableCursorPeer(project)) {
+          settleKnownIdentity(project, identity, latest.sequence);
+          return;
+        }
+        const task = settleCursorAuthority(pending, plan);
+        cursorAuthorityRead = task;
+        try { await task; } finally { if (cursorAuthorityRead === task) cursorAuthorityRead = null; }
+        return;
+      }
+    }
+    if (pending.cursorOnly === true && useProjectStore.getState().sessionIdentityUnverified) return;
     const json = controller.serialize();
-    if (!mirror.needsPush(json)) {
+    if (!mirror.needsPush(json) && !useProjectStore.getState().sessionIdentityUnverified) {
       // Main already holds this exact snapshot: any earlier failure's
       // unsent state no longer exists.
       unsentLocalEpoch = undefined;
@@ -1279,6 +1592,19 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         drainQueuedRendererSyncs();
         if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
       }
+      schedulePreviewMirrorReady();
+      return;
+    }
+    if (shouldYieldPendingCursor(pending)) {
+      const epoch = controller.getHistoryEpoch();
+      pendingLocal = null;
+      drainQueuedMainPushes();
+      drainQueuedRendererSyncs();
+      if (controller.getHistoryEpoch() !== epoch && pendingHistoryAction) {
+        pendingHistoryAction = null;
+        useProjectStore.getState().recordUndoRefusal('History action was cancelled: the document changed before it ran.');
+      }
+      if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
       schedulePreviewMirrorReady();
       return;
     }
@@ -1351,7 +1677,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // is still dragging towards is not state anyone may hold. The
         // gesture's closing commit re-arms the push, so resolving here
         // loses nothing.
-        if (useTimelineStore.getState().isGestureFrameStaged()) return;
+        if (useTimelineStore.getState().isGestureFrameStaged()) {
+          if (useProjectStore.getState().sessionIdentityUnverified) {
+            throw new Error('Could not sync the current document identity. Reload the editor before continuing.');
+          }
+          return;
+        }
         await sendPending(pending);
         rememberDelivered(pending.json);
         // A settled send clears its pending snapshot, or a newer edit
@@ -1362,6 +1693,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           throw new Error('Could not sync the latest edits to the main process.');
         }
         continue;
+      }
+      if (useProjectStore.getState().sessionIdentityUnverified) {
+        throw new Error('Could not sync the current document identity. Reload the editor before continuing.');
       }
       const json = controller.serialize();
       if (!mirror.needsPush(json)) {
@@ -1433,7 +1767,14 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // While a push is already armed the cursor simply rides along in that
     // snapshot, which serializes it when the timer fires.
     if (kind === 'playhead' && pushTimer) return;
-    pendingLocal = { json: null };
+    const cursorOnly = kind === 'playhead' && (pendingLocal === null || pendingLocal.cursorOnly === true);
+    const store = useProjectStore.getState();
+    pendingLocal = {
+      json: null, cursorOnly,
+      ...(cursorOnly ? { cursorStore: pendingLocal?.cursorStore ?? {
+        name: store.name, path: store.filePath, epoch: controller.getHistoryEpoch(),
+      } } : {}),
+    };
     if (pushTimer) clearTimeout(pushTimer);
     pushTimer = setTimeout(() => {
       pushTimer = null;
@@ -1459,6 +1800,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   // moves, so it is adopted as a view update; a tagged sibling update is
   // renderer-origin and takes the silent branch above.
   const offApply = onApply((payload: unknown, metadata?: unknown) => {
+    if (cursorAuthorityFailed && (!pendingLocal || pendingLocal.cursorOnly === true)
+      && outstandingTransmissions === 0) return;
     let project: unknown;
     let incoming: string;
     try {
@@ -1495,7 +1838,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // snapshot sequenced after that transmission must wait for its settle
       // rather than apply against the stale gate.
       if (pendingLocal || outstandingTransmissions > 0) {
-        queuedRendererSyncs.set(metadata.sequence, { project, incoming });
+        queuedRendererSyncs.set(metadata.sequence, { project, incoming, metadata });
+        observeCursorIdentity();
         return;
       }
       // Unsent local edit: refuse silently, as a stale sibling snapshot is
@@ -1591,6 +1935,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // announcement on applying the push, and skipping it here left the path
       // riding every later push for the life of the session.
       if (mirror.isEcho(incoming)) {
+        // A cursor-only batch may be waiting behind a document replacement
+        // whose bytes exactly match the confirmed snapshot. Hold its identity
+        // together with that snapshot: adopting just its path would make
+        // a later sibling edit appear to be a local-path change.
+        const identity = identityOf(metadata);
+        const pathChanged = identity !== null && identity.filePath !== useProjectStore.getState().filePath;
+        if (pendingLocal && stillUnsentCursor(pendingLocal)
+          && (pendingDocumentSwitch(metadata) !== undefined || pathChanged)) {
+          queuedMainPushes.push({ project, incoming, metadata, epoch: controller.getHistoryEpoch() });
+          observeCursorIdentity();
+          return;
+        }
         // An echo is still a broadcast on the session order: consume its
         // sequence, or a later replay of a snapshot broadcast before it could
         // be taken for newer than the state main demonstrably holds.
@@ -1749,6 +2105,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           metadata,
           epoch: controller.getHistoryEpoch(),
         });
+        observeCursorIdentity();
         return;
       }
       if (hasUnsentLocalEdit()) {
@@ -1996,7 +2353,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   //     panel never changes the path (it only ever mirrors the session's), so it
   //     reports nothing and cannot clear another window's document.
   const offPathReport = useProjectStore.subscribe((state, previous) => {
-    if (adoptingReplyPath) return;
+    if (adoptingReplyPath || state.sessionIdentityUnverified) return;
     if (state.filePath === previous.filePath) return;
     // A window holding no project of its own has no standing to clear the
     // session's file. A reloading window's store comes back empty, and a read
@@ -2540,6 +2897,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   const ready = (async () => {
     // The session starts out knowing nothing about this window; one report
     // makes its (possibly empty) stacks part of the merged order.
+    if (useProjectStore.getState().sessionIdentityUnverified) return;
     reportHistory();
     if (disposed || !(await ownsTheProject())) return;
     const initialJson = controller.serialize();

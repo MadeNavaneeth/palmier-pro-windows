@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useTimelineStore } from '../store/timeline';
+import { useProjectStore } from '../store/project';
 import { bindPreviewHistogram } from '../lib/preview-histogram-subscription';
-import { isPreviewMirrorReady, subscribePreviewMirrorReady } from './useEditorSync';
+import { canRenderPreview, isPreviewMirrorReady, subscribePreviewMirrorReady } from './useEditorSync';
 import type { PreviewHistogramEvent } from '../../shared/preview/histogram-wire';
 import { stampMatchesScopeView } from '../lib/preview-scope-view';
 
@@ -14,6 +15,7 @@ export function usePreviewHistogram() {
   const createdAt = useTimelineStore(s => s.project.createdAt);
   const updatedAt = useTimelineStore(s => s.project.updatedAt);
   const isPlaying = useTimelineStore(s => s.isPlaying);
+  const identityUnverified = useProjectStore(s => s.sessionIdentityUnverified);
 
   useEffect(() => {
     const api = window.palmier;
@@ -22,12 +24,13 @@ export function usePreviewHistogram() {
       subscribe: (enabled, id) => api.preview.histogramSubscribe(enabled, id),
       listen: callback => api.on('preview:histogram', callback),
       isReady: isPreviewMirrorReady,
+      canAccept: canRenderPreview,
       onReady: subscribePreviewMirrorReady,
       publish: setSnapshot,
     });
   }, []);
 
-  if (isPlaying || !snapshot || !stampMatchesScopeView(snapshot.stamp,
+  if (isPlaying || identityUnverified || !snapshot || !stampMatchesScopeView(snapshot.stamp,
     { frameIndex, width, height, createdAt, updatedAt })) return null;
   return snapshot.bins;
 }
