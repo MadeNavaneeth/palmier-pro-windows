@@ -19,6 +19,8 @@ import { visibleShapeRasters } from './shape-raster-cache';
 
 export type PlaybackState = 'stopped' | 'playing' | 'seeking';
 
+type CompositeIntent = { kind: 'frame'; frame: number } | { kind: 'mirror-refresh' };
+
 /**
  * Largest frame gap the loop will try to make up. Anything longer is dropped
  * rather than replayed frame by frame.
@@ -54,7 +56,7 @@ export class PlaybackEngine {
    * issuing an IPC call per tick.
    */
   private compositeInFlight: Promise<void> | null = null;
-  private pendingCompositeFrame: number | null = null;
+  private pendingCompositeIntent: CompositeIntent | null = null;
   /** Per-tick observers (preview audio reconciliation, R2). */
   private tickListeners = new Set<(playhead: number) => void>();
 
@@ -112,6 +114,22 @@ export class PlaybackEngine {
     for (const listener of this.tickListeners) listener(frame);
     // Detached on purpose: a seek must not block the caller on a decode.
     void this.requestComposite(frame);
+  }
+
+  /** Main accepted the renderer snapshot. No seek or audio/cursor write:
+   * use the current root frame, since a delayed acknowledgement cannot
+   * dictate an older cursor or the editing cursor of an open compound. */
+  refreshAfterMirror(): void {
+    if (this.mirrorRefreshFrame() === null) return;
+    void this.queueComposite({ kind: 'mirror-refresh' });
+  }
+
+  private mirrorRefreshFrame(): number | null {
+    const store = useTimelineStore.getState();
+    // Playback ticks (or the normal pause render) already refresh the frame.
+    // A staged drag must not supply an uncommitted raster to a mirror refresh.
+    if (store.isPlaying || store.isGestureFrameStaged()) return null;
+    return store.project.timeline.playheadFrame;
   }
 
   setLoopRange(enabled: boolean, start?: number, end?: number): void {
@@ -241,7 +259,7 @@ export class PlaybackEngine {
    * and playback appears frozen even though the compositor is busy.
    *
    * So while a composite is outstanding, requests collapse to the newest
-   * frame only (`pendingCompositeFrame`, replaced wholesale); when the
+   * intent only (`pendingCompositeIntent`, replaced wholesale); when the
    * in-flight composite lands, the newest queued frame dispatches next.
    * Every completion is therefore the newest *dispatched* work and main's
    * freshness gate lets it publish. A seek during flight lands in the same
@@ -257,16 +275,31 @@ export class PlaybackEngine {
    * covers the non-playback issuers.)
    */
   private requestComposite(frame: number): Promise<void> {
+    return this.queueComposite({ kind: 'frame', frame });
+  }
+
+  private queueComposite(intent: CompositeIntent): Promise<void> {
     if (this.compositeInFlight) {
-      this.pendingCompositeFrame = frame;
+      // An already-queued explicit request for the current root frame has
+      // not reached main yet, so it will use the accepted mirror. Do not
+      // downgrade that valid request to an optional refresh.
+      if (intent.kind === 'mirror-refresh'
+        && this.pendingCompositeIntent?.kind === 'frame'
+        && this.pendingCompositeIntent.frame === this.mirrorRefreshFrame()) {
+        return this.compositeInFlight;
+      }
+      this.pendingCompositeIntent = intent;
       return this.compositeInFlight;
     }
     const drain = async (): Promise<void> => {
-      let current = frame;
+      let current = intent;
       for (;;) {
-        await this.dispatchComposite(current);
-        const pending = this.pendingCompositeFrame;
-        this.pendingCompositeFrame = null;
+        // A refresh queued behind an existing composite must re-read the
+        // root cursor and paused/gesture state when it actually dispatches.
+        const frame = current.kind === 'frame' ? current.frame : this.mirrorRefreshFrame();
+        if (frame !== null) await this.dispatchComposite(frame);
+        const pending = this.pendingCompositeIntent;
+        this.pendingCompositeIntent = null;
         if (pending === null || this.disposed) break;
         current = pending;
       }

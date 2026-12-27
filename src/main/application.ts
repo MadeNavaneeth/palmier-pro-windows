@@ -36,7 +36,6 @@ import { registerAutosaveHandlers } from './ipc/autosave';
 import { registerEditorSyncHandlers, attachSessionEditorPush, transferClosedBranch } from './ipc/editor-sync';
 import {
   disposePreviewCompositor,
-  getPreviewCompositorFor,
   registerPreviewHandlers,
 } from './media/preview-compositor';
 import { registerExportHandlers } from './media/exporter';
@@ -319,17 +318,7 @@ export function startApplication(): void {
   registerMediaHandlers();
   registerSystemHandlers();
   registerAutosaveHandlers();
-  registerEditorSyncHandlers(async (project, win) => {
-    // The sync's sender determines the session; the push goes to that
-    // window's own compositor so two windows can mirror different projects
-    // (#137 Slice 3).
-    if (!win) return;
-    const session = getSessionForSender({ id: win.webContents.id });
-    if (!session) return;
-    const compositor = getPreviewCompositorFor(session.id);
-    compositor.setProject(project);
-    await compositor.compositeFrame(project.timeline.playheadFrame, win);
-  });
+  registerEditorSyncHandlers();
   // Sender → session id + session project for the per-session media handlers
   // (#137 Slice 3): preview compositors and export jobs are keyed by the
   // session that asked, so concurrent windows never share request gates,
