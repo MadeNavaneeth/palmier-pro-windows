@@ -1,5 +1,18 @@
-import { describe, expect, it } from 'vitest';
-import { recoveryNotice } from './RecoveryPrompt';
+import { describe, expect, it, vi } from 'vitest';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { RecoveryPrompt, recoveryNotice } from './RecoveryPrompt';
+
+const fixture = vi.hoisted(() => ({ filePath: null as string | null }));
+vi.mock('../hooks/useRecovery', () => ({
+  useRecovery: () => ({
+    candidate: { recoveryId: 'orphan', snapshot: {
+      projectName: 'Recovered project', savedAt: '2026-01-02T00:00:00.000Z',
+      projectFilePath: fixture.filePath, data: '{}',
+    } },
+    busy: false, error: null, restore: async () => true, discard: async () => true,
+  }),
+}));
 
 /**
  * `restoreRecoverySnapshot` applies the project before it persists a copy of it,
@@ -32,5 +45,20 @@ describe('recoveryNotice', () => {
     // wording per outcome, so a copy here would drift.
     const message = 'Any message at all.';
     expect(recoveryNotice(false, message)).toBe(message);
+  });
+});
+
+describe('recovery destination guidance', () => {
+  it('tells the user restoring a null-path snapshot requires an explicit save destination', () => {
+    fixture.filePath = null;
+    const html = renderToStaticMarkup(React.createElement(RecoveryPrompt));
+    expect(html).toContain('data-recovery-copy-destination');
+    expect(html).toContain('Restore opens an unsaved copy. Choose a destination when saving; Restore does not replace the original project file.');
+  });
+
+  it('does not announce an unsaved copy for a legacy named snapshot', () => {
+    fixture.filePath = 'C:/synthetic/known.vproj';
+    const html = renderToStaticMarkup(React.createElement(RecoveryPrompt));
+    expect(html).not.toContain('data-recovery-copy-destination');
   });
 });

@@ -6,7 +6,7 @@
  * is gone, while keeping live-session files and hostile directory contents out
  * of the pruning pass.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -19,7 +19,7 @@ import {
   recoverySessionIdFromFileName,
 } from './autosave';
 import type { RecoverySnapshot } from './autosave';
-import { PROCESS_START_MS } from '../services/project-writer';
+import { PROCESS_START_MS, enqueueWrite, pendingWriteCount } from '../services/project-writer';
 
 const DIR = path.join('userData', 'recovery');
 const scratchDirs: string[] = [];
@@ -108,17 +108,20 @@ describe('orphaned recovery discovery', () => {
     expect(discovery.candidate?.snapshot.projectName).toBe('Recovered project');
   });
 
-  it('only offers a snapshot newer than its real project save', async () => {
+  it('prunes only an older snapshot proved redundant by the actual valid saved project', async () => {
     const dir = await scratchDir();
     const projectPath = path.join(dir, 'saved.vproj');
-    await fs.writeFile(projectPath, '{}', 'utf-8');
-    await fs.utimes(projectPath, new Date('2026-01-03T00:00:00.000Z'), new Date('2026-01-03T00:00:00.000Z'));
+    const old = snapshot('2026-01-02T00:00:00.000Z', 'Recovered project', projectPath);
+    const saved = JSON.parse(old.data);
+    // Real explicit-save formatting and timestamp/view-only differences
+    // are not distinct authored work (same rule as a successful save clear).
+    saved.updatedAt = '2026-01-03T00:00:00.000Z';
+    saved.timeline.playheadFrame = 21;
+    await fs.writeFile(projectPath, JSON.stringify(saved, null, 2), 'utf-8');
+    const later = new Date('2026-01-03T00:00:00.000Z');
+    await fs.utimes(projectPath, later, later);
 
-    await writeSnapshot(
-      dir,
-      'older-than-save',
-      snapshot('2026-01-02T00:00:00.000Z', 'Recovered project', projectPath),
-    );
+    await writeSnapshot(dir, 'older-than-save', old);
     const stale = await inspectRecoveryDirectory(dir, []);
     expect(stale.candidate).toBeNull();
     await expect(fs.access(path.join(dir, 'older-than-save.json'))).rejects.toThrow();
@@ -129,7 +132,215 @@ describe('orphaned recovery discovery', () => {
       snapshot('2026-01-04T00:00:00.000Z', 'Recovered project', projectPath),
     );
     const fresh = await inspectRecoveryDirectory(dir, []);
-    expect(fresh.candidate?.recoveryId).toBe('newer-than-save');
+    expect(fresh.candidate).toMatchObject({recoveryId:'newer-than-save',snapshot:{projectFilePath:null}});
+  });
+
+  it.each(['distinct', 'malformed', 'oversized', 'missing', 'directory', 'unsupported-extension', 'relative'] as const)(
+    'preserves an older %s source as an explicitly unsaved recovery copy', async kind => {
+      const dir = await scratchDir();
+      const target = kind === 'relative' ? 'relative.vproj'
+        : path.join(dir, kind === 'unsupported-extension' ? 'saved.json' : 'saved.vproj');
+      const old = snapshot('2026-01-02T00:00:00.000Z', 'Recovered project', target);
+      if (kind === 'directory') await fs.mkdir(target);
+      else if (kind !== 'missing' && kind !== 'relative') {
+        await fs.writeFile(target, kind === 'malformed' ? '{}' : kind === 'distinct'
+          ? JSON.stringify(createEmptyProject('A distinct saved branch')) : old.data);
+        if (kind === 'oversized') await fs.truncate(target, 16 * 1024 * 1024 + 1);
+        const later = new Date('2026-01-03T00:00:00.000Z');
+        await fs.utimes(target, later, later);
+      }
+      await writeSnapshot(dir, 'old-branch', old);
+      const orphan = path.join(dir, 'old-branch.json');
+      const original = await fs.readFile(orphan, 'utf8');
+      const discovery = await inspectRecoveryDirectory(dir, []);
+      expect(discovery.candidate).toMatchObject({
+        recoveryId:'old-branch',
+        snapshot:{projectFilePath:null,projectName:'Recovered project (recovery copy)',data:old.data},
+      });
+      expect(await fs.readFile(orphan,'utf8')).toBe(original);
+      if (kind === 'oversized') expect((await fs.stat(target)).size).toBe(16 * 1024 * 1024 + 1);
+    },
+  );
+
+  it('does not read through a redirected parent directory to prove redundancy', async () => {
+    const dir = await scratchDir();
+    const real = path.join(dir,'real-projects'), linked = path.join(dir,'linked-projects');
+    await fs.mkdir(real);
+    await fs.symlink(real, linked, process.platform === 'win32' ? 'junction' : 'dir');
+    const original = path.join(real,'saved.vproj'), target = path.join(linked,'saved.vproj');
+    const old = snapshot('2026-01-02T00:00:00.000Z', 'Recovered project', target);
+    await fs.writeFile(original,old.data);
+    const later = new Date('2026-01-03T00:00:00.000Z');
+    await fs.utimes(original,later,later);
+    await writeSnapshot(dir,'redirected',old);
+    expect((await inspectRecoveryDirectory(dir,[])).candidate).toMatchObject({
+      recoveryId:'redirected',snapshot:{projectFilePath:null,data:old.data},
+    });
+    expect(await fs.readFile(original,'utf8')).toBe(old.data);
+    await expect(fs.access(path.join(dir,'redirected.json'))).resolves.toBeUndefined();
+  });
+
+  it.each(['older','newer'] as const)('retains a copy when the %s snapshot source cannot be opened for comparison', async age => {
+    const dir = await scratchDir(), target = path.join(dir,'saved.vproj');
+    const old = snapshot(age === 'older' ? '2026-01-02T00:00:00.000Z' : '2026-01-04T00:00:00.000Z', 'Recovered project', target);
+    await fs.writeFile(target,old.data);
+    const later = new Date('2026-01-03T00:00:00.000Z');
+    await fs.utimes(target,later,later);
+    await writeSnapshot(dir,'unreadable',old);
+    // Inject EACCES only at the physical source handle; the real recovery
+    // snapshot remains readable and discovery must never remove it.
+    const actual = fs.open;
+    const open = vi.spyOn(fs,'open').mockImplementation(async (filePath, flags, mode) => {
+      if (filePath === target && flags === 'r') throw Object.assign(new Error('Permission denied'),{code:'EACCES'});
+      return actual(filePath, flags, mode);
+    });
+    try {
+      expect((await inspectRecoveryDirectory(dir,[])).candidate).toMatchObject({
+        recoveryId:'unreadable',snapshot:{projectFilePath:null,data:old.data},
+      });
+      await expect(fs.access(path.join(dir,'unreadable.json'))).resolves.toBeUndefined();
+    } finally { open.mockRestore(); }
+  });
+
+  it.each(['disk-newer','disk-older'] as const)('compares only after an earlier same-target writer settles (%s), without re-entering the queue', async initialAge => {
+    const dir = await scratchDir(), target = path.join(dir,'saved.vproj');
+    const old = snapshot('2026-01-02T00:00:00.000Z', 'Recovered project', target);
+    await fs.writeFile(target,old.data);
+    const later = new Date('2026-01-03T00:00:00.000Z');
+    const initialTime = initialAge === 'disk-newer' ? later : new Date('2026-01-01T00:00:00.000Z');
+    await fs.utimes(target,initialTime,initialTime);
+    await writeSnapshot(dir,'queued',old);
+
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const winning = JSON.stringify(createEmptyProject('Different concurrent save'));
+    const writing = enqueueWrite(target, async () => {
+      await held;
+      await fs.writeFile(target,winning);
+      await fs.utimes(target,later,later);
+    });
+    let done = false;
+    const discovering = inspectRecoveryDirectory(dir,[]).then(value => { done = true; return value; });
+    try {
+      // The outer scan may have read the older mtime, but the actual
+      // content comparison must queue behind the writer.
+      await vi.waitFor(() => expect(pendingWriteCount(target)).toBe(2),{timeout:5000});
+      expect(done).toBe(false);
+      release();
+      await writing;
+      expect((await discovering).candidate).toMatchObject({
+        recoveryId:'queued',snapshot:{projectFilePath:null,data:old.data},
+      });
+      expect(await fs.readFile(target,'utf8')).toBe(winning);
+    } finally {
+      release();
+      await Promise.allSettled([writing,discovering]);
+    }
+  });
+
+
+  it.each(['distinct','malformed','invalid-core','identical'] as const)(
+    'offers a newer snapshot as an unsaved copy even when the named file is %s', async kind => {
+      const dir = await scratchDir(), target = path.join(dir,'saved.vproj');
+      const recovered = snapshot('2026-01-04T00:00:00.000Z','Newer recovery',target);
+      const invalid = createEmptyProject('Invalid settings'); invalid.settings.width = 0;
+      const actual = kind === 'malformed' ? '{}' : kind === 'invalid-core' ? JSON.stringify(invalid)
+        : kind === 'distinct' ? JSON.stringify(createEmptyProject('Different saved branch')) : recovered.data;
+      await fs.writeFile(target,actual);
+      const earlier = new Date('2026-01-03T00:00:00.000Z');
+      await fs.utimes(target,earlier,earlier);
+      await writeSnapshot(dir,'newer-recovery',recovered);
+      expect((await inspectRecoveryDirectory(dir,[])).candidate).toMatchObject({
+        recoveryId:'newer-recovery',snapshot:{projectFilePath:null,data:recovered.data},
+      });
+      expect(await fs.readFile(target,'utf8')).toBe(actual);
+      await expect(fs.access(path.join(dir,'newer-recovery.json'))).resolves.toBeUndefined();
+    },
+  );
+
+  it('keeps proved old recovery if another same-target writer queues during the stable proof read', async () => {
+    const dir = await scratchDir(), target = path.join(dir,'saved.vproj');
+    const old = snapshot('2026-01-02T00:00:00.000Z','Redundant before next write',target);
+    await fs.writeFile(target,old.data);
+    const later = new Date('2026-01-03T00:00:00.000Z');
+    await fs.utimes(target,later,later);
+    await writeSnapshot(dir,'proof-held',old);
+    const orphan=path.join(dir,'proof-held.json');
+    const orphanBytes=await fs.readFile(orphan,'utf8');
+
+    let release!: () => void, reached!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const reading = new Promise<void>(resolve => { reached = resolve; });
+    const actualOpen=fs.open;
+    const open=vi.spyOn(fs,'open').mockImplementation(async (filePath,flags,mode) => {
+      const handle=await actualOpen(filePath,flags,mode);
+      if(filePath===target && flags==='r'){
+        const read=handle.read.bind(handle);
+        let first=true;
+        Object.defineProperty(handle,'read',{value:async(...args:unknown[])=>{
+          if(first){first=false;reached();await held;}
+          return Reflect.apply(read,handle,args);
+        }});
+      }
+      return handle;
+    });
+    const discovering=inspectRecoveryDirectory(dir,[]);
+    let writing:Promise<void>|undefined;
+    try {
+      expect(await Promise.race([reading.then(()=>true),discovering.then(()=>false)])).toBe(true);
+      const winning=JSON.stringify(createEmptyProject('Later distinct save'));
+      writing=enqueueWrite(target,async()=>{await fs.writeFile(target,winning);await fs.utimes(target,later,later);});
+      expect(pendingWriteCount(target)).toBe(2);
+      release();
+      await writing;
+      expect((await discovering).candidate).toMatchObject({
+        recoveryId:'proof-held',snapshot:{projectFilePath:null,data:old.data},
+      });
+      expect(await fs.readFile(orphan,'utf8')).toBe(orphanBytes);
+      expect(await fs.readFile(target,'utf8')).toBe(winning);
+    } finally {
+      release();
+      await Promise.allSettled([discovering,writing]);
+      open.mockRestore();
+    }
+  });
+
+  it('keeps the actual redundant unlink inside the target queue until it completes', async () => {
+    const dir=await scratchDir(), target=path.join(dir,'saved.vproj');
+    const old=snapshot('2026-01-02T00:00:00.000Z','Redundant',target);
+    await fs.writeFile(target,old.data);
+    const later=new Date('2026-01-03T00:00:00.000Z');await fs.utimes(target,later,later);
+    await writeSnapshot(dir,'unlink-held',old);
+    const orphan=path.join(dir,'unlink-held.json');
+    let release!:()=>void,reached!:()=>void;
+    const held=new Promise<void>(resolve=>{release=resolve;});
+    const removing=new Promise<void>(resolve=>{reached=resolve;});
+    const actualRm=fs.rm;
+    const rm=vi.spyOn(fs,'rm').mockImplementation(async(filePath,options)=>{
+      if(filePath===orphan){reached();await held;}
+      return actualRm(filePath,options);
+    });
+    const discovering=inspectRecoveryDirectory(dir,[]);
+    let writing:Promise<void>|undefined;
+    try {
+      expect(await Promise.race([removing.then(()=>true),discovering.then(()=>false)])).toBe(true);
+      expect(pendingWriteCount(target)).toBe(1);
+      const winning=JSON.stringify(createEmptyProject('Save requested during unlink'));
+      let completed=false;
+      writing=enqueueWrite(target,async()=>{await fs.writeFile(target,winning);completed=true;});
+      expect(pendingWriteCount(target)).toBe(2);
+      expect(completed).toBe(false);
+      expect(await fs.readFile(target,'utf8')).toBe(old.data);
+      release();
+      expect((await discovering).candidate).toBeNull();
+      await writing;
+      await expect(fs.access(orphan)).rejects.toThrow();
+      expect(await fs.readFile(target,'utf8')).toBe(winning);
+    } finally {
+      release();
+      await Promise.allSettled([discovering,writing]);
+      rm.mockRestore();
+    }
   });
 
   it('keeps recovery when its millisecond timestamp cannot order it against the real file', async () => {
@@ -139,7 +350,9 @@ describe('orphaned recovery discovery', () => {
     await fs.writeFile(projectPath, '{}', 'utf-8');
     await fs.utimes(projectPath, timestamp, timestamp);
     await writeSnapshot(dir, 'equal-millisecond', snapshot(timestamp.toISOString(), 'Later edit', projectPath));
-    expect((await inspectRecoveryDirectory(dir, [])).candidate?.recoveryId).toBe('equal-millisecond');
+    expect((await inspectRecoveryDirectory(dir, [])).candidate).toMatchObject({
+      recoveryId:'equal-millisecond',snapshot:{projectFilePath:null},
+    });
   });
 
   it('never prunes a live session while another window discovers recovery', async () => {

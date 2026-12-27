@@ -11,7 +11,7 @@ import path from 'path';
 import { createEmptyProject } from '../../shared/types/project';
 import { drainWrites } from '../services/project-writer';
 import type * as ProjectWriter from '../services/project-writer';
-import { hasPendingSessionProjectSave } from '../session-project-path';
+import { hasPendingSessionProjectSave, recordSessionProjectPath, sessionPathRevisionOf, sessionDocumentEpochOf } from '../session-project-path';
 import {
   addWindow,
   createSession,
@@ -315,7 +315,7 @@ describe('recovery racing a real explicit save', () => {
     addWindow(next.id, fakeWindow(4));
     const discovery = await inspectRecoveryDirectory(path.join(electronState.userData, 'recovery'), [next.id]);
     expect(discovery.retained).toEqual(expect.arrayContaining([
-      expect.objectContaining({ recoveryId: main.id, snapshot: expect.objectContaining({ data: newerData, racingExplicitSave: true }) }),
+      expect.objectContaining({ recoveryId: main.id, snapshot: expect.objectContaining({ data: newerData, racingExplicitSave: true, projectFilePath: null }) }),
       expect.objectContaining({ recoveryId: separate.id }),
     ]));
     await expect(fs.access(separatePath)).resolves.toBeUndefined();
@@ -349,5 +349,110 @@ describe('recovery racing a real explicit save', () => {
       path.join(electronState.userData, 'recovery'), live.id,
     ), 'utf8'));
     expect(recovered?.racingExplicitSave).toBeUndefined();
+  });
+});
+
+describe('independent sessions saving the same project file', () => {
+  async function ownerSave(session: ReturnType<typeof createSession>, senderId: number, target: string) {
+    const data = session.controller.serialize();
+    const reply = await invoke('project:save', senderId, data, target, {
+      documentEpoch:sessionDocumentEpochOf(session),sessionPathReceipt:sessionPathRevisionOf(session),
+    }) as {success:boolean;sessionPathReceipt:number};
+    expect(reply).toMatchObject({success:true,sessionPathReceipt:expect.any(Number)});
+    expect(await invoke('project:set-session-path',senderId,target,{
+      expectedRevision:reply.sessionPathReceipt,saveReceipt:'confirm',
+    })).toMatchObject({success:true,filePath:target});
+    return data;
+  }
+
+  it.each(['restore','discard'] as const)('preserves an independent older B branch as an unsaved copy until explicit %s', async decision => {
+    const a = createSession(), b = createSession();
+    const aId = nextWindowId++, bId = nextWindowId++;
+    addWindow(a.id,fakeWindow(aId)); addWindow(b.id,fakeWindow(bId));
+    const target = path.join(electronState.userData,'shared.vproj');
+    const initial = createEmptyProject('Shared original');
+    await fs.writeFile(target,JSON.stringify(initial));
+    // Independent sessions hold the same actual path, not two windows
+    // sharing one controller. Prepared open routing is verified separately.
+    a.controller.loadProject(structuredClone(initial));
+    b.controller.loadProject(structuredClone(initial));
+    recordSessionProjectPath(a,target); recordSessionProjectPath(b,target);
+    a.controller.addTrack('video','A saved branch'); b.controller.addTrack('video','B retained branch');
+    const data = b.controller.serialize();
+    expect(await invoke('project:autosave',bId,'Shared original',target,data)).toMatchObject({success:true});
+    const dir = path.join(electronState.userData,'recovery'), orphan = recoveryFileForSession(dir,b.id);
+    const originalRecovery = await fs.readFile(orphan,'utf8');
+    const snapshot = parseRecoverySnapshot(originalRecovery)!;
+    expect(snapshot.racingExplicitSave).toBeUndefined();
+    const saved = await ownerSave(a,aId,target);
+    const later = new Date(Date.parse(snapshot.savedAt)+1000);
+    await fs.utimes(target,later,later);
+    expect(await fs.readFile(target,'utf8')).toBe(saved);
+    expect(saved).toContain('A saved branch'); expect(saved).not.toContain('B retained branch');
+    expect(await invoke('project:recovery-check',aId)).toEqual({hasRecovery:false});
+    expect(await invoke('project:recovery-clear',aId,b.id)).toMatchObject({success:false});
+    expect(await fs.readFile(orphan,'utf8')).toBe(originalRecovery);
+
+    // Simulate a crash/restart: neither original session remains live.
+    resetSessions();
+    const next = createSession(), nextId = nextWindowId++;
+    addWindow(next.id,fakeWindow(nextId));
+    type Found = {hasRecovery:true;recoveryId:string;snapshot:{projectFilePath:string|null;projectName:string;savedAt:string;data:string}};
+    const result = await invoke('project:recovery-check',nextId) as Found;
+    expect(result).toMatchObject({
+      hasRecovery:true,recoveryId:b.id,
+      snapshot:{projectFilePath:null,projectName:'Shared original (recovery copy)',data},
+    });
+    expect(await fs.readFile(orphan,'utf8')).toBe(originalRecovery);
+    expect(await fs.readFile(target,'utf8')).toBe(saved);
+    if(decision==='restore'){
+      // Actual renderer restoration: replacement autosave has null path,
+      // and the older orphan is removed only after that acknowledged write.
+      vi.stubGlobal('window',{palmier:{project:{
+        autosave:(...args:unknown[])=>invoke('project:autosave',nextId,...args),
+        recoveryClear:(id?:string)=>invoke('project:recovery-clear',nextId,id),
+      }}});
+      try {
+        const {restoreRecoverySnapshot}=await import('../../renderer/hooks/useRecovery');
+        const {useProjectStore}=await import('../../renderer/store/project');
+        const {useTimelineStore}=await import('../../renderer/store/timeline');
+        expect(await restoreRecoverySnapshot(result)).toBe('restored');
+        expect(useProjectStore.getState()).toMatchObject({filePath:null,hasUnsavedChanges:true,isLoaded:true});
+        expect(useTimelineStore.getState().controller.getProject().timeline.tracks.some(t=>t.name==='B retained branch')).toBe(true);
+        const replacement=parseRecoverySnapshot(await fs.readFile(recoveryFileForSession(dir,next.id),'utf8'))!;
+        expect(replacement.projectFilePath).toBeNull(); expect(replacement.data).toContain('B retained branch');
+      } finally { vi.unstubAllGlobals(); }
+    }else{
+      expect(await invoke('project:recovery-clear',nextId,b.id)).toMatchObject({success:true});
+    }
+    await expect(fs.access(orphan)).rejects.toThrow();
+    expect(await fs.readFile(target,'utf8')).toBe(saved);
+  });
+
+  it.each(['clear','crash-before-clear'] as const)('does not leave redundant same-session saved recovery (%s)', async mode => {
+    const session=createSession(), senderId=nextWindowId++;
+    addWindow(session.id,fakeWindow(senderId));
+    const target=path.join(electronState.userData,'same.vproj');
+    session.controller.loadProject(createEmptyProject('Own saved document'));
+    recordSessionProjectPath(session,target);
+    session.controller.addTrack('video','Own saved edit');
+    const data=session.controller.serialize();
+    await fs.writeFile(target,JSON.stringify(createEmptyProject('Prior')));
+    expect(await invoke('project:autosave',senderId,'Own saved document',target,data)).toMatchObject({success:true});
+    const orphan=recoveryFileForSession(path.join(electronState.userData,'recovery'),session.id);
+    const snapshot=parseRecoverySnapshot(await fs.readFile(orphan,'utf8'))!;
+    expect(await ownerSave(session,senderId,target)).toBe(data);
+    const later=new Date(Date.parse(snapshot.savedAt)+1000);await fs.utimes(target,later,later);
+    if(mode==='clear'){
+      expect(await invoke('project:recovery-clear',senderId,undefined,data,target)).toMatchObject({success:true});
+      await expect(fs.access(orphan)).rejects.toThrow();
+    }else{
+      // The exact saved data exists before the automatic clear was delivered.
+      await expect(fs.access(orphan)).resolves.toBeUndefined();
+    }
+    resetSessions();const next=createSession(), nextId=nextWindowId++;addWindow(next.id,fakeWindow(nextId));
+    expect(await invoke('project:recovery-check',nextId)).toEqual({hasRecovery:false});
+    await expect(fs.access(orphan)).rejects.toThrow();
+    expect(await fs.readFile(target,'utf8')).toBe(data);
   });
 });
