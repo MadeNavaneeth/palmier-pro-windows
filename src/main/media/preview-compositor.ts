@@ -12,6 +12,7 @@
 
 import { BrowserWindow, ipcMain } from 'electron';
 import { getFrameDecoder, type DecodeRequest } from './frame-decoder';
+import { createSlipSourceFrameHandler } from './slip-preview-frames';
 import { blendModeToIndex } from '../../shared/types/blend-mode';
 import { effectiveAnimatedOpacity } from '../../shared/editor/fade';
 import { wipeParamsFor, wipeParamsForRaster, slideOffsetFor } from '../../shared/editor/transition';
@@ -822,6 +823,8 @@ export interface PreviewRequestContext {
 export function registerPreviewHandlers(
   resolve: (sender: SessionSender) => PreviewRequestContext | null,
 ): void {
+  const slipSourceFrames = createSlipSourceFrameHandler(resolve);
+  ipcMain.handle('preview:slip-source-frames', (event, raw: unknown) => slipSourceFrames(event.sender, raw));
   ipcMain.handle('preview:composite-frame', async (event, frameIndex: number, titles?: TitleRasterInput[]) => {
     const ctx = resolve(event.sender);
     if (!ctx) return;

@@ -10,6 +10,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { SilenceConfig } from '../shared/audio/silence-detector';
 import type { MarkerSettings } from '../shared/editor/marker-settings';
 import type { FcpxmlExportResult } from '../shared/fcpxml/exporter';
+import type { SlipSourceFrameRequest, SlipSourceFrameResult } from '../shared/media/slip-preview-ipc';
 
 // ─── Type-safe API exposed to the renderer as `window.palmier` ───────────────
 
@@ -280,6 +281,8 @@ const api = {
     ) => ipcRenderer.invoke('preview:composite-frame', frameIndex, titles),
     prefetch: (frames: number[]) =>
       ipcRenderer.invoke('preview:prefetch', frames),
+    slipSourceFrames: (request: SlipSourceFrameRequest): Promise<SlipSourceFrameResult> =>
+      ipcRenderer.invoke('preview:slip-source-frames', request),
     /**
      * Bounded RGBA thumbnail of the composited frame (upstream #552 marker
      * index). Raw pixels, already downscaled in main. `titles` carries the

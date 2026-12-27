@@ -29,6 +29,7 @@ export type DragMode = 'none' | 'move' | 'trim-left' | 'trim-right' | 'slip' | '
 export type TimelineToolMode = 'pointer' | 'trim';
 
 interface SlipGesture {
+  gestureId: symbol;
   scopeId: string | null;
   historyEpoch: number;
   clips: readonly Clip[];
@@ -1501,6 +1502,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
           drag: {
             mode, clipId, startX, startFrame, singleHalf, lastX: startX,
             slip: {
+              gestureId: Symbol('slip'),
               scopeId: controller.getActiveTimelineId(),
               historyEpoch: controller.getHistoryEpoch(),
               clips: controller.getClips(),
