@@ -81,7 +81,7 @@ export function Preview() {
     const manager = getAudioPreviewManager();
     const engineRef = engine.current;
     const unsubscribe = engineRef.addTickListener((playhead) => {
-      manager.sync(playhead, true);
+      manager.sync(playhead, engineRef.isPlaying());
     });
     return () => {
       unsubscribe();

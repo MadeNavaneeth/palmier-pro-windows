@@ -9,6 +9,7 @@
  */
 
 import type { Clip, Frame, MediaAsset } from '../types/project';
+import { effectiveSpeed, sourceSecondsForTimelineFrame } from '../media/source-time';
 import { clampPan } from './pan';
 import { resolveClipVolumeLinear } from './volume-keyframes';
 import { eqOf, type ClipEq } from './eq';
@@ -31,6 +32,8 @@ export interface AudioPlaybackEntry {
   path: string;
   /** Where in the source the element's currentTime belongs, seconds. */
   sourceTimeSec: number;
+  /** Source playback speed for the currently supported unit forward transport. */
+  sourcePlaybackRate: number;
   /**
    * Linear gain. [0,1] from the static field; a positive-dB volumeDb
    * keyframe can resolve above 1 (#535/#539-#541) — callers must apply
@@ -49,11 +52,11 @@ export interface AudioPlaybackEntry {
 }
 
 /**
- * Reverse playback and shuttle rates are silent, matching NLE convention
- * (upstream mutes audio whenever |rate| != 1 as well).
+ * Windows currently plays audio only during normal forward transport.
+ * Other transport rates remain silent until their playback is supported.
  */
 export function computeAudioPlan(input: AudioPlanInput): AudioPlaybackEntry[] {
-  if (Math.abs(input.playbackRate) !== 1) return [];
+  if (input.playbackRate !== 1) return [];
 
   const anySoloed = input.tracks.some((t) => t.soloed);
   const trackById = new Map(input.tracks.map((t) => [t.id, t]));
@@ -75,12 +78,10 @@ export function computeAudioPlan(input: AudioPlanInput): AudioPlaybackEntry[] {
     if (!path) continue;
     if (offline?.has(path)) continue;
 
-    const sourceTimeSec =
-      clip.inPoint / input.fps + (input.playhead - clip.startFrame) / input.fps;
-
     entries.push({
       path,
-      sourceTimeSec,
+      sourceTimeSec: sourceSecondsForTimelineFrame(clip, input.playhead, input.fps),
+      sourcePlaybackRate: effectiveSpeed(clip.speed),
       // An active volumeDb track (#535/#539-#541) is authoritative over the
       // static linear field. A positive-dB boost keyframe resolves above 1 —
       // deliberately not re-clamped here; the consumer (audio-preview.ts)

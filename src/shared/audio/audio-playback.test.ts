@@ -31,10 +31,24 @@ describe('computeAudioPlan (preview audio)', () => {
     // inPoint 30f (1s) + 1s into the clip = 2s of source.
     expect(entries).toEqual([
       {
-        path: 'C:/m/a.mp3', sourceTimeSec: 2, volume: 1, pan: 0, eq: null,
+        path: 'C:/m/a.mp3', sourceTimeSec: 2, sourcePlaybackRate: 1, volume: 1, pan: 0, eq: null,
         compressor: null, noiseReduction: null,
       },
     ]);
+  });
+
+  it.each([[2, 3], [0.5, 1.5], [1, 2], [0, 2], [Number.NaN, 2]])(
+    'maps clip speed %s to the source clock',
+    (speed, expected) => {
+      const [entry] = computeAudioPlan({
+        ...base, clips: [clip({ inPoint: 30, outPoint: 150, speed })], playhead: 330,
+      });
+      expect(entry?.sourceTimeSec).toBe(expected);
+      expect(entry?.sourcePlaybackRate).toBe(Number.isFinite(speed) && speed > 0 ? speed : 1);
+    },
+  );
+  it.each([-1, -2, 0.5, 2])('is silent at unsupported transport rate %s', (playbackRate) => {
+    expect(computeAudioPlan({ ...base, clips: [clip()], playhead: 330, playbackRate })).toEqual([]);
   });
 
   it('carries noise reduction when set (#165), null when off or hostile', () => {
