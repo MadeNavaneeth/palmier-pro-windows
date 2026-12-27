@@ -37,8 +37,9 @@ export function bucketPeaks(envelope: readonly number[], buckets: number): numbe
  *
  * `startRatio`/`endRatio` are the clip's In/Out as a fraction of source
  * length ([0,1], end > start); the returned array always has exactly
- * `buckets` entries, resampled when the window is narrower than the target
- * resolution so narrow clips still render their shape.
+ * `buckets` entries. When bars cover one or more source buckets, use the
+ * largest magnitude in that time range so zooming out cannot erase a peak.
+ * Narrower windows still use linear resampling to render their shape.
  */
 export function slicePeaks(
   peaks: readonly number[],
@@ -51,14 +52,43 @@ export function slicePeaks(
   const count = Math.max(1, Math.floor(buckets));
   if (peaks.length === 0) return new Array(count).fill(0);
 
+  const magnitude = (value: number): number =>
+    Number.isFinite(value) ? Math.min(1, Math.abs(value)) : 0;
+  // The cached values represent time buckets, not point samples. Work in
+  // bucket coordinates and round only floating-point noise at integer edges
+  // (e.g. 23 / 43 * 43). A trim Out exactly on an edge excludes the next
+  // source bucket. A partially overlapping bucket is included, since its
+  // cached maximum has no more precise timestamp.
+  const snapEdge = (position: number): number => {
+    const nearest = Math.round(position);
+    return Math.abs(position - nearest) <= Number.EPSILON * peaks.length * 4
+      ? nearest : position;
+  };
+  const start = snapEdge(clampedStart * peaks.length);
+  const end = snapEdge(clampedEnd * peaks.length);
+  const span = end - start;
   const out: number[] = [];
+  if (snapEdge(span) >= count || (count === 1 && span > 0)) {
+    for (let b = 0; b < count; b += 1) {
+      const first = Math.floor(snapEdge(start + (b * span) / count));
+      const last = Math.min(peaks.length, Math.ceil(snapEdge(start + ((b + 1) * span) / count)));
+      let peak = 0;
+      for (let i = first; i < last; i += 1) {
+        peak = Math.max(peak, magnitude(peaks[i]));
+      }
+      out.push(peak);
+    }
+    return out;
+  }
+
+  // At finer resolutions preserve the existing interpolated shape.
   for (let b = 0; b < count; b += 1) {
     const t = count === 1 ? 0 : b / (count - 1);
     const pos = (clampedStart + t * (clampedEnd - clampedStart)) * (peaks.length - 1);
     const lo = Math.floor(pos);
     const hi = Math.min(peaks.length - 1, lo + 1);
     const frac = pos - lo;
-    out.push(peaks[lo] * (1 - frac) + peaks[hi] * frac);
+    out.push(magnitude(peaks[lo]) * (1 - frac) + magnitude(peaks[hi]) * frac);
   }
   return out;
 }
