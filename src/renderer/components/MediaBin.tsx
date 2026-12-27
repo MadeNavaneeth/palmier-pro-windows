@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownUp,
   AudioLines,
@@ -34,6 +34,14 @@ import {
 } from '../../shared/media/folders';
 import { selectionModeFromModifiers } from '../../shared/media-panel/selection';
 import type { MediaAsset, MediaFolder } from '../../shared/types/project';
+import type { EditorController } from '../../shared/editor/controller';
+import { isMediaCompatibleWithTrack } from '../../shared/editor/placement';
+import { assetDurationSeconds } from '../../shared/media/source-time';
+import {
+  sourcePlacementDocumentKey,
+  sourcePlacementIdentity,
+  resolveSourcePlacementWindow,
+} from '../lib/source-placement';
 import { formatImportErrors } from '../../shared/media/import-summary';
 import { formatDuration } from '../../shared/utils/time';
 import { ASSET_DND_MIME, getDroppedFilePath, setDraggingAsset } from '../lib/dnd';
@@ -918,43 +926,103 @@ function MediaGrid({ items, fps }: { items: MediaAsset[]; fps: number }) {
  * land it on a compatible track via insert/overwrite/append. The timeline
  * playhead is the default landing frame.
  */
+interface SourcePlacementDraft {
+  controller: EditorController;
+  sourceKey: string | null;
+  inSec: string;
+  outSec: string;
+}
+
+function emptySourcePlacementDraft(controller: EditorController, sourceKey: string | null): SourcePlacementDraft {
+  return { controller, sourceKey, inSec: '0', outSec: '' };
+}
+
 export function SourcePlaceStrip() {
   const t = useTranslation();
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
+  const activeTimelineId = useTimelineStore((s) => s.activeTimelineId);
   const selectedIds = useMediaPanelStore((s) => s.selection.selectedIds);
   const fps = project.settings.fps;
-
+  const epoch = controller.getHistoryEpoch();
+  const documentKey = sourcePlacementDocumentKey(project, epoch);
   const asset =
     selectedIds.length === 1
       ? project.media.find((m) => m.id === selectedIds[0])
       : undefined;
   const placeable = asset !== undefined && (asset.type === 'video' || asset.type === 'audio');
-  const compatibleTracks = project.timeline.tracks.filter((t) =>
-    asset ? (t.type === 'audio' ? asset.type === 'audio' : t.type === 'video') : false,
-  );
+  const sourceKey = sourcePlacementIdentity(project, asset, epoch);
 
-  const [inSec, setInSec] = useState('0');
-  const [outSec, setOutSec] = useState('');
+  // The target picker follows the actually open scope; never substitute
+  // root tracks when a nested scope disappeared.
+  const scope = activeTimelineId === null ? project.timeline : project.timelines?.[activeTimelineId];
+  const compatibleTracks = scope?.tracks.filter((track) =>
+    asset !== undefined && !track.locked && isMediaCompatibleWithTrack(asset.type, track.type),
+  ) ?? [];
+
+  const [draft, setDraft] = useState(() => emptySourcePlacementDraft(controller, sourceKey));
   const [mode, setMode] = useState<'overwrite' | 'insert' | 'append'>('overwrite');
-  const [trackId, setTrackId] = useState('');
-  const activeTrackId = trackId || compatibleTracks[0]?.id || '';
-  const maxSeconds = asset && asset.duration > 0 ? asset.duration / fps : Infinity;
+  const [target, setTarget] = useState({
+    controller, documentKey, scopeId: activeTimelineId, trackId: '',
+  });
+  const committedIntent = useRef<{
+    controller: EditorController; sourceKey: string | null; scopeId: string | null;
+    trackId: string; inSec: string; outSec: string; mode: typeof mode;
+  } | null>(null);
+  const sameSource = draft.controller === controller && draft.sourceKey === sourceKey;
+  // Derive safe values in the FIRST render of the new source, not one
+  // effect later. A different asset must never inherit the previous marks.
+  const inSec = sameSource ? draft.inSec : '0';
+  const outSec = sameSource ? draft.outSec : '';
+  useEffect(() => {
+    setDraft((current) => current.controller === controller && current.sourceKey === sourceKey
+      ? current : emptySourcePlacementDraft(controller, sourceKey));
+  }, [controller, sourceKey]);
+
+  const setMark = useCallback((field: 'inSec' | 'outSec', value: string) => {
+    if (committedIntent.current?.controller !== controller
+      || committedIntent.current.sourceKey !== sourceKey) return;
+    setDraft((current) => ({
+      ...(current.controller === controller && current.sourceKey === sourceKey
+        ? current : emptySourcePlacementDraft(controller, sourceKey)),
+      [field]: value,
+    }));
+  }, [controller, sourceKey]);
+
+  const chosenTrackId = target.controller === controller
+    && target.documentKey === documentKey && target.scopeId === activeTimelineId
+    ? target.trackId : '';
+  const activeTrackId = compatibleTracks.some((track) => track.id === chosenTrackId)
+    ? chosenTrackId : compatibleTracks[0]?.id ?? '';
+  const maxSeconds = asset ? assetDurationSeconds(asset, fps) : 0;
   const videoRef = useRef<HTMLVideoElement>(null);
+  // A previously rendered button callback cannot submit marks, target or
+  // placement mode that the user has since changed on the same source.
+  useLayoutEffect(() => {
+    committedIntent.current = {
+      controller, sourceKey, scopeId: activeTimelineId, trackId: activeTrackId, inSec, outSec, mode,
+    };
+    return () => { committedIntent.current = null; };
+  }, [controller, sourceKey, activeTimelineId, activeTrackId, inSec, outSec, mode]);
 
-  // Source-monitor In/Out: capture the <video> element's current playhead.
+  // Release the old source's native transport when its identity changes.
+  useEffect(() => {
+    const video = videoRef.current;
+    return () => { video?.pause(); };
+  }, [controller, sourceKey]);
+
+  // Capture the exact native source time; do not invent a later Out when
+  // the playhead is before In. Invalid ranges are refused at placement.
   const setInFromVideo = useCallback(() => {
-    if (videoRef.current) setInSec(videoRef.current.currentTime.toFixed(2));
-  }, []);
+    const time = videoRef.current?.currentTime;
+    if (time !== undefined && Number.isFinite(time)) setMark('inSec', time.toFixed(3));
+  }, [setMark]);
   const setOutFromVideo = useCallback(() => {
-    if (!videoRef.current) return;
-    let t = videoRef.current.currentTime;
-    if (inSec !== '' && Number.isFinite(Number(inSec)) && t <= Number(inSec)) {
-      t = Math.min(maxSeconds, Number(inSec) + 0.1);
-    }
-    setOutSec(t.toFixed(2));
-  }, [inSec, maxSeconds]);
+    const time = videoRef.current?.currentTime;
+    if (time !== undefined && Number.isFinite(time)) setMark('outSec', time.toFixed(3));
+  }, [setMark]);
 
+  // All hooks remain unconditional (including empty or image selection).
   if (!placeable) return null;
 
   function fileUrl(p: string): string {
@@ -962,27 +1030,56 @@ export function SourcePlaceStrip() {
   }
 
   function handlePlace() {
-    if (!asset || !activeTrackId) return;
-    const s = parseFloat(inSec);
-    const e = parseFloat(outSec);
-    const hasWindow =
-      Number.isFinite(s) && Number.isFinite(e) && s >= 0 && e > s && s < maxSeconds;
-    const clampedEnd = hasWindow && Number.isFinite(maxSeconds) ? Math.min(e, maxSeconds) : e;
-
-    const placed = controller.placeClipWithMode({
-      assetId: asset.id,
-      trackId: activeTrackId,
-      mode,
-      ...(mode !== 'append'
-        ? { startFrame: useTimelineStore.getState().getPlayhead() }
-        : {}),
-      ...(hasWindow ? { source: [s, clampedEnd] as [number, number] } : {}),
-    });
-    if (placed) {
-      useTimelineStore.setState({ selectedClipIds: new Set(placed.clipIds) });
-      useMediaPanelStore.getState().setNotice(null);
-    } else {
-      useMediaPanelStore.getState().setNotice(t('Cannot place on that track (locked or incompatible).'));
+    if (!asset || !sourceKey) return;
+    const notice = useMediaPanelStore.getState().setNotice;
+    const current = committedIntent.current;
+    if (!current || current.controller !== controller || current.sourceKey !== sourceKey
+      || current.scopeId !== activeTimelineId || current.trackId !== activeTrackId
+      || current.inSec !== inSec || current.outSec !== outSec || current.mode !== mode) {
+      notice(t('The source or placement settings changed. Review the marks and target.'));
+      return;
+    }
+    const liveController = useTimelineStore.getState().controller;
+    const liveProject = liveController.getProject();
+    const liveIds = useMediaPanelStore.getState().selection.selectedIds;
+    const liveAsset = liveIds.length === 1
+      ? liveProject.media.find((candidate) => candidate.id === liveIds[0]) : undefined;
+    // A click from an older render cannot place another source, a relinked
+    // source, or the same source into a newly opened timeline.
+    if (liveController !== controller || liveController.getActiveTimelineId() !== activeTimelineId
+      || !liveAsset || sourcePlacementIdentity(liveProject, liveAsset, liveController.getHistoryEpoch()) !== sourceKey) {
+      notice(t('The source or timeline changed. Select the media again.'));
+      return;
+    }
+    const liveScope = activeTimelineId === null ? liveProject.timeline : liveProject.timelines?.[activeTimelineId];
+    const liveTrack = liveScope?.tracks.find((track) => track.id === activeTrackId);
+    if (!liveTrack || liveTrack.locked || !isMediaCompatibleWithTrack(liveAsset.type, liveTrack.type)) {
+      notice(t('Cannot place on that track (locked or incompatible).'));
+      return;
+    }
+    const range = resolveSourcePlacementWindow(liveAsset, liveProject.settings.fps, inSec, outSec);
+    if (!range.ok) {
+      notice(t(range.reason === 'unknown-duration'
+        ? 'Source marks require a known media duration.'
+        : 'Set a valid source In and Out spanning at least one frame.'));
+      return;
+    }
+    try {
+      const placed = liveController.placeClipWithMode({
+        assetId: liveAsset.id,
+        trackId: liveTrack.id,
+        mode,
+        ...(mode !== 'append' ? { startFrame: liveController.getPlayhead() } : {}),
+        ...(range.source ? { source: range.source } : {}),
+      });
+      if (placed) {
+        useTimelineStore.setState({ selectedClipIds: new Set(placed.clipIds) });
+        notice(null);
+      } else {
+        notice(t('Cannot place on that track (locked or incompatible).'));
+      }
+    } catch (err) {
+      notice(err instanceof Error ? err.message : t('Cannot place on that track (locked or incompatible).'));
     }
   }
 
@@ -997,6 +1094,7 @@ export function SourcePlaceStrip() {
       {asset?.type === 'video' && (
         <div className="flex flex-col gap-1" data-source-monitor>
           <video
+            key={sourceKey}
             ref={videoRef}
             src={fileUrl(asset.path)}
             controls
@@ -1029,14 +1127,14 @@ export function SourcePlaceStrip() {
       </span>
       <label className="flex items-center gap-1 text-[9px] text-text-secondary">
         {t('In')}
-        <input value={inSec} onChange={(e) => setInSec(e.target.value)} className={inputCls} inputMode="decimal" />
+        <input value={inSec} onChange={(e) => setMark('inSec', e.target.value)} className={inputCls} inputMode="decimal" />
       </label>
       <label className="flex items-center gap-1 text-[9px] text-text-secondary">
         {t('Out')}
         <input
           value={outSec}
-          onChange={(e) => setOutSec(e.target.value)}
-          placeholder={Number.isFinite(maxSeconds) ? maxSeconds.toFixed(2) : '—'}
+          onChange={(e) => setMark('outSec', e.target.value)}
+          placeholder={maxSeconds > 0 ? maxSeconds.toFixed(2) : '—'}
           className={inputCls}
           inputMode="decimal"
         />
@@ -1053,7 +1151,8 @@ export function SourcePlaceStrip() {
       </select>
       <select
         value={activeTrackId}
-        onChange={(e) => setTrackId(e.target.value)}
+        disabled={compatibleTracks.length === 0}
+        onChange={(e) => setTarget({ controller, documentKey, scopeId: activeTimelineId, trackId: e.target.value })}
         className="max-w-28 rounded border border-white/15 bg-surface-0 px-1 py-0.5 text-[9px] text-text-primary outline-none"
         aria-label={t('Target track')}
       >
@@ -1064,11 +1163,15 @@ export function SourcePlaceStrip() {
       <button
         type="button"
         onClick={handlePlace}
-        className="ml-auto rounded border border-accent/50 px-2 py-0.5 text-[9px] font-medium text-text-primary hover:bg-accent/10"
+        disabled={!activeTrackId}
+        className="ml-auto rounded border border-accent/50 px-2 py-0.5 text-[9px] font-medium text-text-primary hover:bg-accent/10 disabled:cursor-not-allowed disabled:opacity-50"
       >
         {t('Place at playhead')}
       </button>
       </div>
+      {compatibleTracks.length === 0 && (
+        <p role="status" className="text-[9px] text-text-muted">{t('No compatible unlocked target track.')}</p>
+      )}
     </div>
   );
 }
