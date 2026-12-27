@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -26,10 +26,22 @@ import { GUIDE_KINDS, GUIDE_LABELS, type GuideKind } from '../../shared/preview/
 import { listGridLayoutPresets, type GridLayoutPreset } from '../../shared/editor/grid-layout';
 import { timelineExtent } from '../../shared/editor/edit-points';
 import { useTranslation } from '../lib/localization';
+import { PreviewTabBar, SourceVideoPreview, previewPanelId } from './preview/SourceVideoPreview';
+import {
+  activeSourcePreviewTab, reconcileLiveSourcePreview, reconcileSourcePreview,
+  sourceVideoAsset, useSourcePreviewStore,
+} from '../lib/source-preview';
 
 export { PLAYBACK_RATE_PRESETS } from '../../shared/editor/playback-rate';
 
 export function Preview() {
+  const project = useTimelineStore((state) => state.project);
+  const controller = useTimelineStore((state) => state.controller);
+  const tabState = useSourcePreviewStore();
+  const tabView = reconcileSourcePreview(tabState, controller, project, controller.getHistoryEpoch());
+  const sourceTab = activeSourcePreviewTab(tabView);
+  const sourceAsset = sourceTab ? sourceVideoAsset(project, sourceTab.assetId) : undefined;
+  const sourceActive = sourceTab !== undefined && sourceAsset !== undefined;
   const isPlaying = useTimelineStore((state) => state.isPlaying);
   const playhead = useTimelineStore((state) => state.project.timeline.playheadFrame);
   const projectUpdatedAt = useTimelineStore((state) => state.project.updatedAt);
@@ -68,6 +80,19 @@ export function Preview() {
   const t = useTranslation();
   const engine = useRef(getPlaybackEngine());
 
+  useLayoutEffect(() => {
+    if (tabView !== tabState) reconcileLiveSourcePreview();
+  }, [tabView, tabState]);
+
+  useLayoutEffect(() => {
+    if (!sourceActive) return;
+    // Stop the root clock and audio before a source can play. No cursor seek
+    // or authored command occurs on entering a source tab.
+    engine.current.stop();
+    getAudioPreviewManager().stopAll();
+    if (useTimelineStore.getState().isPlaying) useTimelineStore.setState({ isPlaying: false });
+  }, [sourceActive, isPlaying]);
+
   // Preview always renders the whole project from the root (delivery is
   // deterministic regardless of which nest is open for editing), so the
   // transport drives the ROOT playhead explicitly — lane clicks use the
@@ -81,7 +106,9 @@ export function Preview() {
     const manager = getAudioPreviewManager();
     const engineRef = engine.current;
     const unsubscribe = engineRef.addTickListener((playhead) => {
-      manager.sync(playhead, true);
+      // seek() also notifies tick listeners. Returning to Timeline while
+      // paused must refresh pixels without starting its audio transport.
+      manager.sync(playhead, useTimelineStore.getState().isPlaying);
     });
     return () => {
       unsubscribe();
@@ -111,13 +138,13 @@ export function Preview() {
   }, [isPlaying]);
 
   useEffect(() => {
-    if (isPlaying) engine.current.start();
+    if (isPlaying && !sourceActive) engine.current.start();
     else engine.current.stop();
-  }, [isPlaying]);
+  }, [isPlaying, sourceActive]);
 
   useEffect(() => {
-    if (!isPlaying) engine.current.seek(playhead);
-  }, [playhead, isPlaying, projectUpdatedAt]);
+    if (!isPlaying && !sourceActive) engine.current.seek(playhead);
+  }, [playhead, isPlaying, projectUpdatedAt, sourceActive]);
 
   useEffect(() => () => engine.current.dispose(), []);
 
@@ -140,12 +167,18 @@ export function Preview() {
 
   return (
     <section data-tour-anchor="preview" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface-1">
-      <div className="panel-header flex items-center px-2">
-        <div className="flex h-full items-center border-b border-white/80 px-2 text-[10px] font-medium text-text-primary">
-          Timeline
-        </div>
-      </div>
-
+      <PreviewTabBar state={tabView} project={project} />
+      {sourceTab && sourceAsset && (
+        <SourceVideoPreview key={sourceTab.serial} controller={controller} tab={sourceTab} asset={sourceAsset} />
+      )}
+      {tabView.tabs.filter((tab) => tab.serial !== tabView.activeSerial).map((tab) => (
+        <div key={tab.serial} id={previewPanelId(tab.serial)} role="tabpanel"
+          aria-labelledby={'preview-tab-source-' + tab.serial} hidden />
+      ))}
+      {/* Keep the real timeline renderer and subscription lifecycle mounted.
+          Source tabs hide its controls, not the editor or its history. */}
+      <div id={previewPanelId(null)} role="tabpanel" aria-labelledby="preview-tab-timeline"
+        hidden={sourceActive} className={sourceActive ? 'hidden' : 'flex min-h-0 min-w-0 flex-1 flex-col'}>
       <PreviewCanvas
         width={width}
         height={height}
@@ -259,6 +292,7 @@ export function Preview() {
             {t('Fit')}
           </div>
         </div>
+      </div>
       </div>
     </section>
   );

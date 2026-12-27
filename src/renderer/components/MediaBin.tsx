@@ -42,6 +42,10 @@ import {
   sourcePlacementIdentity,
   resolveSourcePlacementWindow,
 } from '../lib/source-placement';
+import {
+  activeSourcePreviewTab, openLiveSourcePreview, readLiveSourcePreviewTime,
+  reconcileSourcePreview, sourcePreviewFileUrl, useSourcePreviewStore,
+} from '../lib/source-preview';
 import { formatImportErrors } from '../../shared/media/import-summary';
 import { formatDuration } from '../../shared/utils/time';
 import { ASSET_DND_MIME, getDroppedFilePath, setDraggingAsset } from '../lib/dnd';
@@ -145,7 +149,10 @@ export function formatImportSummary(
   return t('Imported: {parts}.', { parts: parts.join(', ') });
 }
 
-export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {}) {
+export function MediaBin({
+  panelVisible = true,
+  centralPreviewAvailable = false,
+}: { panelVisible?: boolean; centralPreviewAvailable?: boolean } = {}) {
   const t = useTranslation();
   const project = useTimelineStore((state) => state.project);
   const controller = useTimelineStore((state) => state.controller);
@@ -429,7 +436,7 @@ export function MediaBin({ panelVisible = true }: { panelVisible?: boolean } = {
           <FolderLayer activeFolderId={activeFolderId} onSelect={setSelectedFolderId} />
 
           {/* Three-point placement strip for the single selected asset */}
-          <SourcePlaceStrip />
+          <SourcePlaceStrip centralPreviewAvailable={centralPreviewAvailable} />
 
           <div className="min-h-0 flex-1 overflow-y-auto p-2">
             {offlineAssets.length > 0 && (
@@ -937,7 +944,7 @@ function emptySourcePlacementDraft(controller: EditorController, sourceKey: stri
   return { controller, sourceKey, inSec: '0', outSec: '' };
 }
 
-export function SourcePlaceStrip() {
+export function SourcePlaceStrip({ centralPreviewAvailable = false }: { centralPreviewAvailable?: boolean } = {}) {
   const t = useTranslation();
   const project = useTimelineStore((s) => s.project);
   const controller = useTimelineStore((s) => s.controller);
@@ -952,6 +959,13 @@ export function SourcePlaceStrip() {
       : undefined;
   const placeable = asset !== undefined && (asset.type === 'video' || asset.type === 'audio');
   const sourceKey = sourcePlacementIdentity(project, asset, epoch);
+  const sourcePreview = useSourcePreviewStore();
+  // Detached MediaBin windows have no central Preview or source-tab owner.
+  // Their inline player remains usable regardless of window-local tab state.
+  const centralSourceKey = centralPreviewAvailable ? activeSourcePreviewTab(
+    reconcileSourcePreview(sourcePreview, controller, project, epoch),
+  )?.sourceKey ?? null : null;
+  const rootPlaying = useTimelineStore((state) => state.isPlaying);
 
   // The target picker follows the actually open scope; never substitute
   // root tracks when a nested scope disappeared.
@@ -1006,28 +1020,32 @@ export function SourcePlaceStrip() {
   }, [controller, sourceKey, activeTimelineId, activeTrackId, inSec, outSec, mode]);
 
   // Release the old source's native transport when its identity changes.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const video = videoRef.current;
     return () => { video?.pause(); };
-  }, [controller, sourceKey]);
+  }, [controller, sourceKey, centralSourceKey]);
+  useEffect(() => {
+    if (rootPlaying) videoRef.current?.pause();
+  }, [rootPlaying]);
 
-  // Capture the exact native source time; do not invent a later Out when
-  // the playhead is before In. Invalid ranges are refused at placement.
+  // Central and inline viewers share mark capture without sharing a loose
+  // playhead value. Only the exact matching, still-live source may mark.
+  const sourceSeconds = useCallback(() => {
+    if (!sourceKey) return undefined;
+    if (centralSourceKey !== null) return readLiveSourcePreviewTime(controller, sourceKey);
+    return videoRef.current?.currentTime;
+  }, [controller, sourceKey, centralSourceKey]);
   const setInFromVideo = useCallback(() => {
-    const time = videoRef.current?.currentTime;
+    const time = sourceSeconds();
     if (time !== undefined && Number.isFinite(time)) setMark('inSec', time.toFixed(3));
-  }, [setMark]);
+  }, [setMark, sourceSeconds]);
   const setOutFromVideo = useCallback(() => {
-    const time = videoRef.current?.currentTime;
+    const time = sourceSeconds();
     if (time !== undefined && Number.isFinite(time)) setMark('outSec', time.toFixed(3));
-  }, [setMark]);
+  }, [setMark, sourceSeconds]);
 
   // All hooks remain unconditional (including empty or image selection).
   if (!placeable) return null;
-
-  function fileUrl(p: string): string {
-    return encodeURI(`file:///${p.replace(/\\/g, '/')}`).replace(/#/g, '%23');
-  }
 
   function handlePlace() {
     if (!asset || !sourceKey) return;
@@ -1093,27 +1111,46 @@ export function SourcePlaceStrip() {
       {/* Source monitor (video assets): native playback + In/Out capture */}
       {asset?.type === 'video' && (
         <div className="flex flex-col gap-1" data-source-monitor>
-          <video
-            key={sourceKey}
-            ref={videoRef}
-            src={fileUrl(asset.path)}
-            controls
-            className="w-full rounded bg-black"
-            style={{ maxHeight: 200 }}
-          />
-          <div className="flex items-center gap-1.5">
+          {/* The inline monitor is the fallback only when Timeline is active.
+              Never mount two native source players for the same window. */}
+          {centralSourceKey === null && (
+            <video
+              key={sourceKey}
+              ref={videoRef}
+              src={sourcePreviewFileUrl(asset.path)}
+              controls
+              onPlay={() => useTimelineStore.setState({ isPlaying: false })}
+              onKeyDown={(event) => event.stopPropagation()}
+              className="w-full rounded bg-black"
+              style={{ maxHeight: 200 }}
+            />
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {centralPreviewAvailable && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (sourceKey && !openLiveSourcePreview(controller, sourceKey, asset.id, sourceSeconds() ?? 0)) {
+                    useMediaPanelStore.getState().setNotice(t('The source or timeline changed. Select the media again.'));
+                  }
+                }}
+                className="rounded border border-white/15 px-2 py-0.5 text-[9px] text-text-secondary hover:bg-white/10"
+              >{t('Open in Preview')}</button>
+            )}
             <button
               type="button"
+              disabled={centralSourceKey !== null && centralSourceKey !== sourceKey}
               onClick={setInFromVideo}
-              className="rounded border border-white/15 px-2 py-0.5 text-[9px] text-text-secondary hover:bg-white/10"
+              className="rounded border border-white/15 px-2 py-0.5 text-[9px] text-text-secondary hover:bg-white/10 disabled:opacity-50"
               title={t("Set source In at the video's current position")}
             >
               {t('Set In here')}
             </button>
             <button
               type="button"
+              disabled={centralSourceKey !== null && centralSourceKey !== sourceKey}
               onClick={setOutFromVideo}
-              className="rounded border border-white/15 px-2 py-0.5 text-[9px] text-text-secondary hover:bg-white/10"
+              className="rounded border border-white/15 px-2 py-0.5 text-[9px] text-text-secondary hover:bg-white/10 disabled:opacity-50"
               title={t("Set source Out at the video's current position")}
             >
               {t('Set Out here')}
