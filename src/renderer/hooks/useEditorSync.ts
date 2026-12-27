@@ -131,6 +131,8 @@ interface MainSyncMetadata {
 interface PendingLocalSync {
   /** Filled when the debounce timer captures the current serialized state. */
   json: string | null;
+  /** True only when every notification in this unsent batch is a cursor move. */
+  cursorOnly?: boolean;
 }
 
 function isRendererSyncMetadata(value: unknown): value is RendererSyncMetadata {
@@ -1208,6 +1210,79 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     return true;
   }
 
+
+  /** A real local edit still owns the mirror. An unsent cursor alone must
+   * not re-publish pre-edit content over a newer accepted peer edit. */
+  function shouldYieldPendingCursor(pending: PendingLocalSync): boolean {
+    if (pendingLocal !== pending || pending.cursorOnly !== true
+      || outstandingTransmissions !== 0 || delegating || hasUnsentLocalEdit()
+      || useTimelineStore.getState().isGestureFrameStaged()) return false;
+    const confirmed = mirror.lastConfirmed();
+    if (confirmed === null) return false;
+    const current = controller.getProject();
+    try {
+      if (!sameProjectExceptPlayhead(JSON.parse(confirmed) as Project, current)) return false;
+    } catch { return false; }
+
+    // Only yield for structurally usable live peer snapshots. This is a
+    // narrow precondition for changing settlement, not a global file validator.
+    const record = (v: unknown): v is Record<string, unknown> =>
+      typeof v === 'object' && v !== null && !Array.isArray(v);
+    const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+    const positive = (v: unknown): boolean => finite(v) && v > 0;
+    const nonnegative = (v: unknown): boolean => finite(v) && v >= 0;
+    const named = (v: Record<string, unknown>): boolean =>
+      typeof v.id === 'string' && typeof v.name === 'string';
+    const records = (v: unknown, check: (item: Record<string, unknown>) => boolean): boolean =>
+      Array.isArray(v) && v.every(item => record(item) && check(item));
+    const clip = (v: Record<string, unknown>): boolean =>
+      typeof v.id === 'string' && typeof v.assetId === 'string'
+      && typeof v.trackId === 'string' && typeof v.type === 'string'
+      && nonnegative(v.startFrame) && nonnegative(v.durationFrames)
+      && nonnegative(v.inPoint) && nonnegative(v.outPoint);
+    const track = (v: Record<string, unknown>): boolean =>
+      named(v) && typeof v.type === 'string' && finite(v.order);
+    const asset = (v: Record<string, unknown>): boolean =>
+      typeof v.id === 'string' && typeof v.path === 'string' && typeof v.filename === 'string'
+      && typeof v.type === 'string' && nonnegative(v.duration);
+    const marker = (v: Record<string, unknown>): boolean =>
+      named(v) && nonnegative(v.startFrame) && nonnegative(v.durationFrames)
+      && typeof v.color === 'string' && typeof v.comment === 'string';
+    const timeline = (v: unknown): boolean =>
+      record(v) && records(v.clips, clip) && records(v.tracks, track)
+      && (v.markers === undefined || records(v.markers, marker))
+      && nonnegative(v.playheadFrame);
+    const candidates: Array<{ project: unknown; documentSwitch: boolean }> = [];
+    for (const [sequence, update] of queuedRendererSyncs) {
+      if (sequence > rendererSequence) candidates.push({ project: update.project, documentSwitch: false });
+    }
+    for (const held of queuedMainPushes) {
+      const sequence = mainPushSequence(held.metadata);
+      if (held.epoch === controller.getHistoryEpoch() && sequence !== undefined && sequence > rendererSequence) {
+        candidates.push({
+          project: held.project, documentSwitch: pendingDocumentSwitch(held.metadata) !== undefined,
+        });
+      }
+    }
+    let yieldCursor = false;
+    for (const candidate of candidates) {
+      const peer = asMirroredProject({ success: true, data: candidate.project });
+      if (!peer || typeof peer.name !== 'string' || typeof peer.createdAt !== 'string'
+        || typeof peer.updatedAt !== 'string' || !record(peer.settings)
+        || !positive(peer.settings.width) || !positive(peer.settings.height)
+        || !positive(peer.settings.fps) || !positive(peer.settings.sampleRate)
+        || typeof peer.settings.backgroundColor !== 'string'
+        || !records(peer.media, asset) || !timeline(peer.timeline)
+        || (peer.mediaFolders !== undefined && !records(peer.mediaFolders, named))
+        || (peer.timelines !== undefined
+          && (!record(peer.timelines) || !Object.values(peer.timelines).every(timeline)))) return false;
+      try {
+        yieldCursor ||= candidate.documentSwitch || !sameProjectExceptPlayhead(current, peer);
+      } catch { return false; }
+    }
+    return yieldCursor;
+  }
+
   /**
    * Send the armed pending snapshot if main does not already hold it,
    * exactly as the debounce timer does when it fires. Shared by the timer
@@ -1225,6 +1300,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         drainQueuedRendererSyncs();
         if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
       }
+      return;
+    }
+    if (shouldYieldPendingCursor(pending)) {
+      const epoch = controller.getHistoryEpoch();
+      pendingLocal = null;
+      drainQueuedMainPushes();
+      drainQueuedRendererSyncs();
+      if (controller.getHistoryEpoch() !== epoch && pendingHistoryAction) {
+        pendingHistoryAction = null;
+        useProjectStore.getState().recordUndoRefusal('History action was cancelled: the document changed before it ran.');
+      }
+      if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
       return;
     }
     pending.json = json;
@@ -1378,7 +1465,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // While a push is already armed the cursor simply rides along in that
     // snapshot, which serializes it when the timer fires.
     if (kind === 'playhead' && pushTimer) return;
-    pendingLocal = { json: null };
+    pendingLocal = {
+      json: null,
+      cursorOnly: kind === 'playhead' && (pendingLocal === null || pendingLocal.cursorOnly === true),
+    };
     if (pushTimer) clearTimeout(pushTimer);
     pushTimer = setTimeout(() => {
       pushTimer = null;
