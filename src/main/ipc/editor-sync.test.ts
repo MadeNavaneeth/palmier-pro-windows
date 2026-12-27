@@ -116,6 +116,105 @@ beforeEach(() => {
 afterEach(() => resetSessions());
 
 describe('attachSessionEditorPush (#137 Slice 1)', () => {
+  it('tags and delegates the first main edit after a renderer opens a new document', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+    // The real application reports its initial empty history before loading
+    // the project. The next snapshot carries the renderer's new epoch.
+    reportHistory(1, []);
+    const loaded = { ...session.controller.getProject(), name: 'Renderer opened' };
+    const registration = { instanceId: 'window-1', epoch: 1, undo: [], redo: [], unhistoryedWrites: 0 };
+    const sender = { sender: { id: 1 } };
+    const sync = electronMocks.handlers.get('editor:sync-from-renderer')!;
+    expect(await sync(sender, JSON.stringify(loaded), undefined, registration)).toMatchObject({ success: true, sequence: 1, documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, sessionPathReceipt: 0 });
+    expect(session.controller.getHistoryRevision()).toBe(1);
+    expect(main.calls).toEqual([]);
+
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Main edit' });
+    await settle();
+    expect(main.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual({
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, sessionPathReceipt: 0, source: 'main', kind: 'edit', sequence: 2, mainEntryId: 1,
+    });
+    expect(JSON.parse(main.calls[0].args[0] as string).name).toBe('Main edit');
+
+    // The window registers the actual main shadow, as createEditorSync does.
+    const report = electronMocks.handlers.get('editor:report-history')!;
+    expect(report(sender, { ...registration, undo: [{ kind: 'main', mainEntryId: 1 }] }))
+      .toEqual({ success: true });
+    const undo = electronMocks.handlers.get('editor:undo')!;
+    expect(undo(sender, 1)).toMatchObject({ success: true, data: { name: 'Renderer opened' } });
+    await settle();
+    expect(main.calls[1].args[1]).toEqual({
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, sessionPathReceipt: 0, source: 'main', kind: 'edit', sequence: 3, mainUndoneEntryId: 1,
+    });
+    expect(report(sender, { ...registration, redo: [{ kind: 'main', mainEntryId: 1 }] }))
+      .toEqual({ success: true });
+    const redo = electronMocks.handlers.get('editor:redo')!;
+    expect(redo(sender, 1)).toMatchObject({ success: true, data: { name: 'Main edit' }, entryId: 1 });
+    await settle();
+    expect(main.calls[2].args[1]).toEqual({
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, sessionPathReceipt: 0, source: 'main', kind: 'edit', sequence: 4, mainEntryId: 1,
+    });
+  });
+
+  it('rebases a silent cleared-history report without replaying or reusing an old main id', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+    reportHistory(1, []);
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Old main edit' });
+    await settle();
+    expect(main.calls[0].args[1]).toEqual({
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, sessionPathReceipt: 0, source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
+    });
+
+    const sender = { sender: { id: 1 } };
+    const report = electronMocks.handlers.get('editor:report-history')!;
+    expect(report(sender, {
+      instanceId: 'window-1', epoch: 1, undo: [], redo: [], unhistoryedWrites: 0,
+    })).toEqual({ success: true });
+    expect(session.controller.getHistorySnapshot()).toEqual([]);
+    expect(main.calls).toHaveLength(1);
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'New main edit' });
+    await settle();
+    expect(main.calls[1].args[1]).toEqual({
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, sessionPathReceipt: 0, source: 'main', kind: 'edit', sequence: 2, mainEntryId: 2,
+    });
+  });
+
+  it('does not rebase a pending mixed main burst across a renderer document clear', async () => {
+    const session = createSession();
+    const main = fakeWindow(1);
+    addWindow(session.id, main);
+    attachSessionEditorPush(session);
+    reportHistory(1, []);
+    // Old-document main notification is already pending. The clear and
+    // another command occur in that same debounce window.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Old pending main edit' });
+    const sender = { sender: { id: 1 } };
+    const sync = electronMocks.handlers.get('editor:sync-from-renderer')!;
+    const loaded = { ...session.controller.getProject(), name: 'Renderer opened' };
+    expect(await sync(sender, JSON.stringify(loaded), undefined, {
+      instanceId: 'window-1', epoch: 1, undo: [], redo: [], unhistoryedWrites: 0,
+    })).toMatchObject({ success: true, sequence: 1, documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, sessionPathReceipt: 0 });
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Mixed main edit' });
+    await settle();
+    expect(main.calls).toHaveLength(1);
+    expect(main.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, sessionPathReceipt: 0, source: 'main', kind: 'edit', sequence: 2 });
+    expect(JSON.parse(main.calls[0].args[0] as string).name).toBe('Mixed main edit');
+
+    // The next genuinely separate single command is taggable again.
+    session.controller.adoptProject({ ...session.controller.getProject(), name: 'Next clean main edit' });
+    await settle();
+    expect(main.calls[1].args[1]).toEqual({
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, sessionPathReceipt: 0, source: 'main', kind: 'edit', sequence: 3, mainEntryId: 3,
+    });
+  });
+
   it('sends a main-side edit only to the owning session’s windows', async () => {
     const a = createSession();
     const b = createSession();

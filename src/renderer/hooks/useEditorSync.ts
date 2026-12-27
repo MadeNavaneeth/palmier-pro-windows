@@ -39,6 +39,7 @@ import { sameProjectExceptPlayhead, carriesAuthoredChange, type EditorController
 import type { HistoryEntryOrigin, HistorySnapshotEntry } from '../../shared/editor/commands';
 import type { HistoryRegistration } from '../../shared/editor/history-sync';
 import type { Project, ProjectPathReportOptions, ProjectOpenBaseline, ProjectOpenPreparedResult, ProjectOpenCommitResult, ProjectSaveWitness } from '../../shared/types/project';
+import { isTimecodeDocumentWitness, type TimecodeDocumentWitness } from '../../shared/editor/timecode-sync-ipc';
 
 const PUSH_DEBOUNCE_MS = 300;
 
@@ -378,6 +379,8 @@ export interface SessionProjectState {
   sequence?: number;
   sessionPathReceipt?: number;
   sessionPathKnown?: boolean;
+  /** Raw explicit ownership; unlike legacy-compatible sessionPathKnown normalization. */
+  timecodePathExplicitlyKnown?: boolean;
   mainHistory?: MainHistoryWitness;
 }
 
@@ -406,6 +409,7 @@ async function pullSessionState(): Promise<SessionProjectState> {
       ? { documentEpoch }
       : {}),
     sessionPathKnown: explicitPath,
+    timecodePathExplicitlyKnown: envelope.sessionPathKnown === true && explicitPath,
     ...(mainHistory ? { mainHistory } : {}),
   };
 }
@@ -480,6 +484,7 @@ export interface EditorSync {
    * never sent: the gesture's closing commit re-arms the push instead.
    */
   flushPending: () => Promise<void>;
+  flushForTimecode: () => Promise<TimecodeDocumentWitness>;
   /**
    * Settles when the mount-time seed and its first push have finished. The
    * hook does not need this; it exists so a caller can await one mount instead
@@ -744,6 +749,15 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   let lastReportedEpoch = -1;
   let lastReportedSignature = '';
   let historyReportInFlight: Promise<boolean> | null = null;
+  // Timecode waits for all physically unsettled history deliveries, not
+  // just the newest Promise. Ordinary report scheduling remains unchanged.
+  const timecodeHistoryReports = new Set<Promise<boolean>>();
+  function trackTimecodeHistoryReport(delivery: Promise<boolean>): Promise<boolean> {
+    timecodeHistoryReports.add(delivery);
+    const remove = () => { timecodeHistoryReports.delete(delivery); };
+    void delivery.then(remove, remove);
+    return delivery;
+  }
 
   /** This window's history as identity; what the session ledger orders. */
   function historyRegistration(): HistoryRegistration {
@@ -820,7 +834,7 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
         return false;
       }
     })();
-    return historyReportInFlight;
+    return trackTimecodeHistoryReport(historyReportInFlight);
   }
 
   /**
@@ -2143,6 +2157,103 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     }
   }
 
+  /**
+   * Timecode needs confirmed project bytes, acknowledged current history
+   * and the exact session-owned document receipt. Never change ordinary
+   * flush or save semantics for this stronger opt-in barrier.
+   */
+  async function flushForTimecode(): Promise<TimecodeDocumentWitness> {
+    const refused = () => new Error('Could not verify the current editor document and history.');
+    const report = options.reportHistory;
+    if (disposed || !report || hasHardMainHistoryFailure(controller)) throw refused();
+    // Bound waits without pretending timed-out physical deliveries settled.
+    const bounded = async <T>(promise: Promise<T>): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([promise, new Promise<T>((_, reject) => {
+          timer = setTimeout(() => reject(refused()), 5000);
+        })]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+    await bounded(ready);
+    await bounded(flushPending());
+    // Actual CAS-backed path acknowledgements may still be settling after
+    // an accepted main document change. Do not guess its receipt.
+    await bounded(Promise.allSettled([...pathReports]));
+
+    const project = controller.getProject();
+    const epoch = controller.getHistoryEpoch(), revision = controller.getHistoryRevision();
+    const registration = historyRegistration(), signature = JSON.stringify(registration);
+    const store = useProjectStore.getState();
+    const filePath = store.filePath, name = store.name, documentEpoch = lastSeenDocumentEpoch;
+    const documentRevision = store.documentSwitchRevision, confirmedSaveRevision = store.confirmedSavePathRevision;
+    const pathReceipt = pathAuthority?.receipt;
+    if (!safeRevision(pathReceipt) || pathAuthority?.filePath !== filePath) throw refused();
+
+    const stillCurrent = () => {
+      const timeline = useTimelineStore.getState(), liveStore = useProjectStore.getState();
+      return !disposed && timeline.controller === controller && liveStore.isLoaded
+        && !liveStore.sessionIdentityUnverified && !timeline.isGestureFrameStaged()
+        && (timeline.drag.mode === 'none' || timeline.drag.mode === 'playhead')
+        && !openingCommit && !openSettlement && !uncertainOpen && !needsOpenReconcile
+        && forceDocumentSwitchEpoch === undefined && !saveAuthorityCrossed()
+        && !delegating && !pendingHistoryAction && !cursorAuthorityRead
+        && !hasHardMainHistoryFailure(controller) && !settlingWitnessHistory && !cursorAuthorityFailed
+        && outstandingTransmissions === 0 && !hasUnsentLocalEdit()
+        && (!pendingLocal || pendingLocal.cursorOnly === true)
+        && queuedMainPushes.length === 0 && queuedRendererSyncs.size === 0
+        && queuedInboundPushes.length === 0 && pathReports.size === 0
+        && latestObservedIdentitySequence <= rendererSequence
+        && liveStore.filePath === filePath && liveStore.name === name
+        && liveStore.documentSwitchRevision === documentRevision
+        && liveStore.confirmedSavePathRevision === confirmedSaveRevision
+        && pathAuthority !== null && pathAuthority.filePath === filePath && pathAuthority.receipt === pathReceipt
+        && lastSeenDocumentEpoch === documentEpoch && confirmedLocalDocumentEpoch === epoch
+        && controller.getHistoryEpoch() === epoch && controller.getHistoryRevision() === revision
+        && JSON.stringify(historyRegistration()) === signature
+        && !carriesAuthoredChange(project, controller.getProject());
+    };
+    if (!stillCurrent()) throw refused();
+
+    await bounded(Promise.allSettled([...timecodeHistoryReports]));
+    if (!stillCurrent() || timecodeHistoryReports.size !== 0) throw refused();
+
+    // A push may already have carried this registration, or a prior report
+    // may be deduped against an older unhistoryed-write count. Require a
+    // fresh affirmative acknowledgement of these exact stacks.
+    let acknowledged = false;
+    for (let attempt = 0; attempt < 3 && !acknowledged; attempt++) {
+      if (!stillCurrent() || timecodeHistoryReports.size !== 0) throw refused();
+      const delivery = trackTimecodeHistoryReport((async () => {
+        try {
+          const response = await report(registration);
+          return typeof response === 'object' && response !== null
+            && (response as { success?: unknown }).success === true;
+        } catch { return false; }
+      })());
+      acknowledged = await bounded(delivery);
+    }
+    if (!acknowledged || !stillCurrent() || timecodeHistoryReports.size !== 0) throw refused();
+
+    // Raw explicit path ownership is stricter than the picker's compatible
+    // normalization of legacy pathKnown omissions. An ingress receipt alone
+    // is not adoption: require the exact accepted sequence and drained queues.
+    const authority = await bounded(options.pullSessionState());
+    const witness: TimecodeDocumentWitness = {
+      filePath: authority.filePath, documentEpoch: authority.documentEpoch!,
+      pathReceipt: authority.sessionPathReceipt!,
+    };
+    if (!stillCurrent() || timecodeHistoryReports.size !== 0
+      || authority.timecodePathExplicitlyKnown !== true || authority.sessionPathKnown !== true
+      || !isUsableProjectSnapshot(authority.project) || !isTimecodeDocumentWitness(witness)
+      || witness.filePath !== filePath || witness.documentEpoch !== documentEpoch
+      || witness.pathReceipt !== pathReceipt || authority.sequence !== rendererSequence
+      || carriesAuthoredChange(project, authority.project)) throw refused();
+    return witness;
+  }
+
   // renderer -> main: mirror authoritative state.
   const unsubscribe = controller.subscribe((_project, kind) => {
     // An editorial mutation (local UI edit or adopted agent edit) means the
@@ -2753,13 +2864,17 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // Main answered and has no project for this session, so mirroring this
     // window's state cannot lose anything.
     if (state.project === null) return true;
+    // Never seed an older reply over a newer accepted/observed snapshot.
+    if (safeRevision(state.sequence) && state.sequence < Math.max(rendererSequence, latestObservedIdentitySequence)) return false;
     if (state.sessionPathKnown === false && state.filePath === null && safeRevision(state.sessionPathReceipt)) unknownSaveReceipt = state.sessionPathReceipt;
     const knownReceipt = state.sessionPathKnown !== false && safeRevision(state.sessionPathReceipt)
       && rememberPathAuthority(state.filePath, state.sessionPathReceipt);
     adoptingReplyPath = !!knownReceipt;
     try { adoptSessionProject(state.project, state.filePath); }
     finally { adoptingReplyPath = false; }
-    // Main demonstrably holds this state, so it need not be echoed back.
+    // Main demonstrably holds this exact accepted seed. Its actual order is
+    // also confirmed; a later strict barrier must not mistake it for unseen work.
+    if (safeRevision(state.sequence)) rendererSequence = Math.max(rendererSequence, state.sequence);
     markConfirmedPeerSnapshot(controller.serialize());
     return false;
   }
@@ -3908,6 +4023,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   return {
     ready,
     flushPending,
+    flushForTimecode,
     dispose: () => {
       disposed = true;
       if (useProjectStore.getState().openCoordinator === openCoordinator) useProjectStore.setState({ openCoordinator: null });
@@ -3948,6 +4064,17 @@ export function flushPendingEditorSync(): Promise<void> {
     return Promise.reject(new Error('Could not sync the editor history. Reload the window before continuing.'));
   }
   return activeEditorSync?.flushPending() ?? Promise.resolve();
+}
+
+export async function flushTimecodeEditorSync(): Promise<TimecodeDocumentWitness> {
+  if (hasHardMainHistoryFailure(useTimelineStore.getState().controller)) {
+    throw new Error('Could not sync the editor history. Reload the window before continuing.');
+  }
+  const sync = activeEditorSync;
+  if (!sync) throw new Error('The editor session is not ready.');
+  const witness = await sync.flushForTimecode();
+  if (activeEditorSync !== sync) throw new Error('The editor session changed.');
+  return witness;
 }
 
 export function useEditorSync() {

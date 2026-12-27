@@ -10,6 +10,7 @@ import { useUiStore } from '../store/ui';
 import { useDragHandler } from '../hooks/useDragHandler';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 import { TimelineToolbar } from './timeline/TimelineToolbar';
+import { TimecodeSyncNotice } from './timeline/TimecodeSyncNotice';
 import { TimelineRuler } from './timeline/TimelineRuler';
 import { TimelineTrack } from './timeline/TimelineTrack';
 import { TrackHeader } from './timeline/TrackHeader';
@@ -235,6 +236,7 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
       </div>
 
       <TimelineToolbar />
+      <TimecodeSyncNotice />
 
       {/* Tracks area */}
       <div className="flex flex-1 overflow-hidden" onWheel={handleWheel}>
