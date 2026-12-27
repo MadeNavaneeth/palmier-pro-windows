@@ -8,6 +8,7 @@ import React, { useCallback, useState } from 'react';
 import type { Track, Clip } from '../../../shared/types/project';
 import { useTimelineStore } from '../../store/timeline';
 import { TimelineClip } from './TimelineClip';
+import { effectiveSpeed } from '../../../shared/media/source-time';
 import {
   ASSET_DND_MIME,
   getDraggingAsset,
@@ -41,6 +42,9 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
   const activeLocale = useActiveLocale();
   const messageLang = (key: MessageKey) => resolveMessageLocale(MESSAGES, activeLocale, key);
   const viewport = useTimelineStore((s) => s.viewport);
+  const viewportWidth = useTimelineStore((s) => s.viewportWidth);
+  const drag = useTimelineStore((s) => s.drag?.mode === 'slip' ? s.drag : null);
+  const media = useTimelineStore((s) => s.project.media);
   const setPlayhead = useTimelineStore((s) => s.setPlayhead);
   const deselectAll = useTimelineStore((s) => s.deselectAll);
   const placeAssets = useTimelineStore((s) => s.placeAssets);
@@ -253,6 +257,27 @@ export function TimelineTrack({ track, clips, onLaneMouseDown }: TimelineTrackPr
           backgroundPosition: `${-viewport.scrollFrame * viewport.pixelsPerFrame}px 0`,
         }} />
       </div>
+
+      {/* Slip source extent: where this asset's full source would sit around
+          the fixed clip rectangle. Clip the overlay to the visible lane. */}
+      {drag?.slip && clips.map((clip) => {
+        const plan = drag.slip?.plan;
+        const window = plan?.status === 'ready' ? plan.windows.find(w => w.clipId === clip.id) : undefined;
+        if (clip.id !== drag.clipId && !window) return null;
+        const asset = media.find(a => a.id === clip.assetId);
+        if (!asset || viewportWidth <= 0) return null;
+        const inPoint = window?.inPoint ?? clip.inPoint;
+        const speed = effectiveSpeed(clip.speed);
+        const x = (clip.startFrame - viewport.scrollFrame) * viewport.pixelsPerFrame;
+        const left = Math.max(0, x - inPoint / speed * viewport.pixelsPerFrame);
+        const right = Math.min(viewportWidth, x + (asset.duration - inPoint) / speed * viewport.pixelsPerFrame);
+        if (!Number.isFinite(left) || !Number.isFinite(right) || right <= left) return null;
+        return (
+          <div key={clip.id} aria-hidden="true" data-slip-source-extent={clip.id}
+            className="pointer-events-none absolute inset-y-1 rounded-sm border border-dashed border-accent/80 bg-accent/10"
+            style={{ left, width: right - left }} />
+        );
+      })}
 
       {/* Clips */}
       {clips.map((clip) => (

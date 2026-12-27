@@ -7,6 +7,7 @@
 import { create } from 'zustand';
 import { nanoid } from 'nanoid';
 import { EditorController } from '../../shared/editor/controller';
+import type { SlipPlanResult, SlipRefusal } from '../../shared/editor/slip';
 import type { Clip, Track, Frame, Project, MediaAsset, Timeline } from '../../shared/types/project';
 import type { TimelineBreadcrumb } from '../../shared/editor/compound';
 import type { BlendMode } from '../../shared/types/blend-mode';
@@ -24,7 +25,20 @@ import { primarySelectedClip, resolveSelectedClips } from '../lib/selection';
 
 // ──── Types ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-export type DragMode = 'none' | 'move' | 'trim-left' | 'trim-right' | 'playhead' | 'select-rect';
+export type DragMode = 'none' | 'move' | 'trim-left' | 'trim-right' | 'slip' | 'playhead' | 'select-rect';
+export type TimelineToolMode = 'pointer' | 'trim';
+
+interface SlipGesture {
+  scopeId: string | null;
+  historyEpoch: number;
+  clips: readonly Clip[];
+  tracks: readonly Track[];
+  media: readonly MediaAsset[];
+  fps: number;
+  pixelsPerFrame: number;
+  /** Preview data only; the controller project is unchanged until mouse-up. */
+  plan: SlipPlanResult;
+}
 
 export interface DragState {
   mode: DragMode;
@@ -41,6 +55,7 @@ export interface DragState {
   singleHalf?: boolean;
   /** Pointer X of the last processed move; endDrag republishes that frame. */
   lastX?: number;
+  slip?: SlipGesture;
   /**
    * The live frame currently on screen, held as the scope's timeline before
    * and after it, and the scope it was measured in.
@@ -171,6 +186,10 @@ export interface TimelineState {
 
   // ──── Drag ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   drag: DragState;
+  toolMode: TimelineToolMode;
+  slipRefusal: SlipRefusal | null;
+  setToolMode: (mode: TimelineToolMode) => void;
+  clearSlipRefusal: () => void;
   snapEnabled: boolean;
   snapThresholdFrames: number;
 
@@ -425,7 +444,7 @@ export interface TimelineState {
     singleHalf?: boolean,
   ) => void;
   updateDrag: (currentX: number) => void;
-  endDrag: () => void;
+  endDrag: (finalX?: number) => void;
   cancelDrag: () => void;
 
   // Snapping
@@ -456,9 +475,24 @@ function countOmissions(
 export const useTimelineStore = create<TimelineState>((set, get) => {
   const controller = new EditorController();
 
-  // Subscribe to controller changes
-  controller.subscribe((project) => {
+  const idleDrag = (): DragState => ({ mode: 'none', clipId: null, startX: 0, startFrame: 0 });
+
+  function slipContextMatches(slip: SlipGesture): boolean {
+    return controller.getActiveTimelineId() === slip.scopeId
+      && controller.getHistoryEpoch() === slip.historyEpoch
+      && controller.getClips() === slip.clips
+      && controller.getTracks() === slip.tracks
+      && controller.getMedia() === slip.media
+      && controller.getProject().settings.fps === slip.fps;
+  }
+
+  // Slip previews do not mutate the project. An authored edit or scope change
+  // during the gesture invalidates its source context; plain cursor ticks
+  // keep the same clip/track/media arrays and may continue.
+  controller.subscribe((project, kind) => {
+    const { slip } = get().drag;
     set({
+      ...(slip && (kind !== 'playhead' || !slipContextMatches(slip)) ? { drag: idleDrag() } : {}),
       project,
       activeTimelineId: controller.getActiveTimelineId(),
       timelinePath: controller.getTimelineBreadcrumbs(),
@@ -538,6 +572,11 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     }));
   }
 
+  function slipDelta(drag: DragState, currentX: number): Frame {
+    const delta = (currentX - drag.startX) / drag.slip!.pixelsPerFrame;
+    return Math.sign(delta) * Math.round(Math.abs(delta));
+  }
+
   return {
     controller,
     project: controller.getProject(),
@@ -566,12 +605,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
     viewportWidth: 0,
 
-    drag: {
-      mode: 'none',
-      clipId: null,
-      startX: 0,
-      startFrame: 0,
-    },
+    drag: idleDrag(),
+    toolMode: 'pointer',
+    slipRefusal: null,
 
     snapEnabled: true,
     snapThresholdFrames: 5,
@@ -1437,9 +1473,50 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
 
     // ──── Drag Operations ─────────────────────────────────────────────────────────────────────────────────────────────────────
+    setToolMode: (mode) => {
+      if (get().toolMode === mode) return;
+      const { mode: active } = get().drag;
+      if (active === 'slip' || active === 'move' || active === 'trim-left' || active === 'trim-right') get().cancelDrag();
+      set({ toolMode: mode, slipRefusal: null });
+    },
+
+    clearSlipRefusal: () => set({ slipRefusal: null }),
+
     startDrag: (mode, clipId, startX, startFrame, ripple = false, singleHalf = false) => {
+      if (mode === 'slip') {
+        get().cancelDrag();
+        const pixelsPerFrame = get().viewport.pixelsPerFrame;
+        const plan: SlipPlanResult = !clipId
+          ? { status: 'refused', reason: 'clip-not-found' }
+          : !Number.isFinite(startX) || !Number.isFinite(pixelsPerFrame) || pixelsPerFrame <= 0
+            ? { status: 'refused', reason: 'invalid-delta', clipId }
+            : controller.planClipSlip(clipId, 0, !singleHalf);
+        if (plan.status === 'refused') {
+          set({ slipRefusal: plan });
+          return;
+        }
+        set({
+          isPlaying: false,
+          slipRefusal: null,
+          drag: {
+            mode, clipId, startX, startFrame, singleHalf, lastX: startX,
+            slip: {
+              scopeId: controller.getActiveTimelineId(),
+              historyEpoch: controller.getHistoryEpoch(),
+              clips: controller.getClips(),
+              tracks: controller.getTracks(),
+              media: controller.getMedia(),
+              fps: controller.getProject().settings.fps,
+              pixelsPerFrame,
+              plan,
+            },
+          },
+        });
+        return;
+      }
       const clip = clipId ? get().getClips().find((c) => c.id === clipId) : null;
       set({
+        slipRefusal: null,
         drag: {
           mode,
           clipId,
@@ -1456,11 +1533,33 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
 
     updateDrag: (currentX) => {
+      const { drag } = get();
+      if (drag.mode === 'slip') {
+        if (!drag.slip || !drag.clipId || !slipContextMatches(drag.slip)) {
+          get().cancelDrag();
+          return;
+        }
+        const plan = controller.planClipSlip(drag.clipId, slipDelta(drag, currentX), !drag.singleHalf);
+        set({ drag: { ...drag, lastX: currentX, slip: { ...drag.slip, plan } } });
+        return;
+      }
       applyDragFrame(currentX, false);
     },
 
-    endDrag: () => {
-      const { lastX, frameAfter } = get().drag;
+    endDrag: (finalX) => {
+      const { drag } = get();
+      if (drag.mode === 'slip') {
+        const { slip, clipId } = drag;
+        // Clear the ephemeral preview before publishing the actual edit.
+        set({ drag: idleDrag() });
+        if (!slip || !clipId || !slipContextMatches(slip)) return;
+        const delta = slipDelta(drag, finalX ?? drag.lastX ?? drag.startX);
+        const result = controller.slipClip(clipId, delta, !drag.singleHalf);
+        if (result.status === 'refused') set({ slipRefusal: result });
+        return;
+      }
+
+      const { lastX, frameAfter } = drag;
       // The staged frame is a preview, so mouse-up collapses it and re-runs
       // the same derivation through the normal path. Publishing here, and only
       // here, is what makes the gesture one undo step; taking the capture at
@@ -1526,11 +1625,13 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
 
     // ──── Project Lifecycle ─────────────────────────────────────────────────────────────────────────────────────────────────
     loadProject: (project) => {
+      if (get().drag.mode === 'slip') get().cancelDrag();
       get().controller.loadProject(project);
       set({
         selectedClipIds: new Set(),
         selectedGap: null,
         rippleRefusal: null,
+        slipRefusal: null,
         selectedMarkerIds: new Set(),
         // A drag cannot survive the project it was measuring; leaving the
         // marquee fields behind would freeze the Inspector on a stale anchor.
@@ -1541,11 +1642,13 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
     },
 
     resetProject: () => {
+      if (get().drag.mode === 'slip') get().cancelDrag();
       get().controller.reset();
       set({
         selectedClipIds: new Set(),
         selectedGap: null,
         rippleRefusal: null,
+        slipRefusal: null,
         selectedMarkerIds: new Set(),
         marqueeBaseIds: null,
         marqueeAnchorIds: null,
@@ -1558,8 +1661,9 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
       // adoption can close the timeline scope that was open (undoing a nest,
       // say), and a stale activeTimelineId/timelinePath would then show the
       // old breadcrumb while the project on screen is the root one.
-      const { controller } = get();
+      const { controller, drag } = get();
       set({
+        ...(drag.slip && !slipContextMatches(drag.slip) ? { drag: idleDrag() } : {}),
         project: controller.getProject(),
         activeTimelineId: controller.getActiveTimelineId(),
         timelinePath: controller.getTimelineBreadcrumbs(),

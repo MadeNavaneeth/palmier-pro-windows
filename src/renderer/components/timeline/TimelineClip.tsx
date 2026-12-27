@@ -10,7 +10,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Clip } from '../../../shared/types/project';
 import { useTimelineStore } from '../../store/timeline';
 import {
-  resolveClipHitZone,
+  resolveClipDragIntent,
   showsTrimHandles,
 } from '../../lib/timeline-clip-hit';
 import { titleParagraphDetail, visibleClipDetail } from '../../lib/timeline-clip-detail';
@@ -55,8 +55,14 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   const selectClip = useTimelineStore((s) => s.selectClip);
   const setHoveredClip = useTimelineStore((s) => s.setHoveredClip);
   const startDrag = useTimelineStore((s) => s.startDrag);
+  const toolMode = useTimelineStore((s) => s.toolMode);
+  const slipWindow = useTimelineStore((s) => {
+    const plan = s.drag.slip?.plan;
+    return plan?.status === 'ready' ? plan.windows.find(w => w.clipId === clip.id) : undefined;
+  });
 
   const clipRef = useRef<HTMLDivElement>(null);
+  const slipMouseDown = useRef(false);
 
   const isSelected = selectedClipIds.has(clip.id);
   const isHovered = hoveredClipId === clip.id;
@@ -331,38 +337,43 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   const titleDetail = titleParagraphDetail(width);
   const titleText = clip.type === 'title' ? (clip.text || clip.assetId) : undefined;
 
+  // Render the planner's source window without changing the authoritative clip.
+  const sourceIn = slipWindow?.inPoint ?? clip.inPoint;
+  const sourceOut = slipWindow?.outPoint ?? clip.outPoint;
+
   /** Visible filmstrip slots for the clip's trimmed window. */
   const stripSlots = useMemo(() => {
     if (clip.type !== 'video' || !strip || width < 24) return null;
     const totalSeconds = asset ? Math.max(0.04, asset.duration / fps) : 1;
-    const startSec = clip.inPoint / fps;
-    const endSec = clip.outPoint / fps;
+    const startSec = sourceIn / fps;
+    const endSec = sourceOut / fps;
     return filmstripLayout(strip.length, totalSeconds, startSec, endSec).map(
       (slot) => ({ ...slot, src: strip[slot.index] }),
     );
-  }, [clip.type, strip, width, asset, fps, clip.inPoint, clip.outPoint]);
+  }, [clip.type, strip, width, asset, fps, sourceIn, sourceOut]);
 
   // Waveform bars for the clip's trimmed window (audio clips, R1).
   const waveformBars = useMemo(() => {
     if (clip.type !== 'audio' || !peaks || width < 8) return null;
     const totalSeconds = asset ? Math.max(1, asset.duration / fps) : 1;
-    const startRatio = clip.inPoint / fps / totalSeconds;
-    const endRatio = clip.outPoint / fps / totalSeconds;
+    const startRatio = sourceIn / fps / totalSeconds;
+    const endRatio = sourceOut / fps / totalSeconds;
     return slicePeaks(
       peaks,
       startRatio,
       endRatio,
       Math.min(180, Math.max(8, Math.floor(width / 2))),
     );
-  }, [clip.type, peaks, width, asset, fps, clip.inPoint, clip.outPoint]);
+  }, [clip.type, peaks, width, asset, fps, sourceIn, sourceOut]);
 
   // Silence bands in body-local pixels; empty until detection resolves.
   const silenceBands = useMemo(() => {
-    if (!spans || !showSilenceSpans || width < 8) return [];
+    // The click-to-delete overlays must not swallow a Trim-tool body drag.
+    if (toolMode === 'trim' || !spans || !showSilenceSpans || width < 8) return [];
     return silenceSpanRects(clip, fps, viewport.pixelsPerFrame, spans).filter(
       (rect) => rect.width >= 1,
     );
-  }, [spans, showSilenceSpans, width, clip, fps, viewport.pixelsPerFrame]);
+  }, [toolMode, spans, showSilenceSpans, width, clip, fps, viewport.pixelsPerFrame]);
 
   // Color based on clip type
   const colorClass = CLIP_COLORS[clip.type] || CLIP_COLORS.video;
@@ -376,36 +387,40 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   const handleMouseDown = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
-
-      // Determine if clicking on a trim handle
+      if (e.button !== 0) return;
+      slipMouseDown.current = false;
       const rect = clipRef.current?.getBoundingClientRect();
       if (!rect) return;
-
-      const localX = e.clientX - rect.left;
-
-      // Below the minimum width the trim zones would cover the whole body, so
-      // the clip is move-only (#488); zoom in to trim precisely.
-      const zone = resolveClipHitZone(localX, rect.width);
-      if (zone === 'trim-left') {
-        // Left trim handle — Alt scopes to this half only (J/L cuts)
-        startDrag('trim-left', clip.id, e.clientX, clip.startFrame, e.shiftKey, e.altKey);
-      } else if (zone === 'trim-right') {
-        // Right trim handle
-        startDrag('trim-right', clip.id, e.clientX, clip.startFrame, e.shiftKey, e.altKey);
-      } else {
-        // Body — move or select
-        if (!isSelected) {
+      const intent = resolveClipDragIntent(
+        e.clientX - rect.left, rect.width, toolMode, e.shiftKey, e.altKey, e.ctrlKey,
+      );
+      // Modifier clicks in the Trim body select/deselect once instead of
+      // initiating a slip. Shift on either edge still requests ripple trim.
+      if (intent.mode === 'select') {
+        const state = useTimelineStore.getState();
+        if (state.drag.mode === 'slip') state.cancelDrag();
+        return;
+      }
+      if (intent.mode === 'move' || intent.mode === 'slip') {
+        if (!isSelected || (intent.mode === 'slip' && e.altKey)) {
           selectClip(clip.id, e.ctrlKey || e.shiftKey, !e.altKey);
         }
-        startDrag('move', clip.id, e.clientX, clip.startFrame);
+        // Body slip selects on mouse-down, not again on the click emitted
+        // after release (which would toggle an additive selection twice).
+        slipMouseDown.current = intent.mode === 'slip';
       }
+      startDrag(intent.mode, clip.id, e.clientX, clip.startFrame, intent.ripple, intent.singleHalf);
     },
-    [clip.id, clip.startFrame, isSelected, selectClip, startDrag],
+    [clip.id, clip.startFrame, toolMode, isSelected, selectClip, startDrag],
   );
 
   const handleClick = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
+      if (slipMouseDown.current) {
+        slipMouseDown.current = false;
+        return;
+      }
       selectClip(clip.id, e.ctrlKey || e.shiftKey, !e.altKey);
     },
     [clip.id, selectClip],
@@ -497,12 +512,14 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       data-clip-id={clip.id}
       className={`
         absolute top-1 bottom-1 flex items-center overflow-hidden rounded-sm border
-        cursor-grab active:cursor-grabbing select-none transition-shadow
+        select-none transition-shadow
+        ${toolMode === 'trim' ? 'cursor-ew-resize' : 'cursor-grab active:cursor-grabbing'}
         ${colorClass}
         ${isSelected ? 'ring-2 ring-accent ring-offset-1 ring-offset-surface-0 shadow-lg' : ''}
         ${isHovered && !isSelected ? 'brightness-110 shadow-md' : ''}
       `}
       data-armed-swap={isArmedForSwap || undefined}
+      data-slip-preview={slipWindow ? true : undefined}
       style={{
         left: `${left}px`,
         width: `${Math.max(width, 4)}px`, // minimum 4px visible
@@ -510,7 +527,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
       data-offline={isOffline || undefined}
       onMouseDown={handleMouseDown}
       onClick={handleClick}
-      onDoubleClick={clip.type === 'compound' ? handleDoubleClick : undefined}
+      onDoubleClick={toolMode === 'pointer' && clip.type === 'compound' ? handleDoubleClick : undefined}
       onContextMenu={handleContextMenu}
       onMouseEnter={() => setHoveredClip(clip.id)}
       onMouseLeave={() => setHoveredClip(null)}
@@ -703,7 +720,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
               aria-label={titleText}
               onDoubleClick={(event) => {
                 event.stopPropagation();
-                startTitleEdit();
+                if (toolMode === 'pointer') startTitleEdit();
               }}
             >
               {titleText}
@@ -724,6 +741,22 @@ export function TimelineClip({ clip }: TimelineClipProps) {
           </>
         )}
       </div>
+
+      {slipWindow && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border border-accent bg-surface-0/65">
+          <span
+            className="truncate px-1 text-[9px] font-mono text-white"
+            title={t('Source window: {start} to {end}', {
+              start: frameToTimecode(sourceIn, fps), end: frameToTimecode(sourceOut, fps),
+            })}
+            lang={messageLang('Source window: {start} to {end}')}
+          >
+            {t('Source window: {start} to {end}', {
+              start: frameToTimecode(sourceIn, fps), end: frameToTimecode(sourceOut, fps),
+            })}
+          </span>
+        </div>
+      )}
 
       {/* Armed swap: dashed accent ring above selection styling */}
       {isArmedForSwap && (

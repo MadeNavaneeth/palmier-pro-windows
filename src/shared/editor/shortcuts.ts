@@ -49,6 +49,8 @@ export type ShortcutId =
   | 'goToEnd'
   | 'previousEdit'
   | 'nextEdit'
+  | 'pointerTool'
+  | 'trimTool'
   | 'splitAtPlayhead'
   | 'compactTake'
   | 'deleteSelected'
@@ -103,6 +105,8 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
   { id: 'goToEnd', label: 'Go to end of the last clip', category: 'Playback', bindings: [{ key: 'End' }] },
 
   // ── Editing ────────────────────────────────────────────────────────────────
+  { id: 'pointerTool', label: 'Pointer tool', category: 'Editing', bindings: [{ key: 'v' }] },
+  { id: 'trimTool', label: 'Trim tool (slip clip body)', category: 'Editing', bindings: [{ key: 't' }] },
   { id: 'splitAtPlayhead', label: 'Split clips at the playhead', category: 'Editing', bindings: [{ key: 'c' }] },
   { id: 'compactTake', label: 'Compact selected take onto comp track', category: 'Editing', bindings: [{ key: 'y' }] },
   {
@@ -281,6 +285,9 @@ export function asShortcutPresetId(value: unknown): ShortcutPresetId | null {
  * the command, and this build does not invent one.
  */
 const FCP_BINDINGS: Partial<Record<ShortcutId, readonly ShortcutBinding[]>> = {
+  // FCP uses Select (A) and Trim (T); the default Palmier preset uses V/T.
+  pointerTool: [{ key: 'a' }],
+  trimTool: [{ key: 't' }],
   // FCP's Blade is ⌘B; bare B is the Blade tool, a mode this editor does not model.
   splitAtPlayhead: [{ key: 'b', ctrl: true }],
   // FCP has no comp-track compact command.

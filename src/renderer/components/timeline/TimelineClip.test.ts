@@ -22,6 +22,10 @@ const mockViewport = vi.hoisted(() => ({
 }));
 
 const mockSelection = vi.hoisted(() => ({ selected: new Set<string>() }));
+const mockSlip = vi.hoisted(() => ({
+  toolMode: 'pointer' as 'pointer' | 'trim',
+  window: undefined as { clipId: string; inPoint: number; outPoint: number } | undefined,
+}));
 
 vi.mock('../../store/timeline', () => ({
   useTimelineStore: Object.assign(
@@ -32,6 +36,8 @@ vi.mock('../../store/timeline', () => ({
       selectClip: () => {},
       setHoveredClip: () => {},
       startDrag: () => {},
+      toolMode: mockSlip.toolMode,
+      drag: { slip: mockSlip.window ? { plan: { status: 'ready', windows: [mockSlip.window] } } : undefined },
       getProjectFps: () => 30,
       project: { settings: { height: 1080 }, media: [] },
       offlinePaths: new Set<string>(),
@@ -100,6 +106,24 @@ function render(width: number, overrides: Partial<Clip> = {}): string {
     React.createElement(TimelineClip, { clip: clipWith({ durationFrames: width, ...overrides }) }),
   );
 }
+
+describe('TimelineClip slip preview', () => {
+  it('shows the planned source window without moving the clip rect', () => {
+    mockSlip.toolMode = 'trim';
+    mockSlip.window = { clipId: 'clip-1', inPoint: 30, outPoint: 130 };
+    try {
+      const html = render(200, { startFrame: 50 });
+      expect(html).toContain('data-slip-preview="true"');
+      expect(html).toContain('left:50px;width:200px');
+      expect(html).toContain('Source window: 00:00:01:00 to 00:00:04:10');
+      expect(html).toContain('cursor-ew-resize');
+    } finally {
+      mockSlip.window = undefined;
+      mockSlip.toolMode = 'pointer';
+    }
+    expect(render(200)).not.toContain('data-slip-preview');
+  });
+});
 
 describe('TimelineClip narrow-width detail', () => {
   it('keeps the clip rect and selection but drops label, badges and fades at 2 px', () => {

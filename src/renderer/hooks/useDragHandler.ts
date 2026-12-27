@@ -1,94 +1,109 @@
 /**
- * useDragHandler — global mouse move/up listener for timeline drag operations.
- * Handles move, trim-left, trim-right, and playhead scrub drag modes.
- * Attaches to window to capture mouse even when dragging outside the timeline.
+ * Global mouse move/up listener for timeline drags. Read the live store at
+ * each event, including mouse-up before React can render the latest gesture.
  */
+import { useEffect } from 'react';
+import { useTimelineStore, type DragState } from '../store/timeline';
 
-import { useEffect, useCallback, useRef } from 'react';
-import { useTimelineStore } from '../store/timeline';
+type DragEventTarget = Pick<Window, 'addEventListener' | 'removeEventListener'
+  | 'requestAnimationFrame' | 'cancelAnimationFrame'>;
+
+/** The listener binding is also driven with a deterministic RAF in tests. */
+export function bindTimelineDragEvents(target: DragEventTarget): () => void {
+  let pending: { id: number; drag: DragState; x: number } | undefined;
+  function cancelPending() {
+    if (pending) target.cancelAnimationFrame(pending.id);
+    pending = undefined;
+  }
+
+  const move = (event: MouseEvent) => {
+    const { drag } = useTimelineStore.getState();
+    if (drag.mode === 'none') { cancelPending(); return; }
+    if (drag.mode === 'slip' && typeof event.buttons === 'number' && (event.buttons & 1) === 0) {
+      cancelPending();
+      useTimelineStore.getState().cancelDrag();
+      return;
+    }
+    if (pending?.drag === drag) { pending.x = event.clientX; return; }
+    cancelPending();
+    const frame = { id: 0, drag, x: event.clientX };
+    pending = frame;
+    frame.id = target.requestAnimationFrame(() => {
+      if (pending !== frame) return;
+      pending = undefined;
+      const live = useTimelineStore.getState();
+      // A scope/project/tool change can cancel the gesture before this RAF
+      // runs. Its old pointer must never update a replacement gesture.
+      if (live.drag !== frame.drag) return;
+      if (live.drag.mode === 'playhead') {
+        const delta = Math.round((frame.x - drag.startX) / live.viewport.pixelsPerFrame);
+        live.setPlayhead(Math.max(0, drag.startFrame + delta));
+      } else {
+        live.updateDrag(frame.x);
+      }
+    });
+  };
+
+  const up = (event: MouseEvent) => {
+    const live = useTimelineStore.getState();
+    if (live.drag.mode === 'none') return;
+    if (live.drag.mode === 'slip' && event.button !== 0) return;
+    cancelPending();
+    // Slip's release is authoritative even if its last move was not painted.
+    live.endDrag(live.drag.mode === 'slip' ? event.clientX : undefined);
+  };
+
+  const key = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape') return;
+    const live = useTimelineStore.getState();
+    if (live.drag.mode === 'none') return;
+    cancelPending();
+    const slip = live.drag.mode === 'slip';
+    live.cancelDrag();
+    if (slip) {
+      // Consume the active gesture's Escape before workspace shortcuts can
+      // also deselect or close a panel on the same keypress.
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      live.setToolMode('pointer');
+    }
+  };
+
+  const blur = () => {
+    const live = useTimelineStore.getState();
+    if (live.drag.mode !== 'slip') return;
+    cancelPending();
+    live.cancelDrag();
+  };
+
+  target.addEventListener('mousemove', move);
+  target.addEventListener('mouseup', up);
+  target.addEventListener('keydown', key, true);
+  target.addEventListener('blur', blur);
+  return () => {
+    target.removeEventListener('mousemove', move);
+    target.removeEventListener('mouseup', up);
+    target.removeEventListener('keydown', key, true);
+    target.removeEventListener('blur', blur);
+    cancelPending();
+    if (useTimelineStore.getState().drag.mode === 'slip') useTimelineStore.getState().cancelDrag();
+  };
+}
 
 export function useDragHandler() {
-  const drag = useTimelineStore((s) => s.drag);
-  const updateDrag = useTimelineStore((s) => s.updateDrag);
-  const endDrag = useTimelineStore((s) => s.endDrag);
-  const cancelDrag = useTimelineStore((s) => s.cancelDrag);
-  const viewport = useTimelineStore((s) => s.viewport);
-  const setPlayhead = useTimelineStore((s) => s.setPlayhead);
-
-  const isDragging = drag.mode !== 'none';
-  const rafRef = useRef<number>(0);
-  const lastXRef = useRef<number>(0);
-
-  const handleMouseMove = useCallback(
-    (e: MouseEvent) => {
-      if (!isDragging) return;
-      lastXRef.current = e.clientX;
-
-      // Use requestAnimationFrame to throttle updates to 60fps
-      if (rafRef.current) return;
-      rafRef.current = requestAnimationFrame(() => {
-        rafRef.current = 0;
-
-        if (drag.mode === 'playhead') {
-          // Playhead scrub doesn't go through the command system
-          const deltaPixels = lastXRef.current - drag.startX;
-          const deltaFrames = Math.round(deltaPixels / viewport.pixelsPerFrame);
-          const newFrame = Math.max(0, drag.startFrame + deltaFrames);
-          setPlayhead(newFrame);
-        } else {
-          updateDrag(lastXRef.current);
-        }
-      });
-    },
-    [isDragging, drag.mode, drag.startX, drag.startFrame, viewport.pixelsPerFrame, updateDrag, setPlayhead],
-  );
-
-  const handleMouseUp = useCallback(
-    (_e: MouseEvent) => {
-      if (!isDragging) return;
-      if (rafRef.current) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = 0;
-      }
-      endDrag();
-    },
-    [isDragging, endDrag],
-  );
-
-  const handleKeyDown = useCallback(
-    (e: KeyboardEvent) => {
-      if (!isDragging) return;
-      if (e.key === 'Escape') {
-        if (rafRef.current) {
-          cancelAnimationFrame(rafRef.current);
-          rafRef.current = 0;
-        }
-        cancelDrag();
-      }
-    },
-    [isDragging, cancelDrag],
-  );
+  const mode = useTimelineStore((s) => s.drag.mode);
+  useEffect(() => bindTimelineDragEvents(window), []);
 
   useEffect(() => {
-    if (!isDragging) return;
-
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
-    window.addEventListener('keydown', handleKeyDown);
-
-    // Prevent text selection during drag
+    if (mode === 'none') return;
     document.body.style.userSelect = 'none';
     document.body.style.cursor =
-      drag.mode === 'move' ? 'grabbing' :
-      drag.mode === 'trim-left' || drag.mode === 'trim-right' ? 'col-resize' :
-      drag.mode === 'playhead' ? 'ew-resize' : 'default';
-
+      mode === 'move' ? 'grabbing' :
+      mode === 'trim-left' || mode === 'trim-right' ? 'col-resize' :
+      mode === 'playhead' || mode === 'slip' ? 'ew-resize' : 'default';
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-      window.removeEventListener('keydown', handleKeyDown);
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
     };
-  }, [isDragging, handleMouseMove, handleMouseUp, handleKeyDown, drag.mode]);
+  }, [mode]);
 }
