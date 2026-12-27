@@ -108,10 +108,12 @@ export class PlaybackEngine {
 
   seek(frame: number): void {
     const store = useTimelineStore.getState();
-    store.setPlayhead(frame);
-    for (const listener of this.tickListeners) listener(frame);
+    // Preview is root-scoped even when the timeline editor is inside a compound.
+    store.setPlayhead(frame, null);
+    const playhead = store.controller.getTimelineInScope(null).playheadFrame;
+    for (const listener of this.tickListeners) listener(playhead);
     // Detached on purpose: a seek must not block the caller on a decode.
-    void this.requestComposite(frame);
+    void this.requestComposite(playhead);
   }
 
   setLoopRange(enabled: boolean, start?: number, end?: number): void {
@@ -156,7 +158,7 @@ export class PlaybackEngine {
     let stopAfterTick = false;
     while (this.frameAccumulator >= frameDuration) {
       this.frameAccumulator -= frameDuration;
-      const current = store.getPlayhead();
+      const current = store.controller.getTimelineInScope(null).playheadFrame;
       const direction = rate >= 0 ? 1 : -1;
       const next = current + direction;
       const hasActiveLoop = this.loopEnabled && this.loopEnd > this.loopStart;
@@ -166,7 +168,7 @@ export class PlaybackEngine {
       // playback that has reached the start of the project.
       if (hasActiveLoop) {
         if (direction > 0 && next >= this.loopEnd) {
-          store.setPlayhead(this.loopStart);
+          store.setPlayhead(this.loopStart, null);
           advanced = true;
           advancedCount += 1;
           continue;
@@ -174,7 +176,7 @@ export class PlaybackEngine {
         if (direction < 0 && next <= this.loopStart) {
           // The out point is exclusive in forward playback, so the last frame
           // in the reverse direction is one before it.
-          store.setPlayhead(this.loopEnd - 1);
+          store.setPlayhead(this.loopEnd - 1, null);
           advanced = true;
           advancedCount += 1;
           continue;
@@ -184,7 +186,7 @@ export class PlaybackEngine {
       // Bounds check. With loop mode off, a marked range is ignored and normal
       // project playback stops at its end (legacy preview semantics).
       if (next < 0) {
-        store.setPlayhead(0);
+        store.setPlayhead(0, null);
         advanced = true;
         advancedCount += 1;
         stopAfterTick = true;
@@ -193,14 +195,14 @@ export class PlaybackEngine {
 
       const duration = store.getProjectDuration();
       if (next >= duration) {
-        store.setPlayhead(duration);
+        store.setPlayhead(duration, null);
         advanced = true;
         advancedCount += 1;
         stopAfterTick = true;
         break;
       }
 
-      store.setPlayhead(next);
+      store.setPlayhead(next, null);
       advanced = true;
       advancedCount += 1;
     }
@@ -212,10 +214,10 @@ export class PlaybackEngine {
     // Request composite for current frame. Detached on purpose: the loop must
     // keep the clock moving whether or not this frame arrives in time.
     if (advanced) {
-      const playhead = store.getPlayhead();
+      const playhead = store.controller.getTimelineInScope(null).playheadFrame;
       void this.requestComposite(playhead);
       void this.requestPrefetch(playhead, rate >= 0 ? 1 : -1);
-      for (const listener of this.tickListeners) listener(store.getPlayhead());
+      for (const listener of this.tickListeners) listener(playhead);
     }
 
     if (stopAfterTick) {
