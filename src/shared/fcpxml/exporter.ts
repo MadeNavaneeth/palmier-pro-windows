@@ -51,7 +51,7 @@
 import type { Project, Clip, MediaAsset, Timeline } from '../types/project';
 import { MAX_COMPOUND_DEPTH, sanitizeCompoundTimelineId } from '../editor/compound';
 import { timecodeToSeconds } from '../media/timecode';
-import { effectiveSpeed, projectFramesToSeconds } from '../media/source-time';
+import { assetDurationSeconds, effectiveSpeed, projectFramesToSeconds } from '../media/source-time';
 import { colorGradeOf } from '../editor/color-grade';
 import { hasEffects } from '../editor/effects';
 import { hasEdgeEffects } from '../editor/edge-effects';
@@ -63,6 +63,12 @@ const SEC_PRECISION = 6;
 
 function sec(frames: number, fps: number): string {
   return `${(frames / fps).toFixed(SEC_PRECISION)}s`;
+}
+
+/** Asset duration is stored in project frames, not source frames or seconds. */
+function assetDurationValue(asset: MediaAsset, fps: number): string {
+  const seconds = assetDurationSeconds(asset, fps);
+  return seconds > 0 ? `${seconds.toFixed(SEC_PRECISION)}s` : '0s';
 }
 
 /** Upstream uses a small fraction for the time-map output axis. */
@@ -1106,7 +1112,7 @@ function exportCompoundFcpxmlWithReport(project: Project): FcpxmlExportResult {
       assetHasVideo(asset) ? 'hasVideo="1"' : null,
       assetHasAudio(asset) ? 'hasAudio="1"' : null,
     ].filter(Boolean).join(' ');
-    const durSec = asset.duration > 0 ? `${asset.duration.toFixed(SEC_PRECISION)}s` : '0s';
+    const durSec = assetDurationValue(asset, fps);
     const assetAttrs =
       `<asset id="${escapeAttr(String(id))}" name="${escapeAttr(asset.filename)}"`
       + ` src="${escapeAttr(fileUrl(asset.path))}"`
@@ -1211,7 +1217,7 @@ export function exportFcpxmlWithReport(project: Project): FcpxmlExportResult {
       assetHasVideo(asset) ? 'hasVideo="1"' : null,
       assetHasAudio(asset) ? 'hasAudio="1"' : null,
     ].filter(Boolean).join(' ');
-    const durSec = asset.duration > 0 ? `${asset.duration.toFixed(SEC_PRECISION)}s` : '0s';
+    const durSec = assetDurationValue(asset, fps);
     const assetAttrs =
       `<asset id="${escapeAttr(String(id))}" name="${escapeAttr(asset.filename)}"`
       + ` src="${escapeAttr(fileUrl(asset.path))}"`

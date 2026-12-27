@@ -512,7 +512,7 @@ describe('exportFcpxml (#154)', () => {
 
     const xml = exportFcpxml(p);
 
-    expect(xml).toContain('<timecode start="3600.000000s" duration="60.000000s" format="r1"/>');
+    expect(xml).toContain('<timecode start="3600.000000s" duration="2.000000s" format="r1"/>');
     expect(xml).toMatch(/<asset [^>]*>\s*<timecode/);
     expect(xml).toContain('</asset>');
   });
@@ -710,7 +710,7 @@ describe('compound ref-clip export (#154/#289)', () => {
     expect(report.xml).toMatch(/<ref-clip ref="nest1"/);
   });
 
-  it('keeps a no-compound document byte-identical to the legacy exporter', () => {
+  it('pins a complete flat document with frame-correct asset duration', () => {
     const p = baseProject();
     addMedia(p, 'a', 'X:/clip.mp4', 'video', 'aac');
     addClip(p, { durationFrames: 60, inPoint: 0, outPoint: 60 });
@@ -719,7 +719,7 @@ describe('compound ref-clip export (#154/#289)', () => {
       '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE fcpxml>'
       + '<fcpxml version="1.11"><resources>'
       + '<format id="r1" frameDuration="0.033333s" width="1920" height="1080"/>'
-      + '<asset id="2" name="clip.mp4" src="file:///X:/clip.mp4" start="0s" duration="60.000000s"'
+      + '<asset id="2" name="clip.mp4" src="file:///X:/clip.mp4" start="0s" duration="2.000000s"'
       + ' hasVideo="1" hasAudio="1" format="r1"/></resources>'
       + '<library><event name="My Film"><project name="My Film"><spine>'
       + '<asset-clip name="Clip" offset="0.000000s" duration="2.000000s" start="0.000000s" ref="2">'
@@ -840,11 +840,10 @@ describe('every exported attribute value is escaped (#154 security)', () => {
     expect(xml).toContain('<title ref="ts1"');
   });
 
-  it('leaves a project with safe ids byte-identical to the pre-fix export', () => {
-    // The fix must be provably inert on the common path. This fixture exercises
-    // the asset, title, compound-media and ref-clip attribute paths at once, and
-    // the expectation is the exporter's output VERBATIM, captured before the fix,
-    // so a single changed character anywhere in the emitter fails here.
+  it('pins a complete compound export with safe ids', () => {
+    // Attribute escaping is inert on safe ids. This complete golden exercises
+    // asset, title, compound-media and ref-clip paths together, including the
+    // frame-correct asset duration; unrelated emitter changes fail here.
     const p = baseProject();
     addMedia(p, 'a', 'X:/clip.mp4', 'video', 'aac');
     addClip(p, { durationFrames: 60, inPoint: 0, outPoint: 60 });
@@ -865,7 +864,7 @@ describe('every exported attribute value is escaped (#154 security)', () => {
       '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE fcpxml>'
       + '<fcpxml version="1.11"><resources>'
       + '<format id="r1" frameDuration="0.033333s" width="1920" height="1080"/>'
-      + '<asset id="2" name="clip.mp4" src="file:///X:/clip.mp4" start="0s" duration="60.000000s"'
+      + '<asset id="2" name="clip.mp4" src="file:///X:/clip.mp4" start="0s" duration="2.000000s"'
       + ' hasVideo="1" hasAudio="1" format="r1"/>'
       + '<media id="nest1" name="nest-1"><sequence format="r1" duration="2.000000s" tcStart="0s"'
       + ' tcFormat="NDF" audioLayout="stereo" audioRate="48k"><spine>'
