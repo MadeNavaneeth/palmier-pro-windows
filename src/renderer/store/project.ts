@@ -18,6 +18,8 @@ export interface ProjectOpenCoordinator {
   beforeSave: () => Promise<void> | void;
   captureSaveWitness?: () => ProjectSaveWitness | null;
   rememberSessionPathReceipt?: (filePath: string | null, receipt: number) => boolean;
+  /** A dispatched document open must settle before an earlier async result can author. */
+  asyncDocumentAuthority?: () => boolean | Promise<void>;
 }
 
 interface ProjectState {
