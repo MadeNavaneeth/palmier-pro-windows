@@ -15,6 +15,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { createEmptyProject } from '../../shared/types/project';
+import { samplePreviewHistogram } from '../../shared/preview/histogram';
 import type { Clip, Project } from '../../shared/types/project';
 import { PreviewCompositor, type TitleRasterInput } from './preview-compositor';
 
@@ -373,4 +374,41 @@ describe('PreviewCompositor title layer geometry', () => {
     });
     expect(layers).toHaveLength(0);
   });
+});
+
+it('distinguishes no-layer preview from straight-alpha and opaque-black pixels', async () => {
+  const compositor = new PreviewCompositor();
+  const sent: Buffer[] = [];
+  const win = {
+    webContents: { id: 1, send: (channel: string, bytes: Buffer) => {
+      if (channel === 'preview:frame') sent.push(bytes);
+    } },
+    isDestroyed: () => false,
+  } as unknown as Parameters<PreviewCompositor['compositeFrame']>[1];
+  const project = createEmptyProject();
+  project.settings.width = 2; project.settings.height = 2;
+  compositor.setProject(project);
+  await compositor.compositeFrame(0, win);
+  expect(sent.at(-1)).toEqual(Buffer.alloc(16));
+  expect(samplePreviewHistogram(sent.at(-1)!, 2, 2)).toBeNull();
+
+  const clip = titleClip({ x: 0, y: 0, width: 1, height: 1 });
+  const withTitle = projectWithTitle(clip);
+  withTitle.settings.width = 2; withTitle.settings.height = 2;
+  const raster: TitleRasterInput = { clipId: clip.id, x: 0, y: 0, width: 1, height: 1,
+    rgba: Buffer.from([255, 0, 0, 128]) };
+  compositor.setProject(withTitle);
+  await compositor.compositeFrame(0, win, [raster]);
+  expect(sent.at(-1)).toEqual(Buffer.from([255, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+  const h = samplePreviewHistogram(sent.at(-1)!, 2, 2)!;
+  expect(h.r[128]).toBe(.25);
+  expect(h.y[27]).toBe(.25);
+  expect(h.r[0]).toBe(.75);
+  expect(h.b[0]).toBe(1);
+
+  // New project identity prevents same-frame previous render-cache hit.
+  compositor.setProject({ ...withTitle });
+  await compositor.compositeFrame(0, win, [{ ...raster, rgba: Buffer.from([0, 0, 0, 255]) }]);
+  expect(samplePreviewHistogram(sent.at(-1)!, 2, 2)?.y[0]).toBe(1);
+  expect(sent).toHaveLength(3);
 });
