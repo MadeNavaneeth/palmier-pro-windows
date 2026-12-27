@@ -66,6 +66,8 @@ interface SessionProjectPath {
    * documents.
    */
   documentEpoch: number;
+  /** Monotonic path/document write revision, for asynchronous save receipts. */
+  revision: number;
 }
 
 const sessionProjectPaths = new WeakMap<Session, SessionProjectPath>();
@@ -103,12 +105,12 @@ export function isSessionFilePath(value: unknown): value is string {
  * already refused one at its channel with a reason, and a tool call that read
  * its path off disk has nothing left to refuse.
  */
-export function recordSessionProjectPath(session: Session, filePath: string | null): void {
+export function recordSessionProjectPath(session: Session, filePath: string | null, announce = true): void {
   if (filePath !== null && !isSessionFilePath(filePath)) return;
   // A path write is not a document switch: it preserves the epoch the last
   // switch drew, so an ordinary broadcast after a switch still carries it.
   const documentEpoch = sessionProjectPaths.get(session)?.documentEpoch ?? 0;
-  sessionProjectPaths.set(session, { filePath, announced: false, documentEpoch });
+  sessionProjectPaths.set(session, { filePath, announced: !announce, documentEpoch, revision: sessionPathRevisionOf(session) + 1 });
 }
 
 /**
@@ -131,7 +133,7 @@ export function markSessionDocumentSwitch(session: Session, filePath: string | n
   const current = sessionProjectPaths.get(session)?.documentEpoch ?? 0;
   if (filePath !== null && !isSessionFilePath(filePath)) return current;
   const documentEpoch = current + 1;
-  sessionProjectPaths.set(session, { filePath, announced: false, documentEpoch });
+  sessionProjectPaths.set(session, { filePath, announced: false, documentEpoch, revision: sessionPathRevisionOf(session) + 1 });
   return documentEpoch;
 }
 
@@ -208,4 +210,48 @@ export function consumeSessionProjectPathAnnouncement(
 export function rememberSessionPath(sender: SessionSender | null | undefined, filePath: string): void {
   const session = getSessionForSender(sender);
   if (session) recordSessionProjectPath(session, filePath);
+}
+
+/** Changes even when a document is reopened at the same path. */
+export function sessionPathRevisionOf(session: Session): number {
+  return sessionProjectPaths.get(session)?.revision ?? 0;
+}
+
+interface SessionProjectSave {
+  session: Session;
+  revision: number;
+}
+const pendingProjectSaves = new WeakMap<Session, number>();
+
+export function beginSessionProjectSave(sender: SessionSender | null | undefined): SessionProjectSave | null {
+  const session = getSessionForSender(sender);
+  if (!session) return null;
+  pendingProjectSaves.set(session, (pendingProjectSaves.get(session) ?? 0) + 1);
+  return { session, revision: sessionPathRevisionOf(session) };
+}
+
+export function endSessionProjectSave(token: SessionProjectSave | null): void {
+  if (!token) return;
+  const count = (pendingProjectSaves.get(token.session) ?? 1) - 1;
+  if (count > 0) pendingProjectSaves.set(token.session, count);
+  else pendingProjectSaves.delete(token.session);
+}
+
+export function hasPendingSessionProjectSave(session: Session): boolean {
+  return (pendingProjectSaves.get(session) ?? 0) > 0;
+}
+
+/** A completed file write must not adopt its path into a replaced document. */
+export function completeSessionProjectSave(
+  sender: SessionSender | null | undefined,
+  token: SessionProjectSave | null,
+  filePath: string,
+): number | null {
+  if (!token || getSessionForSender(sender) !== token.session
+    || sessionPathRevisionOf(token.session) !== token.revision
+    || !isSessionFilePath(filePath)) return null;
+  // The caller receives the receipt directly; do not announce a possibly
+  // provisional save path before the initiating renderer validates it.
+  recordSessionProjectPath(token.session, filePath, false);
+  return sessionPathRevisionOf(token.session);
 }

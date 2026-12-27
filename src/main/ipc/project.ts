@@ -21,6 +21,11 @@ import {
   rememberSessionPath,
   isSessionFilePath,
   consumeSessionProjectPathAnnouncement,
+  recordSessionProjectPath,
+  sessionPathRevisionOf,
+  beginSessionProjectSave,
+  completeSessionProjectSave,
+  endSessionProjectSave,
 } from '../session-project-path';
 
 const VPROJ_EXTENSION = '.vproj';
@@ -30,59 +35,68 @@ export function registerProjectHandlers(): void {
   // ─── Save Project ────────────────────────────────────────────────────────────
 
   ipcMain.handle('project:save', async (event, projectJson: string, filePath?: string) => {
-    let targetPath = filePath;
-
-    if (!targetPath) {
-      const win = BrowserWindow.getFocusedWindow();
-      const result = await dialog.showSaveDialog(win!, {
-        title: 'Save Project',
-        defaultPath: `Untitled${VPROJ_EXTENSION}`,
-        filters: [VPROJ_FILTER],
-      });
-      if (result.canceled || !result.filePath) return { success: false, path: null };
-      targetPath = result.filePath;
-    }
-
-    // Ensure extension. Case-insensitively: a Windows volume folds case, so a
-    // user who chose CUT.VPROJ means the file we would call CUT.vproj, and a
-    // case-sensitive test appended a second one beside it.
-    if (!targetPath.toLowerCase().endsWith(VPROJ_EXTENSION)) {
-      targetPath += VPROJ_EXTENSION;
-    }
-
-    // Refuse a payload that is not a project document before touching the file.
-    // The write itself is atomic, so the previous project survives any failure,
-    // but there is no reason to stage bytes we already know are unusable.
-    if (typeof projectJson !== 'string' || !isParsableProject(projectJson)) {
-      return { success: false, error: 'Refusing to save: project payload is not valid project JSON.' };
-    }
-
+    // Count the whole explicit save, including the Save As dialog, so a
+    // recovery captured during it can survive an older file's later mtime.
+    const token = beginSessionProjectSave(event?.sender);
     try {
-      // Serialized + atomic: overlapping saves and autosaves for the same file
-      // queue instead of racing, and a failed write leaves the last good
-      // project on disk (upstream #337 / #403 / #422).
-      await writeProjectFile(targetPath, projectJson);
-    } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
+      let targetPath = filePath;
+
+      if (!targetPath) {
+        const win = BrowserWindow.getFocusedWindow();
+        const result = await dialog.showSaveDialog(win!, {
+          title: 'Save Project',
+          defaultPath: `Untitled${VPROJ_EXTENSION}`,
+          filters: [VPROJ_FILTER],
+        });
+        if (result.canceled || !result.filePath) return { success: false, path: null };
+        targetPath = result.filePath;
+      }
+
+      // Ensure extension. Case-insensitively: a Windows volume folds case, so a
+      // user who chose CUT.VPROJ means the file we would call CUT.vproj, and a
+      // case-sensitive test appended a second one beside it.
+      if (!targetPath.toLowerCase().endsWith(VPROJ_EXTENSION)) {
+        targetPath += VPROJ_EXTENSION;
+      }
+
+      // Refuse a payload that is not a project document before touching the file.
+      // The write itself is atomic, so the previous project survives any failure,
+      // but there is no reason to stage bytes we already know are unusable.
+      if (typeof projectJson !== 'string' || !isParsableProject(projectJson)) {
+        return { success: false, error: 'Refusing to save: project payload is not valid project JSON.' };
+      }
+
+      try {
+        // Serialized + atomic: overlapping saves and autosaves for the same file
+        // queue instead of racing, and a failed write leaves the last good
+        // project on disk (upstream #337 / #403 / #422).
+        await writeProjectFile(targetPath, projectJson);
+      } catch (err: unknown) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
+
+      // A hard kill during a previous save left a full-size staging file beside
+      // this project, and nothing ever removed it. This is the only directory the
+      // save path is about, so it is swept here rather than by a cleaner that
+      // would have to walk wherever a project happens to live. The recovery
+      // pipeline cannot cover it: it only ever visits its own directory. After the
+      // write, so the sweep never adds a directory read to the failure path, and
+      // best effort, so pruning can never turn a saved project into a failed save.
+      await pruneAbandonedWriteTemps(path.dirname(targetPath));
+
+      // File success is independent of whether this document is still active.
+      const revision = completeSessionProjectSave(event?.sender, token, targetPath);
+      // And it is a project this app has genuinely saved, which is what the
+      // recent list and the launch sweep that depends on it are built from.
+      recordRecentProject(targetPath);
+
+      return {
+        success: true, path: targetPath,
+        ...(token ? revision === null ? { sessionPathSuperseded: true } : { sessionPathReceipt: revision } : {}),
+      };
+    } finally {
+      endSessionProjectSave(token);
     }
-
-    // A hard kill during a previous save left a full-size staging file beside
-    // this project, and nothing ever removed it. This is the only directory the
-    // save path is about, so it is swept here rather than by a cleaner that
-    // would have to walk wherever a project happens to live. The recovery
-    // pipeline cannot cover it: it only ever visits its own directory. After the
-    // write, so the sweep never adds a directory read to the failure path, and
-    // best effort, so pruning can never turn a saved project into a failed save.
-    await pruneAbandonedWriteTemps(path.dirname(targetPath));
-
-    // This handler wrote the file, so the path it landed on is the session's
-    // path with no dependence on the renderer reporting it back.
-    rememberSessionPath(event?.sender, targetPath);
-    // And it is a project this app has genuinely saved, which is what the
-    // recent list and the launch sweep that depends on it are built from.
-    recordRecentProject(targetPath);
-
-    return { success: true, path: targetPath };
   });
 
   // ─── Open Project ────────────────────────────────────────────────────────────
@@ -122,7 +136,7 @@ export function registerProjectHandlers(): void {
   // and this is the record a reloaded window pulls back with the project. The
   // sender's session is the isolation boundary, exactly as for every other
   // handler: one window can never name another session's document.
-  ipcMain.handle('project:set-session-path', (event, filePath: unknown) => {
+  ipcMain.handle('project:set-session-path', (event, filePath: unknown, options?: unknown) => {
     const session = getSessionForSender(event.sender);
     if (!session) return { success: false, error: NO_SESSION_ERROR };
     // The record and its validation live in `../session-project-path`, because
@@ -135,7 +149,28 @@ export function registerProjectHandlers(): void {
     // of some OTHER path is that window asserting a change of its own, and is
     // recorded as one.
     if (filePath === null || isSessionFilePath(filePath)) {
-      consumeSessionProjectPathAnnouncement(session, filePath);
+      let documentSwitch = false;
+      let expectedRevision: number | undefined;
+      if (options !== undefined) {
+        if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+          return { success: false, error: 'Invalid project path report.' };
+        }
+        const report = options as { documentSwitch?: unknown; expectedRevision?: unknown };
+        if (report.documentSwitch !== undefined && report.documentSwitch !== true) {
+          return { success: false, error: 'Invalid project path report.' };
+        }
+        if (report.expectedRevision !== undefined
+          && (typeof report.expectedRevision !== 'number' || !Number.isSafeInteger(report.expectedRevision) || report.expectedRevision < 0)) {
+          return { success: false, error: 'Invalid project path report.' };
+        }
+        documentSwitch = report.documentSwitch === true;
+        expectedRevision = report.expectedRevision as number | undefined;
+      }
+      if (expectedRevision !== undefined && expectedRevision !== sessionPathRevisionOf(session)) {
+        return { success: false, error: 'Project path report was superseded.' };
+      }
+      if (documentSwitch) recordSessionProjectPath(session, filePath);
+      else consumeSessionProjectPathAnnouncement(session, filePath);
       return { success: true, filePath };
     }
     return { success: false, error: 'Invalid project file path.' };

@@ -547,6 +547,12 @@ export interface ProjectSettings {
   backgroundColor: string; // hex
 }
 
+/** Optional ordering guard on a renderer's session path report. */
+export interface ProjectPathReportOptions {
+  documentSwitch?: true;
+  expectedRevision?: number;
+}
+
 export interface Project {
   version: number; // schema version
   name: string;

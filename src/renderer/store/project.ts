@@ -10,12 +10,17 @@
 import { create } from 'zustand';
 import { useTimelineStore } from './timeline';
 import type { Project } from '../../shared/types/project';
+import { sameProjectExceptPlayhead } from '../../shared/editor/controller';
 
 interface ProjectState {
   name: string;
   filePath: string | null;
   isLoaded: boolean;
   hasUnsavedChanges: boolean;
+  /** Local document replacement, including same-path and untitled switches. */
+  documentSwitchRevision: number;
+  /** Marks path adoption already recorded and confirmed in main, not a new report. */
+  confirmedSavePathRevision: number;
   /**
    * A change from another editor this window refused to apply, or null.
    *
@@ -80,11 +85,20 @@ export interface DroppedSyncConflict {
   dropped: number;
 }
 
+// Serialize explicit saves from this renderer. A second Save after Save As
+// must use the first request's chosen path, not open another save dialog.
+let saveTail: Promise<void> | null = null;
+// A main-side document switch may precede the renderer's adoption of it.
+// Retire already queued requests when a save receipt proves that happened.
+let saveGeneration = 0;
+
 export const useProjectStore = create<ProjectState>((set, get) => ({
   name: 'Untitled Project',
   filePath: null,
   isLoaded: false,
   hasUnsavedChanges: false,
+  documentSwitchRevision: 0,
+  confirmedSavePathRevision: 0,
   droppedSync: null,
   undoRefusal: null,
 
@@ -98,6 +112,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       filePath: null,
       isLoaded: true,
       hasUnsavedChanges: false,
+      documentSwitchRevision: get().documentSwitchRevision + 1,
       droppedSync: null,
       undoRefusal: null,
     });
@@ -117,6 +132,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         filePath: result.path || null,
         isLoaded: true,
         hasUnsavedChanges: false,
+        documentSwitchRevision: get().documentSwitchRevision + 1,
         droppedSync: null,
         undoRefusal: null,
       });
@@ -125,29 +141,89 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  save: async () => {
-    const { name, filePath } = get();
+  save: () => {
     const controller = useTimelineStore.getState().controller;
+    // A reset/reopen changes epoch even if the path stays the same.
+    const epoch = controller.getHistoryEpoch();
+    const generation = saveGeneration;
+    const sameLocalDocument = () => useTimelineStore.getState().controller === controller
+      && controller.getHistoryEpoch() === epoch;
+    const isCurrentDocument = () => sameLocalDocument() && generation === saveGeneration;
+    const retireQueuedSaves = () => {
+      // Requests for a new locally selected document must remain eligible.
+      if (isCurrentDocument()) saveGeneration++;
+    };
+    const writeCurrent = async () => {
+      if (!isCurrentDocument()) return;
+      const { name, filePath } = get();
+      // Serialize when this queued save actually runs, including latest edits.
+      const projectData = JSON.stringify({ ...controller.getProject(), name }, null, 2);
+      const result = await window.palmier.project.save(projectData, filePath || undefined);
+      if (!result.success) {
+        // Reject failed saves so the caller reports them rather than treating
+        // the current project as saved (upstream #89).
+        throw new Error(result.error || 'Could not write the project file.');
+      }
+      if (result.sessionPathSuperseded === true) {
+        retireQueuedSaves();
+        return;
+      }
+      const receipt = typeof result.sessionPathReceipt === 'number' ? result.sessionPathReceipt : undefined;
+      const isCurrentPath = () => get().filePath === filePath || get().filePath === result.path;
+      const repairStalePath = () => {
+        if (receipt !== undefined && get().isLoaded) {
+          // A local replacement can precede its main-side path report. Repair
+          // only the exact superseded receipt, never a later path.
+          void window.palmier.project.setSessionPath(get().filePath, {
+            expectedRevision: receipt,
+          }).catch((err: unknown) => console.warn('[project] Could not reconcile stale save path:', err));
+        }
+      };
+      if (!isCurrentDocument() || !isCurrentPath()) {
+        repairStalePath();
+        return;
+      }
+      if (receipt !== undefined) {
+        // Main may have switched documents between finishing the file write
+        // and delivering its reply. Confirm the exact receipt before adoption.
+        try {
+          const confirmation = await window.palmier.project.setSessionPath(result.path, { expectedRevision: receipt });
+          if (!confirmation?.success) {
+            retireQueuedSaves();
+            return;
+          }
+        } catch (error) {
+          retireQueuedSaves();
+          throw error;
+        }
+        if (!isCurrentDocument() || !isCurrentPath()) {
+          repairStalePath();
+          return;
+        }
+      }
 
-    // Serialize the unified project, stamping the session name onto it.
-    const project = { ...controller.getProject(), name };
-    const projectData = JSON.stringify(project, null, 2);
-
-    const result = await window.palmier.project.save(projectData, filePath || undefined);
-    if (!result.success) {
-      // The project stays dirty. Reject so the caller can tell the user, rather
-      // than returning normally and leaving a failed save looking like a clean
-      // one (upstream #89).
-      throw new Error(result.error || 'Could not write the project file.');
-    }
-
-    set({ filePath: result.path, hasUnsavedChanges: false });
-    // A clean explicit save supersedes any crash-recovery snapshot (#211).
-    // Detached: the save itself already succeeded, so a stale snapshot is a
-    // nuisance rather than a failure, but it is worth knowing about.
-    void window.palmier.project.recoveryClear().catch((err: unknown) => {
-      console.warn('[project] Could not clear the crash-recovery snapshot:', err);
-    });
+      // The write acknowledged the serialized snapshot, not edits made while
+      // it was pending. Ignore cursor drift and the mutation timestamp (undo
+      // can return the authored data to exactly the saved state).
+      const current = { ...controller.getProject(), name: get().name };
+      const saved = JSON.parse(projectData) as Project;
+      const matches = sameProjectExceptPlayhead({ ...saved, updatedAt: current.updatedAt }, current);
+      set({
+        filePath: result.path, hasUnsavedChanges: !matches,
+        ...(receipt !== undefined ? { confirmedSavePathRevision: get().confirmedSavePathRevision + 1 } : {}),
+      });
+      if (!matches) return;
+      // A clean explicit save supersedes the crash-recovery snapshot (#211).
+      void window.palmier.project.recoveryClear(undefined, projectData, result.path).catch((err: unknown) => {
+        console.warn('[project] Could not clear the crash-recovery snapshot:', err);
+      });
+    };
+    const operation = saveTail ? saveTail.then(writeCurrent) : writeCurrent();
+    // One failure must not prevent later saves from running.
+    const settled = operation.then(() => undefined, () => undefined);
+    saveTail = settled;
+    void settled.then(() => { if (saveTail === settled) saveTail = null; });
+    return operation;
   },
 
   setName: (name) => set({ name, hasUnsavedChanges: true }),

@@ -99,6 +99,7 @@ export function applyRecoverySnapshot(snapshot: RecoverySnapshot): boolean {
     const project = parseRecoveryProject(snapshot);
     useTimelineStore.getState().loadProject(project);
     useProjectStore.setState({
+      documentSwitchRevision: useProjectStore.getState().documentSwitchRevision + 1,
       name: project.name,
       filePath: snapshot.projectFilePath,
       isLoaded: true,
