@@ -11,6 +11,8 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import React from 'react';
+import type * as JSXRuntime from 'react/jsx-runtime';
+import type * as JSXDevRuntime from 'react/jsx-dev-runtime';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { Clip } from '../../../shared/types/project';
 
@@ -23,15 +25,41 @@ const mockViewport = vi.hoisted(() => ({
 
 const mockSelection = vi.hoisted(() => ({ selected: new Set<string>() }));
 
+type PointerRoot = { ref: { current: HTMLDivElement | null }; onMouseDown: (e: React.MouseEvent<HTMLDivElement>) => void };
+const pointer = vi.hoisted(() => ({
+  root: null as PointerRoot | null,
+  select: vi.fn(), drag: vi.fn(),
+}));
+vi.mock('react/jsx-runtime', async importOriginal => {
+  const actual = await importOriginal<typeof JSXRuntime>();
+  const wrap = (make: typeof actual.jsx): typeof actual.jsx => (type, props, key) => {
+    if (type === 'div' && props && typeof props === 'object' && (props as Record<string, unknown>)['data-clip-id'] === 'clip-1') {
+      pointer.root = props as unknown as PointerRoot;
+    }
+    return make(type, props, key);
+  };
+  return { ...actual, jsx: wrap(actual.jsx), jsxs: wrap(actual.jsxs) };
+});
+vi.mock('react/jsx-dev-runtime', async importOriginal => {
+  const actual = await importOriginal<typeof JSXDevRuntime>();
+  const jsxDEV: typeof actual.jsxDEV = (type, props, ...rest) => {
+    if (type === 'div' && props && typeof props === 'object' && (props as Record<string, unknown>)['data-clip-id'] === 'clip-1') {
+      pointer.root = props as unknown as PointerRoot;
+    }
+    return actual.jsxDEV(type, props, ...rest);
+  };
+  return { ...actual, jsxDEV };
+});
+
 vi.mock('../../store/timeline', () => ({
   useTimelineStore: Object.assign(
     (selector: (state: Record<string, unknown>) => unknown) => selector({
       viewport: mockViewport,
       selectedClipIds: mockSelection.selected,
       hoveredClipId: null,
-      selectClip: () => {},
+      selectClip: pointer.select,
       setHoveredClip: () => {},
-      startDrag: () => {},
+      startDrag: pointer.drag,
       getProjectFps: () => 30,
       project: { settings: { height: 1080 }, media: [] },
       offlinePaths: new Set<string>(),
@@ -171,4 +199,28 @@ describe('TimelineClip narrow-width detail', () => {
     expect(html).toContain('00:00:06:20');
     expect(html).not.toContain('whitespace-pre-wrap');
   });
+});
+
+it('only a primary mouse press may start clip movement, trimming or selection', () => {
+  mockSelection.selected = new Set();
+  pointer.select.mockClear(); pointer.drag.mockClear(); pointer.root = null;
+  render(100);
+  const root = pointer.root as PointerRoot | null;
+  if (!root) throw new Error('TimelineClip root event props not captured');
+  root.ref.current = { getBoundingClientRect: () => ({ left: 10, width: 100 }) } as unknown as HTMLDivElement;
+  const down = (button: number, clientX: number) => {
+    const stopPropagation = vi.fn();
+    root.onMouseDown({ button, clientX, ctrlKey: false, shiftKey: false, altKey: false, stopPropagation } as unknown as React.MouseEvent<HTMLDivElement>);
+    expect(stopPropagation).toHaveBeenCalledOnce();
+  };
+  for (const button of [1, 2]) for (const x of [11, 60, 109]) down(button, x);
+  expect(pointer.select).not.toHaveBeenCalled();
+  expect(pointer.drag).not.toHaveBeenCalled();
+  down(0, 60);
+  expect(pointer.select).toHaveBeenCalledExactlyOnceWith('clip-1', false, true);
+  expect(pointer.drag).toHaveBeenLastCalledWith('move', 'clip-1', 60, 0);
+  down(0, 11);
+  expect(pointer.drag).toHaveBeenLastCalledWith('trim-left', 'clip-1', 11, 0, false, false);
+  down(0, 109);
+  expect(pointer.drag).toHaveBeenLastCalledWith('trim-right', 'clip-1', 109, 0, false, false);
 });

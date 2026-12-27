@@ -698,6 +698,43 @@ export class CommandHistory {
     return { kind: 'published' };
   }
 
+  /**
+   * Discard only incompatible main-process shadows after an authoritative
+   * same-document witness. Never split a retained group, invent an entry,
+   * or discard/move an authored local command. The witness is bottom-first
+   * on both stacks; a redo group's IDs are in replay (oldest-first) order,
+   * so compare each group from the top of the authoritative redo.
+   *
+   * A shorter undo prefix or redo suffix is safe: the actual commands stay
+   * in main. This is not a document clear and must not advance the epoch.
+   */
+  pruneMainShadowsToWitness(undo: readonly number[], redo: readonly number[]): boolean {
+    if ([...this.undoStack, ...this.redoStack].some(entry => !entry.origin)) return false;
+
+    let undoKeep = 0, undoOffset = 0;
+    for (const entry of this.undoStack) {
+      const ids = entryMainIds(entry);
+      if (!ids.every((id, i) => undo[undoOffset + i] === id)) break;
+      undoKeep += 1;
+      undoOffset += ids.length;
+    }
+
+    let redoStart = this.redoStack.length, redoOffset = redo.length - 1;
+    while (redoStart > 0) {
+      const ids = entryMainIds(this.redoStack[redoStart - 1]!);
+      if (!ids.every((id, i) => redo[redoOffset - i] === id)) break;
+      redoStart -= 1;
+      redoOffset -= ids.length;
+    }
+
+    if (undoKeep !== this.undoStack.length || redoStart !== 0) {
+      this.undoStack = this.undoStack.slice(0, undoKeep);
+      this.redoStack = this.redoStack.slice(redoStart);
+      this.revision += 1;
+    }
+    return true;
+  }
+
   clear(): void {
     this.undoStack = [];
     this.redoStack = [];

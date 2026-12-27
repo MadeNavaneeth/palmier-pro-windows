@@ -10,6 +10,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { SilenceConfig } from '../shared/audio/silence-detector';
 import type { MarkerSettings } from '../shared/editor/marker-settings';
 import type { FcpxmlExportResult } from '../shared/fcpxml/exporter';
+import type { TimecodeSyncRequest, TimecodeSyncPrepared, TimecodeSyncFinalized } from '../shared/editor/timecode-sync-ipc';
 
 // ─── Type-safe API exposed to the renderer as `window.palmier` ───────────────
 
@@ -28,8 +29,10 @@ const api = {
      */
     setSessionPath: (filePath: string | null) =>
       ipcRenderer.invoke('project:set-session-path', filePath),
-    autosave: (name: string, filePath: string | null, data: string) =>
-      ipcRenderer.invoke('project:autosave', name, filePath, data),
+    autosave: (name: string, filePath: string | null, data: string, checkpointToken?: string) =>
+      checkpointToken === undefined
+        ? ipcRenderer.invoke('project:autosave', name, filePath, data)
+        : ipcRenderer.invoke('project:autosave', name, filePath, data, checkpointToken),
     recoveryCheck: () => ipcRenderer.invoke('project:recovery-check'),
     /** Omit the id for this session's snapshot; pass one to handle an orphan. */
     recoveryClear: (recoveryId?: string) => (
@@ -196,6 +199,12 @@ const api = {
     undo: (entryId?: number) => ipcRenderer.invoke('editor:undo', entryId),
     redo: (entryId?: number) => ipcRenderer.invoke('editor:redo', entryId),
     getState: () => ipcRenderer.invoke('editor:get-state'),
+    prepareTimecodeSync: (request: TimecodeSyncRequest): Promise<TimecodeSyncPrepared> =>
+      ipcRenderer.invoke('editor:prepare-timecode-sync', request),
+    finalizeTimecodeSync: (ticket: string): Promise<TimecodeSyncFinalized> =>
+      ipcRenderer.invoke('editor:finalize-timecode-sync', ticket),
+    cancelTimecodeSync: (): Promise<{ cancelled: boolean }> =>
+      ipcRenderer.invoke('editor:cancel-timecode-sync'),
     // Index Transcript mode's primary rows: grouped phrases from the
     // remembered transcript session (empty with a reason when none/
     // stale). Read-only; see shared/captions/transcript-document.ts.

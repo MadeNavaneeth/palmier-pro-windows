@@ -29,6 +29,7 @@
 import { useProjectStore, type DroppedSyncConflict } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
 import { useTranslation } from '../lib/localization';
+import { hasHardMainHistoryFailure, hardMainHistoryRecoveryNotice } from '../store/main-history-authority';
 
 /**
  * The one line the user reads about a refused inbound push, or null when there
@@ -71,7 +72,7 @@ export function droppedSyncNotice(conflict: DroppedSyncConflict): string | null 
  * operation returned nothing, and a second wording here could tell the user
  * something different from what the agent surface says.
  */
-export function DroppedSyncNotice() {
+export function DroppedSyncNotice({ hardRecoveryOnly = false }: { hardRecoveryOnly?: boolean } = {}) {
   const t = useTranslation();
   const conflict = useProjectStore((state) => state.droppedSync);
   const undoRefusal = useProjectStore((state) => state.undoRefusal);
@@ -79,6 +80,27 @@ export function DroppedSyncNotice() {
   const clearUndoRefusal = useProjectStore((state) => state.clearUndoRefusal);
   const rippleRefusal = useTimelineStore((state) => state.rippleRefusal);
   const clearRippleRefusal = useTimelineStore((state) => state.clearRippleRefusal);
+  const controller = useTimelineStore((state) => state.controller);
+  // Detached editing windows have no RecoveryPrompt. Their own retained
+  // branch needs an explicit, persistent warning while the write is pending
+  // or failed; no unrelated conflict notices are added to their panel.
+  if (hardRecoveryOnly) {
+    if (!hasHardMainHistoryFailure(controller)) return null;
+    return (
+      <div
+        role="status"
+        className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-[380px] max-w-[calc(100vw-2rem)] flex-col gap-2"
+      >
+        <p
+          data-hard-history-recovery-notice
+          lang="en"
+          className="pointer-events-auto block w-full rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-left text-[10px] leading-relaxed text-amber-300"
+        >
+          {hardMainHistoryRecoveryNotice(controller, true)}
+        </p>
+      </div>
+    );
+  }
   const notice = conflict ? droppedSyncNotice(conflict) : null;
   if (!notice && !undoRefusal && !rippleRefusal) return null;
   return (
