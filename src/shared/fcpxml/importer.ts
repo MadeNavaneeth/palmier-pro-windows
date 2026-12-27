@@ -274,10 +274,23 @@ function numAttr(tag: string, name: string): number | null {
  * here would be a reader change rather than a writer one.
  */
 function fileUrlToPath(src: string): string {
-  let decoded = src;
+  // XML escaping is the outer encoding; decode it once, then decode the URL.
+  // Reversing the order would reinterpret a percent-encoded literal &amp;.
+  const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  const unescaped = src.replace(/&(amp|lt|gt|quot|apos|#(?:[0-9]+|x[0-9a-fA-F]+));/g, (entity, name: string) => {
+    if (!name.startsWith('#')) return named[name] ?? entity;
+    const hex = name.startsWith('#x');
+    const code = Number.parseInt(name.slice(hex ? 2 : 1), hex ? 16 : 10);
+    const valid = code === 9 || code === 10 || code === 13
+      || (code >= 0x20 && code <= 0xd7ff)
+      || (code >= 0xe000 && code <= 0xfffd)
+      || (code >= 0x10000 && code <= 0x10ffff);
+    return valid ? String.fromCodePoint(code) : entity;
+  });
+  let decoded = unescaped;
   try {
-    decoded = decodeURIComponent(src);
-  } catch { /* keep raw */ }
+    decoded = decodeURIComponent(unescaped);
+  } catch { /* keep XML-decoded raw URL */ }
   const body = decoded.replace(/^file:\/*/i, '');
   if (body.length === 0) return body;
   return /^[A-Za-z]:/.test(body) ? body : '/' + body.replace(/^\/+/, '');
