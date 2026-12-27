@@ -517,6 +517,8 @@ export function buildFfmpegArgs(
   // below shares the video side's source-time mapping (#68), so export and
   // preview address a clip's audio identically.
   const filters: string[] = [];
+  // Audio filters must not imply that the video graph produced [vout].
+  let currentVideo = audioOnly ? '' : '[0:v]';
   if (videoClips.length > 0) {
     // An asset-less timeline (shapes only, or titles only) yields no video
     // graph — pushing the empty string would both emit `-filter_complex ''`
@@ -526,7 +528,10 @@ export function buildFfmpegArgs(
       project, videoClips, width, height, fps, inputIndexByPath,
       options.range?.start ?? 0,
     );
-    if (graph) filters.push(graph);
+    if (graph) {
+      filters.push(graph);
+      currentVideo = '[vout]';
+    }
   }
 
   let audioMap: string | null = null;
@@ -619,15 +624,6 @@ export function buildFfmpegArgs(
   // Title drawtext chains (R3): each takes the current video output and
   // emits the next label, so stacking order matches title order. Titles are
   // centered; escaping lives in shared/editor/title.ts.
-  let currentVideo: string;
-  if (!audioOnly && filters.length > 0) {
-    currentVideo = '[vout]';
-  } else if (!audioOnly) {
-    currentVideo = '[0:v]';
-  } else {
-    currentVideo = ''; // audio-only exports have no video output
-  }
-
   if (!audioOnly) {
     let titleIndex = 0;
     // Motion on a baked still runs on the canvas clock: the looped input is
@@ -964,7 +960,8 @@ export function buildFfmpegArgs(
     if (filters.length > 0) {
       args.push('-filter_complex', filters.join(';'));
     }
-    args.push('-map', mapLabel);
+    // A direct input stream is not a named filter output.
+    args.push('-map', mapLabel === '[0:v]' ? '0:v' : mapLabel);
     // Mixed video+audio: the timed audio graph's [aN]/[aout] label must be
     // mapped alongside the video, or FFmpeg refuses to bind a filter output
     // nothing consumes ("Filter 'asetpts:default' has output 1 unconnected").
@@ -1165,6 +1162,15 @@ function buildFilterGraph(
 ): string {
   const filters: string[] = [];
   let lastLabel = '0:v';
+  // Pseudo clips (titles/shapes) and missing media are skipped below.
+  // Identify the last actual footage node without renumbering earlier labels.
+  let lastVideoIndex = -1;
+  for (let i = videoClips.length - 1; i >= 0; i--) {
+    if (project.media.some(asset => asset.id === videoClips[i]!.assetId)) {
+      lastVideoIndex = i;
+      break;
+    }
+  }
 
   for (let i = 0; i < videoClips.length; i++) {
     const clip = videoClips[i];
@@ -1250,7 +1256,7 @@ function buildFilterGraph(
 
     const trimmedLabel = `v${i}trimmed`;
     const scaledLabel = `v${i}scaled`;
-    const overlayOut = i < videoClips.length - 1 ? `[v${i}out]` : '[vout]';
+    const overlayOut = i < lastVideoIndex ? `[v${i}out]` : '[vout]';
 
     // Trim filter
     filters.push(
@@ -1952,7 +1958,7 @@ function buildFilterGraph(
       );
     }
 
-    if (i < videoClips.length - 1) {
+    if (i < lastVideoIndex) {
       lastLabel = `v${i}out`;
     }
   }
