@@ -12,9 +12,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { createEmptyProject, type Project, type ProjectOpenBaseline, type ProjectOpenPreparedResult, type ProjectOpenCommitResult } from '../../shared/types/project';
+import { addWindow, createSession, resetSessions } from '../sessions';
+import { sessionProjectPathOf } from '../session-project-path';
 import { PROCESS_START_MS, isAtomicWriteTempName } from '../services/project-writer';
 
-type MockHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
+type MockHandler = (event: unknown, ...args: unknown[]) => unknown;
 
 const electronState = vi.hoisted(() => ({
   handlers: new Map<string, MockHandler>(),
@@ -39,7 +42,7 @@ vi.mock('electron', () => ({
     showSaveDialog: async () => ({ canceled: false, filePath: electronState.savePath }),
     showOpenDialog: async () => ({ canceled: false, filePaths: electronState.openPaths }),
   },
-  BrowserWindow: { getFocusedWindow: () => ({ id: 1 }) },
+  BrowserWindow: { getFocusedWindow: () => ({ id: 1 }), fromWebContents: () => null },
   app: { getPath: () => 'C:\\palmier-userdata' },
 }));
 
@@ -59,7 +62,11 @@ vi.mock('electron-store', () => ({
   },
 }));
 
+// Project file/registry/recents handlers remain real; no agent execution is needed.
+vi.mock('../ai/executor', () => ({ ToolExecutor: class {} }));
+
 const { registerProjectHandlers } = await import('./project');
+const { registerEditorSyncHandlers } = await import('./editor-sync');
 const { loadRecentProjects, recordRecentProject, sweepRecentProjectResidue } =
   await import('../services/recent-projects');
 
@@ -100,10 +107,42 @@ function save(projectJson: string, filePath: string): Promise<{ success: boolean
   return handler(null, projectJson, filePath) as Promise<{ success: boolean; path?: string; error?: string }>;
 }
 
-function open(): Promise<{ success: boolean; path?: string; error?: string }> {
-  const handler = electronState.handlers.get('project:open');
-  if (!handler) throw new Error('project:open was never registered');
-  return handler(null) as Promise<{ success: boolean; path?: string; error?: string }>;
+type Sender = { id: number };
+
+function newSender(): Sender {
+  const session = createSession();
+  const sender = { id: 1 };
+  addWindow(session.id, { ...sender, isDestroyed: () => false, send: () => {} });
+  return sender;
+}
+
+function invoke(channel: string, sender: Sender, ...args: unknown[]): unknown {
+  const handler = electronState.handlers.get(channel);
+  if (!handler) throw new Error(`Missing handler: ${channel}`);
+  return handler({ sender }, ...args);
+}
+
+function mainState(sender: Sender): { success: boolean; data: Project; filePath: string | null; documentEpoch: number } {
+  return invoke('editor:get-state', sender) as ReturnType<typeof mainState>;
+}
+
+function prepare(sender: Sender): Promise<ProjectOpenPreparedResult> {
+  const current = mainState(sender);
+  if (!current.success) throw new Error('No live project session for picker test');
+  const baseline: ProjectOpenBaseline = {
+    documentEpoch: current.documentEpoch,
+    filePath: current.filePath,
+    data: JSON.stringify(current.data),
+  };
+  return Promise.resolve(invoke('project:open', sender, baseline) as ProjectOpenPreparedResult);
+}
+
+function commit(sender: Sender, token: string): Promise<ProjectOpenCommitResult> {
+  return Promise.resolve(invoke('project:commit-open', sender, token) as ProjectOpenCommitResult);
+}
+
+function discard(sender: Sender, token: string): { success: boolean } {
+  return invoke('project:discard-open', sender, token) as { success: boolean };
 }
 
 function recent(): Promise<string[]> {
@@ -121,9 +160,11 @@ beforeEach(() => {
   // singleton, so its constructor runs once for the whole suite and clearing
   // this would erase the only record that it was ever built.
   registerProjectHandlers();
+  registerEditorSyncHandlers();
 });
 
 afterEach(async () => {
+  resetSessions();
   while (scratchDirs.length > 0) {
     await fs.rm(scratchDirs.pop()!, { recursive: true, force: true });
   }
@@ -145,11 +186,80 @@ describe('project:get-recent returns what this app actually opened or saved', ()
   it('records an opened project, through the real handler', async () => {
     const dir = await scratchDir();
     const target = path.join(dir, 'opened.vproj');
-    await fs.writeFile(target, PROJECT_JSON, 'utf-8');
+    const legacy = createEmptyProject('cut');
+    legacy.version = 1;
+    // Valid older projects can exceed modern settings UI edit caps.
+    legacy.settings = { ...legacy.settings, width: 9000, height: 4500, fps: 300 };
+    const original = JSON.stringify(legacy, null, 2);
+    await fs.writeFile(target, original, 'utf-8');
     electronState.openPaths = [target];
 
-    expect(await open()).toMatchObject({ success: true, path: target });
+    const sender = newSender();
+    const prepared = await prepare(sender);
+    expect(prepared).toMatchObject({ success: true, path: target, data: original });
+    expect(mainState(sender).filePath).toBeNull();
+    expect(await recent()).toEqual([]);
+
+    if (!prepared.success) throw new Error('Could not prepare the legacy project');
+    const committed = await commit(sender, prepared.openToken);
+    expect(committed).toMatchObject({ success: true, path: target });
+    expect(mainState(sender)).toMatchObject({
+      success: true, filePath: target,
+      data: { name: 'cut', version: 2, settings: { width: 9000, height: 4500, fps: 300 } },
+    });
     expect(await recent()).toEqual([target]);
+  });
+
+  it('does not record a successfully prepared project if the selection is discarded', async () => {
+    const dir = await scratchDir();
+    const target = path.join(dir, 'discarded.vproj');
+    const original = JSON.stringify(createEmptyProject('discarded'));
+    await fs.writeFile(target, original, 'utf-8');
+    electronState.openPaths = [target];
+    const sender = newSender();
+    const prepared = await prepare(sender);
+    expect(prepared).toMatchObject({ success: true, path: target, data: original });
+    if (!prepared.success) throw new Error('Could not prepare the discarded project');
+    expect(await recent()).toEqual([]);
+    expect(mainState(sender).filePath).toBeNull();
+    expect(discard(sender, prepared.openToken)).toEqual({ success: true });
+    expect(await commit(sender, prepared.openToken)).toMatchObject({ success: false });
+    expect(mainState(sender).filePath).toBeNull();
+    expect(await recent()).toEqual([]);
+  });
+
+  it.each([
+    ['broken JSON', '{'],
+    ['empty object', '{}'],
+    ['null', 'null'],
+    ['null track', JSON.stringify({ ...createEmptyProject(), timeline: { ...createEmptyProject().timeline, tracks: [null] } })],
+    ['zero frame rate', JSON.stringify({ ...createEmptyProject(), settings: { ...createEmptyProject().settings, fps: 0 } })],
+    ['missing settings', JSON.stringify({ ...createEmptyProject(), settings: {} })],
+  ])('preserves the open session and recents when the selected file contains %s', async (_kind, invalid) => {
+    const dir = await scratchDir();
+    const prior = path.join(dir, 'prior.vproj');
+    const candidate = path.join(dir, 'candidate.vproj');
+    const session = createSession();
+    const sender = { id: 1 };
+    addWindow(session.id, { ...sender, isDestroyed: () => false, send: () => {} });
+    const original = JSON.stringify(createEmptyProject('previous'));
+    await fs.writeFile(prior, original, 'utf-8');
+    electronState.openPaths = [prior];
+    const prepared = await prepare(sender);
+    expect(prepared).toMatchObject({ success: true, data: original, path: prior });
+    expect(sessionProjectPathOf(session)).toBeNull();
+    expect(await recent()).toEqual([]);
+    if (!prepared.success) throw new Error('Could not prepare the previous project');
+    expect(await commit(sender, prepared.openToken)).toMatchObject({ success: true, path: prior });
+    expect(sessionProjectPathOf(session)).toBe(prior);
+    expect(session.controller.getProject().name).toBe('previous');
+    expect(await recent()).toEqual([prior]);
+    await fs.writeFile(candidate, invalid, 'utf-8');
+    electronState.openPaths = [candidate];
+    expect(await prepare(sender)).toMatchObject({ success: false, error: expect.any(String) });
+    expect(sessionProjectPathOf(session)).toBe(prior);
+    expect(session.controller.getProject().name).toBe('previous');
+    expect(await recent()).toEqual([prior]);
   });
 
   it('records nothing when the file I/O failed', async () => {
@@ -160,7 +270,9 @@ describe('project:get-recent returns what this app actually opened or saved', ()
 
     expect((await save(PROJECT_JSON, blocked)).success).toBe(false);
     electronState.openPaths = [blocked];
-    expect((await open()).success).toBe(false);
+    const sender = newSender();
+    expect((await prepare(sender)).success).toBe(false);
+    expect(mainState(sender).filePath).toBeNull();
 
     expect(await recent()).toEqual([]);
   });

@@ -9,10 +9,20 @@
 
 import { create } from 'zustand';
 import { useTimelineStore } from './timeline';
-import type { Project } from '../../shared/types/project';
+import type { Project, ProjectSaveWitness } from '../../shared/types/project';
 import { sameProjectExceptPlayhead } from '../../shared/editor/controller';
+import { hasHardMainHistoryFailure, hardMainHistoryRecoveryNotice } from './main-history-authority';
+
+export interface ProjectOpenCoordinator {
+  runOpen: (stillCurrent: () => boolean) => Promise<void>;
+  beforeSave: () => Promise<void> | void;
+  captureSaveWitness?: () => ProjectSaveWitness | null;
+  rememberSessionPathReceipt?: (filePath: string | null, receipt: number) => boolean;
+}
 
 interface ProjectState {
+  /** Installed by the live session mirror; open receipts must not be echoed. */
+  openCoordinator: ProjectOpenCoordinator | null;
   name: string;
   filePath: string | null;
   isLoaded: boolean;
@@ -21,6 +31,8 @@ interface ProjectState {
   documentSwitchRevision: number;
   /** Marks path adoption already recorded and confirmed in main, not a new report. */
   confirmedSavePathRevision: number;
+  /** An accepted remote identity is being verified before local file operations. */
+  sessionIdentityUnverified: boolean;
   /**
    * A change from another editor this window refused to apply, or null.
    *
@@ -37,6 +49,9 @@ interface ProjectState {
    * it here would let the two surfaces tell the user different things.
    */
   undoRefusal: string | null;
+  /** A failed file-open attempt, not ordinary picker cancellation. */
+  openRefusal: { detail: string } | null;
+  clearOpenRefusal: () => void;
 
   createNew: () => void;
   openExisting: () => Promise<void>;
@@ -85,25 +100,47 @@ export interface DroppedSyncConflict {
   dropped: number;
 }
 
-// Serialize explicit saves from this renderer. A second Save after Save As
-// must use the first request's chosen path, not open another save dialog.
-let saveTail: Promise<void> | null = null;
+// Serialize file operations from this renderer. Save pressed during an open
+// commit must not capture the new main document's token for the old local
+// controller. A failed/cancelled operation must never stall subsequent ones.
+let fileOperationTail: Promise<void> | null = null;
+function enqueueFileOperation(work: () => Promise<void>): Promise<void> {
+  const operation = fileOperationTail ? fileOperationTail.then(work) : work();
+  const settled = operation.then(() => undefined, () => undefined);
+  fileOperationTail = settled;
+  void settled.then(() => { if (fileOperationTail === settled) fileOperationTail = null; });
+  return operation;
+}
 // A main-side document switch may precede the renderer's adoption of it.
 // Retire already queued requests when a save receipt proves that happened.
 let saveGeneration = 0;
 
+function validPathReceipt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 export const useProjectStore = create<ProjectState>((set, get) => ({
+  openCoordinator: null,
   name: 'Untitled Project',
   filePath: null,
   isLoaded: false,
   hasUnsavedChanges: false,
   documentSwitchRevision: 0,
   confirmedSavePathRevision: 0,
+  sessionIdentityUnverified: false,
   droppedSync: null,
   undoRefusal: null,
+  openRefusal: null,
+  clearOpenRefusal: () => set({ openRefusal: null }),
 
   createNew: () => {
-    useTimelineStore.getState().controller.reset();
+    const controller = useTimelineStore.getState().controller;
+    if (hasHardMainHistoryFailure(controller)) {
+      set({ sessionIdentityUnverified: true });
+      get().recordUndoRefusal(hardMainHistoryRecoveryNotice(controller));
+      return;
+    }
+    controller.reset();
     useTimelineStore.setState({ rippleRefusal: null });
     // A refusal recorded against the previous document says nothing about this
     // one, so it does not follow the user into it.
@@ -118,112 +155,175 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     });
   },
 
-  openExisting: async () => {
-    const result = await window.palmier.project.open();
-    if (!result.success || !result.data) return;
-
-    try {
-      const project: Project = JSON.parse(result.data);
-      // Load the full project (media + timeline) into the authoritative controller.
-      useTimelineStore.getState().controller.loadProject(project);
-      useTimelineStore.setState({ rippleRefusal: null });
-      set({
-        name: project.name || 'Untitled Project',
-        filePath: result.path || null,
-        isLoaded: true,
-        hasUnsavedChanges: false,
-        documentSwitchRevision: get().documentSwitchRevision + 1,
-        droppedSync: null,
-        undoRefusal: null,
-      });
-    } catch (err) {
-      console.error('Failed to parse project file:', err);
-    }
+  openExisting: () => {
+    const controller = useTimelineStore.getState().controller;
+    const epoch = controller.getHistoryEpoch();
+    const historyRevision = controller.getHistoryRevision();
+    const generation = saveGeneration;
+    const original = JSON.parse(JSON.stringify({ ...controller.getProject(), name: get().name })) as Project;
+    const sameDocumentAndAuthoredData = () => {
+      if (hasHardMainHistoryFailure(controller) || useTimelineStore.getState().controller !== controller
+        || controller.getHistoryEpoch() !== epoch || controller.getHistoryRevision() !== historyRevision
+        || saveGeneration !== generation) return false;
+      const current = { ...controller.getProject(), name: get().name };
+      return sameProjectExceptPlayhead({ ...original, updatedAt: current.updatedAt }, current);
+    };
+    return enqueueFileOperation(async () => {
+      set({ openRefusal: null });
+      try {
+        if (hasHardMainHistoryFailure(controller)) throw new Error(hardMainHistoryRecoveryNotice(controller));
+        if (!sameDocumentAndAuthoredData()) throw new Error('The current project changed. Please open the project again.');
+        // A preceding Save As may have updated the path; capture it when this
+        // operation starts, while discard consent still covers the same bytes.
+        const { filePath, documentSwitchRevision, openCoordinator } = get();
+        if (!openCoordinator) throw new Error('The editor session is not ready. Please open the project again.');
+        const stillCurrent = () => sameDocumentAndAuthoredData()
+          && get().filePath === filePath && get().documentSwitchRevision === documentSwitchRevision
+          && get().openCoordinator === openCoordinator;
+        await openCoordinator.runOpen(stillCurrent);
+        const live = useTimelineStore.getState().controller;
+        if (hasHardMainHistoryFailure(controller) || hasHardMainHistoryFailure(live)) {
+          throw new Error(hardMainHistoryRecoveryNotice(hasHardMainHistoryFailure(live) ? live : controller));
+        }
+      } catch (error: unknown) {
+        const detail = error instanceof Error ? error.message : String(error ?? '');
+        set({ openRefusal: { detail: detail.trim().slice(0, 1000) } });
+        throw error;
+      }
+    });
   },
 
   save: () => {
     const controller = useTimelineStore.getState().controller;
-    // A reset/reopen changes epoch even if the path stays the same.
     const epoch = controller.getHistoryEpoch();
     const generation = saveGeneration;
     const sameLocalDocument = () => useTimelineStore.getState().controller === controller
       && controller.getHistoryEpoch() === epoch;
     const isCurrentDocument = () => sameLocalDocument() && generation === saveGeneration;
-    const retireQueuedSaves = () => {
-      // Requests for a new locally selected document must remain eligible.
-      if (isCurrentDocument()) saveGeneration++;
+    const retireQueuedSaves = () => { if (isCurrentDocument()) saveGeneration++; };
+    const hardHistoryBlocked = () => hasHardMainHistoryFailure(controller)
+      || hasHardMainHistoryFailure(useTimelineStore.getState().controller);
+    const requireWrittenHistory = () => {
+      if (!hardHistoryBlocked()) return;
+      retireQueuedSaves();
+      // The already-completed write may contain older bytes. Do not
+      // promote or repair its path, mark these edits clean, or clear recovery.
+      const live = useTimelineStore.getState().controller;
+      throw new Error('The file was written. ' + hardMainHistoryRecoveryNotice(hasHardMainHistoryFailure(live) ? live : controller));
     };
     const writeCurrent = async () => {
       if (!isCurrentDocument()) return;
-      const { name, filePath } = get();
-      // Serialize when this queued save actually runs, including latest edits.
-      const projectData = JSON.stringify({ ...controller.getProject(), name }, null, 2);
-      const result = await window.palmier.project.save(projectData, filePath || undefined);
-      if (!result.success) {
-        // Reject failed saves so the caller reports them rather than treating
-        // the current project as saved (upstream #89).
-        throw new Error(result.error || 'Could not write the project file.');
-      }
+      if (hasHardMainHistoryFailure(controller)) throw new Error(hardMainHistoryRecoveryNotice(controller));
+      const coordinator = get().openCoordinator;
+      // A live coordinator may resolve verified peer identity before saving;
+      // never issue a disk write if this window remains unverified.
+      if (!coordinator && get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
+      const openBarrier = coordinator?.beforeSave();
+      if (openBarrier) await openBarrier;
+      if (!isCurrentDocument()) return;
+      if (hasHardMainHistoryFailure(controller)) throw new Error(hardMainHistoryRecoveryNotice(controller));
+      if (get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
+      if (get().openCoordinator !== coordinator) throw new Error('The editor session changed. Please try saving again.');
+      const witness=coordinator?.captureSaveWitness?.();
+      const {name,filePath}=get();
+      const projectData=JSON.stringify({...controller.getProject(),name},null,2);
+      const result=witness===undefined
+        ? await window.palmier.project.save(projectData,filePath||undefined)
+        : await window.palmier.project.save(projectData,filePath||undefined,witness);
+      if (!result.success) throw new Error(result.error || 'Could not write the project file.');
+      requireWrittenHistory();
       if (result.sessionPathSuperseded === true) {
         retireQueuedSaves();
         return;
       }
-      const receipt = typeof result.sessionPathReceipt === 'number' ? result.sessionPathReceipt : undefined;
+      if (result.sessionPathReceipt !== undefined && !validPathReceipt(result.sessionPathReceipt)) {
+        retireQueuedSaves();
+        throw new Error('Could not verify the saved project path.');
+      }
+      let receipt: number | undefined = result.sessionPathReceipt;
       const isCurrentPath = () => get().filePath === filePath || get().filePath === result.path;
       const repairStalePath = () => {
-        if (receipt !== undefined && get().isLoaded) {
-          // A local replacement can precede its main-side path report. Repair
-          // only the exact superseded receipt, never a later path.
-          void window.palmier.project.setSessionPath(get().filePath, {
-            expectedRevision: receipt,
-          }).catch((err: unknown) => console.warn('[project] Could not reconcile stale save path:', err));
-        }
+        if (receipt === undefined || hardHistoryBlocked() || !get().isLoaded || get().sessionIdentityUnverified) return;
+        const expectedRevision = receipt;
+        const repairPath = get().filePath;
+        const repairController = useTimelineStore.getState().controller;
+        const repairEpoch = repairController.getHistoryEpoch();
+        const repairCoordinator = get().openCoordinator;
+        void window.palmier.project.setSessionPath(repairPath, {
+          expectedRevision, saveReceipt: 'repair',
+        }).then((reply: { success?: unknown; filePath?: unknown; sessionPathReceipt?: unknown } | undefined) => {
+          if (!hardHistoryBlocked() && !hasHardMainHistoryFailure(repairController)
+            && reply?.success === true && reply.filePath === repairPath
+            && validPathReceipt(reply.sessionPathReceipt) && reply.sessionPathReceipt > expectedRevision
+            && get().filePath === repairPath && useTimelineStore.getState().controller === repairController
+            && repairController.getHistoryEpoch() === repairEpoch && get().openCoordinator === repairCoordinator) {
+            repairCoordinator?.rememberSessionPathReceipt?.(repairPath, reply.sessionPathReceipt);
+          }
+        }).catch((err: unknown) => console.warn('[project] Could not reconcile stale save path:', err));
       };
       if (!isCurrentDocument() || !isCurrentPath()) {
         repairStalePath();
         return;
       }
+      if (get().sessionIdentityUnverified) {
+        retireQueuedSaves();
+        return;
+      }
       if (receipt !== undefined) {
-        // Main may have switched documents between finishing the file write
-        // and delivering its reply. Confirm the exact receipt before adoption.
+        // File completion reserves only a path proposal. Promote it with an
+        // owner-bound CAS, then use the actual newer committed receipt.
+        const expectedRevision = receipt;
         try {
-          const confirmation = await window.palmier.project.setSessionPath(result.path, { expectedRevision: receipt });
+          const confirmation = await window.palmier.project.setSessionPath(result.path, {
+            expectedRevision, saveReceipt: 'confirm',
+          });
+          requireWrittenHistory();
           if (!confirmation?.success) {
             retireQueuedSaves();
             return;
           }
+          if (confirmation.filePath !== result.path || !validPathReceipt(confirmation.sessionPathReceipt)
+            || confirmation.sessionPathReceipt <= expectedRevision) {
+            throw new Error('Could not verify the saved project path.');
+          }
+          receipt = confirmation.sessionPathReceipt;
         } catch (error) {
           retireQueuedSaves();
+          requireWrittenHistory();
           throw error;
         }
         if (!isCurrentDocument() || !isCurrentPath()) {
           repairStalePath();
           return;
         }
+        if (get().sessionIdentityUnverified) {
+          retireQueuedSaves();
+          return;
+        }
+        if (!validPathReceipt(receipt)) throw new Error('Could not verify the saved project path.');
+        if (get().openCoordinator?.rememberSessionPathReceipt?.(result.path, receipt) === false) {
+          retireQueuedSaves();
+          return;
+        }
       }
-
+      requireWrittenHistory();
       // The write acknowledged the serialized snapshot, not edits made while
-      // it was pending. Ignore cursor drift and the mutation timestamp (undo
-      // can return the authored data to exactly the saved state).
+      // it was pending. An unresolved peer identity must not mark it clean.
       const current = { ...controller.getProject(), name: get().name };
       const saved = JSON.parse(projectData) as Project;
-      const matches = sameProjectExceptPlayhead({ ...saved, updatedAt: current.updatedAt }, current);
+      const matches = !get().sessionIdentityUnverified
+        && sameProjectExceptPlayhead({ ...saved, updatedAt: current.updatedAt }, current);
       set({
         filePath: result.path, hasUnsavedChanges: !matches,
         ...(receipt !== undefined ? { confirmedSavePathRevision: get().confirmedSavePathRevision + 1 } : {}),
       });
       if (!matches) return;
-      // A clean explicit save supersedes the crash-recovery snapshot (#211).
+      requireWrittenHistory();
       void window.palmier.project.recoveryClear(undefined, projectData, result.path).catch((err: unknown) => {
         console.warn('[project] Could not clear the crash-recovery snapshot:', err);
       });
     };
-    const operation = saveTail ? saveTail.then(writeCurrent) : writeCurrent();
-    // One failure must not prevent later saves from running.
-    const settled = operation.then(() => undefined, () => undefined);
-    saveTail = settled;
-    void settled.then(() => { if (saveTail === settled) saveTail = null; });
-    return operation;
+    return enqueueFileOperation(writeCurrent);
   },
 
   setName: (name) => set({ name, hasUnsavedChanges: true }),

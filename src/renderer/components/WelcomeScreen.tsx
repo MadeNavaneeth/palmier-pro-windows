@@ -38,7 +38,9 @@ export function WelcomeScreen() {
             {t('New Project')}
           </button>
           <button
-            onClick={openExisting}
+            onClick={() => {
+              void openExisting().catch((err: unknown) => console.error('Open project failed:', err));
+            }}
             lang={messageLang('Open Project')}
             className="flex items-center justify-center gap-2 rounded-md border border-surface-4 bg-surface-2 px-4 py-2.5 text-sm font-medium text-text-primary transition hover:bg-surface-3"
           >

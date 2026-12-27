@@ -17,9 +17,46 @@ import type { EditorController } from '../../shared/editor/controller';
 import { useTimelineStore } from '../store/timeline';
 import { useProjectStore } from '../store/project';
 import type { Project } from '../../shared/types/project';
+import {
+  hasHardMainHistoryFailure, noteHardMainHistoryRecoveryChange, hardMainHistoryRecoveryNotice,
+} from '../store/main-history-authority';
+import { preserveHardMainHistoryRecovery } from '../lib/hard-history-recovery';
 
 const DEFAULT_DEBOUNCE_MS = 4000;
 type Snapshot = { name: string; filePath: string | null; data: string; epoch: number };
+
+/** Schedule for both ordinary controller notifications and silent peer adoption. */
+export function subscribeAutosaveChanges(
+  controller: EditorController,
+  scheduleAutosave: () => void,
+): () => void {
+  // An ordinary notification updates the timeline store first, then notifies
+  // this subscriber. Only the store-only signal needs the microtask fallback.
+  let controllerNotifications = 0;
+  let storeNotificationRevision = 0;
+  let fallbackQueued = false;
+  let disposed = false;
+  const unsubscribeController = controller.subscribe(() => {
+    controllerNotifications += 1;
+    scheduleAutosave();
+  });
+  const unsubscribeTimeline = useTimelineStore.subscribe((state, previous) => {
+    if (state.controller !== controller || state.project === previous.project) return;
+    storeNotificationRevision = controllerNotifications;
+    if (fallbackQueued) return;
+    fallbackQueued = true;
+    queueMicrotask(() => {
+      fallbackQueued = false;
+      if (!disposed && storeNotificationRevision === controllerNotifications
+        && useTimelineStore.getState().controller === controller) scheduleAutosave();
+    });
+  });
+  return () => {
+    disposed = true;
+    unsubscribeController();
+    unsubscribeTimeline();
+  };
+}
 
 export function useAutosave(debounceMs: number = DEFAULT_DEBOUNCE_MS) {
   const controller = useTimelineStore((s) => s.controller);
@@ -42,10 +79,20 @@ export function startAutosave(controller: EditorController, debounceMs: number):
   );
 
   const scheduleAutosave = () => {
+    if (hasHardMainHistoryFailure(controller)) {
+      noteHardMainHistoryRecoveryChange(controller, useProjectStore.getState().name);
+      useProjectStore.getState().recordUndoRefusal(hardMainHistoryRecoveryNotice(controller));
+    }
     if (timer) clearTimeout(timer);
     timer = setTimeout(async () => {
       timer = null;
       try {
+        // A failed branch has a separate recovery identity and never
+        // overwrites the live session's ordinary autosave slot.
+        if (hasHardMainHistoryFailure(controller)) {
+          await preserveHardMainHistoryRecovery(controller);
+          return;
+        }
         // A project can become clean while a debounce timer is waiting. Do
         // not recreate a recovery file after the explicit save that caused
         // the clean transition.
@@ -58,7 +105,7 @@ export function startAutosave(controller: EditorController, debounceMs: number):
         // Name/path can change independently of serialized controller data.
         if (sameSnapshot(lastSnapshot, snapshot)) return;
         const result = await window.palmier.project.autosave(snapshot.name, snapshot.filePath, snapshot.data);
-        if (disposed || result?.success === false) return;
+        if (disposed || hasHardMainHistoryFailure(controller) || result?.success === false) return;
         const now = getSnapshot();
         if (snapshot.epoch === now.epoch) lastSnapshot = snapshot;
 
@@ -74,12 +121,16 @@ export function startAutosave(controller: EditorController, debounceMs: number):
   };
 
   // Re-snapshot on every project mutation.
-  const unsubscribe = controller.subscribe(() => scheduleAutosave());
+  const unsubscribe = subscribeAutosaveChanges(controller, scheduleAutosave);
 
   // ProjectState.save() marks the project clean only after the real write
   // succeeds. This subscription closes the small timer/in-flight window in
   // which an old autosave could otherwise recreate the cleared snapshot.
   const unsubscribeProject = useProjectStore.subscribe((state, previous) => {
+    if (hasHardMainHistoryFailure(controller)) {
+      if (state.name !== previous.name || (!previous.hasUnsavedChanges && state.hasUnsavedChanges)) scheduleAutosave();
+      return; // No ordinary clean-save recovery clear for an unverified branch.
+    }
     if (state.hasUnsavedChanges) {
       if (!previous.hasUnsavedChanges || state.name !== previous.name || state.filePath !== previous.filePath) {
         scheduleAutosave();
@@ -102,6 +153,10 @@ export function startAutosave(controller: EditorController, debounceMs: number):
   // Flush a final snapshot if the window is closing.
   const handleBeforeUnload = () => {
     try {
+      if (hasHardMainHistoryFailure(controller)) {
+        void preserveHardMainHistoryRecovery(controller);
+        return;
+      }
       if (!useProjectStore.getState().hasUnsavedChanges) return;
       const data = controller.serialize();
       const { name, filePath } = useProjectStore.getState();

@@ -9,17 +9,20 @@
  */
 
 import { ipcMain, dialog, BrowserWindow } from 'electron';
-import fs from 'fs/promises';
 import path from 'path';
+import type { ProjectSaveWitness } from '../../shared/types/project';
 import { writeProjectFile, pruneAbandonedWriteTemps } from '../services/project-writer';
 import { loadRecentProjects, recordRecentProject } from '../services/recent-projects';
+import { prepareProjectOpen, discardPreparedProjectOpen } from '../services/project-open';
 import {
   NO_SESSION_ERROR,
   getSessionForSender,
 } from '../sessions';
 import {
-  rememberSessionPath,
   isSessionFilePath,
+  hasSessionProjectPath,
+  sessionProjectPathOf,
+  settleSessionProjectSaveReceipt,
   consumeSessionProjectPathAnnouncement,
   recordSessionProjectPath,
   sessionPathRevisionOf,
@@ -31,13 +34,23 @@ import {
 const VPROJ_EXTENSION = '.vproj';
 const VPROJ_FILTER = { name: 'Palmier Project', extensions: ['vproj'] };
 
+function isProjectSaveWitness(value:unknown):value is ProjectSaveWitness {
+ if(typeof value!=='object'||value===null||Array.isArray(value))return false;
+ const witness=value as {documentEpoch?:unknown;sessionPathReceipt?:unknown};
+ const valid=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0;
+ return valid(witness.documentEpoch)&&valid(witness.sessionPathReceipt);
+}
+
 export function registerProjectHandlers(): void {
   // ─── Save Project ────────────────────────────────────────────────────────────
 
-  ipcMain.handle('project:save', async (event, projectJson: string, filePath?: string) => {
+  ipcMain.handle('project:save', async (event, projectJson: string, filePath?: string, witness?: unknown) => {
     // Count the whole explicit save, including the Save As dialog, so a
     // recovery captured during it can survive an older file's later mtime.
-    const token = beginSessionProjectSave(event?.sender);
+    if (witness!==undefined && witness!==null && !isProjectSaveWitness(witness)) {
+      return {success:false,error:'Invalid project save witness.'};
+    }
+    const token=beginSessionProjectSave(event?.sender,witness);
     try {
       let targetPath = filePath;
 
@@ -101,32 +114,18 @@ export function registerProjectHandlers(): void {
 
   // ─── Open Project ────────────────────────────────────────────────────────────
 
-  ipcMain.handle('project:open', async (event) => {
+  ipcMain.handle('project:open', (event, baseline: unknown) => prepareProjectOpen(event?.sender, async () => {
     const win = BrowserWindow.getFocusedWindow();
     const result = await dialog.showOpenDialog(win!, {
       title: 'Open Project',
       filters: [VPROJ_FILTER],
       properties: ['openFile'],
     });
+    return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0];
+  }, baseline));
 
-    if (result.canceled || result.filePaths.length === 0) {
-      return { success: false, data: null };
-    }
-
-    const filePath = result.filePaths[0];
-    try {
-      const content = await fs.readFile(filePath, 'utf-8');
-      // Read the file here, so the session's path is known from this call alone
-      // even if the window that asked dies before it can report anything.
-      rememberSessionPath(event?.sender, filePath);
-      // A read that succeeded is the strongest evidence available that this is
-      // a project the user works in, so it is recorded for the same reasons.
-      recordRecentProject(filePath);
-      return { success: true, data: content, path: filePath };
-    } catch (err: unknown) {
-      return { success: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  });
+  ipcMain.handle('project:discard-open', (event, token: unknown) =>
+    discardPreparedProjectOpen(event?.sender, token));
 
   // ─── Session Project Path ───────────────────────────────────────────────────
   // The renderer owns the path in its project store and every transition to a
@@ -139,41 +138,39 @@ export function registerProjectHandlers(): void {
   ipcMain.handle('project:set-session-path', (event, filePath: unknown, options?: unknown) => {
     const session = getSessionForSender(event.sender);
     if (!session) return { success: false, error: NO_SESSION_ERROR };
-    // The record and its validation live in `../session-project-path`, because
-    // the agent's own document switches record through the same pair.
-    //
-    // A report is a CONSUMPTION, not a write: a window sends one when its own
-    // store changed, which after adopting a pushed path is the only evidence
-    // main has that the path was applied. Recording it here would re-arm the
-    // announcement instead, and it would ride every later push forever. A report
-    // of some OTHER path is that window asserting a change of its own, and is
-    // recorded as one.
-    if (filePath === null || isSessionFilePath(filePath)) {
-      let documentSwitch = false;
-      let expectedRevision: number | undefined;
-      if (options !== undefined) {
-        if (typeof options !== 'object' || options === null || Array.isArray(options)) {
-          return { success: false, error: 'Invalid project path report.' };
-        }
-        const report = options as { documentSwitch?: unknown; expectedRevision?: unknown };
-        if (report.documentSwitch !== undefined && report.documentSwitch !== true) {
-          return { success: false, error: 'Invalid project path report.' };
-        }
-        if (report.expectedRevision !== undefined
-          && (typeof report.expectedRevision !== 'number' || !Number.isSafeInteger(report.expectedRevision) || report.expectedRevision < 0)) {
-          return { success: false, error: 'Invalid project path report.' };
-        }
-        documentSwitch = report.documentSwitch === true;
-        expectedRevision = report.expectedRevision as number | undefined;
-      }
-      if (expectedRevision !== undefined && expectedRevision !== sessionPathRevisionOf(session)) {
-        return { success: false, error: 'Project path report was superseded.' };
-      }
-      if (documentSwitch) recordSessionProjectPath(session, filePath);
-      else consumeSessionProjectPathAnnouncement(session, filePath);
-      return { success: true, filePath };
+    if (filePath !== null && !isSessionFilePath(filePath)) return { success: false, error: 'Invalid project file path.' };
+    const invalid = { success: false, error: 'Invalid project path report.' };
+    const superseded = { success: false, error: 'Project path report was superseded.' };
+    let documentSwitch = false;
+    let expectedRevision: number | undefined;
+    let saveReceipt: 'confirm' | 'repair' | undefined;
+    if (options !== undefined) {
+      if (typeof options !== 'object' || options === null || Array.isArray(options)) return invalid;
+      const report = options as { documentSwitch?: unknown; expectedRevision?: unknown; saveReceipt?: unknown };
+      if (report.documentSwitch !== undefined && report.documentSwitch !== true) return invalid;
+      if (report.expectedRevision !== undefined
+        && (typeof report.expectedRevision !== 'number'
+          || !Number.isSafeInteger(report.expectedRevision) || report.expectedRevision < 0)) return invalid;
+      if (report.saveReceipt !== undefined && report.saveReceipt !== 'confirm' && report.saveReceipt !== 'repair') return invalid;
+      documentSwitch = report.documentSwitch === true;
+      expectedRevision = report.expectedRevision as number | undefined;
+      saveReceipt = report.saveReceipt as 'confirm' | 'repair' | undefined;
+      if ((documentSwitch && expectedRevision !== undefined)
+        || (saveReceipt !== undefined && (expectedRevision === undefined || documentSwitch))) return invalid;
     }
-    return { success: false, error: 'Invalid project file path.' };
+    if (saveReceipt !== undefined) {
+      const revision = settleSessionProjectSaveReceipt(session, event.sender, filePath, expectedRevision!, saveReceipt);
+      return revision === null ? superseded : { success: true, filePath, sessionPathReceipt: revision };
+    }
+    if (expectedRevision !== undefined) {
+      // A received path announcement may only be acknowledged, never used
+      // to write or confirm a proposed Save As (including by another window).
+      if (expectedRevision !== sessionPathRevisionOf(session) || !hasSessionProjectPath(session)
+        || sessionProjectPathOf(session) !== filePath) return superseded;
+      consumeSessionProjectPathAnnouncement(session, filePath);
+    } else if (documentSwitch) recordSessionProjectPath(session, filePath);
+    else consumeSessionProjectPathAnnouncement(session, filePath);
+    return { success: true, filePath, sessionPathReceipt: sessionPathRevisionOf(session) };
   });
 
   // ─── Recent Projects ─────────────────────────────────────────────────────────
