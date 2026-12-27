@@ -319,24 +319,28 @@ fn depad_rows(mapped: &[u8], width: u32, height: u32, stride: u32) -> Vec<u8> {
     out
 }
 
-/// How many frames have taken the aligned fast path, and what it is worth.
-///
-/// Test-only. The output of both branches is byte-identical, so "the fast path
-/// returns the right bytes" and "the row loop returns the right bytes" are
-/// indistinguishable from the outside; this counter is what lets a test assert
-/// that the fast path *ran*, which is the claim being made. `#[cfg(test)]`, so
-/// the shipped build carries neither the counter nor the call.
+// Test cases execute in parallel. A counter shared between their threads
+// cannot prove which invocation took the fast path.
 #[cfg(test)]
-static FAST_PATH_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+std::thread_local! {
+    /// How many frames have taken the aligned fast path, and what it is worth.
+    ///
+    /// Test-only. The output of both branches is byte-identical, so "the fast path
+    /// returns the right bytes" and "the row loop returns the right bytes" are
+    /// indistinguishable from the outside; this counter is what lets a test assert
+    /// that the fast path *ran*, which is the claim being made. `#[cfg(test)]`, so
+    /// the shipped build carries neither the counter nor the call.
+    static FAST_PATH_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 fn note_fast_path() {
-    FAST_PATH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FAST_PATH_HITS.with(|hits| hits.set(hits.get().wrapping_add(1)));
 }
 
 #[cfg(test)]
 fn fast_path_hits() -> u32 {
-    FAST_PATH_HITS.load(std::sync::atomic::Ordering::Relaxed)
+    FAST_PATH_HITS.with(std::cell::Cell::get)
 }
 
 // ─── Pipeline state ──────────────────────────────────────────────────────────
@@ -965,6 +969,27 @@ mod tests {
             assert_eq!(channel[0], index as u8 + 1, "pixel {index}");
             assert_eq!(channel[3], 255);
         }
+    }
+
+    #[test]
+    fn a_parallel_depad_does_not_change_this_threads_branch_counter() {
+        let before = fast_path_hits();
+        std::thread::spawn(|| {
+            let (mapped, stride) = padded_frame(64, 2);
+            assert_eq!(stride, 64 * 4);
+            let before = fast_path_hits();
+            assert_eq!(depad_rows(&mapped, 64, 2, stride), mapped);
+            assert_eq!(fast_path_hits(), before + 1);
+        })
+        .join()
+        .expect("parallel depad completed");
+
+        // The other thread really copied an aligned frame, but it must not
+        // affect this test's before/after assertion.
+        assert_eq!(fast_path_hits(), before);
+        let (mapped, stride) = padded_frame(64, 2);
+        assert_eq!(depad_rows(&mapped, 64, 2, stride), mapped);
+        assert_eq!(fast_path_hits(), before + 1);
     }
 
     #[test]
