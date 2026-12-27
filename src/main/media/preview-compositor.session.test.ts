@@ -17,6 +17,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createEmptyProject } from '../../shared/types/project';
 import type { Clip, Project } from '../../shared/types/project';
+import { createSession, addWindow, getSessionForSender, removeSession, type Session } from '../sessions';
+import type { PreviewFrameStamp, PreviewHistogramEvent } from '../../shared/preview/histogram-wire';
 import {
   disposePreviewCompositor,
   getPreviewCompositorFor,
@@ -59,7 +61,7 @@ function fakeWin(contentsId: number): {
 } {
   const send = vi.fn();
   const win = {
-    webContents: { id: contentsId, send },
+    webContents: { id: contentsId, send, isDestroyed: () => false },
     isDestroyed: () => false,
   };
   return { win: win as unknown as Parameters<PreviewCompositor['compositeFrame']>[1], send };
@@ -242,4 +244,67 @@ describe('per-session preview compositors (#137 Slice 3)', () => {
     disposePreviewCompositor('ipc-a');
     disposePreviewCompositor('ipc-b');
   });
+});
+
+it('routes painted-frame scopes only from the explicit primary to same-session subscribers', async () => {
+  const a = createSession(), b = createSession();
+  const ap = fakeWin(101), ad = fakeWin(102), bp = fakeWin(201), foreign = fakeWin(999);
+  addWindow(a.id, ad.win.webContents); // intentionally before primary, no role inference
+  addWindow(a.id, ap.win.webContents, 'primary'); addWindow(b.id, bp.win.webContents, 'primary');
+  const raster = (s: Session, r: number, g: number) => {
+    const p = createEmptyProject(); p.settings.width = 2; p.settings.height = 2;
+    s.controller.adoptProject(p);
+    const clipId = s.controller.addTitleClip({ trackId: 'v1', startFrame: 0, durationFrames: 30, text: 'Probe' });
+    expect(clipId).toBeTruthy();
+    return { clipId, width: 2, height: 2, x: 0, y: 0, rgba: Buffer.from(Array.from({length: 4}, () => [r,g,0,255]).flat()) };
+  };
+  const red = raster(a, 255, 0), green = raster(b, 0, 255);
+  registerPreviewHandlers(sender => {
+    const s = getSessionForSender(sender);
+    return s ? { sessionId: s.id, project: s.controller.getProject() } : null;
+  });
+  const windows = new Map([ap, ad, bp, foreign].map(w => [w.win.webContents.id, w.win]));
+  fromWebContents.mockImplementation((wc: {id:number}) => windows.get(wc.id));
+  const invoke = (channel: string, w: typeof ap, ...args: unknown[]) =>
+    ipcHandlers.get(channel)!({ sender: w.win.webContents }, ...args);
+  const scopes = (w: typeof ap) => w.send.mock.calls.filter(c => c[0] === 'preview:histogram').map(c => c[1] as PreviewHistogramEvent);
+  const frames = (w: typeof ap) => w.send.mock.calls.filter(c => c[0] === 'preview:frame');
+  try {
+    expect(invoke('preview:histogram-subscribe', ad, true, -1)).toBe(false);
+    expect(invoke('preview:histogram-subscribe', ad, true, NaN)).toBe(false);
+    expect(invoke('preview:histogram-subscribe', ad, true, '1')).toBe(false);
+    expect(invoke('preview:histogram-subscribe', ad, true, 1)).toBe(true);
+    expect(ad.send.mock.calls.at(-1)).toEqual(['preview:histogram', null, 1]);
+    expect(invoke('preview:histogram-subscribe', bp, true)).toBe(true);
+    expect(invoke('preview:histogram-subscribe', foreign, true)).toBe(false);
+    expect(scopes(ad)).toEqual([null]); expect(scopes(bp)).toEqual([null]);
+    const decodes = decodeWaiters.length;
+    await invoke('preview:composite-frame', ap, 0, [red]);
+    const stampA = frames(ap)[0]![2] as PreviewFrameStamp;
+    expect(frames(ap)[0]![1]).toEqual(red.rgba); expect(stampA.frameIndex).toBe(0);
+    expect(scopes(ad)).toEqual([null]);
+    expect(invoke('preview:histogram-painted', ad, {kind:'painted',stamp:stampA})).toBe(false);
+    expect(invoke('preview:histogram-painted', bp, {kind:'painted',stamp:stampA})).toBe(false);
+    expect(invoke('preview:histogram-painted', foreign, {kind:'painted',stamp:stampA})).toBe(false);
+    expect(invoke('preview:histogram-painted', ap, {kind:'painted',stamp:stampA,cacheKey:'foreign',cacheEntryId:999})).toBe(true);
+    expect(scopes(ad).at(-1)?.bins?.y[54]).toBe(1);
+    expect(ad.send.mock.calls.at(-1)?.[2]).toBe(1);
+    expect(invoke('preview:histogram-subscribe', ad, true, 2)).toBe(true);
+    expect(ad.send.mock.calls.at(-1)).toEqual(['preview:histogram', scopes(ad).at(-1), 2]);
+    expect(scopes(ad).at(-1)?.bins?.y[54]).toBe(1);
+    expect(scopes(bp)).toEqual([null]);
+    expect(frames(ad)).toHaveLength(0);
+    await invoke('preview:composite-frame', bp, 0, [green]);
+    const stampB = frames(bp)[0]![2] as PreviewFrameStamp;
+    expect(invoke('preview:histogram-painted', bp, {kind:'painted',stamp:stampB})).toBe(true);
+    expect(scopes(bp).at(-1)?.bins?.y[182]).toBe(1);
+    expect(scopes(ad).at(-1)?.bins?.y[54]).toBe(1);
+    expect(invoke('preview:histogram-subscribe', ap, true)).toBe(true);
+    expect(scopes(ap).at(-1)?.bins?.y[54]).toBe(1);
+    const lastDetached = scopes(ad).length;
+    expect(invoke('preview:histogram-subscribe', ad, false)).toBe(true);
+    expect(invoke('preview:histogram-painted', ap, {kind:'clear',throughGeneration:stampA.generation})).toBe(true);
+    expect(scopes(ap).at(-1)).toBeNull(); expect(scopes(ad)).toHaveLength(lastDetached);
+    expect(scopes(foreign)).toEqual([]); expect(decodeWaiters.length).toBe(decodes);
+  } finally { disposePreviewCompositor(a.id); disposePreviewCompositor(b.id); removeSession(a.id); removeSession(b.id); }
 });

@@ -15,7 +15,8 @@ import {
 import { PreviewCanvas } from './PreviewCanvas';
 import { useTimelineStore } from '../store/timeline';
 import { useUiStore } from '../store/ui';
-import { getPlaybackEngine } from '../engine/PlaybackEngine';
+import { PlaybackEngine } from '../engine/PlaybackEngine';
+import { canRenderPreview, subscribePreviewMirrorReady } from '../hooks/useEditorSync';
 import { getAudioPreviewManager } from '../engine/audio-preview';
 import { frameToTimecode } from '../../shared/utils/time';
 import {
@@ -66,7 +67,15 @@ export function Preview() {
   );
 
   const t = useTranslation();
-  const engine = useRef(getPlaybackEngine());
+  const engine = useRef<PlaybackEngine>(null!);
+  // Layout changes and StrictMode can remount the viewer. Do not revive a
+  // disposed singleton or let its in-flight composite queue reach a new view.
+  useEffect(() => {
+    const current = new PlaybackEngine(frame =>
+      canRenderPreview() && useTimelineStore.getState().project.timeline.playheadFrame === frame);
+    engine.current = current;
+    return () => current.dispose();
+  }, []);
 
   // Preview always renders the whole project from the root (delivery is
   // deterministic regardless of which nest is open for editing), so the
@@ -81,7 +90,7 @@ export function Preview() {
     const manager = getAudioPreviewManager();
     const engineRef = engine.current;
     const unsubscribe = engineRef.addTickListener((playhead) => {
-      manager.sync(playhead, true);
+      manager.sync(playhead, engineRef.isPlaying());
     });
     return () => {
       unsubscribe();
@@ -116,10 +125,12 @@ export function Preview() {
   }, [isPlaying]);
 
   useEffect(() => {
-    if (!isPlaying) engine.current.seek(playhead);
+    if (!isPlaying && canRenderPreview()) engine.current.refreshRootFrame();
   }, [playhead, isPlaying, projectUpdatedAt]);
 
-  useEffect(() => () => engine.current.dispose(), []);
+  useEffect(() => subscribePreviewMirrorReady(() => {
+    engine.current.refreshAfterMirror();
+  }), []);
 
   // Sync loop state to engine (upstream #428)
   useEffect(() => {

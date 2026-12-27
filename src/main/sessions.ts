@@ -39,6 +39,8 @@ export interface Session {
   readonly id: string;
   /** This session's main-process project mirror + undo history. */
   readonly controller: EditorController;
+  /** Explicit main-window identity; detached windows never become producers. */
+  primaryWindowId: number | null;
   /** Main window first, detached panels joined — keyed by webContents id. */
   readonly windows: Map<number, SessionWindow>;
   /**
@@ -81,6 +83,7 @@ export function createSession(): Session {
   const session: Session = {
     id: crypto.randomUUID(),
     controller: new EditorController(),
+    primaryWindowId: null,
     windows: new Map(),
   };
   sessions.set(session.id, session);
@@ -104,9 +107,13 @@ export function getActiveSession(): Session | null {
 }
 
 /** Attach a window (main or detached) to a session. False when the session is gone. */
-export function addWindow(sessionId: string, contents: SessionWindow): boolean {
+export function addWindow(sessionId: string, contents: SessionWindow, role: 'primary' | 'detached' = 'detached'): boolean {
   const session = sessions.get(sessionId);
   if (!session) return false;
+  if (role === 'primary') {
+    if (session.primaryWindowId !== null && session.primaryWindowId !== contents.id) return false;
+    session.primaryWindowId = contents.id;
+  }
   session.windows.set(contents.id, contents);
   windowToSession.set(contents.id, sessionId);
   return true;

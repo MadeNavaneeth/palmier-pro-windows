@@ -141,7 +141,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     // cannot be mistaken for the renderer tag that selects the silent branch.
     // It names the main history entry it carries, so the window can delegate
     // that step's undo back here.
-    expect(mainA.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1 });
+    expect(mainA.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1 });
   });
 
   it('tags a cursor move as a playhead, not an edit', async () => {
@@ -157,7 +157,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 
     expect(session.controller.canUndo()).toBe(false);
     expect(main.calls).toHaveLength(1);
-    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'playhead', sequence: 1 });
+    expect(main.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'playhead', sequence: 1 });
     expect(JSON.parse(main.calls[0].args[0] as string).timeline.playheadFrame).toBe(120);
   });
 
@@ -186,24 +186,24 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
       await settle();
 
       expect(main.calls).toHaveLength(1);
-      expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1 });
+      expect(main.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1 });
       const pushed = JSON.parse(main.calls[0].args[0] as string);
       expect(pushed.name).toBe('Agent rename');
       expect(pushed.timeline.playheadFrame).toBe(90);
     }
   });
 
-  it('carries the document epoch only after a main-initiated switch, unchanged by ordinary edits and path writes', async () => {
+  it('carries the authoritative document epoch and path, unchanged by ordinary edits and path writes', async () => {
     const session = createSession();
     const main = fakeWindow(1);
     addWindow(session.id, main);
     attachSessionEditorPush(session);
 
-    // An ordinary main edit before any switch carries no epoch at all.
+    // The initial document epoch is explicitly zero; the snapshot path is null.
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
     await settle();
     expect(main.calls[0].args[1]).toEqual({
-      source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
     });
 
     // The switch the agent's new_project / open_project perform: the path
@@ -213,14 +213,14 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     recordSessionProjectPath(session, 'C:\\projects\\switched.vproj');
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'Switched' });
     await settle();
-    expect(main.calls[1].args[1]).toMatchObject({ documentEpoch: 1, sequence: 2 });
+    expect(main.calls[1].args[1]).toMatchObject({ documentEpoch: 1, sequence: 2, sessionFilePath: 'C:\\projects\\switched.vproj' });
 
     // An ordinary edit on the new document carries the same epoch: it is
     // not a switch, and a window that applied the switch must not clear
     // its new history for it.
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'Ordinary' });
     await settle();
-    expect(main.calls[2].args[1]).toMatchObject({ documentEpoch: 1, sequence: 3 });
+    expect(main.calls[2].args[1]).toMatchObject({ documentEpoch: 1, sequence: 3, sessionFilePath: 'C:\\projects\\switched.vproj' });
 
     // The next switch draws the next epoch, and the session pull a reloaded
     // window seeds from reports the epoch its project belongs to.
@@ -258,7 +258,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     // of the group delegates all three to main instead of reversing one
     // command and dropping the entry that stood for them all.
     expect(main.calls[0].args[1]).toEqual({
-      source: 'main', kind: 'edit', sequence: 1, mainEntryId: 3, mainEntryIds: [1, 2, 3],
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1, mainEntryId: 3, mainEntryIds: [1, 2, 3],
     });
   });
 
@@ -271,7 +271,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'One' });
     await settle();
     expect(main.calls[0].args[1]).toEqual({
-      source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1, mainEntryId: 1,
     });
     reportHistory(1, [{ kind: 'main', mainEntryId: 1 }]);
 
@@ -281,7 +281,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 
     expect(main.calls).toHaveLength(2);
     expect(main.calls[1].args[1]).toEqual({
-      source: 'main', kind: 'edit', sequence: 2, mainEntryId: 3, mainEntryIds: [2, 3],
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 2, mainEntryId: 3, mainEntryIds: [2, 3],
     });
   });
 
@@ -302,7 +302,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 
     expect(main.calls).toHaveLength(1);
     expect(JSON.parse(main.calls[0].args[0] as string).name).toBe('Three');
-    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+    expect(main.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1 });
   });
 
   it('does not stamp a group when two windows receive the burst', async () => {
@@ -325,8 +325,8 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     // keeps the one-step local snapshot undo.
     expect(main.calls).toHaveLength(1);
     expect(panel.calls).toHaveLength(1);
-    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
-    expect(panel.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+    expect(main.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1 });
+    expect(panel.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1 });
   });
 
   it('leaves a later clean burst untagged when the window lacks the adopted base prefix', async () => {
@@ -344,7 +344,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     session.controller.undo();
     session.controller.adoptProject({ ...session.controller.getProject(), name: 'Three' });
     await settle();
-    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+    expect(main.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1 });
     reportHistory(1, [{ kind: 'local', id: 1, name: 'replaceProject' }]);
 
     // A clean [4, 5] burst now extends main provably, but splitting a group
@@ -357,7 +357,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 
     expect(main.calls).toHaveLength(2);
     expect(JSON.parse(main.calls[1].args[0] as string).name).toBe('Five');
-    expect(main.calls[1].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 2 });
+    expect(main.calls[1].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 2 });
   });
 
   it('does not stamp a redone entry as a newly published group member', async () => {
@@ -392,7 +392,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     await settle();
 
     expect(main.calls).toHaveLength(4);
-    expect(main.calls[3].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 4 });
+    expect(main.calls[3].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 4 });
   });
 
   it('leaves a burst untagged when the ledger has diverged by a reload', async () => {
@@ -415,7 +415,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     // Delegated members would be refused by the diverged guard from the
     // first step; untagged, the window keeps its working local snapshot undo.
     expect(main.calls).toHaveLength(1);
-    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+    expect(main.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1 });
   });
 
   it('leaves a burst untagged while a closed window branch report remains', async () => {
@@ -437,7 +437,7 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
     await settle();
 
     expect(main.calls).toHaveLength(1);
-    expect(main.calls[0].args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 1 });
+    expect(main.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1 });
   });
 
   it('sequences consecutive main pushes with strictly increasing values', async () => {
@@ -536,6 +536,75 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 });
 
 describe('renderer-originated editor sync', () => {
+  it('requests only the accepted origin to refresh preview; sibling and main-origin pushes retain their own path', async () => {
+    const session = createSession();
+    const other = createSession();
+    const main = fakeWindow(1);
+    const detached = fakeWindow(2);
+    const otherMain = fakeWindow(3);
+    addWindow(session.id, main);
+    addWindow(session.id, detached);
+    addWindow(other.id, otherMain);
+    attachSessionEditorPush(session);
+
+    const atRefresh: Array<{ sender: number; cursor: number; name: string }> = [];
+    const refreshWindow = (sender: number) => ({
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        send: vi.fn((channel: string) => {
+          expect(channel).toBe('preview:refresh');
+          const project = session.controller.getProject();
+          atRefresh.push({ sender, cursor: project.timeline.playheadFrame, name: project.name });
+        }),
+      },
+    });
+    const origin = refreshWindow(1);
+    const panel = refreshWindow(2);
+    const unrelated = refreshWindow(3);
+    electronMocks.fromWebContents.mockImplementation(({ id }) =>
+      id === 1 ? origin : id === 2 ? panel : id === 3 ? unrelated : null,
+    );
+
+    const project = session.controller.getProject();
+    expect(await syncFrom(1, {
+      ...project, timeline: { ...project.timeline, playheadFrame: 5 },
+    })).toEqual({ success: true, sequence: 1 });
+    expect(origin.webContents.send).toHaveBeenCalledExactlyOnceWith('preview:refresh');
+    expect(panel.webContents.send).not.toHaveBeenCalled();
+    expect(unrelated.webContents.send).not.toHaveBeenCalled();
+    expect(detached.calls.map(({ channel }) => channel)).toEqual(['editor:apply-from-main']);
+    expect(main.calls).toEqual([]);
+    expect(otherMain.calls).toEqual([]);
+
+    const name = 'Edited in detached inspector';
+    expect(await syncFrom(2, { ...session.controller.getProject(), name }))
+      .toEqual({ success: true, sequence: 2 });
+    expect(atRefresh).toEqual([
+      { sender: 1, cursor: 5, name: project.name },
+      { sender: 2, cursor: 5, name },
+    ]);
+    expect(panel.webContents.send).toHaveBeenCalledExactlyOnceWith('preview:refresh');
+    expect(origin.webContents.send).toHaveBeenCalledTimes(1);
+    expect(main.calls.map(({ channel }) => channel)).toEqual(['editor:apply-from-main']);
+    expect(otherMain.calls).toEqual([]);
+
+    // Main/agent cursor changes still use the normal project broadcast,
+    // never this renderer-acceptance signal. A refused push does not signal.
+    session.controller.setPlayhead(11);
+    await settle();
+    const handler = electronMocks.handlers.get('editor:sync-from-renderer')!;
+    expect(await handler({ sender: { id: 1 } }, '{')).toMatchObject({ success: false });
+    expect(await syncFrom(999, session.controller.getProject())).toMatchObject({ success: false });
+    expect(atRefresh).toHaveLength(2);
+    expect(origin.webContents.send).toHaveBeenCalledTimes(1);
+    expect(panel.webContents.send).toHaveBeenCalledTimes(1);
+    expect(unrelated.webContents.send).not.toHaveBeenCalled();
+    expect(main.calls.every(({ channel }) => channel === 'editor:apply-from-main')).toBe(true);
+    expect(detached.calls.every(({ channel }) => channel === 'editor:apply-from-main')).toBe(true);
+    expect(session.controller.canUndo()).toBe(false);
+  });
+
   it('reaches a same-session detached panel and skips every other window', async () => {
     const session = createSession();
     const other = createSession();
@@ -560,7 +629,7 @@ describe('renderer-originated editor sync', () => {
     expect(detached.calls).toHaveLength(1);
     expect(detached.calls[0].channel).toBe('editor:apply-from-main');
     expect(JSON.parse(detached.calls[0].args[0] as string).name).toBe('Edited in main');
-    expect(detached.calls[0].args[1]).toEqual({ source: 'renderer', sequence: 1 });
+    expect(detached.calls[0].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'renderer', sequence: 1 });
   });
 
   it('does not add history on the main mirror or route another session', async () => {
@@ -606,7 +675,7 @@ describe('renderer-originated editor sync', () => {
       expect(window.calls.map(({ args }) => args[1])).toEqual(
         sequences
           .filter((_, sequenceIndex) => sequenceIndex !== index)
-          .map((sequence) => ({ source: 'renderer', sequence })),
+          .map((sequence) => ({ source: 'renderer', sequence, documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false })),
       );
     }
 
@@ -862,7 +931,7 @@ describe('editor:undo / editor:redo', () => {
     expect(response).toEqual({ success: true, sequence: 2 });
     expect(main.calls).toHaveLength(1);
     expect(detached.calls).toHaveLength(2);
-    expect(detached.calls[1].args[1]).toEqual({ source: 'renderer', sequence: 2 });
+    expect(detached.calls[1].args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'renderer', sequence: 2 });
     expect(JSON.parse(detached.calls[1].args[0] as string).name).toBe('Edited in main');
     expect(otherMain.calls).toEqual([]);
 
@@ -984,7 +1053,7 @@ describe('closed branch transfer broadcast (#331)', () => {
     const last = main.calls[main.calls.length - 1]!;
     expect(JSON.parse(last.args[0] as string).name).toBe('Branch');
     expect(last.args[1]).toEqual({
-      source: 'main', kind: 'edit', sequence: 3, mainEntryId: syntheticId, transferredBranch: true,
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 3, mainEntryId: syntheticId, transferredBranch: true,
     });
   });
 
@@ -1006,7 +1075,7 @@ describe('closed branch transfer broadcast (#331)', () => {
     expect(main.calls).toHaveLength(3);
     const collapsed = main.calls[main.calls.length - 1]!;
     expect(JSON.parse(collapsed.args[0] as string).name).toBe('Agent Two');
-    expect(collapsed.args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 3 });
+    expect(collapsed.args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 3 });
 
     // The window reports the shadow stack it now holds; the send baselines
     // moved past the synthetic and the collapsed burst in that send.
@@ -1022,7 +1091,7 @@ describe('closed branch transfer broadcast (#331)', () => {
     const groupedCall = main.calls[main.calls.length - 1]!;
     expect(JSON.parse(groupedCall.args[0] as string).name).toBe('Next Two');
     expect(groupedCall.args[1]).toEqual({
-      source: 'main',
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main',
       kind: 'edit',
       sequence: 4,
       mainEntryId: nextTwoId,
@@ -1064,7 +1133,7 @@ describe('closed branch transfer broadcast (#331)', () => {
 
     const last = main.calls[main.calls.length - 1]!;
     expect(JSON.parse(last.args[0] as string).name).toBe('Survivor edit');
-    expect(last.args[1]).toEqual({ source: 'main', kind: 'edit', sequence: 4 });
+    expect(last.args[1]).toEqual({ documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 4 });
   });
 
   it('7d. stamps the undone entry when an undo empties the main stack', async () => {
@@ -1079,7 +1148,7 @@ describe('closed branch transfer broadcast (#331)', () => {
     const onlyId = session.controller.getUndoEntryId()!;
     await settle();
     expect(main.calls[main.calls.length - 1]!.args[1]).toEqual({
-      source: 'main', kind: 'edit', sequence: 1, mainEntryId: onlyId,
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 1, mainEntryId: onlyId,
     });
     reportHistory(1, [{ kind: 'main', mainEntryId: onlyId }]);
 
@@ -1091,7 +1160,7 @@ describe('closed branch transfer broadcast (#331)', () => {
     const last = main.calls[main.calls.length - 1]!;
     expect(JSON.parse(last.args[0] as string).name).toBe(initialName);
     expect(last.args[1]).toEqual({
-      source: 'main', kind: 'edit', sequence: 2, mainUndoneEntryId: onlyId,
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 2, mainUndoneEntryId: onlyId,
     });
   });
 
@@ -1112,7 +1181,7 @@ describe('closed branch transfer broadcast (#331)', () => {
     const last = main.calls[main.calls.length - 1]!;
     expect(JSON.parse(last.args[0] as string).name).toBe('Branch');
     expect(last.args[1]).toEqual({
-      source: 'main', kind: 'edit', sequence: 3, mainEntryId: syntheticId, transferredBranch: true,
+      documentEpoch: 0, sessionFilePath: null, sessionPathKnown: false, source: 'main', kind: 'edit', sequence: 3, mainEntryId: syntheticId, transferredBranch: true,
     });
     expect(baseId).toBeGreaterThan(0);
   });

@@ -22,7 +22,8 @@ import { normalizeUserGradePresets } from '../../shared/editor/grade-preset-stor
 // stores. Stand-ins keep the test's input a clip and a controller.
 vi.mock('../store/timeline', () => ({
   useTimelineStore: (selector: (state: unknown) => unknown) => selector({
-    project: { settings: { width: 1920, height: 1080, fps: 30 } },
+    project: { settings: { width: 1920, height: 1080, fps: 30 }, timeline: { playheadFrame: 0 }, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+    isPlaying: false,
   }),
 }));
 

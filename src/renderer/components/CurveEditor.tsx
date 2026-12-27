@@ -8,13 +8,14 @@
  * one undo step and Escape can drop it -- the project only ever sees a curve
  * the model's invariants already hold for (see `lib/curve-editor`).
  *
- * The backdrop is the quarter grid and dashed identity diagonal upstream
- * draws. Its histogram layer has no counterpart here: this port's preview
- * does not expose one, and the pipeline has no other source for it.
+ * The backdrop is a bounded paused composited-frame Y/R/G/B scope,
+ * behind the quarter grid and dashed identity diagonal.
  */
 
 import React, { useId, useRef, useState } from 'react';
 import { useTranslation } from '../lib/localization';
+import { usePreviewHistogram } from '../hooks/usePreviewHistogram';
+import { CurveHistogramBackdrop } from './CurveHistogramBackdrop';
 import {
   COLOR_GRADE_CURVE_LIMITS,
   evalCurve,
@@ -79,6 +80,7 @@ export function CurveEditor({
   onCommit: (next: GradeCurve, label: string) => void;
 }) {
   const t = useTranslation();
+  const histogram = usePreviewHistogram();
   const boxRef = useRef<HTMLDivElement | null>(null);
   const hintId = useId();
   const [channel, setChannel] = useState<GradeCurveChannel>('master');
@@ -266,6 +268,7 @@ export function CurveEditor({
           viewBox="0 0 100 100"
           preserveAspectRatio="none"
         >
+          <CurveHistogramBackdrop histogram={histogram} />
           <g className="text-white/10" stroke="currentColor" strokeWidth={1}>
             {[25, 50, 75].map((value) => (
               <line key={`v${value}`} x1={value} y1={0} x2={value} y2={100} vectorEffect="non-scaling-stroke" />

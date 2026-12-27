@@ -90,10 +90,15 @@ export function App() {
   // the workspace. Each branch is its own component so hooks stay
   // unconditional.
   if (DETACHED_PANEL !== null) {
-    return DETACHED_PANEL === 'agent' ? (
-      <DetachedAgentWindow />
-    ) : (
-      <DetachedPanelWindow panel={DETACHED_PANEL} />
+    return (
+      <>
+        {DETACHED_PANEL === 'agent' ? (
+          <DetachedAgentWindow />
+        ) : (
+          <DetachedPanelWindow panel={DETACHED_PANEL} />
+        )}
+        <DroppedSyncNotice hardRecoveryOnly />
+      </>
     );
   }
   return (

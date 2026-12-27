@@ -822,6 +822,9 @@ function broadcastRendererSync(
     contents.send('editor:apply-from-main', payload, {
       source: RENDERER_SYNC_SOURCE,
       sequence,
+      sessionFilePath: sessionProjectPathOf(session),
+      sessionPathKnown: hasSessionProjectPath(session),
+      documentEpoch: sessionDocumentEpochOf(session),
     });
   }
   return sequence;
@@ -861,10 +864,13 @@ export function registerEditorSyncHandlers(
       success: true,
       data: session.controller.getProject(),
       filePath: sessionProjectPathOf(session),
+      sessionPathKnown: hasSessionProjectPath(session),
       // The document epoch this project belongs to, so a window seeding from
       // this pull starts its switch detection at the current document
       // instead of clearing its (empty) history on the next ordinary push.
       documentEpoch: sessionDocumentEpochOf(session),
+      sequence: rendererSyncSequences.get(session) ?? 0,
+      mainHistory: { undo: mainUndoIds(session), redo: mainRedoIds(session) },
     };
   });
   // `success` is the controller's real boolean, never a constant: undo/redo
@@ -1037,10 +1043,25 @@ export function registerEditorSyncHandlers(
       // received (an asset imported and selected inside the push debounce);
       // publish it now that the filter can see it (media-selection-sync).
       republishMediaSelection(session);
-      await onRendererSync?.(
-        project,
-        BrowserWindow.fromWebContents(event.sender),
-      );
+      const previewWindow = BrowserWindow.fromWebContents(event.sender);
+      // Preserve the session compositor's accepted-project invalidation:
+      // scopes and old in-flight renders must no longer use the retired token.
+      // The callback does not composite or publish rasterless pixels.
+      await onRendererSync?.(project, previewWindow);
+      // This is a redraw hint, not an acknowledgement or a cursor command.
+      // The origin waits for its own accepted receipt before refreshing.
+      // Detached origins have no viewer; their sibling already got the
+      // authoritative project broadcast above.
+      if (previewWindow && !previewWindow.isDestroyed()
+        && !previewWindow.webContents.isDestroyed()) {
+        try {
+          previewWindow.webContents.send('preview:refresh');
+        } catch (err) {
+          // A closing renderer's redraw cannot turn an accepted mirror
+          // into a refusal.
+          console.warn('[editor-sync] Could not request preview refresh:', err);
+        }
+      }
       return { success: true, sequence };
     } catch (err: unknown) {
       return {
@@ -1288,7 +1309,9 @@ export function attachSessionEditorPush(session: Session): void {
         ...((syntheticBroadcast || syntheticOnlyExtension) && mainEntryId !== null ? { transferredBranch: true } : {}),
         ...(mainUndoneEntryId === null ? {} : { mainUndoneEntryId }),
         ...(filePath === undefined ? {} : { filePath }),
-        ...(documentEpoch > 0 ? { documentEpoch } : {}),
+        documentEpoch,
+        sessionFilePath: sessionProjectPathOf(session),
+        sessionPathKnown: hasSessionProjectPath(session),
       };
       collapsedKind = 'playhead';
       const payload = JSON.stringify(session.controller.getProject());

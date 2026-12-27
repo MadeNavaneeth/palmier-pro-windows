@@ -15,19 +15,25 @@
  *     payloads, so the dedupe and the echo guard never matched.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { EditorController } from '../../shared/editor/controller';
+import { EditorController, sameProjectExceptPlayhead } from '../../shared/editor/controller';
 import { createEmptyProject, type Project } from '../../shared/types/project';
 import { useProjectStore } from '../store/project';
 import { useTimelineStore } from '../store/timeline';
-import { adoptRendererState, createEditorSync, type EditorSync } from './useEditorSync';
+import { adoptRendererState, createEditorSync, type EditorSync, type SessionProjectState } from './useEditorSync';
 import type { HistoryRegistration } from '../../shared/editor/history-sync';
+import { bindPreviewHistogram } from '../lib/preview-histogram-subscription';
+import { HistogramRelay } from '../../main/media/histogram-relay';
+import type { PreviewFrameStamp, PreviewHistogramEvent } from '../../shared/preview/histogram-wire';
 
 /** Same value as useEditorSync. */
 const PUSH_DEBOUNCE_MS = 300;
 
 interface MountOptions {
+  onPreviewMirrorReady?: () => void;
   /** What the session in main answers with. Null means "no project". */
   pull?: () => Promise<Project | null>;
+  /** Authoritative envelope for identity-sensitive fallback tests. */
+  pullState?: () => Promise<SessionProjectState>;
   /** The file main has that session's project in. */
   filePath?: string;
   /** Main's reply to a renderer push. */
@@ -46,6 +52,7 @@ interface Mounted {
   pushPaths: Array<string | null>;
   /** Project paths this window reported to the session, in order. */
   reports: Array<string | null>;
+  pushHistories: Array<HistoryRegistration | undefined>;
   /** Deliver a main -> renderer push to this window. */
   apply: (payload: unknown, metadata?: unknown) => void;
 }
@@ -54,14 +61,17 @@ function mount(options: MountOptions = {}): Mounted {
   const pushes: string[] = [];
   const pushPaths: Array<string | null> = [];
   const reports: Array<string | null> = [];
+  const pushHistories: Array<HistoryRegistration | undefined> = [];
   const listeners: Array<(payload: unknown, metadata?: unknown) => void> = [];
   const sync = createEditorSync({
     controller: useTimelineStore.getState().controller,
-    pullSessionState: async () => ({
+    onPreviewMirrorReady: options.onPreviewMirrorReady,
+    pullSessionState: options.pullState ?? (async () => ({
       project: options.pull ? await options.pull() : null,
       filePath: options.filePath ?? null,
-    }),
-    pushSnapshot: async (payload, filePath) => {
+    })),
+    pushSnapshot: async (payload, filePath, history) => {
+      pushHistories.push(history);
       pushes.push(payload);
       pushPaths.push(filePath);
       return options.reply ? options.reply(payload) : { success: true, sequence: pushes.length };
@@ -86,6 +96,7 @@ function mount(options: MountOptions = {}): Mounted {
     pushes,
     pushPaths,
     reports,
+    pushHistories,
     apply: (payload, metadata) => {
       for (const listener of [...listeners]) listener(payload, metadata);
     },
@@ -120,6 +131,7 @@ function resetRenderer(): void {
     filePath: null,
     isLoaded: false,
     hasUnsavedChanges: false,
+    sessionIdentityUnverified: false,
   });
 }
 
@@ -130,6 +142,680 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+
+describe('unsent cursor-only writes yield to newer accepted peer edits', () => {
+  it('uses a guarded authoritative pull for a legacy mixed queue and blocks Save while verifying', async () => {
+    const a = projectWithWork('A');
+    const b = { ...projectWithWork('B'), timeline: { ...projectWithWork('B').timeline, playheadFrame:20 } };
+    let resolve!: (s: SessionProjectState) => void;
+    const pullState = vi.fn()
+      .mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockImplementationOnce(() => new Promise<SessionProjectState>(r => { resolve = r; }));
+    const window = mount({ pullState });
+    try {
+      await window.sync.ready;
+      window.reports.length = 0;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(b), { source:'renderer',sequence:2 });
+      expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+      await expect(useProjectStore.getState().save()).rejects.toThrow(/synchronizing/i);
+      await expect(useProjectStore.getState().openExisting()).rejects.toThrow(/synchronizing/i);
+      const flushing = window.sync.flushPending();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pullState).toHaveBeenCalledTimes(2);
+      expect(useProjectStore.getState().filePath).toBe('C:/A.vproj');
+      resolve({ project:b,filePath:'C:/B.vproj',documentEpoch:1,sequence:2 });
+      await flushing;
+      expect(window.pushes).toHaveLength(0);
+      expect(window.reports).toHaveLength(0);
+      expect(useProjectStore.getState()).toMatchObject({ name:'B',filePath:'C:/B.vproj',sessionIdentityUnverified:false });
+    } finally { window.sync.dispose(); }
+  });
+
+  it('refuses missing authority and bounded later events without ever sending the stale cursor', async () => {
+    const a = projectWithWork('A'), b = projectWithWork('B');
+    const pullState = vi.fn().mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockResolvedValue({ project:b,filePath:'C:/B.vproj',documentEpoch:1 });
+    const window = mount({ pullState });
+    try {
+      await window.sync.ready;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(b), { source:'renderer',sequence:2 });
+      await expect(window.sync.flushPending()).rejects.toThrow(/sync/i);
+      expect(pullState).toHaveBeenCalledTimes(3);
+      expect(window.pushes).toHaveLength(0);
+      expect(useProjectStore.getState()).toMatchObject({ name:'A',filePath:'C:/A.vproj',sessionIdentityUnverified:true });
+      for(let sequence=3;sequence<53;sequence++) window.apply(JSON.stringify(b),{source:'renderer',sequence});
+      await expect(window.sync.flushPending()).rejects.toThrow(/sync/i);
+      expect(pullState).toHaveBeenCalledTimes(3);
+      expect(window.pushes).toHaveLength(0);
+      await expect(useProjectStore.getState().save()).rejects.toThrow(/synchronizing/i);
+      await expect(useProjectStore.getState().openExisting()).rejects.toThrow(/synchronizing/i);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('rejects a flush during a staged frame when authority could not be verified', async () => {
+    const a = projectWithWork('A'), b = projectWithWork('B');
+    const pullState = vi.fn().mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockResolvedValue({ project:b,filePath:'C:/B.vproj',documentEpoch:1 });
+    const window = mount({ pullState });
+    const drag = useTimelineStore.getState().drag;
+    try {
+      await window.sync.ready;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(b), { source:'renderer',sequence:2 });
+      await expect(window.sync.flushPending()).rejects.toThrow(/sync/i);
+      useTimelineStore.setState({ drag: { ...drag, frameAfter: controller().getProject().timeline } });
+      expect(useTimelineStore.getState().isGestureFrameStaged()).toBe(true);
+      await expect(window.sync.flushPending()).rejects.toThrow(/sync.*identity/i);
+      expect(window.sync.isPreviewMirrorReady()).toBe(false);
+      expect(window.sync.canRenderPreview()).toBe(false);
+      expect(window.pushes).toHaveLength(0);
+      expect(pullState).toHaveBeenCalledTimes(3);
+    } finally {
+      useTimelineStore.setState({ drag });
+      window.sync.dispose();
+    }
+  });
+
+  it('retries stale authority once and adopts only the newest sequenced identity', async () => {
+    const a = projectWithWork('A'), b = projectWithWork('B'), c = projectWithWork('C');
+    const pullState = vi.fn()
+      .mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockResolvedValueOnce({ project:b,filePath:'C:/B.vproj',documentEpoch:1,sequence:1 })
+      .mockResolvedValueOnce({ project:c,filePath:'C:/C.vproj',documentEpoch:2,sequence:3 });
+    const window = mount({ pullState });
+    try {
+      await window.sync.ready;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(c), { source:'renderer',sequence:3 });
+      await window.sync.flushPending();
+      expect(window.pushes).toHaveLength(0);
+      expect(pullState).toHaveBeenCalledTimes(3);
+      expect(useProjectStore.getState()).toMatchObject({ name:'C',filePath:'C:/C.vproj',sessionIdentityUnverified:false });
+    } finally { window.sync.dispose(); }
+  });
+
+  it('does not adopt a delayed authority after genuine local authored work supersedes the cursor', async () => {
+    const a = projectWithWork('A'), b = projectWithWork('B');
+    let resolve!: (s: SessionProjectState) => void;
+    const pullState = vi.fn().mockResolvedValueOnce({ project:a,filePath:'C:/A.vproj',documentEpoch:0,sequence:0 })
+      .mockImplementationOnce(() => new Promise<SessionProjectState>(r => { resolve = r; }));
+    const window = mount({ pullState,reply:async()=>({success:true,sequence:3}) });
+    try {
+      await window.sync.ready;
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(b), { source:'main',kind:'edit',sequence:1,documentEpoch:1,filePath:'C:/B.vproj' });
+      window.apply(JSON.stringify(b), { source:'renderer',sequence:2 });
+      const flushing = window.sync.flushPending();
+      await vi.advanceTimersByTimeAsync(0);
+      controller().addClip({ assetId:'asset-2',trackId:'v1',startFrame:200 });
+      resolve({ project:b,filePath:'C:/B.vproj',documentEpoch:1,sequence:2 });
+      await flushing;
+      expect(window.pushes).toHaveLength(1);
+      expect(window.pushPaths).toEqual(['C:/A.vproj']);
+      expect(controller().getProject().name).toBe('A');
+      expect(clipCount()).toBe(2);
+      expect(useProjectStore.getState()).toMatchObject({ name:'A',filePath:'C:/A.vproj',sessionIdentityUnverified:false });
+    } finally { window.sync.dispose(); }
+  });
+
+  it('does not confuse a deliberate store-only name edit with a cursor-only batch', async () => {
+    const initial = projectWithWork('A');
+    const window = mount({ pull:async()=>initial,reply:async()=>({success:true,sequence:2}) });
+    try {
+      await window.sync.ready;
+      useProjectStore.getState().setName('Local rename');
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify({ ...initial,name:'B' }), {source:'renderer',sequence:1,sessionFilePath:null,documentEpoch:0});
+      await window.sync.flushPending();
+      expect(window.pushes).toHaveLength(1);
+      expect(useProjectStore.getState().name).toBe('Local rename');
+      expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
+    } finally {window.sync.dispose();}
+  });
+
+
+  const tags = [
+    { source: 'renderer', sequence: 1, sessionFilePath: null, documentEpoch: 0 },
+    { source: 'main', kind: 'edit', sequence: 1, sessionFilePath: null, documentEpoch: 0 },
+  ];
+  function peer(project: Project): Project {
+    return { ...project, timeline: {
+      ...project.timeline, clips: project.timeline.clips.map(c => ({ ...c, opacity: 0.5 })),
+    } };
+  }
+
+  it.each(tags)('does not reassert stale authored data on the timer: %s', async metadata => {
+    const window = mount({ pull: async () => projectWithWork('Local'), reply: async () => ({ success: true, sequence: 2 }) });
+    try {
+      await window.sync.ready;
+      const initial = controller().getProject();
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(peer(initial)), metadata);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(initial.timeline.clips[0]?.opacity);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(0);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(0.5);
+      expect(controller().getProject().timeline.playheadFrame).toBe(initial.timeline.playheadFrame);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(0);
+    } finally { window.sync.dispose(); }
+  });
+
+  it.each(tags)('settles the accepted peer through the flush barrier: %s', async metadata => {
+    const window = mount({ pull: async () => projectWithWork('Flush'), reply: async () => ({ success: true, sequence: 2 }) });
+    try {
+      await window.sync.ready;
+      const initial = controller().getProject();
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(peer(initial)), metadata);
+      await window.sync.flushPending();
+      expect(window.pushes).toHaveLength(0);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(0.5);
+    } finally { window.sync.dispose(); }
+  });
+
+  it.each(tags)('keeps genuine local edits and cursor-versus-cursor settlement: %s', async metadata => {
+    const window = mount({ pull: async () => projectWithWork('Local edit'), reply: async () => ({ success: true, sequence: 2 }) });
+    try {
+      await window.sync.ready;
+      const initial = controller().getProject();
+      controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(peer(initial)), metadata);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      expect(clipCount()).toBe(2);
+      expect(controller().getProject().timeline.playheadFrame).toBe(42);
+      const after = controller().getProject();
+      controller().setPlayhead(50);
+      window.apply(JSON.stringify({ ...after, timeline: { ...after.timeline, playheadFrame: 20 } }), { ...metadata, sequence: 3 });
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(2);
+      expect((JSON.parse(window.pushes[1]!) as Project).timeline.playheadFrame).toBe(50);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('adopts a same-authored document switch and cancels old queued history', async () => {
+    const redo = vi.fn(async (_direction: 'undo' | 'redo') => ({ success: false }));
+    const window = mount({ pull: async () => projectWithWork('A'), filePath: 'C:/A.vproj',
+      reply: async () => ({ success: true, sequence: 2 }), requestMainHistory: redo });
+    try {
+      await window.sync.ready;
+      const initial = controller().getProject(), epoch = controller().getHistoryEpoch();
+      controller().setPlayhead(42);
+      const next = { ...initial, timeline: { ...initial.timeline, playheadFrame: 20 } };
+      window.apply(JSON.stringify(next), { source: 'main', kind: 'edit', sequence: 1, documentEpoch: 1, filePath: 'C:/C.vproj' });
+      useTimelineStore.getState().delegateHistory?.('redo');
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(0);
+      expect(useProjectStore.getState().filePath).toBe('C:/C.vproj');
+      expect(controller().getHistoryEpoch()).toBeGreaterThan(epoch);
+      expect(controller().getProject().timeline.playheadFrame).toBe(20);
+      expect(redo).not.toHaveBeenCalled();
+      // The original press is refused before delegating an old document's history.
+      expect(useProjectStore.getState().undoRefusal).toMatch(/identity is not verified/i);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('does not misclassify a net-identical authored edit and undo as cursor-only', async () => {
+    vi.setSystemTime(new Date('2026-12-27T00:00:00Z'));
+    const window = mount({ pull: async () => projectWithWork('History'), reply: async () => ({ success: true, sequence: 2 }) });
+    try {
+      await window.sync.ready;
+      const initial = controller().getProject();
+      controller().addTrack('video', 'New track');
+      controller().undo();
+      expect(sameProjectExceptPlayhead(initial, controller().getProject())).toBe(true);
+      expect(controller().canRedo()).toBe(true);
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(peer(initial)), tags[0]);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      expect(window.pushHistories[0]?.redo).toHaveLength(1);
+      expect(controller().canRedo()).toBe(true);
+    } finally { window.sync.dispose(); }
+  });
+
+
+  it('still delegates queued redo within the same document', async () => {
+    const redo = vi.fn(async (_direction: 'undo' | 'redo') => ({ success: false }));
+    const window = mount({ pull: async () => projectWithWork('Same'), requestMainHistory: redo });
+    try {
+      await window.sync.ready;
+      const initial = controller().getProject();
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(peer(initial)), tags[0]);
+      useTimelineStore.getState().delegateHistory?.('redo');
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(0);
+      expect(redo).toHaveBeenCalledTimes(1);
+      expect(redo.mock.calls[0]?.[0]).toBe('redo');
+    } finally { window.sync.dispose(); }
+  });
+
+  it('keeps a previously refused local authored snapshot pending for retry', async () => {
+    let count = 0;
+    const window = mount({
+      pull: async () => projectWithWork('Refused'),
+      reply: async () => ++count === 1 ? { success: false, error: 'Refused' } : { success: true, sequence: 3 },
+    });
+    try {
+      await window.sync.ready;
+      const initial = controller().getProject();
+      controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(peer(initial)), { ...tags[0], sequence: 2 });
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(2);
+      expect(clipCount()).toBe(2);
+      expect((JSON.parse(window.pushes[1]!) as Project).timeline.clips).toHaveLength(2);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('does not introduce edit caps or discard valid unknown fields', async () => {
+    const initial = projectWithWork('Legacy');
+    initial.version = 1;
+    initial.settings = { ...initial.settings, width: 9000, height: 4500, fps: 300 };
+    const window = mount({ pull: async () => initial });
+    try {
+      await window.sync.ready;
+      const current = controller().getProject();
+      controller().setPlayhead(42);
+      const incoming = { ...peer(current), retainedField: 'future',
+        timeline: { ...peer(current).timeline, anotherField: 'future-timeline' } };
+      window.apply(JSON.stringify(incoming), tags[0]);
+      await window.sync.flushPending();
+      expect(window.pushes).toHaveLength(0);
+      expect(controller().getProject().settings.width).toBe(9000);
+      expect(controller().getProject().settings.fps).toBe(300);
+      expect(controller().getProject()).toMatchObject({ retainedField: 'future',
+        timeline: { anotherField: 'future-timeline' } });
+    } finally { window.sync.dispose(); }
+  });
+
+  it.each(['settings', 'fps', 'markers', 'marker-null', 'nested', 'track', 'clip', 'media', 'marker-record', 'valid-then-malformed'] as const)(
+    'does not yield to a malformed %s candidate', async mode => {
+      const window = mount({ pull: async () => projectWithWork('Valid'), reply: async () => ({ success: true, sequence: 3 }) });
+      try {
+        await window.sync.ready;
+        const initial = controller().getProject();
+        controller().setPlayhead(42);
+        const bad = structuredClone(peer(initial)) as unknown as Record<string, unknown>;
+        const timeline = bad.timeline as Record<string, unknown>;
+        if (mode === 'settings') bad.settings = {};
+        if (mode === 'fps') bad.settings = { ...initial.settings, fps: 0 };
+        if (mode === 'markers') timeline.markers = {};
+        if (mode === 'marker-null') timeline.markers = [null];
+        if (mode === 'nested') bad.timelines = { invalid: { playheadFrame: 0 } };
+        if (mode === 'track') timeline.tracks = [{}];
+        if (mode === 'clip') timeline.clips = [{}];
+        if (mode === 'media') bad.media = [{}];
+        if (mode === 'marker-record') timeline.markers = [{}];
+        if (mode === 'valid-then-malformed') {
+          window.apply(JSON.stringify(peer(initial)), tags[0]);
+          bad.settings = {};
+        }
+        window.apply(JSON.stringify(bad), { ...tags[0], sequence: 2 });
+        await window.sync.flushPending();
+        expect(window.pushes).toHaveLength(1);
+        expect(controller().getProject().settings.fps).toBe(initial.settings.fps);
+        expect(controller().getProject().timeline.playheadFrame).toBe(42);
+      } finally { window.sync.dispose(); }
+    },
+  );
+});
+
+describe('confirmed paused preview refresh', () => {
+  it('defers early origin refresh signals and deduplicates late signals against the accepted latest receipt', async () => {
+    const snapshots: number[] = [];
+    const replies: Array<(value: unknown) => void> = [];
+    const window = mount({
+      pull: async () => projectWithWork('Origin refresh'),
+      onPreviewMirrorReady: () => snapshots.push(controller().getProject().timeline.playheadFrame),
+      reply: () => new Promise(done => { replies.push(done); }),
+    });
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = controller().getProject().timeline.playheadFrame;
+      expect(snapshots).toEqual([initial]);
+      controller().setPlayhead(42);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      window.sync.requestPreviewRefresh(); // accepted signal arrives before invoke receipt
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots).toEqual([initial]);
+      expect(window.sync.canRenderPreview()).toBe(false);
+
+      controller().setPlayhead(43);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1); // the newer write waits for the old one
+      replies.shift()!({ success: true, sequence: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.pushes).toHaveLength(2);
+      expect(snapshots).toEqual([initial]);
+      window.sync.requestPreviewRefresh(); // early signal for the newer accepted write
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots).toEqual([initial]);
+      replies.shift()!({ success: true, sequence: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.sync.isPreviewMirrorReady()).toBe(true);
+      expect(snapshots).toEqual([initial, 43]);
+      for (let i = 0; i < 3; i++) {
+        window.sync.requestPreviewRefresh(); // same signal delivered late
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(snapshots).toEqual([initial, 43]);
+      expect(window.pushes).toHaveLength(2);
+
+      // A cursor excursion changes the local immutable Project reference,
+      // even if no new accepted write is needed. The scope cleared during
+      // the excursion must still regain its current-frame redraw.
+      controller().setPlayhead(44);
+      controller().setPlayhead(43);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(2);
+      expect(snapshots).toEqual([initial, 43, 43]);
+    } finally { window.sync.dispose(); }
+  });
+
+  it.each([
+    { source: 'renderer', sequence: 1, sessionFilePath: null, sessionPathKnown: true, documentEpoch: 0 },
+    { source: 'main', kind: 'edit', sequence: 1, sessionFilePath: null, sessionPathKnown: true, documentEpoch: 0 },
+  ])('replays the accepted opacity-keyframe scope only after a held cursor yields (%s)', async (metadata) => {
+    const initial = projectWithWork('Opacity scope');
+    initial.settings = { ...initial.settings, width: 1, height: 1 };
+    let onReady: (() => void) | undefined;
+    let onScope: ((event: unknown, id: unknown) => void) | undefined;
+    const window = mount({
+      pull: async () => initial,
+      onPreviewMirrorReady: () => onReady?.(),
+    });
+    let current: PreviewFrameStamp | null = null;
+    let pixels = Uint8Array.of(255, 0, 0, 255);
+    let latest: PreviewHistogramEvent = null;
+    const relay = new HistogramRelay({
+      isProducer: id => id === 1, isMember: id => id === 1 || id === 2,
+      isCurrent: (_id, stamp) => stamp.generation === current?.generation,
+      readPixels: () => pixels,
+    });
+    const subscribe = vi.fn(async (enabled: boolean, id?: number) => {
+      if (!enabled) { relay.unsubscribe(2); return true; }
+      return relay.subscribe({ id: 2, isDestroyed: () => false, receive: event => onScope?.(event, id) });
+    });
+    const stop = bindPreviewHistogram({
+      subscribe,
+      listen: cb => { onScope = cb; return () => { onScope = undefined; }; },
+      isReady: window.sync.isPreviewMirrorReady,
+      canAccept: window.sync.canRenderPreview,
+      onReady: cb => { onReady = cb; return () => { onReady = undefined; }; },
+      publish: event => { latest = event; },
+    });
+    const paint = (generation: number, alpha: number) => {
+      current = { generation, projectToken: generation, frameIndex: initial.timeline.playheadFrame,
+        width: 1, height: 1, createdAt: initial.createdAt, updatedAt: initial.updatedAt };
+      pixels = Uint8Array.of(255, 0, 0, alpha);
+      expect(relay.notePublished(1, current, 'frame', generation)).toBe(true);
+      expect(relay.reportPainted(1, current)).toBe(true);
+    };
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      const oldSubscription = subscribe.mock.calls[0]![1];
+      paint(1, 255);
+      expect((latest as PreviewHistogramEvent)?.bins?.r[255]).toBe(1);
+      controller().setPlayhead(42);
+      expect(window.sync.canRenderPreview()).toBe(true);
+      const peer: Project = { ...initial, timeline: {
+        ...initial.timeline, clips: initial.timeline.clips.map(clip => ({
+          ...clip, opacityTrack: [{ frame: 0, value: 0.5 }, { frame: 60, value: 0.5 }],
+        })),
+      } };
+      // Deliberately identical timestamps: they cannot prove local adoption.
+      window.apply(JSON.stringify(peer), metadata);
+      if (metadata.source === 'renderer') {
+        // Return to the confirmed cursor while the peer is still queued.
+        // Now even the stamp's frame and timestamps match the local view.
+        controller().setPlayhead(initial.timeline.playheadFrame);
+      }
+      expect(window.sync.canRenderPreview()).toBe(false);
+      expect(controller().getProject().timeline.clips[0]?.opacityTrack).toBeUndefined();
+      paint(2, 128);
+      expect(latest).toBeNull();
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(0);
+      expect(controller().getProject().timeline.clips[0]?.opacityTrack?.map(p => p.value)).toEqual([0.5, 0.5]);
+      expect(controller().getProject().timeline.playheadFrame).toBe(initial.timeline.playheadFrame);
+      expect(window.sync.isPreviewMirrorReady()).toBe(true);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+      expect(subscribe.mock.calls[1]![1]).not.toBe(oldSubscription);
+      expect((latest as PreviewHistogramEvent)?.bins?.r[128]).toBe(1);
+      expect((latest as PreviewHistogramEvent)?.bins?.r[255]).toBe(0);
+      const accepted = latest;
+      onScope?.(null, oldSubscription);
+      expect(latest).toBe(accepted);
+    } finally { stop(); window.sync.dispose(); }
+  });
+
+  it('refreshes the preview on an exact-byte document identity switch with no stale sync', async () => {
+    const a = projectWithWork('Same content');
+    const ready = vi.fn();
+    const window = mount({
+      pullState: async () => ({ project: a, filePath: 'C:/A.vproj', documentEpoch: 0, sequence: 0 }),
+      onPreviewMirrorReady: ready,
+    });
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ready).toHaveBeenCalledTimes(1);
+      const epoch = controller().getHistoryEpoch();
+      const current = controller().getProject();
+      controller().setPlayhead(42);
+      window.apply(JSON.stringify(current), { source: 'main', kind: 'edit', sequence: 1,
+        filePath: 'C:/B.vproj', sessionFilePath: 'C:/B.vproj', sessionPathKnown: true, documentEpoch: 1 });
+      expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+      expect(window.sync.canRenderPreview()).toBe(false);
+      expect(window.sync.isPreviewMirrorReady()).toBe(false);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(0);
+      expect(useProjectStore.getState()).toMatchObject({filePath: 'C:/B.vproj', sessionIdentityUnverified: false});
+      expect(controller().getHistoryEpoch()).toBeGreaterThan(epoch);
+      expect(window.sync.canRenderPreview()).toBe(true);
+      expect(ready).toHaveBeenCalledTimes(2);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('replays accepted scope after delayed sibling adoption and fences previous subscription events', async () => {
+    let resolve!: (value: unknown) => void;
+    let onReady: (() => void) | undefined;
+    let onScope: ((event: unknown, id: unknown) => void) | undefined;
+    const initial = projectWithWork('Scope replay');
+    initial.settings = { ...initial.settings, width: 1, height: 1 };
+    const window = mount({
+      pull: async () => initial,
+      reply: () => new Promise(done => { resolve = done; }),
+      onPreviewMirrorReady: () => onReady?.(),
+    });
+    let current: PreviewFrameStamp | null = null;
+    let pixels: Uint8Array = Uint8Array.of(255, 0, 0, 255);
+    let latest: PreviewHistogramEvent = null;
+    const relay = new HistogramRelay({
+      isProducer: id => id === 1,
+      isMember: id => id === 1 || id === 2,
+      isCurrent: (_id, stamp) => stamp.generation === current?.generation,
+      readPixels: () => pixels,
+    });
+    const subscribe = vi.fn(async (enabled: boolean, id?: number) => {
+      if (!enabled) { relay.unsubscribe(2); return true; }
+      return relay.subscribe({ id: 2, isDestroyed: () => false, receive: e => onScope?.(e, id) });
+    });
+    const stop = bindPreviewHistogram({
+      subscribe,
+      listen: cb => { onScope = cb; return () => { onScope = undefined; }; },
+      isReady: window.sync.isPreviewMirrorReady,
+      canAccept: window.sync.canRenderPreview,
+      onReady: cb => { onReady = cb; return () => { onReady = undefined; }; },
+      publish: event => { latest = event; },
+    });
+    const publish = (generation: number, color: Uint8Array, project: Project) => {
+      current = { generation, projectToken: generation, frameIndex: 0, width: 1, height: 1,
+        createdAt: project.createdAt, updatedAt: project.updatedAt };
+      pixels = color;
+      expect(relay.notePublished(1, current, 'frame', generation)).toBe(true);
+      expect(relay.reportPainted(1, current)).toBe(true);
+    };
+    try {
+      expect(subscribe).not.toHaveBeenCalled();
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      const firstId = subscribe.mock.calls[0]![1];
+      publish(1, Uint8Array.of(255, 0, 0, 255), initial);
+      expect((latest as PreviewHistogramEvent)?.bins?.r[255]).toBe(1);
+      controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      const peer = { ...initial, timeline: {
+        ...initial.timeline, clips: initial.timeline.clips.map(c => ({ ...c, opacity: 0.5 })),
+      } };
+      window.apply(JSON.stringify(peer), { source: 'renderer', sequence: 2, sessionFilePath: null, sessionPathKnown: true, documentEpoch: 0 });
+      publish(2, Uint8Array.of(0, 255, 0, 255), peer);
+      expect(latest).toBeNull();
+      window.sync.requestPreviewRefresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(latest).toBeNull();
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      resolve({ success: true, sequence: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(0.5);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+      const secondId = subscribe.mock.calls[1]![1];
+      expect(secondId).not.toBe(firstId);
+      expect((latest as PreviewHistogramEvent)?.bins?.g[255]).toBe(1);
+      const accepted = latest as PreviewHistogramEvent;
+      onScope?.(null, firstId);
+      onScope?.({ ...accepted, stamp: { ...accepted?.stamp, generation: 999 } }, firstId);
+      expect(latest).toEqual(accepted);
+      onScope?.({ ...accepted, stamp: { ...accepted?.stamp, generation: 1 } }, secondId);
+      expect(latest).toEqual(accepted);
+      for (let i = 0; i < 10; i++) onReady?.();
+      window.sync.requestPreviewRefresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+      controller().setPlayhead(10);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+    } finally { stop(); window.sync.dispose(); }
+    expect(subscribe.mock.calls.at(-1)).toEqual([false]);
+    expect(onScope).toBeUndefined();
+    expect(onReady).toBeUndefined();
+  });
+
+  it.each([
+    { source: 'renderer', sequence: 1, sessionFilePath: null, sessionPathKnown: true, documentEpoch: 0 },
+    { source: 'main', kind: 'edit', sequence: 1, sessionFilePath: null, sessionPathKnown: true, documentEpoch: 0 },
+  ])('blocks preview while a newer %s snapshot is held behind cursor drift', async (metadata) => {
+    const window = mount({
+      pull: async () => projectWithWork('Held peer'),
+      reply: async () => ({ success: true, sequence: 2 }),
+    });
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      const before = controller().getProject();
+      controller().setPlayhead(42);
+      expect(window.sync.canRenderPreview()).toBe(true);
+      const peer = {
+        ...before,
+        timeline: { ...before.timeline, clips: before.timeline.clips.map(c => ({ ...c, opacity: 0.5 })) },
+      };
+      window.apply(JSON.stringify(peer), metadata);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(before.timeline.clips[0]?.opacity);
+      expect(window.sync.canRenderPreview()).toBe(false);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(0);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(0.5);
+      expect(window.sync.canRenderPreview()).toBe(true);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('allows immediate cursor-only preview but blocks authored edits and ambiguous in-flight snapshots', async () => {
+    let resolve!: (value: unknown) => void;
+    const window = mount({
+      pull: async () => projectWithWork('Cursor'),
+      reply: () => new Promise(done => { resolve = done; }),
+    });
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      const confirmed = controller().getProject();
+      expect(window.sync.canRenderPreview()).toBe(true);
+      controller().setPlayhead(42);
+      expect(window.pushes).toHaveLength(0);
+      expect(window.sync.isPreviewMirrorReady()).toBe(false);
+      expect(window.sync.canRenderPreview()).toBe(true);
+      await vi.advanceTimersByTimeAsync(299);
+      expect(window.sync.canRenderPreview()).toBe(true);
+      controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+      expect(window.sync.canRenderPreview()).toBe(false);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      controller().setProjectAnnounced({ ...confirmed, timeline: { ...confirmed.timeline, playheadFrame: 42 } });
+      expect(window.sync.canRenderPreview()).toBe(false);
+      resolve({ success: true, sequence: 1 });
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(2);
+      expect(window.sync.canRenderPreview()).toBe(false);
+      resolve({ success: true, sequence: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.sync.canRenderPreview()).toBe(true);
+    } finally { window.sync.dispose(); }
+  });
+
+  it('notifies after accepted writes and sibling adoption, without extra pushes or accepting an unconfirmed snapshot', async () => {
+    const ready = vi.fn();
+    let resolve!: (value: unknown) => void;
+    const window = mount({
+      pull: async () => projectWithWork('Initial'),
+      onPreviewMirrorReady: ready,
+      reply: () => new Promise(done => { resolve = done; }),
+    });
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.sync.isPreviewMirrorReady()).toBe(true);
+      expect(ready).toHaveBeenCalledTimes(1);
+      controller().addClip({ assetId: 'asset-2', trackId: 'v1', startFrame: 200 });
+      expect(window.sync.isPreviewMirrorReady()).toBe(false);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      expect(ready).toHaveBeenCalledTimes(1);
+      resolve({ success: true, sequence: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.sync.isPreviewMirrorReady()).toBe(true);
+      expect(ready).toHaveBeenCalledTimes(2);
+      const local = controller().getProject();
+      const sibling = { ...local, timeline: { ...local.timeline, clips: local.timeline.clips.map(c => ({ ...c, opacity: 0.5 })) } };
+      window.apply(JSON.stringify(sibling), { source: 'renderer', sequence: 2, sessionFilePath: null, sessionPathKnown: true, documentEpoch: 0 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller().getProject().timeline.clips[0]?.opacity).toBe(0.5);
+      expect(ready).toHaveBeenCalledTimes(3);
+      expect(window.pushes).toHaveLength(1);
+      expect(window.sync.isPreviewMirrorReady()).toBe(true);
+    } finally { window.sync.dispose(); }
+  });
 });
 
 describe('renderer-origin adoption', () => {

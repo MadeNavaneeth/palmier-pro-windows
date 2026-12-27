@@ -13,6 +13,7 @@
 import { BrowserWindow, ipcMain } from 'electron';
 import { getFrameDecoder, type DecodeRequest } from './frame-decoder';
 import { blendModeToIndex } from '../../shared/types/blend-mode';
+import { hasShapeContent } from '../../shared/editor/shape';
 import { effectiveAnimatedOpacity } from '../../shared/editor/fade';
 import { wipeParamsFor, wipeParamsForRaster, slideOffsetFor } from '../../shared/editor/transition';
 import type { Project, Clip, Frame } from '../../shared/types/project';
@@ -37,7 +38,9 @@ import { applyEdgeEffectsToRgba, hasEdgeEffects } from '../../shared/editor/edge
 import { resolvePreviewLut } from './lut-loader';
 import { findNestedClip, resolveRenderTimeline } from '../../shared/editor/compound';
 import { loadNativeAddon, type NativeCompositorAddon } from '../ipc/system';
-import type { SessionSender } from '../sessions';
+import { getSessionForSender, type Session, type SessionSender } from '../sessions';
+import { HistogramRelay, type HistogramSubscriber } from './histogram-relay';
+import type { PreviewFrameStamp } from '../../shared/preview/histogram-wire';
 
 /**
  * Stable prefix the Rust addon puts on a lost-device failure, kept in step with
@@ -135,6 +138,8 @@ export interface TitleRasterInput {
   rgba: Uint8Array | Buffer;
 }
 
+interface RenderCacheEntry { readonly entryId: number | null; readonly rgba: Buffer; }
+
 export class PreviewCompositor {
   private project: Project | null = null;
   private nativeAddon: NativeCompositeAddon | null = null;
@@ -152,7 +157,9 @@ export class PreviewCompositor {
    * generation's entries -- correctness for free. Scrub-backs, loops and
    * pause/resume inside one revision then skip decode+compose entirely.
    */
-  private readonly renderCache = new ByteBudgetLru<Buffer>(256 * 1024 * 1024);
+  private readonly renderCache: ByteBudgetLru<RenderCacheEntry>;
+  private nextRenderCacheEntryId = 1;
+  private readonly histogramRelay: HistogramRelay;
   private readonly projectTokens = new WeakMap<Project, number>();
   private nextToken = 1;
 
@@ -169,11 +176,53 @@ export class PreviewCompositor {
    */
   private readonly thumbnailCache = new Map<string, { width: number; height: number; rgba: Buffer }>();
 
-  constructor() {}
+  constructor(private readonly sessionId?: string, renderCacheBudget = 256 * 1024 * 1024) {
+    this.renderCache = new ByteBudgetLru<RenderCacheEntry>(renderCacheBudget);
+    this.histogramRelay = new HistogramRelay({
+      isProducer: id => this.scopeSessionFor(id)?.primaryWindowId === id,
+      isMember: id => this.scopeSessionFor(id) !== null,
+      isCurrent: (owner, stamp) => this.project !== null
+        && this.tokenFor(this.project) === stamp.projectToken
+        && this.requests.isCurrent({ key: owner, generation: stamp.generation }),
+      readPixels: (key, entryId) => {
+        const entry = this.renderCache.get(key);
+        return entry && entry.entryId === entryId ? entry.rgba : undefined;
+      },
+    });
+  }
+
+  private scopeSessionFor(id: number): Session | null {
+    if (this.sessionId === undefined) return null;
+    const session = getSessionForSender({ id });
+    if (!session || session.id !== this.sessionId) return null;
+    const member = session.windows.get(id);
+    return member && !member.isDestroyed() ? session : null;
+  }
+
+  subscribeHistogram(project: Project, subscriber: HistogramSubscriber): boolean {
+    if (!this.scopeSessionFor(subscriber.id)) return false;
+    // Subscribing never sets the project or cancels an in-flight preview.
+    if (this.project !== project) this.histogramRelay.invalidate();
+    return this.histogramRelay.subscribe(subscriber);
+  }
+
+  unsubscribeHistogram(id: number): void { this.histogramRelay.unsubscribe(id); }
+  disposeHistogram(): void { this.histogramRelay.dispose(); }
+
+  reportHistogramPaint(project: Project, owner: number, raw: unknown): boolean {
+    if (this.scopeSessionFor(owner)?.primaryWindowId !== owner) return false;
+    if (this.project !== project) { this.histogramRelay.invalidate(); return false; }
+    if (!raw || typeof raw !== 'object') return false;
+    const report = raw as Record<string, unknown>;
+    if (report.kind === 'painted') return this.histogramRelay.reportPainted(owner, report.stamp);
+    if (report.kind === 'clear') return this.histogramRelay.clearThrough(owner, report.throughGeneration);
+    return false;
+  }
 
   setProject(project: Project): void {
     if (project !== this.project) {
       this.requests.invalidateAll();
+      this.histogramRelay.invalidate();
     }
     this.project = project;
   }
@@ -216,10 +265,11 @@ export class PreviewCompositor {
 
     // Render-cache hit (R2): scrub-backs, loops and pause/resume inside one
     // project revision skip decode + GPU composition entirely.
-    const cacheKey = `${this.tokenFor(project)}:${frameIndex}:${width}x${height}`;
+    const projectToken = this.tokenFor(project);
+    const cacheKey = `${projectToken}:${frameIndex}:${width}x${height}`;
     const cached = this.renderCache.get(cacheKey);
     if (cached) {
-      this.sendFrame(win, request, cached);
+      this.sendFrame(win, request, cached, cacheKey, project, projectToken, frameIndex);
       return;
     }
 
@@ -228,14 +278,19 @@ export class PreviewCompositor {
     );
     if (composited === null || !this.requests.isCurrent(request)) return;
 
-    this.renderCache.set(cacheKey, composited, composited.length);
-    this.sendFrame(win, request, composited);
+    const entry: RenderCacheEntry = {
+      entryId: composited.cacheable && Number.isSafeInteger(this.nextRenderCacheEntryId)
+        ? this.nextRenderCacheEntryId++ : null,
+      rgba: composited.rgba,
+    };
+    if (composited.cacheable) this.renderCache.set(cacheKey, entry, composited.rgba.length);
+    this.sendFrame(win, request, entry, cacheKey, project, projectToken, frameIndex);
   }
 
   /**
    * Decode every visible layer at a frame and run the native composition.
-   * Returns null when nothing could be composed or a newer request for the
-   * same window superseded this one.
+   * Returns actual RGBA and whether all visible renderer raster layers were
+   * supplied, or null if a newer request superseded this one.
    */
   private async composeToBuffer(
     project: Project,
@@ -245,7 +300,7 @@ export class PreviewCompositor {
     request: RequestToken<number>,
     isCurrent: () => boolean,
     titles: TitleRasterInput[] = [],
-  ): Promise<Buffer | null> {
+  ): Promise<{ rgba: Buffer; cacheable: boolean } | null> {
     // Compound clips expand to ordinary clips with composed transforms
     // (shared/editor/compound.ts), so visibility, layering, grade, motion,
     // and decode below all run on one flat shape — identical to export.
@@ -255,7 +310,7 @@ export class PreviewCompositor {
     // per-clip asset scans as well.
     const visibleClips = visualClipsAtFrame(view, frameIndex);
     if (visibleClips.length === 0) {
-      return Buffer.alloc(width * height * 4);
+      return { rgba: Buffer.alloc(width * height * 4), cacheable: true };
     }
     const mediaById = new Map(project.media.map((asset) => [asset.id, asset] as const));
     const titleByClipId = new Map(titles.map((title) => [title.clipId, title] as const));
@@ -264,6 +319,7 @@ export class PreviewCompositor {
     const decoder = getFrameDecoder();
     const layerDescs: GpuLayerDesc[] = [];
     const buffers: Buffer[] = [];
+    let cacheable = true;
 
     for (const clip of visibleClips) {
       // Title clips carry no decodable media asset -- the renderer already
@@ -273,7 +329,12 @@ export class PreviewCompositor {
       // empty text) contributes no layer rather than blocking the frame.
       if (clip.type === 'title') {
         const raster = titleByClipId.get(clip.id);
-        if (!raster) continue;
+        if (!raster) {
+          // A nonempty title may not have arrived from the renderer yet.
+          // Do not poison this frame key with the incomplete composition.
+          if (clip.text) cacheable = false;
+          continue;
+        }
         const slide = slideOffsetFor(clip, frameIndex);
         // Nested titles: the renderer rasterizes box content from the STORED
         // (inner) fields, while this layer resolves the composed placement —
@@ -356,7 +417,10 @@ export class PreviewCompositor {
       // branch, and export's shape overlay applies the same expressions.
       if (clip.type === 'shape') {
         const raster = titleByClipId.get(clip.id);
-        if (!raster) continue;
+        if (!raster) {
+          if (hasShapeContent(clip)) cacheable = false;
+          continue;
+        }
         const wipe = wipeParamsFor(clip, frameIndex);
         const slide = slideOffsetFor(clip, frameIndex);
         // Same raster/box split as titles: with no motion track the layer
@@ -516,7 +580,7 @@ export class PreviewCompositor {
     }
 
     if (layerDescs.length === 0) {
-      return Buffer.alloc(width * height * 4);
+      return { rgba: Buffer.alloc(width * height * 4), cacheable };
     }
 
     // Superseded while decoding: skip the concat + native dispatch (the
@@ -534,10 +598,10 @@ export class PreviewCompositor {
     const addon = this.nativeAddon;
     if (addon?.compositeFrameGpu && !this.nativeCompositeFailed) {
       const composed = await this.composeNative(addon, layerDescs, concatenated, width, height);
-      if (composed) return composed;
+      if (composed) return { rgba: composed, cacheable };
     }
     // Fallback: the bottom visible layer alone, on a correctly sized canvas.
-    return firstLayerOnCanvas(layerDescs[0]!, buffers[0]!, width, height);
+    return { rgba: firstLayerOnCanvas(layerDescs[0]!, buffers[0]!, width, height), cacheable };
   }
 
   /**
@@ -633,10 +697,12 @@ export class PreviewCompositor {
     const result = {
       width: target.width,
       height: target.height,
-      rgba: Buffer.from(downscaleRgba(composited, width, height, target.width, target.height)),
+      rgba: Buffer.from(downscaleRgba(composited.rgba, width, height, target.width, target.height)),
     };
-    if (this.thumbnailCache.size >= 256) this.thumbnailCache.clear();
-    this.thumbnailCache.set(key, result);
+    if (composited.cacheable) {
+      if (this.thumbnailCache.size >= 256) this.thumbnailCache.clear();
+      this.thumbnailCache.set(key, result);
+    }
     return result;
   }
 
@@ -726,12 +792,28 @@ export class PreviewCompositor {
   }
 
   private sendFrame(
-    win: BrowserWindow,
-    request: RequestToken<number>,
-    frame: Buffer,
+    win: BrowserWindow, request: RequestToken<number>, entry: RenderCacheEntry,
+    cacheKey: string, project: Project, projectToken: number, frameIndex: Frame,
   ): void {
     if (!this.requests.isCurrent(request) || win.isDestroyed()) return;
-    win.webContents.send('preview:frame', frame);
+    let stamp: PreviewFrameStamp | undefined;
+    const owner = win.webContents.id;
+    if (this.scopeSessionFor(owner)?.primaryWindowId === owner) {
+      const candidate: PreviewFrameStamp = {
+        generation: request.generation, projectToken, frameIndex,
+        width: project.settings.width, height: project.settings.height,
+        createdAt: project.createdAt, updatedAt: project.updatedAt,
+      };
+      if (entry.entryId !== null && this.histogramRelay.notePublished(owner, candidate, cacheKey, entry.entryId)) {
+        stamp = candidate;
+      } else {
+        // Valid preview pixels can be unsupported for scopes; never lose them.
+        this.histogramRelay.invalidate();
+      }
+    }
+    // Existing first argument stays raw RGBA; detached/unsupported frames are unchanged.
+    if (stamp) win.webContents.send('preview:frame', entry.rgba, stamp);
+    else win.webContents.send('preview:frame', entry.rgba);
   }
 }
 
@@ -792,7 +874,7 @@ function attachSharedNativeAddon(): void {
 export function getPreviewCompositorFor(sessionId: string): PreviewCompositor {
   let compositor = sessionCompositors.get(sessionId);
   if (!compositor) {
-    compositor = new PreviewCompositor();
+    compositor = new PreviewCompositor(sessionId);
     sessionCompositors.set(sessionId, compositor);
     // Registered before the attach so a load already in flight still covers it.
     attachSharedNativeAddon();
@@ -802,7 +884,12 @@ export function getPreviewCompositorFor(sessionId: string): PreviewCompositor {
 
 /** Forget a closed session's compositor so its frame caches die with it. */
 export function disposePreviewCompositor(sessionId: string): void {
+  sessionCompositors.get(sessionId)?.disposeHistogram();
   sessionCompositors.delete(sessionId);
+}
+
+export function removePreviewHistogramWindow(sessionId: string, windowId: number): void {
+  sessionCompositors.get(sessionId)?.unsubscribeHistogram(windowId);
 }
 
 /** The session id + project a preview IPC sender resolves to (#137). */
@@ -822,6 +909,34 @@ export interface PreviewRequestContext {
 export function registerPreviewHandlers(
   resolve: (sender: SessionSender) => PreviewRequestContext | null,
 ): void {
+  ipcMain.handle('preview:histogram-subscribe', (event, enabled: unknown, subscriptionId?: unknown) => {
+    if (typeof enabled !== 'boolean' || (subscriptionId !== undefined
+      && (typeof subscriptionId !== 'number' || !Number.isSafeInteger(subscriptionId) || subscriptionId <= 0))) return false;
+    const ctx = resolve(event.sender);
+    const session = getSessionForSender(event.sender);
+    const contents = session?.windows.get(event.sender.id);
+    if (!ctx || !session || ctx.sessionId !== session.id || !contents || contents.isDestroyed()) return false;
+    if (!enabled) {
+      sessionCompositors.get(session.id)?.unsubscribeHistogram(contents.id);
+      return true;
+    }
+    return getPreviewCompositorFor(session.id).subscribeHistogram(ctx.project, {
+      id: contents.id,
+      isDestroyed: () => contents.isDestroyed(),
+      receive: scope => {
+        if (subscriptionId === undefined) contents.send('preview:histogram', scope);
+        else contents.send('preview:histogram', scope, subscriptionId);
+      },
+    });
+  });
+
+  ipcMain.handle('preview:histogram-painted', (event, report: unknown) => {
+    const ctx = resolve(event.sender);
+    const session = getSessionForSender(event.sender);
+    if (!ctx || !session || ctx.sessionId !== session.id || session.primaryWindowId !== event.sender.id) return false;
+    return sessionCompositors.get(session.id)?.reportHistogramPaint(ctx.project, event.sender.id, report) ?? false;
+  });
+
   ipcMain.handle('preview:composite-frame', async (event, frameIndex: number, titles?: TitleRasterInput[]) => {
     const ctx = resolve(event.sender);
     if (!ctx) return;

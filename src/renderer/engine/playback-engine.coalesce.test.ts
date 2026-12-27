@@ -82,6 +82,25 @@ afterEach(() => {
 });
 
 describe('composite coalescing', () => {
+  it('rechecks paused editorial readiness before draining a queued composite', async () => {
+    const store = useTimelineStore.getState();
+    store.controller.addClip({ assetId: 'asset-1', trackId: 'v1', startFrame: 0, durationFrames: 90 });
+    let allowed = true;
+    engine = new PlaybackEngine(frame => allowed && useTimelineStore.getState().project.timeline.playheadFrame === frame);
+    store.setPlayhead(1);
+    engine.refreshRootFrame();
+    expect(compositeFrame).toHaveBeenCalledTimes(1);
+    store.setPlayhead(2);
+    engine.refreshRootFrame();
+    allowed = false;
+    releaseComposite.shift()!();
+    await flush();
+    expect(compositeFrame).toHaveBeenCalledTimes(1);
+    allowed = true;
+    engine.refreshRootFrame();
+    expect(compositeFrame.mock.calls.map(call => call[0])).toEqual([1, 2]);
+  });
+
   it('keeps one composite in flight and dispatches only the newest queued frame', async () => {
     startPlayback(0);
 
@@ -123,5 +142,123 @@ describe('composite coalescing', () => {
     await flush();
     expect(compositeFrame).toHaveBeenCalledTimes(2);
     expect(compositeFrame.mock.calls[1][0]).toBe(42);
+  });
+});
+
+describe('mirror refresh composite intents', () => {
+  function seedVideo(): string[] {
+    const { controller } = useTimelineStore.getState();
+    controller.addMedia({
+      id: 'refresh-video', path: '/refresh.mp4', filename: 'refresh.mp4',
+      type: 'video', duration: 300, fileSize: 1, addedAt: new Date().toISOString(),
+    });
+    return [0, 100].map(startFrame => controller.addClip({
+      assetId: 'refresh-video', trackId: 'v1', startFrame, durationFrames: 80,
+    }));
+  }
+
+  it('uses the current paused root cursor in an open nest and never writes project, history or audio cursor', async () => {
+    const [a, b] = seedVideo();
+    const { controller } = useTimelineStore.getState();
+    const nest = controller.nestClips([a, b]);
+    expect(useTimelineStore.getState().openCompoundClip(nest.compoundClipId)).toBe(true);
+    useTimelineStore.getState().setPlayhead(7);
+    useTimelineStore.getState().setPlayhead(42, null);
+    engine = new PlaybackEngine();
+    const notify = vi.fn();
+    const off = controller.subscribe(notify);
+    const audio = vi.fn();
+    const offAudio = engine.addTickListener(audio);
+    const project = controller.getProject();
+    const history = controller.getHistoryRevision();
+    try {
+      engine.refreshAfterMirror();
+      expect(compositeFrame).toHaveBeenCalledExactlyOnceWith(42, []);
+      expect(controller.getProject()).toBe(project);
+      expect(controller.getHistoryRevision()).toBe(history);
+      expect(useTimelineStore.getState().getPlayhead()).toBe(7);
+      expect(notify).not.toHaveBeenCalled();
+      expect(audio).not.toHaveBeenCalled();
+      releaseComposite.shift()!();
+      await flush();
+      expect(compositeFrame).toHaveBeenCalledTimes(1);
+    } finally {
+      off();
+      offAudio();
+    }
+  });
+
+  it('re-reads the newest root cursor when a queued mirror refresh actually dispatches', async () => {
+    engine = new PlaybackEngine();
+    engine.seek(5);
+    useTimelineStore.getState().setPlayhead(8, null);
+    engine.refreshAfterMirror();
+    useTimelineStore.getState().setPlayhead(13, null);
+    expect(compositeFrame).toHaveBeenCalledTimes(1);
+    releaseComposite.shift()!();
+    await flush();
+    expect(compositeFrame.mock.calls.map(([frame]) => frame)).toEqual([5, 13]);
+    releaseComposite.shift()!();
+    await flush();
+    expect(compositeFrame).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not replace a queued explicit current-frame request with an optional refresh', async () => {
+    engine = new PlaybackEngine();
+    engine.seek(5);
+    engine.seek(9);
+    engine.refreshAfterMirror();
+    // The queued explicit frame should still run if playback starts before
+    // the mirror acknowledgement drains; only a refresh would be skipped.
+    useTimelineStore.setState({ isPlaying: true });
+    releaseComposite.shift()!();
+    await flush();
+    expect(compositeFrame.mock.calls.map(([frame]) => frame)).toEqual([5, 9]);
+    releaseComposite.shift()!();
+    await flush();
+  });
+
+  it('does not add a mirror composite during playback or if a queued refresh reaches an active staged drag', async () => {
+    const [clipId] = seedVideo();
+    engine = new PlaybackEngine();
+    useTimelineStore.setState({ isPlaying: true });
+    engine.refreshAfterMirror();
+    expect(compositeFrame).not.toHaveBeenCalled();
+
+    useTimelineStore.setState({ isPlaying: false });
+    engine.seek(0);
+    engine.refreshAfterMirror();
+    const store = useTimelineStore.getState();
+    store.startDrag('move', clipId, 0, 0);
+    store.updateDrag(store.viewport.pixelsPerFrame * 10);
+    expect(useTimelineStore.getState().isGestureFrameStaged()).toBe(true);
+    engine.refreshAfterMirror(); // an event received while a frame is staged
+    expect(compositeFrame).toHaveBeenCalledTimes(1);
+    releaseComposite.shift()!();
+    await flush();
+    expect(compositeFrame).toHaveBeenCalledTimes(1); // queued refresh discarded
+    useTimelineStore.getState().cancelDrag();
+    expect(useTimelineStore.getState().isGestureFrameStaged()).toBe(false);
+    engine.refreshAfterMirror();
+    expect(compositeFrame).toHaveBeenCalledTimes(2);
+    releaseComposite.shift()!();
+    await flush();
+  });
+  it('rechecks the histogram editorial gate for a queued optional refresh', async () => {
+    let allowed = true;
+    engine = new PlaybackEngine(frame => allowed && useTimelineStore.getState().project.timeline.playheadFrame === frame);
+    useTimelineStore.getState().setPlayhead(5);
+    engine.refreshRootFrame();
+    engine.refreshAfterMirror();
+    allowed = false; // a newer editorial/identity hold arrived before drain
+    releaseComposite.shift()!();
+    await flush();
+    expect(compositeFrame).toHaveBeenCalledTimes(1);
+    useTimelineStore.getState().setPlayhead(13, null);
+    allowed = true;
+    engine.refreshAfterMirror();
+    expect(compositeFrame.mock.calls.map(([frame]) => frame)).toEqual([5, 13]);
+    releaseComposite.shift()!();
+    await flush();
   });
 });

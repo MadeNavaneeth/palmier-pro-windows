@@ -38,6 +38,7 @@ import {
   disposePreviewCompositor,
   getPreviewCompositorFor,
   registerPreviewHandlers,
+  removePreviewHistogramWindow,
 } from './media/preview-compositor';
 import { registerExportHandlers } from './media/exporter';
 import { registerAudioHandlers } from './media/audio-envelope';
@@ -110,7 +111,7 @@ function createMainWindow(): BrowserWindow {
 
   // Register before load: the renderer's first IPC arrives only after the
   // page has loaded, which is always after this point.
-  addWindow(session.id, win.webContents);
+  addWindow(session.id, win.webContents, 'primary');
 
   // The MCP endpoint's default target is the most recently focused main
   // window's session (#137 Slice 2). Detached panels never change it — only
@@ -204,6 +205,7 @@ function createDetachedWindow(panel: DetachablePanel, sessionId: string): Browse
     // and its ledger still resolve this window; removal touches no ledger.
     const liveSession = getSession(sessionId);
     if (liveSession) transferClosedBranch(liveSession, contentsId);
+    removePreviewHistogramWindow(sessionId, contentsId);
     removeWindow(contentsId);
   });
 
@@ -319,7 +321,7 @@ export function startApplication(): void {
   registerMediaHandlers();
   registerSystemHandlers();
   registerAutosaveHandlers();
-  registerEditorSyncHandlers(async (project, win) => {
+  registerEditorSyncHandlers((project, win) => {
     // The sync's sender determines the session; the push goes to that
     // window's own compositor so two windows can mirror different projects
     // (#137 Slice 3).
@@ -328,7 +330,9 @@ export function startApplication(): void {
     if (!session) return;
     const compositor = getPreviewCompositorFor(session.id);
     compositor.setProject(project);
-    await compositor.compositeFrame(project.timeline.playheadFrame, win);
+    // The renderer owns the visible title/shape rasters. It refreshes its
+    // paused viewer after the mirror acknowledgment instead of publishing
+    // an incomplete rasterless snapshot from main.
   });
   // Sender → session id + session project for the per-session media handlers
   // (#137 Slice 3): preview compositors and export jobs are keyed by the
