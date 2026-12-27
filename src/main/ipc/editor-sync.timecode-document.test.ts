@@ -12,7 +12,7 @@ import type { TimecodeSyncPrepared, TimecodeSyncFinalized } from '../../shared/e
 import type { HistoryRegistration } from '../../shared/editor/history-sync';
 import { createSession, addWindow, removeWindow, resetSessions, type SessionWindow } from '../sessions';
 import { recordSessionProjectPath, markSessionDocumentSwitch } from '../session-project-path';
-import { createEditorSync, type EditorSync } from '../../renderer/hooks/useEditorSync';
+import { createEditorSync, type EditorSync, type SessionProjectState } from '../../renderer/hooks/useEditorSync';
 import { useTimelineStore } from '../../renderer/store/timeline';
 import { useProjectStore } from '../../renderer/store/project';
 import { markHardMainHistoryFailure } from '../../renderer/store/main-history-authority';
@@ -84,10 +84,13 @@ async function bridge(config: { mountUnloaded?: boolean; omitExplicitKnown?: boo
   let listener: ((payload: unknown, metadata?: unknown) => void) | undefined;
   const calls: string[] = [];
   const events: Array<{ project: Project; metadata: Record<string, unknown> }> = [];
+  let holdInbound = false;
+  const heldInbound: Array<{ payload: unknown; metadata: unknown }> = [];
   const sender: SessionWindow = { id:1, isDestroyed:()=>false, send:(channel,payload,meta)=>{
     if(channel==='editor:apply-from-main') {
       events.push({project:JSON.parse(String(payload)) as Project,metadata:meta as Record<string,unknown>});
-      listener?.(payload,meta);
+      if (holdInbound) heldInbound.push({payload,metadata:meta});
+      else listener?.(payload,meta);
     }
   }};
   const peer: SessionWindow = { id:2,isDestroyed:()=>false,send:()=>{} };
@@ -106,6 +109,8 @@ async function bridge(config: { mountUnloaded?: boolean; omitExplicitKnown?: boo
   };
   const inspect = () => invoke('editor:get-state',sender) as {
     data:Project;filePath:string|null;documentEpoch:number;sequence:number;sessionPathKnown:boolean;sessionPathReceipt:number;
+    sessionPathLineage?:number;sessionPathSavePromotion?:true;sessionPathReplacementLineage?:true;
+    mainHistory?:SessionProjectState['mainHistory'];
   };
   // A different live window has really accepted a snapshot before this
   // unloaded renderer's mount pull. That accepted sequence must seed it.
@@ -120,7 +125,9 @@ async function bridge(config: { mountUnloaded?: boolean; omitExplicitKnown?: boo
     pullSessionState:async()=>{
       const r=inspect();
       return {project:r.data,filePath:r.filePath,documentEpoch:r.documentEpoch,sequence:r.sequence,
-        sessionPathKnown:r.sessionPathKnown,timecodePathExplicitlyKnown:!config.omitExplicitKnown&&r.sessionPathKnown,sessionPathReceipt:r.sessionPathReceipt};
+        sessionPathKnown:r.sessionPathKnown,timecodePathExplicitlyKnown:!config.omitExplicitKnown&&r.sessionPathKnown,sessionPathReceipt:r.sessionPathReceipt,
+        sessionPathLineage:r.sessionPathLineage,sessionPathSavePromotion:r.sessionPathSavePromotion,
+        sessionPathReplacementLineage:r.sessionPathReplacementLineage,mainHistory:r.mainHistory};
     },
     pushSnapshot:async(payload,filePath,history,documentSwitch?:true)=>
       invoke('editor:sync-from-renderer',sender,payload,filePath,history,documentSwitch),
@@ -164,6 +171,8 @@ async function bridge(config: { mountUnloaded?: boolean; omitExplicitKnown?: boo
     select:()=>useTimelineStore.setState({selectedClipIds:new Set(['r','t'])}),
     hold:()=>{mode='hold';}, reject:()=>{mode='reject';}, pass:()=>{mode='pass';},
     held,gate,rejectedAttempts,lastRegistration:()=>lastRegistration,
+    holdInbound:()=>{holdInbound=true;},
+    releaseInbound:()=>{holdInbound=false;for(const {payload,metadata} of heldInbound.splice(0))listener?.(payload,metadata);},
     setAfterPrepare:(cb:typeof afterPrepare)=>{afterPrepare=cb;},
     setBeforeFinalize:(cb:typeof beforeFinalize)=>{beforeFinalize=cb;},
   };
@@ -352,6 +361,49 @@ describe('timecode document integration',()=>{
     expect(await fs.readFile(aPath,'utf8')).toBe(JSON.stringify(a));
     expect(await fs.readFile(bPath,'utf8')).toBe(JSON.stringify(b));
   },60000);
+
+  it.each(['after-prepare','before-finalize'] as const)(
+    'refuses an accepted same-path same-byte renderer replacement %s before the replacement broadcast arrives',
+    async stage=>{
+      const h=await bridge();
+      h.local.addTrack('video','Prior local edit');await h.mirror.flushPending();
+      const epoch=h.local.getHistoryEpoch();
+      expect(h.local.getHistorySnapshot().some(entry=>entry.kind==='local')).toBe(true);
+      h.select();
+      const initial=h.inspect(), original=structuredClone(h.main.getProject());
+      const replace=async()=>{
+        h.holdInbound();
+        // Actual renderer replacement marker, not a path-only report.
+        expect(await h.invoke('editor:sync-from-renderer',h.peer,JSON.stringify(original),aPath,undefined,true))
+          .toMatchObject({success:true,sessionPathKnown:true,sessionPathReplacementLineage:true});
+        const next=h.inspect();
+        expect(next).toMatchObject({filePath:aPath,documentEpoch:initial.documentEpoch,data:original,
+          sessionPathReplacementLineage:true});
+        expect(next.sessionPathLineage).not.toBe(initial.sessionPathLineage);
+        expect(next.sessionPathReceipt).toBeGreaterThan(initial.sessionPathReceipt);
+        // The renderer still holds its old live history until the real
+        // replacement transport arrives; bytes alone are identical.
+        expect(h.local.getHistoryEpoch()).toBe(epoch);
+      };
+      if(stage==='after-prepare') h.setAfterPrepare(async reply=>{
+        expect(reply).toMatchObject({success:true,document:{filePath:aPath,pathReceipt:initial.sessionPathReceipt}});
+        await replace();
+      });
+      else h.setBeforeFinalize(replace);
+      try{
+        await h.runner.start('r');
+        expect(h.notices.at(-1)).toEqual({kind:'error',code:stage==='after-prepare'?'mirror-failed':'stale'});
+        expect(h.calls.filter(c=>c==='editor:finalize-timecode-sync')).toHaveLength(stage==='after-prepare'?0:1);
+        expect(h.main.getProject()).toEqual(original);expect(h.main.getHistorySnapshot()).toEqual([]);
+        expect(h.local.getHistoryEpoch()).toBe(epoch);
+      }finally{h.releaseInbound();}
+      await h.mirror.flushPending();
+      expect(h.local.getHistoryEpoch()).toBeGreaterThan(epoch);
+      expect(h.local.getHistorySnapshot()).toEqual([]);
+      expect(h.local.getProject()).toEqual(h.main.getProject());
+      expect(useProjectStore.getState().filePath).toBe(aPath);
+    },60000,
+  );
 
   it.each(['after-prepare','before-finalize'] as const)(
     'refuses a path A→B→A receipt change %s without history or movement',

@@ -15,6 +15,8 @@ import { hasPendingSessionProjectSave } from '../session-project-path';
 import {
   addWindow,
   createSession,
+  removeSession,
+  removeWindow,
   resetSessions,
   type SessionWindow,
 } from '../sessions';
@@ -120,6 +122,70 @@ afterEach(async () => {
 });
 
 describe('recovery IPC session routing', () => {
+  it('keeps an atomic hard-conflict checkpoint private to its live window/session and prioritizes it on reload', async () => {
+    const owner = createSession(), other = createSession();
+    const ownerId = nextWindowId++, peerId = nextWindowId++, otherId = nextWindowId++;
+    addWindow(owner.id,fakeWindow(ownerId));
+    addWindow(owner.id,fakeWindow(peerId));
+    addWindow(other.id,fakeWindow(otherId));
+    const token = 'a'.repeat(21), dir = path.join(electronState.userData,'recovery');
+    const original = path.join(electronState.userData,'original.vproj');
+    await fs.writeFile(original,'original bytes');
+
+    // A renderer token is not a path, cannot select another file, and the
+    // separate branch may never claim the original file as its destination.
+    for (const bad of ['../escape','', 'a'.repeat(22), null]) {
+      expect(await invoke('project:autosave',ownerId,'Retained',null,dataFor('Retained'),bad)).toMatchObject({success:false});
+    }
+    expect(await invoke('project:autosave',ownerId,'Retained',original,dataFor('Retained'),token)).toMatchObject({success:false});
+    expect(await fs.readFile(original,'utf8')).toBe('original bytes');
+    expect(await invoke('project:recovery-check',ownerId)).toEqual({hasRecovery:false});
+
+    // The still-live same WebContents reload may check while the last old
+    // renderer checkpoint is queued. Discovery waits for its atomic write.
+    const preserving = invoke('project:autosave',ownerId,'Retained',null,dataFor('Retained'),token);
+    type Found = { hasRecovery: true; recoveryId: string; snapshot: { projectFilePath:null; projectName:string; data:string } };
+    const first = await invoke('project:recovery-check',ownerId) as Found;
+    expect(await preserving).toMatchObject({success:true});
+    expect(first).toMatchObject({hasRecovery:true,snapshot:{projectFilePath:null,projectName:'Retained (local recovery)'}});
+    expect(first.recoveryId).toMatch(/^preserved-/);
+    expect(first.recoveryId).not.toBe(owner.id);
+    expect(await invoke('project:recovery-check',peerId)).toEqual({hasRecovery:false});
+    expect(await invoke('project:recovery-check',otherId)).toEqual({hasRecovery:false});
+    for (const id of [peerId,otherId]) {
+      expect(await invoke('project:recovery-clear',id,first.recoveryId)).toMatchObject({success:false});
+    }
+
+    expect(await invoke('project:autosave',ownerId,'Latest',null,dataFor('Latest'),token)).toMatchObject({success:true});
+    const preservedPath = recoveryFileForSession(dir,first.recoveryId);
+    const preserved = await fs.readFile(preservedPath,'utf8');
+    // Check actual recovered bytes from the latest atomic write.
+    expect(JSON.parse(JSON.parse(preserved).data).name).toBe('Latest');
+
+    // A normal live-session autosave/clear cannot overwrite this branch.
+    expect(await invoke('project:autosave',ownerId,'Live',original,dataFor('Live'))).toMatchObject({success:true});
+    expect(await invoke('project:recovery-clear',ownerId,undefined,dataFor('Live'),original)).toMatchObject({success:true});
+    expect(await fs.readFile(preservedPath,'utf8')).toBe(preserved);
+    expect(await fs.readFile(original,'utf8')).toBe('original bytes');
+
+    // Ordinary unrelated orphan behavior is unchanged, but the current
+    // window's retained branch is offered ahead of that unrelated orphan.
+    const orphan = createSession(), orphanId = nextWindowId++;
+    addWindow(orphan.id,fakeWindow(orphanId));
+    expect(await invoke('project:autosave',orphanId,'Other orphan',null,dataFor('Other orphan'))).toMatchObject({success:true});
+    removeSession(orphan.id);
+    expect(await invoke('project:recovery-check',ownerId)).toMatchObject({hasRecovery:true,recoveryId:first.recoveryId});
+    expect(await invoke('project:recovery-check',otherId)).toMatchObject({hasRecovery:true,recoveryId:orphan.id});
+
+    // A detached owner that closes can have its branch handled by its
+    // surviving workspace, without exposing it to another live session.
+    removeWindow(ownerId);
+    expect(await invoke('project:recovery-check',peerId)).toMatchObject({hasRecovery:true,recoveryId:first.recoveryId});
+    expect(await invoke('project:recovery-check',otherId)).toMatchObject({hasRecovery:true,recoveryId:orphan.id});
+    expect(await invoke('project:recovery-clear',peerId,first.recoveryId)).toMatchObject({success:true});
+    expect(await fs.readdir(dir)).not.toContain(`${first.recoveryId}.json`);
+  });
+
   it('writes two live sessions to separate files and discovers the other after a restart', async () => {
     const first = createSession();
     const second = createSession();

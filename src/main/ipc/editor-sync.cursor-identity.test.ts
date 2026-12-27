@@ -13,11 +13,14 @@ import { markSessionDocumentSwitch, recordSessionProjectPath } from '../session-
 import { drainWrites } from '../services/project-writer';
 
 type Handler = (event: { sender: { id: number } }, ...args: unknown[]) => unknown;
-const state = vi.hoisted(() => ({ handlers: new Map<string, Handler>() }));
+const state = vi.hoisted(() => ({ handlers: new Map<string, Handler>(), savePath: null as string | null }));
 vi.mock('electron', () => ({
   ipcMain: { handle: (name: string, handler: Handler) => state.handlers.set(name, handler) },
   app: { getPath: () => os.tmpdir() },
-  dialog: { showSaveDialog: async () => { throw new Error('Unexpected Save As'); } },
+  dialog: { showSaveDialog: async () => {
+    if (state.savePath === null) throw new Error('Unexpected Save As');
+    return { canceled: false, filePath: state.savePath };
+  } },
   BrowserWindow: { fromWebContents: () => null, getFocusedWindow: () => null },
 }));
 vi.mock('../ai/executor', () => ({ ToolExecutor: class {} }));
@@ -40,6 +43,9 @@ let mountTestSync: () => EditorSync;
 let refusedHistoryReports = 0;
 const historyRequests: Array<{ direction: string; entryId: number | undefined }> = [];
 let listener: ((payload: unknown, metadata?: unknown) => void) | undefined;
+let holdIncoming = false;
+let legacyIdentity: 'full' | 'without-provenance' | 'untagged' = 'full';
+const heldIncoming: Array<{ payload: unknown; metadata: unknown }> = [];
 const events: Array<{ name: string; metadata: Record<string, unknown> }> = [];
 const pushes: string[] = [];
 let refuseAuthoredPush = false;
@@ -52,13 +58,18 @@ function win(id: number): SessionWindow {
   return { id, isDestroyed: () => false, send: (channel, payload, metadata) => {
     if (id === 1 && channel === 'editor:apply-from-main') {
       events.push({ name: JSON.parse(String(payload)).name, metadata: metadata as Record<string, unknown> });
-      listener?.(payload, metadata);
+      if (holdIncoming) heldIncoming.push({ payload, metadata });
+      else if (legacyIdentity !== 'full' && (metadata as {source?:unknown})?.source === 'renderer') {
+        const legacy={...(metadata as Record<string,unknown>)};
+        delete legacy.sessionPathLineage; delete legacy.sessionPathSavePromotion; delete legacy.sessionPathReplacementLineage;
+        listener?.(payload,legacyIdentity==='untagged'?{source:'renderer',sequence:legacy.sequence}:legacy);
+      } else listener?.(payload, metadata);
     }
   } };
 }
 
 function main() {
-  return invoke('editor:get-state', 1) as { success: boolean; data: Project; filePath: string | null; documentEpoch: number; sequence?: number; sessionPathReceipt: number; sessionPathKnown: boolean; mainHistory: {undo:number[];redo:number[]} };
+  return invoke('editor:get-state', 1) as { success: boolean; data: Project; filePath: string | null; documentEpoch: number; sequence?: number; sessionPathReceipt: number; sessionPathKnown: boolean; sessionPathLineage?: number; sessionPathSavePromotion?: true; sessionPathReplacementLineage?: true; mainHistory: {undo:number[];redo:number[]} };
 }
 
 function mainSwitch(name: string, filePath: string): void {
@@ -74,6 +85,7 @@ beforeEach(async () => {
   resetSessions();
   state.handlers.clear(); events.length = 0; pushes.length = 0; pathReports.length = 0; attemptedPaths.length=0; refuseAuthoredPush=false; nextPushReply=undefined;
   refusedHistoryReports=0; historyRequests.length=0;
+  state.savePath=null; holdIncoming=false; legacyIdentity='full'; heldIncoming.length=0;
   dir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-cursor-document-'));
   aPath = path.join(dir, 'a.vproj'); bPath = path.join(dir, 'b.vproj'); cPath = path.join(dir, 'c.vproj');
   await Promise.all([[aPath, 'A'], [bPath, 'B'], [cPath, 'C']].map(([file, name]) =>
@@ -96,7 +108,8 @@ beforeEach(async () => {
     controller: local,
     pullSessionState: async () => {
       const m = main();
-      return { project: m.data, filePath: m.filePath, documentEpoch: m.documentEpoch, sequence: m.sequence, sessionPathReceipt: m.sessionPathReceipt, sessionPathKnown: m.sessionPathKnown };
+      return { project: m.data, filePath: m.filePath, documentEpoch: m.documentEpoch, sequence: m.sequence, sessionPathReceipt: m.sessionPathReceipt, sessionPathKnown: m.sessionPathKnown,
+        sessionPathLineage:m.sessionPathLineage, sessionPathSavePromotion:m.sessionPathSavePromotion, sessionPathReplacementLineage:m.sessionPathReplacementLineage };
     },
     pushSnapshot: (payload, filePath, history, documentSwitch) => {
       pushes.push(payload);attemptedPaths.push(filePath);
@@ -134,6 +147,177 @@ afterEach(async () => {
 });
 
 describe('cursor yield preserves authoritative document identity across queues', () => {
+
+  async function promoteSiblingSave(target: string, firstSave = false) {
+    const before=main();
+    if (firstSave) state.savePath=target;
+    const saved=await invoke('project:save',2,JSON.stringify(before.data),firstSave?undefined:target,
+      {documentEpoch:before.documentEpoch,sessionPathReceipt:before.sessionPathReceipt}) as {success:boolean;path:string;sessionPathReceipt:number};
+    expect(saved).toMatchObject({success:true,path:target,sessionPathReceipt:expect.any(Number)});
+    const confirmation=invoke('project:set-session-path',2,target,{expectedRevision:saved.sessionPathReceipt,saveReceipt:'confirm'}) as {success:boolean;filePath:string;sessionPathReceipt:number};
+    expect(confirmation).toMatchObject({success:true,filePath:target,sessionPathReceipt:expect.any(Number)});
+    const after=main();
+    expect(after.filePath).toBe(target);
+    expect(after.documentEpoch).toBe(before.documentEpoch);
+    expect(after.sessionPathReceipt).toBeGreaterThan(before.sessionPathReceipt);
+    expect(after.sessionPathLineage).toBe(before.sessionPathLineage);
+    expect(after.sessionPathSavePromotion).toBe(true);
+    expect(JSON.parse(await fs.readFile(target,'utf8'))).toEqual(before.data);
+    return after;
+  }
+
+  async function sendSiblingView(filePath:string|null, replacement?:true) {
+    const peer=structuredClone(main().data);
+    peer.timeline.playheadFrame=20;
+    expect(await invoke('editor:sync-from-renderer',2,JSON.stringify(peer),filePath,undefined,replacement)).toMatchObject({success:true});
+  }
+
+  it.each([
+    {first:true,pending:false}, {first:true,pending:true},
+    {first:false,pending:false}, {first:false,pending:true},
+  ])('preserves actual local history through verified sibling Save promotion first=$first pending=$pending',async({first,pending})=>{
+    const local=initial();
+    if(first){
+      useProjectStore.getState().createNew();
+      await sync.flushPending();
+      expect(main()).toMatchObject({filePath:null,sessionPathReplacementLineage:true});
+      local.addTrack('video','Real new project history');
+      await sync.flushPending();
+    }
+    // Pin both live undo and redo, not only the history epoch number.
+    local.addTrack('video','Temporary redo');expect(local.undo()).toBe(true);await sync.flushPending();
+    const before=main(), epoch=local.getHistoryEpoch(), revision=local.getHistoryRevision();
+    const undo=local.getHistorySnapshot(), redo=local.getHistoryRedoSnapshot();
+    expect(undo.some(e=>e.kind==='local')).toBe(true);expect(redo.length).toBeGreaterThan(0);
+    const localDocumentSwitch=useProjectStore.getState().documentSwitchRevision;
+    pushes.length=0;pathReports.length=0;attemptedPaths.length=0;events.length=0;
+    vi.useFakeTimers();
+    try{
+      if(pending)local.setPlayhead(local.getProject().timeline.playheadFrame+1);
+      const after=await promoteSiblingSave(bPath,first);
+      expect(after.sessionPathLineage).toBe(before.sessionPathLineage);
+      await sendSiblingView(bPath);await sync.flushPending();
+      expect(local.getHistoryEpoch()).toBe(epoch);
+      expect(local.getHistoryRevision()).toBe(revision);
+      expect(local.getHistorySnapshot()).toEqual(undo);
+      expect(local.getHistoryRedoSnapshot()).toEqual(redo);
+      expect(local.getProject()).toEqual(main().data);
+      expect(useProjectStore.getState()).toMatchObject({filePath:bPath,documentSwitchRevision:localDocumentSwitch,sessionIdentityUnverified:false});
+      expect(pushes).toHaveLength(0);expect(pathReports).toHaveLength(0);
+      expect(events.at(-1)?.metadata).toMatchObject({sessionPathLineage:before.sessionPathLineage,sessionPathSavePromotion:true,sessionPathReceipt:after.sessionPathReceipt});
+      // The retained history is actually usable at the promoted path.
+      useTimelineStore.getState().undo();
+      expect(local.getHistorySnapshot()).toHaveLength(undo.length-1);
+      await sync.flushPending();
+      expect(main().filePath).toBe(bPath);
+      expect(local.getProject()).toEqual(main().data);
+    }finally{vi.useRealTimers();}
+  });
+
+  it.each([
+    {samePath:false,pending:false}, {samePath:false,pending:true},
+    {samePath:true,pending:false}, {samePath:true,pending:true},
+  ])('clears old history for an actual identical-byte renderer document replacement samePath=$samePath pending=$pending',async({samePath,pending})=>{
+    const local=initial(),before=main(),epoch=local.getHistoryEpoch(),target=samePath?aPath:bPath;
+    expect(local.canUndo()).toBe(true);
+    vi.useFakeTimers();
+    try{
+      if(pending)local.setPlayhead(local.getProject().timeline.playheadFrame+1);
+      await sendSiblingView(target,true);
+      expect(main().documentEpoch).toBe(before.documentEpoch);
+      expect(main().sessionPathLineage).not.toBe(before.sessionPathLineage);
+      expect(main().sessionPathReplacementLineage).toBe(true);
+      expect(main().sessionPathSavePromotion).toBeUndefined();
+      await sync.flushPending();
+      expect(local.getHistoryEpoch()).toBeGreaterThan(epoch);expect(local.canUndo()).toBe(false);expect(local.canRedo()).toBe(false);
+      expect(local.getProject()).toEqual(main().data);
+      expect(useProjectStore.getState()).toMatchObject({filePath:target,sessionIdentityUnverified:false});
+      expect(pushes).toHaveLength(0);expect(pathReports).toHaveLength(0);
+    }finally{vi.useRealTimers();}
+  });
+
+
+  it.each([false,true] as const)('still clears receiver history on an actual same-path main document switch pending=%s',async pending=>{
+    const local=initial(), before=main(), epoch=local.getHistoryEpoch();
+    vi.useFakeTimers();
+    try{
+      if(pending)local.setPlayhead(local.getProject().timeline.playheadFrame+1);
+      session.controller.loadProject(structuredClone(before.data));
+      markSessionDocumentSwitch(session,aPath);
+      await vi.advanceTimersByTimeAsync(30);
+      await sendSiblingView(aPath);
+      await sync.flushPending();
+      expect(main().documentEpoch).toBeGreaterThan(before.documentEpoch);
+      expect(local.getHistoryEpoch()).toBeGreaterThan(epoch);
+      expect(local.canUndo()).toBe(false);expect(local.canRedo()).toBe(false);
+      expect(useProjectStore.getState()).toMatchObject({filePath:aPath,sessionIdentityUnverified:false});
+      expect(local.getProject()).toEqual(main().data);
+      expect(pushes).toHaveLength(0);
+    }finally{vi.useRealTimers();}
+  });
+
+  it.each([false,true] as const)('retains proven same-lineage chained Save promotions and rejects a delayed older receipt pending=%s',async pending=>{
+    const local=initial(), before=main(), epoch=local.getHistoryEpoch(), undo=local.getHistorySnapshot();
+    vi.useFakeTimers();
+    try{
+      if(pending)local.setPlayhead(local.getProject().timeline.playheadFrame+1);
+      holdIncoming=true;
+      const first=await promoteSiblingSave(bPath);await sendSiblingView(bPath);
+      expect(heldIncoming).toHaveLength(1);
+      holdIncoming=false;
+      const next=await promoteSiblingSave(cPath);await sendSiblingView(cPath);
+      expect(next.sessionPathLineage).toBe(before.sessionPathLineage);
+      expect(next.sessionPathReceipt).toBeGreaterThan(first.sessionPathReceipt);
+      await sync.flushPending();
+      expect(local.getHistoryEpoch()).toBe(epoch);expect(local.getHistorySnapshot()).toEqual(undo);
+      expect(useProjectStore.getState()).toMatchObject({filePath:cPath,sessionIdentityUnverified:false});
+      const delayed=heldIncoming.shift()!;listener?.(delayed.payload,delayed.metadata);await sync.flushPending();
+      expect(local.getHistorySnapshot()).toEqual(undo);expect(local.getHistoryEpoch()).toBe(epoch);
+      expect(useProjectStore.getState().filePath).toBe(cPath);expect(main().filePath).toBe(cPath);
+      expect(pushes).toHaveLength(0);expect(pathReports).toHaveLength(0);
+    }finally{holdIncoming=false;vi.useRealTimers();}
+  });
+
+  it.each([false,true] as const)('does not preserve history across a missed same-path replacement followed by real Save pending=%s',async pending=>{
+    const local=initial(),before=main(),epoch=local.getHistoryEpoch();
+    vi.useFakeTimers();
+    try{
+      if(pending)local.setPlayhead(local.getProject().timeline.playheadFrame+1);
+      holdIncoming=true;await sendSiblingView(aPath,true);
+      expect(heldIncoming).toHaveLength(1);
+      const replaced=main();
+      expect(replaced.sessionPathLineage).not.toBe(before.sessionPathLineage);
+      holdIncoming=false;const saved=await promoteSiblingSave(bPath);await sendSiblingView(bPath);
+      expect(saved).toMatchObject({sessionPathReplacementLineage:true,sessionPathSavePromotion:true,sessionPathLineage:replaced.sessionPathLineage});
+      await sync.flushPending();
+      expect(local.getHistoryEpoch()).toBeGreaterThan(epoch);expect(local.canUndo()).toBe(false);
+      expect(useProjectStore.getState()).toMatchObject({filePath:bPath,sessionIdentityUnverified:false});
+      const delayed=heldIncoming.shift()!;listener?.(delayed.payload,delayed.metadata);await sync.flushPending();
+      expect(useProjectStore.getState().filePath).toBe(bPath);expect(local.canUndo()).toBe(false);
+      expect(pushes).toHaveLength(0);expect(pathReports).toHaveLength(0);
+    }finally{holdIncoming=false;vi.useRealTimers();}
+  });
+
+  it.each(['without-provenance','untagged'] as const)('requires actual confirmed provenance, including a verified fallback pull (%s)',async mode=>{
+    const local=initial(),epoch=local.getHistoryEpoch(),undo=local.getHistorySnapshot();
+    vi.useFakeTimers();
+    try{
+      local.setPlayhead(local.getProject().timeline.playheadFrame+1);
+      await promoteSiblingSave(bPath);
+      legacyIdentity=mode;await sendSiblingView(bPath);await sync.flushPending();
+      expect(useProjectStore.getState()).toMatchObject({filePath:bPath,sessionIdentityUnverified:false});
+      if(mode==='without-provenance'){
+        // The incomplete paired tag supplies no actual Save proof.
+        expect(local.getHistoryEpoch()).toBeGreaterThan(epoch);expect(local.canUndo()).toBe(false);
+      }else{
+        // Missing paired identity forces the real authoritative pull,
+        // which includes the main-owned confirmed Save provenance.
+        expect(local.getHistoryEpoch()).toBe(epoch);expect(local.getHistorySnapshot()).toEqual(undo);
+      }
+      expect(pushes).toHaveLength(0);expect(pathReports).toHaveLength(0);
+    }finally{legacyIdentity='full';vi.useRealTimers();}
+  });
+
   it.each(['B', 'A', 'same-path-B'] as const)(
     'uses the accepted sibling identity %s rather than the earlier announcement', async mode => {
       const original = structuredClone(main().data);
@@ -513,6 +697,66 @@ describe('cursor yield preserves authoritative document identity across queues',
     expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
   });
 
+
+  it.each(['main','sibling'] as const)('yields pending review marks to actual same-document %s authored changes', async source => {
+    vi.useFakeTimers();
+    try {
+      const local=initial(), epoch=local.getHistoryEpoch(), revision=local.getHistoryRevision();
+      const before=local.getProject();
+      local.setMarkedRange(10,30);
+      expect(carriesAuthoredChange(before,local.getProject())).toBe(false);
+      expect(local.getHistoryRevision()).toBe(revision);
+      let entry: number | null = null;
+      if(source==='main'){
+        session.controller.addTrack('video','Accepted main peer edit');
+        entry=session.controller.getUndoEntryId();
+        await vi.advanceTimersByTimeAsync(30);
+        expect(events.some(e=>e.metadata.source==='main'&&e.metadata.mainEntryId===entry)).toBe(true);
+      }else{
+        const peer=structuredClone(main().data);
+        peer.timeline.tracks[0]!.name='Accepted sibling peer edit';
+        peer.timeline.playheadFrame=20;
+        expect(await invoke('editor:sync-from-renderer',2,JSON.stringify(peer),aPath)).toMatchObject({success:true});
+      }
+      expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
+      const accepted=structuredClone(main().data);
+      await sync.flushPending();
+      expect(pushes).toHaveLength(0);
+      expect(pathReports).toHaveLength(0);
+      expect(main().data).toEqual(accepted);
+      expect(local.getProject()).toEqual(accepted);
+      expect(local.getHistoryEpoch()).toBe(epoch);
+      if(source==='main')expect(local.undoOrigin()).toMatchObject({origin:'main',mainEntryId:entry});
+      else expect(local.getHistoryRevision()).toBe(revision);
+      expect(useProjectStore.getState()).toMatchObject({filePath:aPath,sessionIdentityUnverified:false});
+    }finally{vi.useRealTimers();}
+  });
+
+  it('preserves ordinary local review marks when the same-document peer only moves its cursor', async () => {
+    const local=initial(), revision=local.getHistoryRevision();
+    local.setMarkedRange(10,30);
+    const peer=structuredClone(main().data);peer.timeline.playheadFrame=20;
+    expect(await invoke('editor:sync-from-renderer',2,JSON.stringify(peer),aPath)).toMatchObject({success:true});
+    await sync.flushPending();
+    expect(pushes).toHaveLength(1);
+    expect(local.getHistoryRevision()).toBe(revision);
+    expect(main()).toMatchObject({filePath:aPath,data:{timeline:{inFrame:10,outFrame:30}}});
+    expect(local.getProject()).toEqual(main().data);
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
+  });
+
+  it('keeps genuine same-document local authorship ahead of a queued peer snapshot', async () => {
+    const local=initial();
+    local.addTrack('video','Genuine A author');
+    const peer=structuredClone(main().data);peer.timeline.tracks[0]!.name='Accepted sibling peer edit';
+    expect(await invoke('editor:sync-from-renderer',2,JSON.stringify(peer),aPath)).toMatchObject({success:true});
+    await sync.flushPending();
+    expect(pushes).toHaveLength(1);
+    expect(main().data.timeline.tracks.some(t=>t.name==='Genuine A author')).toBe(true);
+    expect(local.getProject()).toEqual(main().data);
+    expect(useProjectStore.getState()).toMatchObject({filePath:aPath,sessionIdentityUnverified:false});
+  });
+
   it('still sends ordinary review marks when no peer document supersedes them', async () => {
     initial().setMarkedRange(10,30);
     await sync.flushPending();
@@ -679,6 +923,119 @@ describe('cursor yield preserves authoritative document identity across queues',
       expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
       expect(pathReports).toHaveLength(0);
     } finally {vi.useRealTimers();}
+  });
+
+
+  async function refuseAuthorBeforeRemount(): Promise<number> {
+    await crossToBWithPendingView();
+    initial().addTrack('video','Genuine A before remount');
+    refuseAuthoredPush=true;
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    const attempted=pushes.length;
+    expect(attempted).toBeGreaterThan(0);
+    expect(attempted).toBeLessThanOrEqual(2);
+    expect(main()).toMatchObject({filePath:bPath,data:{name:'B'}});
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+    refuseAuthoredPush=false;
+    return attempted;
+  }
+
+  it.each(['unchanged','view-mark'] as const)('retries an exact settled author after remounting the same live controller (%s)',async mode=>{
+    const local=initial();
+    const attempted=await refuseAuthorBeforeRemount();
+    const epoch=local.getHistoryEpoch(),revision=local.getHistoryRevision(),writes=local.getUnhistoryedWrites();
+    const before=local.getProject();
+    sync.dispose();
+    if(mode==='view-mark')local.setMarkedRange(10,30);
+    expect(carriesAuthoredChange(before,local.getProject())).toBe(false);
+    expect(local.getHistoryEpoch()).toBe(epoch);
+    expect(local.getHistoryRevision()).toBe(revision);
+    expect(local.getUnhistoryedWrites()).toBe(writes);
+    sync=mountTestSync();
+    await sync.ready;
+    expect(initial()).toBe(local);
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+    expect(pushes).toHaveLength(attempted);
+    await sync.flushPending();
+    expect(pushes).toHaveLength(attempted+1);
+    expect(attemptedPaths).toEqual(Array(attempted+1).fill(aPath));
+    expect(main()).toMatchObject({filePath:aPath,data:{name:'A'}});
+    expect(main().data.timeline.tracks.some(t=>t.name==='Genuine A before remount')).toBe(true);
+    if(mode==='view-mark')expect(main().data.timeline).toMatchObject({inFrame:10,outFrame:30});
+    expect(local.getProject()).toEqual(main().data);
+    expect(local.getHistoryRevision()).toBe(revision);
+    expect(pathReports).toHaveLength(0);
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(false);
+  });
+
+  it.each(['name','path','replacement'] as const)('refuses remount retry when its exact %s identity changed without a new authored event in the mounted hook',async changed=>{
+    const local=initial(), attempted=await refuseAuthorBeforeRemount();
+    sync.dispose();
+    if(changed==='name')useProjectStore.getState().setName('Different store name');
+    else if(changed==='path')useProjectStore.setState({filePath:cPath});
+    else {
+      local.loadProject(createEmptyProject('Replacement'));
+      useTimelineStore.getState().syncFromController();
+    }
+    sync=mountTestSync();
+    await sync.ready;
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(pushes).toHaveLength(attempted);
+    const before=local.getProject();
+    local.setMarkedRange(10,30);
+    expect(carriesAuthoredChange(before,local.getProject())).toBe(false);
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(pushes).toHaveLength(attempted);
+    expect(pathReports).toHaveLength(0);
+    expect(main()).toMatchObject({filePath:bPath,data:{name:'B'}});
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+  });
+
+  it('does not replay a previous author proof when disposal happens during its outstanding retry',async ()=>{
+    const attempted=await refuseAuthorBeforeRemount();
+    let release!: (reply:{success:false;error:string})=>void;
+    nextPushReply=new Promise(resolve=>{release=resolve;});
+    const flushing=sync.flushPending();
+    await vi.waitFor(()=>expect(pushes).toHaveLength(attempted+1));
+    // The transport outcome is unknown at disposal: there is no settled
+    // refusal to hand to the new owner yet.
+    sync.dispose();
+    sync=mountTestSync();
+    await sync.ready;
+    release({success:false,error:'late refusal'});
+    await flushing;
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    expect(pushes).toHaveLength(attempted+1);
+    expect(main()).toMatchObject({filePath:bPath,data:{name:'B'}});
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+  });
+
+
+  it('hands off an exact refused New document with its actual lifecycle marker across remount to Save As',async()=>{
+    const local=initial(),oldFile=await fs.readFile(aPath,'utf8');
+    useProjectStore.getState().createNew();
+    local.addTrack('video','New document edit before refused transport');
+    refuseAuthoredPush=true;
+    await expect(sync.flushPending()).rejects.toThrow(/sync/i);
+    const attempted=pushes.length, epoch=local.getHistoryEpoch(), revision=local.getHistoryRevision();
+    expect(attempted).toBeGreaterThan(0);
+    expect(main().data.name).toBe('A');
+    const preserved=structuredClone(local.getProject());
+    refuseAuthoredPush=false;sync.dispose();
+    sync=mountTestSync();await sync.ready;
+    // Never let a fresh hook seed the unacknowledged document blindly.
+    expect(pushes).toHaveLength(attempted);
+    expect(useProjectStore.getState().sessionIdentityUnverified).toBe(true);
+    state.savePath=bPath;
+    await useProjectStore.getState().save();
+    expect(pushes).toHaveLength(attempted+1);
+    expect(local.getHistoryEpoch()).toBe(epoch);expect(local.getHistoryRevision()).toBe(revision);
+    expect(local.getProject()).toEqual(preserved);
+    expect(main()).toMatchObject({filePath:bPath,sessionPathReplacementLineage:true,sessionPathSavePromotion:true});
+    expect(main().data).toEqual(preserved);
+    expect(JSON.parse(await fs.readFile(bPath,'utf8'))).toEqual(preserved);
+    expect(await fs.readFile(aPath,'utf8')).toBe(oldFile);
+    expect(useProjectStore.getState()).toMatchObject({filePath:bPath,sessionIdentityUnverified:false,hasUnsavedChanges:false});
   });
 
   it.each(['name','path'] as const)('does not retry a refused author under a changed %s without a new authored event', async changed => {
