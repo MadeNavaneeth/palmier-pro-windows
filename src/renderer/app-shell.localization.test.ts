@@ -11,6 +11,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// Each case resets and imports the complete renderer graph; keep a bounded
+// allowance for cold imports on loaded Windows/Linux CI workers.
+vi.setConfig({ testTimeout: 30_000 });
+
 const LANGUAGE_STORAGE_KEY = 'palmier.ui.language';
 
 let backing: Map<string, string>;
@@ -43,13 +47,32 @@ afterEach(() => {
 });
 
 /** Render App fresh around a stored locale and window search. */
-async function renderApp(locale: string, search = ''): Promise<string> {
+type HardRecoveryFixture = 'pending' | 'failed' | 'saved' | 'ordinary';
+
+async function renderApp(locale: string, search = '', recovery?: HardRecoveryFixture): Promise<string> {
   backing.set(LANGUAGE_STORAGE_KEY, locale);
   installWindow(search);
   vi.resetModules();
   const React = (await import('react')).default;
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { App } = await import('./App');
+  if (recovery) {
+    const { useTimelineStore } = await import('./store/timeline');
+    const { useProjectStore } = await import('./store/project');
+    const {
+      hardMainHistoryRecoveryState, hardMainHistoryRecoveryNotice,
+      markHardMainHistoryFailure, settleHardMainHistoryRecovery,
+    } = await import('./store/main-history-authority');
+    const controller = useTimelineStore.getState().controller;
+    if (recovery !== 'ordinary') {
+      markHardMainHistoryFailure(controller);
+      const state = hardMainHistoryRecoveryState(controller)!;
+      if (recovery !== 'pending') settleHardMainHistoryRecovery(controller, state.revision, recovery === 'saved');
+      useProjectStore.getState().recordUndoRefusal(hardMainHistoryRecoveryNotice(controller));
+    } else {
+      useProjectStore.getState().recordUndoRefusal('Unrelated undo refusal');
+    }
+  }
   return renderToStaticMarkup(React.createElement(App));
 }
 
@@ -92,5 +115,40 @@ describe('workspace bootstrap', () => {
     expect(en).toContain('Initializing...');
     const fr = await renderApp('fr');
     expect(fr).toContain('Initializing...');
+  });
+});
+
+describe('detached hard history recovery notice', () => {
+  it.each(['inspector', 'agent'])('shows only the persistent local recovery status in a detached %s window', async (panel) => {
+    const search = `?panel=${panel}`;
+    const pending = await renderApp('en', search, 'pending');
+    expect(pending).toContain('data-hard-history-recovery-notice');
+    expect(pending).toContain('Keep this panel open until a separate local recovery copy is confirmed.');
+    expect(pending).toContain('Do not close or reload yet.');
+    expect(pending).not.toContain('separate local recovery copy is saved');
+    expect(pending).not.toContain('data-undo-refusal-notice');
+
+    const failed = await renderApp('en', search, 'failed');
+    expect(failed).toContain('data-hard-history-recovery-notice');
+    expect(failed).toContain('Could not save a separate local recovery copy. Keep this panel open; do not close or reload yet.');
+    expect(failed).not.toContain('separate local recovery copy is saved');
+
+    const saved = await renderApp('en', search, 'saved');
+    expect(saved).toContain('data-hard-history-recovery-notice');
+    expect(saved).toContain('A separate local recovery copy is saved. Close this detached panel, then reload the workspace to review it as an unsaved project.');
+    expect(saved).not.toContain('do not close or reload yet');
+    // Not a dismiss button: the warning remains tied to the failed controller.
+    expect(saved).toMatch(/<p[^>]*data-hard-history-recovery-notice[^>]*lang="en"/);
+    expect(saved).not.toContain('data-undo-refusal-notice');
+
+    const ordinary = await renderApp('en', search, 'ordinary');
+    expect(ordinary).not.toContain('data-hard-history-recovery-notice');
+    expect(ordinary).not.toContain('data-undo-refusal-notice');
+  });
+
+  it('does not mount an extra hard-recovery-only notice in the normal workspace', async () => {
+    const html = await renderApp('en', '', 'saved');
+    expect(html).not.toContain('data-hard-history-recovery-notice');
+    expect(html).not.toContain('Close this detached panel');
   });
 });

@@ -31,7 +31,11 @@ import { useEffect } from 'react';
 import { nanoid } from 'nanoid';
 import { useTimelineStore } from '../store/timeline';
 import { useProjectStore, type DroppedSyncConflict, type ProjectOpenCoordinator } from '../store/project';
-import { hasHardMainHistoryFailure, markHardMainHistoryFailure } from '../store/main-history-authority';
+import {
+  hasHardMainHistoryFailure, markHardMainHistoryFailure,
+  hardMainHistoryRecoveryNotice, noteHardMainHistoryRecoveryChange,
+} from '../store/main-history-authority';
+import { preserveHardMainHistoryRecovery } from '../lib/hard-history-recovery';
 import { StateMirror } from '../../shared/editor/state-mirror';
 import { asMirroredProject } from '../../shared/ui/detached-panels';
 import { isUsableProjectSnapshot } from '../../shared/project/usable-snapshot';
@@ -139,6 +143,14 @@ interface MainSyncMetadata {
 }
 
 interface GuardedAuthoredRetry {json:string;epoch:number;historyRevision:number;unhistoryedWrites:number;documentSwitchRevision:number;name:string;path:string|null;}
+interface GuardedAuthorRemount {
+  witness: GuardedAuthoredRetry;
+  documentSwitch: boolean;
+  needsOpenReconcile: boolean;
+}
+// Only an actual settled refusal may cross a remount of the same live
+// controller. This is a one-shot handoff, not durable recovery data.
+const remountGuardedAuthorRetries = new WeakMap<EditorController, GuardedAuthorRemount>();
 interface PendingLocalSync {
   /** Filled when the debounce timer captures the current serialized state. */
   json: string | null;
@@ -378,6 +390,9 @@ export interface SessionProjectState {
   sequence?: number;
   sessionPathReceipt?: number;
   sessionPathKnown?: boolean;
+  sessionPathLineage?: number;
+  sessionPathSavePromotion?: true;
+  sessionPathReplacementLineage?: true;
   mainHistory?: MainHistoryWitness;
 }
 
@@ -389,7 +404,7 @@ function validCursorPath(value: unknown): value is string | null {
 async function pullSessionState(): Promise<SessionProjectState> {
   const response: unknown = await window.palmier.editor.getState();
   const envelope = (typeof response === 'object' && response !== null)
-    ? response as { filePath?: unknown; documentEpoch?: unknown; sequence?: unknown; sessionPathReceipt?: unknown; sessionPathKnown?: unknown; mainHistory?: unknown }
+    ? response as { filePath?: unknown; documentEpoch?: unknown; sequence?: unknown; sessionPathReceipt?: unknown; sessionPathKnown?: unknown; sessionPathLineage?: unknown; sessionPathSavePromotion?: unknown; sessionPathReplacementLineage?: unknown; mainHistory?: unknown }
     : {};
   const documentEpoch = envelope.documentEpoch;
   const mainHistory = narrowMainHistory(envelope.mainHistory);
@@ -400,6 +415,9 @@ async function pullSessionState(): Promise<SessionProjectState> {
     filePath: typeof envelope.filePath === 'string' ? envelope.filePath : null,
     ...(safeRevision(envelope.sequence) ? { sequence: envelope.sequence } : {}),
     ...(safeRevision(envelope.sessionPathReceipt) ? { sessionPathReceipt: envelope.sessionPathReceipt } : {}),
+    ...(safeRevision(envelope.sessionPathLineage) ? { sessionPathLineage: envelope.sessionPathLineage } : {}),
+    ...(envelope.sessionPathSavePromotion === true ? { sessionPathSavePromotion: true as const } : {}),
+    ...(envelope.sessionPathReplacementLineage === true ? { sessionPathReplacementLineage: true as const } : {}),
     ...(typeof documentEpoch === 'number'
       && Number.isSafeInteger(documentEpoch)
       && documentEpoch >= 0
@@ -563,6 +581,9 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // main as this window's own path (see adoptReplyFilePath).
   let adoptingReplyPath = false;
   let pathAuthority: { filePath: string | null; receipt: number } | null = null;
+  // Separately track a lineage this controller actually accepted. The
+  // observer receipt floor may already describe another held document.
+  let acceptedPathLineage: { lineage: number; receipt: number; historyEpoch: number; documentEpoch: number } | null = null;
   let unknownSaveReceipt: number | undefined;
   let confirmedLocalDocumentEpoch = controller.getHistoryEpoch();
   let initialReadySettled = false;
@@ -602,7 +623,9 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   // are held behind it so a slow IPC response cannot make this window apply an
   // older state over the edit it is already sending.
   let pendingLocal: PendingLocalSync | null = null;
-  let guardedAuthoredRetry:GuardedAuthoredRetry|null=null;
+  const remountAuthor = remountGuardedAuthorRetries.get(controller);
+  remountGuardedAuthorRetries.delete(controller);
+  let guardedAuthoredRetry:GuardedAuthoredRetry|null=remountAuthor?.witness??null;
   type AuthorCounters=Pick<GuardedAuthoredRetry,"epoch"|"historyRevision"|"unhistoryedWrites">;
   const authorCounters=():AuthorCounters=>({epoch:controller.getHistoryEpoch(),historyRevision:controller.getHistoryRevision(),unhistoryedWrites:controller.getUnhistoryedWrites()});
   const countersEqual=(a:AuthorCounters,b:AuthorCounters)=>a.epoch===b.epoch&&a.historyRevision===b.historyRevision&&a.unhistoryedWrites===b.unhistoryedWrites;
@@ -618,6 +641,8 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
     if(disposed || useTimelineStore.getState().controller!==controller||witness.epoch!==controller.getHistoryEpoch()||witness.historyRevision!==controller.getHistoryRevision()||witness.unhistoryedWrites!==controller.getUnhistoryedWrites()||witness.documentSwitchRevision!==store.documentSwitchRevision||witness.name!==store.name||witness.path!==store.filePath)return false;
     try{return !carriesAuthoredChange(JSON.parse(witness.json) as Project,controller.getProject());}catch{return false;}
   }
+  if (guardedAuthoredRetry && (!useProjectStore.getState().sessionIdentityUnverified
+    || historyAuthorityFailed() || !guardedAuthorCurrent(guardedAuthoredRetry))) guardedAuthoredRetry=null;
   /**
    * Local transmissions sent to main whose acknowledgement has not been
    * processed yet, tracked separately from pendingLocal. The two diverge
@@ -715,10 +740,11 @@ export function createEditorSync(options: EditorSyncOptions): EditorSync {
   let openingCommit = false;
   let openSettlement: Promise<void> | null = null;
   let uncertainOpen = false;
-  let needsOpenReconcile = false;
+  let needsOpenReconcile = !!guardedAuthoredRetry && remountAuthor?.needsOpenReconcile === true;
   let deferredDocumentSwitch = false;
   let deferredPathChange = false;
-  let forceDocumentSwitchEpoch: number | undefined;
+  let forceDocumentSwitchEpoch: number | undefined = guardedAuthoredRetry && remountAuthor?.documentSwitch
+    ? guardedAuthoredRetry.epoch : undefined;
   const pathReports = new Set<Promise<unknown>>();
   /**
    * Inbound pushes held while a delegation is in flight, in arrival order.
@@ -1157,7 +1183,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         mirror.reset();
       }
       result = await mirror.push(json, async (payload) => {
-        if (historyAuthorityFailed()) throw new Error('Could not sync the editor history. Reload the window before continuing.');
+        if (historyAuthorityFailed()) throw new Error(hardMainHistoryRecoveryNotice(controller));
         // Path is read live (the epoch guard above proves this is still
         // the captured snapshot's document): a Save that completed while
         // this waited on the chain moved the store to the saved file, and
@@ -1181,6 +1207,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
             rememberPathAuthority(ack.sessionFilePath, ack.sessionPathReceipt);
           }
           if (safeRevision(ack.documentEpoch)) lastSeenDocumentEpoch = Math.max(lastSeenDocumentEpoch, ack.documentEpoch);
+          rememberAcceptedPathLineage(identityOf(response), captured.epoch);
         }
         if (forceDocumentSwitchEpoch === captured.epoch) forceDocumentSwitchEpoch = undefined;
         return response;
@@ -1189,6 +1216,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       outstandingTransmissions -= 1;
     }
     if (historyAuthorityFailed()) return;
+    if (result.delivered && !useProjectStore.getState().sessionIdentityUnverified && pendingLocal===pending
+      && attempted.author && guardedAuthoredRetry
+      && guardedAuthorCurrent(attempted.author) && guardedAuthorCurrent(guardedAuthoredRetry)) guardedAuthoredRetry=null;
     if (result.delivered) {confirmedLocalDocumentEpoch=captured.epoch;confirmedAuthorCounters={epoch:captured.epoch,historyRevision:captured.historyRevision,unhistoryedWrites:captured.history.unhistoryedWrites};}
     if (result.attempted && !result.delivered) {
       console.warn(
@@ -1375,7 +1405,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     return true;
   }
 
-  function newerPeerDisposition(): 'invalid' | 'yield' | 'none' {
+  function newerPeerDisposition(cursorOnly = true): 'invalid' | 'yield' | 'none' {
     const current = controller.getProject();
     const candidates: Array<{ project: unknown; documentSwitch: boolean }> = [];
     for (const [sequence, update] of queuedRendererSyncs) {
@@ -1395,14 +1425,19 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       const peer = asMirroredProject({ success: true, data: candidate.project });
       if (!isUsableProjectSnapshot(peer)) return 'invalid';
       try {
-        yieldCursor ||= candidate.documentSwitch || !sameProjectExceptPlayhead(current, peer);
+        yieldCursor ||= candidate.documentSwitch || (cursorOnly
+          ? !sameProjectExceptPlayhead(current, peer) : carriesAuthoredChange(current, peer));
       } catch { return 'invalid'; }
     }
     return yieldCursor ? 'yield' : 'none';
   }
 
   function shouldYieldPendingCursor(pending: PendingLocalSync): boolean {
-    return stillUnsentCursor(pending) && newerPeerDisposition() === 'yield';
+    const cursorOnly = stillUnsentCursor(pending);
+    // Unsent review marks may yield to genuine peer editorial work, not a
+    // peer cursor that authored nothing. Actual local commands still win.
+    if (!cursorOnly && !stillUnsentIdentityView(pending)) return false;
+    return newerPeerDisposition(cursorOnly) === 'yield';
   }
 
   /** Drain using the established order; an old-document queued history press
@@ -1419,7 +1454,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     if (outstandingTransmissions === 0) dispatchQueuedHistoryAction();
   }
 
-  type DocumentIdentity = { filePath: string | null; documentEpoch: number; receipt: number };
+  type DocumentIdentity = {
+    filePath: string | null; documentEpoch: number; receipt: number;
+    lineage?: number; savePromotion?: true; replacementLineage?: true;
+  };
   type YieldedSnapshot = { sequence: number; project: unknown; metadata: unknown };
 
   let cursorAuthorityRead: Promise<void> | null = null;
@@ -1433,7 +1471,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   function identityOf(metadata: unknown): DocumentIdentity | null {
     if (typeof metadata !== 'object' || metadata === null) return null;
     const m = metadata as { source?: unknown; sessionFilePath?: unknown; sessionPathKnown?: unknown;
-      filePath?: unknown; documentEpoch?: unknown; sessionPathReceipt?: unknown };
+      filePath?: unknown; documentEpoch?: unknown; sessionPathReceipt?: unknown;
+      sessionPathLineage?: unknown; sessionPathSavePromotion?: unknown; sessionPathReplacementLineage?: unknown };
     if (m.sessionPathKnown === false) return null;
     const path = m.sessionFilePath === undefined && m.source === 'main' ? m.filePath : m.sessionFilePath;
     // Both modern paired identity and legacy one-time announcement, if both
@@ -1441,7 +1480,45 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     if (!validCursorPath(path) || !safeRevision(m.documentEpoch)
       || !safeRevision(m.sessionPathReceipt)
       || (m.source === 'main' && m.filePath !== undefined && m.filePath !== path)) return null;
-    return { filePath:path, documentEpoch:m.documentEpoch, receipt:m.sessionPathReceipt };
+    const lineage = m.sessionPathLineage;
+    const provenance = safeRevision(lineage) && lineage > 0 && lineage <= m.sessionPathReceipt
+      ? { lineage,
+        ...(m.sessionPathSavePromotion === true ? { savePromotion: true as const } : {}),
+        ...(m.sessionPathReplacementLineage === true ? { replacementLineage: true as const } : {}) }
+      : {};
+    return { filePath:path, documentEpoch:m.documentEpoch, receipt:m.sessionPathReceipt, ...provenance };
+  }
+
+  function identityFromState(state: SessionProjectState): DocumentIdentity | null {
+    return identityOf({ ...state, sessionFilePath: state.filePath });
+  }
+
+  function rememberAcceptedPathLineage(identity: DocumentIdentity | null, historyEpoch = controller.getHistoryEpoch()): void {
+    if (!identity || identity.lineage === undefined || historyAuthorityFailed()
+      || useTimelineStore.getState().controller !== controller
+      || historyEpoch !== controller.getHistoryEpoch()
+      || identity.filePath !== useProjectStore.getState().filePath
+      || identity.documentEpoch !== lastSeenDocumentEpoch
+      || (acceptedPathLineage && identity.receipt < acceptedPathLineage.receipt)) return;
+    acceptedPathLineage = { lineage: identity.lineage, receipt: identity.receipt,
+      historyEpoch, documentEpoch: identity.documentEpoch };
+  }
+
+  function provesSameDocumentSave(identity: DocumentIdentity): boolean {
+    const accepted = acceptedPathLineage;
+    return identity.savePromotion === true && accepted !== null
+      && identity.lineage === accepted.lineage
+      && accepted.historyEpoch === controller.getHistoryEpoch()
+      && accepted.documentEpoch === lastSeenDocumentEpoch
+      && identity.documentEpoch === accepted.documentEpoch && identity.receipt > accepted.receipt;
+  }
+
+  function provesRendererReplacement(identity: DocumentIdentity): boolean {
+    const accepted = acceptedPathLineage;
+    return identity.replacementLineage === true && identity.lineage !== undefined
+      && accepted !== null && identity.lineage !== accepted.lineage
+      && accepted.historyEpoch === controller.getHistoryEpoch()
+      && identity.documentEpoch >= lastSeenDocumentEpoch && identity.receipt > accepted.receipt;
   }
 
   function acceptImmediateIdentity(
@@ -1470,7 +1547,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       failCursorAuthority();
       return true;
     }
-    const changes = identity.filePath !== local.filePath || identity.documentEpoch !== lastSeenDocumentEpoch;
+    const rendererReplacement = provesRendererReplacement(identity) && identity.documentEpoch === lastSeenDocumentEpoch;
+    const changes = identity.filePath !== local.filePath || identity.documentEpoch !== lastSeenDocumentEpoch || rendererReplacement;
     if (!changes) return false; // retain normal same-doc edit, name, undo semantics
     if (isMainSyncMetadata(metadata) && suppressHeldMainFilePath) {
       // A higher sibling decides this retained old main push's identity.
@@ -1497,7 +1575,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // and compare-only receipt confirmation, including its history behavior.
     // Leave that route intact unless new epoch and same path needs full
     // live reset (existing main path+epoch branch correctly clears it).
-    if (isMainSyncMetadata(metadata) && metadata.filePath !== undefined) return false;
+    if (isMainSyncMetadata(metadata) && metadata.filePath !== undefined && !rendererReplacement) return false;
     const tag = metadata as { sessionFilePath?: unknown; sessionPathKnown?: unknown };
     if (tag.sessionPathKnown !== true || !validCursorPath(tag.sessionFilePath)) return false;
     // Sibling/full unannounced main authority changed path or document.
@@ -1526,10 +1604,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (identity) {
         epochFloor = Math.max(epochFloor, identity.documentEpoch);
         receiptFloor = Math.max(receiptFloor, identity.receipt);
+        const replacement = provesRendererReplacement(identity);
         crossedIdentity ||= identity.filePath !== localPath || identity.documentEpoch !== lastSeenDocumentEpoch
-          || (cursorReceipt !== undefined && identity.receipt !== cursorReceipt);
+          || replacement || (cursorReceipt !== undefined && identity.receipt !== cursorReceipt);
         sensitive ||= identity.filePath !== localPath || identity.documentEpoch !== lastSeenDocumentEpoch
-          || (pathAuthority !== null && identity.receipt < pathAuthority.receipt);
+          || replacement || (pathAuthority !== null && identity.receipt < pathAuthority.receipt);
       } else if (renderer || (typeof metadata === 'object' && metadata !== null
         && ('sessionFilePath' in metadata || 'sessionPathKnown' in metadata
           || 'sessionPathReceipt' in metadata || 'filePath' in metadata))) {
@@ -1629,6 +1708,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   function resetCursorIdentityGuard(): void {
+    remountGuardedAuthorRetries.delete(controller);
     if (historyAuthorityFailed()) { armCursorIdentityGuard(); return; }
     guardedAuthoredRetry=null;guardedAuthorBaseline=null;forcedPickerAuthor=null;
     cursorAuthorityFailed = false;
@@ -1654,6 +1734,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   function redoSuffixMatches(redo: readonly number[], history: MainHistoryWitness): boolean {
     return redo.length === 0 || (redo.length <= history.redo.length
       && sameIds(redo, history.redo.slice(history.redo.length - redo.length)));
+  }
+
+  function hasMainShadows(): boolean {
+    return controller.getHistorySnapshot().some(entry => entry.kind === 'main')
+      || controller.getHistoryRedoSnapshot().some(entry => entry.kind === 'main');
   }
 
   function shadowsMatchWitness(history: MainHistoryWitness): boolean {
@@ -1767,12 +1852,24 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
 
+  function identityReplacesDocument(identity: DocumentIdentity, localPath = useProjectStore.getState().filePath): boolean {
+    return identity.documentEpoch > lastSeenDocumentEpoch || provesRendererReplacement(identity)
+      || (identity.filePath !== localPath && !provesSameDocumentSave(identity));
+  }
+
   function settleKnownIdentity(project: Project, identity: DocumentIdentity, sequence: number, discardHeld = true,
     history?: MainHistoryWitness): void {
     if (historyAuthorityFailed()) return;
     const historyEpoch = controller.getHistoryEpoch();
     const old = useProjectStore.getState(), before = controller.getProject();
-    const replacesDocument = identity.documentEpoch > lastSeenDocumentEpoch || identity.filePath !== old.filePath;
+    const replacesDocument = identityReplacesDocument(identity, old.filePath);
+    // A guarded modern paired tag proves identity, not surviving history.
+    // Preserve ordinary immediate adoption; guarded same-document holds,
+    // including verified Save promotions, require an atomic stack witness.
+    if (!replacesDocument && discardHeld && !history && hasMainShadows()) {
+      failMainHistoryAuthority();
+      return;
+    }
     const historyReceipt = pendingLocal?.cursorStore?.receipt;
     const retained = !replacesDocument && discardHeld
       ? verifiedMainHistoryEffect(project, identity, sequence, historyReceipt, history) : undefined;
@@ -1830,6 +1927,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         confirmedSavePathRevision: old.confirmedSavePathRevision + 1,
       });
     } finally { adoptingReplyPath = false; }
+    rememberAcceptedPathLineage(identity);
     markConfirmedPeerSnapshot(controller.serialize());
     rendererSequence = sequence;
     if (discardHeld) {
@@ -1868,6 +1966,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   function failMainHistoryAuthority(): void {
+    remountGuardedAuthorRetries.delete(controller);
     markHardMainHistoryFailure(controller);
     guardedAuthoredRetry = null;
     forcedPickerAuthor = null;
@@ -1876,9 +1975,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     if (pushTimer) clearTimeout(pushTimer);
     pushTimer = null;
     failCursorAuthority();
-    useProjectStore.getState().recordUndoRefusal(
-      'Could not verify the editor\'s undo/redo history. Reload the window before saving or opening another project.',
-    );
+    useProjectStore.getState().recordUndoRefusal(hardMainHistoryRecoveryNotice(controller));
+    // Preserve the retained local branch now, separate from the live mirror.
+    void preserveHardMainHistoryRecovery(controller);
   }
 
   function failCursorAuthority(): void {
@@ -1897,12 +1996,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   }
 
   async function settleCursorAuthority(pending: PendingLocalSync, initial: ReturnType<typeof yieldedPeerPlan>): Promise<void> {
+    const refuseAuthority = () => {
+      // Without an atomic authority answer, existing main shadows are
+      // unverified in either the modern or legacy lane.
+      if (hasMainShadows()) failMainHistoryAuthority();
+      else failCursorAuthority();
+    };
     for (let attempt = 0; attempt < 2; attempt++) {
       let reply: SessionProjectState;
       try { reply = await options.pullSessionState(); }
       catch (error) {
         console.warn('[useEditorSync] Could not verify document identity', error);
-        if (stillUnsentIdentityView(pending)) failCursorAuthority();
+        if (stillUnsentIdentityView(pending)) refuseAuthority();
         return;
       }
       if (!stillUnsentIdentityView(pending)) return;
@@ -1917,18 +2022,18 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         || !safeRevision(epoch) || epoch < floorEpoch || !safeRevision(receipt) || receipt < floorReceipt
         || (pathAuthority && receipt === pathAuthority.receipt && reply.filePath !== pathAuthority.filePath)) {
         if (attempt === 0) continue;
-        failCursorAuthority();
+        refuseAuthority();
         return;
       }
+      const confirmedIdentity = identityFromState(reply);
+      if (!confirmedIdentity) { refuseAuthority(); return; }
       const history = narrowMainHistory(reply.mainHistory);
-      const sameDocument = epoch === lastSeenDocumentEpoch && reply.filePath === useProjectStore.getState().filePath;
-      if (sameDocument && !history && (shadowStackIds(controller.getHistorySnapshot()).length > 0
-        || shadowStackIds(controller.getHistoryRedoSnapshot(), true).length > 0)) {
+      if (!identityReplacesDocument(confirmedIdentity) && !history && hasMainShadows()) {
         if (attempt === 0) continue;
         failMainHistoryAuthority();
         return;
       }
-      settleKnownIdentity(reply.project, { filePath: reply.filePath, documentEpoch: epoch, receipt }, seq, true, history);
+      settleKnownIdentity(reply.project, confirmedIdentity, seq, true, history);
       return;
     }
   }
@@ -1948,8 +2053,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       && identity.receipt>=plan.receiptFloor
       && !(pathAuthority && identity.receipt===pathAuthority.receipt && identity.filePath!==pathAuthority.filePath)
       && isUsableProjectSnapshot(project)) {
-      settleKnownIdentity(project,identity,latest.sequence);
-      return true;
+      if (identityReplacesDocument(identity) || !hasMainShadows()) {
+        settleKnownIdentity(project,identity,latest.sequence);
+        return true;
+      }
     }
     if (cursorAuthorityRead) return cursorAuthorityRead;
     const task=settleCursorAuthority(pending,plan);
@@ -2053,7 +2160,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     if (disposed) return;
     if (historyAuthorityFailed()) {
       armCursorIdentityGuard();
-      throw new Error('Could not sync: the editor history is not verified. Reload the window before continuing.');
+      throw new Error(hardMainHistoryRecoveryNotice(controller));
     }
     if (pushTimer) {
       clearTimeout(pushTimer);
@@ -2077,7 +2184,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (disposed) return;
       if (historyAuthorityFailed()) {
         armCursorIdentityGuard();
-        throw new Error('Could not sync: the editor history is not verified. Reload the window before continuing.');
+        throw new Error(hardMainHistoryRecoveryNotice(controller));
       }
       const pending = pendingLocal;
       if (pending) {
@@ -2143,6 +2250,16 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     }
   }
 
+  function scheduleHardRecovery(): void {
+    noteHardMainHistoryRecoveryChange(controller, useProjectStore.getState().name);
+    useProjectStore.getState().recordUndoRefusal(hardMainHistoryRecoveryNotice(controller));
+    if (pushTimer) clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => {
+      pushTimer = null;
+      void preserveHardMainHistoryRecovery(controller);
+    }, PUSH_DEBOUNCE_MS);
+  }
+
   // renderer -> main: mirror authoritative state.
   const unsubscribe = controller.subscribe((_project, kind) => {
     // An editorial mutation (local UI edit or adopted agent edit) means the
@@ -2151,9 +2268,12 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     // saved project and pressing Play would arm the autosave and the next
     // launch would offer to recover a project with no unsaved editorial work.
     if (kind !== 'playhead') useProjectStore.getState().markDirty();
-    // Keep authored local bytes dirty so crash recovery can preserve them,
-    // but nothing may escape this controller's incompatible history branch.
-    if (historyAuthorityFailed()) return;
+    // This retained local branch must not reach the authoritative mirror.
+    // Detached editing windows use the same separate recovery subscription.
+    if (historyAuthorityFailed()) {
+      if (kind !== 'playhead') scheduleHardRecovery();
+      return;
+    }
 
     // An adoption changes the stacks without changing the project (main
     // already holds it), so it is reported here. Everything else that changes
@@ -2319,7 +2439,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    * payload that throws leaves the switch pending for the next broadcast
    * (every main broadcast re-carries the epoch) rather than spent.
    */
-  function adoptDocumentSwitch(project: unknown, documentEpoch: number): void {
+  function adoptDocumentSwitch(project: unknown, documentEpoch: number, metadata?: unknown): void {
+    acceptedPathLineage = null;
     adopting = true;
     try {
       useTimelineStore.getState().loadProject(project as Project);
@@ -2329,6 +2450,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     lastSeenDocumentEpoch = documentEpoch;
     confirmedLocalDocumentEpoch = controller.getHistoryEpoch();
     useTimelineStore.getState().syncFromController();
+    rememberAcceptedPathLineage(identityOf(metadata));
   }
 
   /**
@@ -2372,7 +2494,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
         // together with that snapshot: adopting just its path would make
         // a later sibling edit appear to be a local-path change.
         const identity = identityOf(metadata);
-        const pathChanged = identity !== null && identity.filePath !== useProjectStore.getState().filePath;
+        const pathChanged = identity !== null && (identity.filePath !== useProjectStore.getState().filePath || provesRendererReplacement(identity));
         if (pendingLocal && stillUnsentIdentityView(pendingLocal)
           && (pendingDocumentSwitch(metadata) !== undefined || pathChanged)) {
           queuedMainPushes.push({ project, incoming, metadata, epoch: controller.getHistoryEpoch() });
@@ -2408,7 +2530,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
           && !pendingLocal
           && outstandingTransmissions === 0
           && !hasUnsentLocalEdit()) {
-          adoptDocumentSwitch(project, echoSwitchEpoch);
+          adoptDocumentSwitch(project, echoSwitchEpoch, metadata);
         }
         // The sole-entry undo broadcast can likewise arrive as an echo
         // (this window already confirmed the restored snapshot): settle
@@ -2590,7 +2712,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       // under it would keep a resurrecting undo alive.
       const switchEpoch = pendingDocumentSwitch(metadata);
       if (switchEpoch !== undefined) {
-        adoptDocumentSwitch(project, switchEpoch);
+        adoptDocumentSwitch(project, switchEpoch, metadata);
         return;
       }
       if (isMainSyncMetadata(metadata) && metadata.kind === 'playhead') {
@@ -2760,6 +2882,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     try { adoptSessionProject(state.project, state.filePath); }
     finally { adoptingReplyPath = false; }
     // Main demonstrably holds this state, so it need not be echoed back.
+    rememberAcceptedPathLineage(identityFromState(state));
     markConfirmedPeerSnapshot(controller.serialize());
     return false;
   }
@@ -2830,7 +2953,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   //     panel never changes the path (it only ever mirrors the session's), so it
   //     reports nothing and cannot clear another window's document.
   const offPathReport = useProjectStore.subscribe((state, previous) => {
-    if (adoptingReplyPath || historyAuthorityFailed()) return;
+    if (historyAuthorityFailed()) {
+      if (state.name !== previous.name) scheduleHardRecovery();
+      return;
+    }
+    if (adoptingReplyPath) return;
     // Save already confirmed this receipt with main; an unguarded second
     // path report could overwrite a document switched since confirmation.
     const documentSwitch = state.documentSwitchRevision !== previous.documentSwitchRevision;
@@ -2853,6 +2980,9 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if (documentSwitch) forceDocumentSwitchEpoch = controller.getHistoryEpoch();
       return;
     }
+    // Tag the actual replacement snapshot as well as the preceding path
+    // report. A receipt alone cannot prove that another document arrived.
+    if (documentSwitch) forceDocumentSwitchEpoch = controller.getHistoryEpoch();
     const report = documentSwitch
       ? trackedPathReport(state.filePath, { documentSwitch: true })
       : trackedPathReport(state.filePath);
@@ -3355,9 +3485,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
    */
   function requestHistoryAction(direction: 'undo' | 'redo'): void {
     if (historyAuthorityFailed()) {
-      useProjectStore.getState().recordUndoRefusal(
-        'Could not verify the editor\'s undo/redo history. Reload the window before continuing.',
-      );
+      useProjectStore.getState().recordUndoRefusal(hardMainHistoryRecoveryNotice(controller));
       return;
     }
     if (delegating || openSettlement || uncertainOpen) {
@@ -3443,7 +3571,7 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
 
   function requireOpenHistory(): void {
     if (historyAuthorityFailed()) {
-      throw new Error('Could not sync the editor history. Reload the window before opening another project.');
+      throw new Error(hardMainHistoryRecoveryNotice(controller));
     }
   }
 
@@ -3492,6 +3620,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       adoptingReplyPath = false;
     }
     confirmedLocalDocumentEpoch = controller.getHistoryEpoch();
+    if (replacesDocument) acceptedPathLineage = null;
+    rememberAcceptedPathLineage(identityFromState(state));
     markConfirmedPeerSnapshot(controller.serialize());
     resetCursorIdentityGuard();
   }
@@ -3801,7 +3931,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       || (pathAuthority !== null && pathAuthority.filePath !== useProjectStore.getState().filePath);
   }
   function prepareSaveBarrier(): Promise<void> | void {
-    if (historyAuthorityFailed() || uncertainOpen) return Promise.reject(new Error('The active project could not be verified. Reload the window before saving.'));
+    if (historyAuthorityFailed()) return Promise.reject(new Error(hardMainHistoryRecoveryNotice(controller)));
+    if (uncertainOpen) return Promise.reject(new Error('The active project could not be verified. Reload the window before saving.'));
     if (saveAuthorityCrossed()) {
       if (useTimelineStore.getState().isGestureFrameStaged()) {
         return Promise.reject(new Error('Finish the current edit before saving.'));
@@ -3812,7 +3943,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
       if(pendingLocal||validRetry)armSaveIdentityGuard();
       return flushPending().then(async () => {
         await Promise.allSettled([...pathReports]);
-        if (disposed || historyAuthorityFailed() || pendingLocal || outstandingTransmissions > 0
+        if (historyAuthorityFailed()) throw new Error(hardMainHistoryRecoveryNotice(controller));
+        if (disposed || pendingLocal || outstandingTransmissions > 0
           || useTimelineStore.getState().isGestureFrameStaged()
           || useProjectStore.getState().sessionIdentityUnverified || saveAuthorityCrossed()) {
           throw new Error('The preserved local project has not been synchronized. Please try saving again.');
@@ -3822,12 +3954,14 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     }
     if (useProjectStore.getState().sessionIdentityUnverified) {
       return flushPending().then(() => {
-        if (historyAuthorityFailed() || useProjectStore.getState().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
+        if (historyAuthorityFailed()) throw new Error(hardMainHistoryRecoveryNotice(controller));
+        if (useProjectStore.getState().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
       });
     }
     if (!needsOpenReconcile) return;
     return flushPending().then(() => {
-      if (historyAuthorityFailed() || pendingLocal || outstandingTransmissions || useTimelineStore.getState().isGestureFrameStaged()) {
+      if (historyAuthorityFailed()) throw new Error(hardMainHistoryRecoveryNotice(controller));
+      if (pendingLocal || outstandingTransmissions || useTimelineStore.getState().isGestureFrameStaged()) {
         throw new Error('The preserved local project has not been synchronized. Please try saving again.');
       }
       needsOpenReconcile=false;
@@ -3838,7 +3972,8 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     rememberSessionPathReceipt: rememberPathAuthority,
     beforeSave: () => initialReadySettled ? prepareSaveBarrier() : ready.then(() => prepareSaveBarrier()),
     captureSaveWitness: () => {
-      if (disposed || historyAuthorityFailed() || uncertainOpen || useProjectStore.getState().sessionIdentityUnverified || saveAuthorityCrossed()) {
+      if (historyAuthorityFailed()) throw new Error(hardMainHistoryRecoveryNotice(controller));
+      if (disposed || uncertainOpen || useProjectStore.getState().sessionIdentityUnverified || saveAuthorityCrossed()) {
         throw new Error('The current project could not be verified. Please try saving again.');
       }
       const local=useProjectStore.getState();
@@ -3892,7 +4027,11 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
   const ready = (async () => {
     // The session starts out knowing nothing about this window; one report
     // makes its (possibly empty) stacks part of the merged order.
-    if (historyAuthorityFailed() || useProjectStore.getState().sessionIdentityUnverified) return;
+    if (historyAuthorityFailed()) {
+      void preserveHardMainHistoryRecovery(controller);
+      return;
+    }
+    if (useProjectStore.getState().sessionIdentityUnverified) return;
     reportHistory();
     if (disposed || !(await ownsTheProject()) || historyAuthorityFailed()) return;
     const initialJson = controller.serialize();
@@ -3909,6 +4048,21 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
     ready,
     flushPending,
     dispose: () => {
+      if (!disposed && historyAuthorityFailed()) void preserveHardMainHistoryRecovery(controller);
+      // An outstanding send could still succeed. Only hand over an exact,
+      // settled refusal, with the actual replacement marker if applicable.
+      if (!disposed && outstandingTransmissions === 0 && guardedAuthoredRetry
+        && !historyAuthorityFailed() && guardedAuthorCurrent(guardedAuthoredRetry)
+        && (useProjectStore.getState().sessionIdentityUnverified
+          || confirmedLocalDocumentEpoch !== guardedAuthoredRetry.epoch || needsOpenReconcile)) {
+        // A failed local lifecycle may not have armed the cursor guard yet;
+        // block unconditional mount seeding until its known proof retries.
+        armSaveIdentityGuard();
+        remountGuardedAuthorRetries.set(controller, {
+          witness: guardedAuthoredRetry, documentSwitch: forceDocumentSwitchEpoch === guardedAuthoredRetry.epoch,
+          needsOpenReconcile,
+        });
+      }
       disposed = true;
       if (useProjectStore.getState().openCoordinator === openCoordinator) useProjectStore.setState({ openCoordinator: null });
       if (pushTimer) clearTimeout(pushTimer);
@@ -3944,8 +4098,9 @@ let activeEditorSync: EditorSync | null = null;
  * The snapshot stays eligible for the next edit or flush either way.
  */
 export function flushPendingEditorSync(): Promise<void> {
-  if (hasHardMainHistoryFailure(useTimelineStore.getState().controller)) {
-    return Promise.reject(new Error('Could not sync the editor history. Reload the window before continuing.'));
+  const controller = useTimelineStore.getState().controller;
+  if (hasHardMainHistoryFailure(controller)) {
+    return Promise.reject(new Error(hardMainHistoryRecoveryNotice(controller)));
   }
   return activeEditorSync?.flushPending() ?? Promise.resolve();
 }
@@ -3966,7 +4121,12 @@ export function useEditorSync() {
         : window.palmier.editor.redo(mainEntryId),
     });
     activeEditorSync = sync;
+    const checkpointBeforeUnload = () => {
+      if (hasHardMainHistoryFailure(controller)) void preserveHardMainHistoryRecovery(controller);
+    };
+    window.addEventListener('beforeunload', checkpointBeforeUnload);
     return () => {
+      window.removeEventListener('beforeunload', checkpointBeforeUnload);
       sync.dispose();
       if (activeEditorSync === sync) activeEditorSync = null;
     };

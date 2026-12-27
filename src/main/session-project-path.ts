@@ -69,6 +69,14 @@ interface SessionProjectPath {
   documentEpoch: number;
   /** Monotonic path/document write revision, for asynchronous save receipts. */
   revision: number;
+  // Changes on every non-save path record. A validated owner Save promotion
+  // may carry the same lineage forward, but an untrusted path report or
+  // stale repair must not manufacture that continuity.
+  lineage: number;
+  savePromotion: boolean;
+  // This lineage began at an actual accepted document replacement, not
+  // at a path-only report. Preserved across confirmed Save promotions.
+  replacementLineage: boolean;
 }
 
 const sessionProjectPaths = new WeakMap<Session, SessionProjectPath>();
@@ -97,6 +105,20 @@ export function hasSessionProjectPath(session: Session): boolean {
   return sessionProjectPaths.has(session);
 }
 
+/** Trusted provenance for the committed record, never the reserved target. */
+export function sessionPathProvenanceOf(session: Session): {
+  sessionPathLineage?: number;
+  sessionPathSavePromotion?: true;
+  sessionPathReplacementLineage?: true;
+} {
+  const record = sessionProjectPaths.get(session);
+  return record ? {
+    sessionPathLineage: record.lineage,
+    ...(record.savePromotion ? { sessionPathSavePromotion: true as const } : {}),
+    ...(record.replacementLineage ? { sessionPathReplacementLineage: true as const } : {}),
+  } : {};
+}
+
 /** A reported or chosen path is a plain path string or nothing at all. */
 export function isSessionFilePath(value: unknown): value is string {
   return typeof value === 'string'
@@ -119,7 +141,18 @@ export function recordSessionProjectPath(session: Session, filePath: string | nu
   const documentEpoch = sessionProjectPaths.get(session)?.documentEpoch ?? 0;
   const revision = sessionPathRevisionOf(session) + 1;
   sessionSavePathReceipts.delete(session);
-  sessionProjectPaths.set(session, { filePath, announced: !announce, documentEpoch, revision });
+  sessionProjectPaths.set(session, {
+    filePath, announced: !announce, documentEpoch, revision,
+    lineage: revision, savePromotion: false, replacementLineage: false,
+  });
+}
+
+/** Called only after the actual renderer replacement snapshot was accepted.
+ * A preceding path-only report is not evidence that its bytes arrived. */
+export function recordRendererDocumentReplacement(session: Session, filePath: string | null): void {
+  if (filePath !== null && !isSessionFilePath(filePath)) return;
+  recordSessionProjectPath(session, filePath);
+  sessionProjectPaths.get(session)!.replacementLineage = true;
 }
 
 /**
@@ -144,7 +177,10 @@ export function markSessionDocumentSwitch(session: Session, filePath: string | n
   const documentEpoch = current + 1;
   const revision = sessionPathRevisionOf(session) + 1;
   sessionSavePathReceipts.delete(session);
-  sessionProjectPaths.set(session, { filePath, announced: false, documentEpoch, revision });
+  sessionProjectPaths.set(session, {
+    filePath, announced: false, documentEpoch, revision,
+    lineage: revision, savePromotion: false, replacementLineage: true,
+  });
   return documentEpoch;
 }
 
@@ -297,6 +333,14 @@ export function settleSessionProjectSaveReceipt(
   recordSessionProjectPath(session, filePath, announce);
   const revision = sessionPathRevisionOf(session);
   if (action === 'confirm') {
+    // Only the validated owner promotion can carry a prior committed
+    // lineage into the new path. An unknown initial record proves none.
+    if (previous) {
+      const promoted = sessionProjectPaths.get(session)!;
+      promoted.lineage = previous.lineage;
+      promoted.savePromotion = true;
+      promoted.replacementLineage = previous.replacementLineage;
+    }
     // Exact owner-only repair remains possible after the CAS response crosses
     // IPC; any other authoritative write supersedes it.
     sessionSavePathReceipts.set(session, { owner: receipt.owner, filePath, revision, phase: 'confirmed' });

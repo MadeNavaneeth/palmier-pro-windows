@@ -77,7 +77,8 @@ import {
   sessionProjectPathOf,
   sessionDocumentEpochOf,
   sessionPathRevisionOf,
-  recordSessionProjectPath,
+  recordRendererDocumentReplacement,
+  sessionPathProvenanceOf,
   takeSessionProjectPathAnnouncement,
   consumeSessionProjectPathAnnouncement,
   isSessionFilePath,
@@ -828,6 +829,7 @@ function broadcastRendererSync(
       sessionFilePath: sessionProjectPathOf(session),
       sessionPathKnown: hasSessionProjectPath(session),
       sessionPathReceipt: sessionPathRevisionOf(session),
+      ...sessionPathProvenanceOf(session),
       documentEpoch: sessionDocumentEpochOf(session),
     });
   }
@@ -899,6 +901,7 @@ export function registerEditorSyncHandlers(
       documentEpoch: sessionDocumentEpochOf(session),
       sequence: rendererSyncSequences.get(session) ?? 0,
       sessionPathReceipt: sessionPathRevisionOf(session),
+      ...sessionPathProvenanceOf(session),
       mainHistory: { undo: mainUndoIds(session), redo: mainRedoIds(session) },
     };
   });
@@ -1066,7 +1069,7 @@ export function registerEditorSyncHandlers(
       // two. A push that carries no path says nothing about the file and leaves
       // the record alone.
       if (filePath !== undefined && (filePath === null || isSessionFilePath(filePath))) {
-        if (documentSwitch === true) recordSessionProjectPath(session, filePath);
+        if (documentSwitch === true) recordRendererDocumentReplacement(session, filePath);
         else consumeSessionProjectPathAnnouncement(session, filePath);
       }
       const project = session.controller.getProject();
@@ -1078,6 +1081,7 @@ export function registerEditorSyncHandlers(
         sessionFilePath: sessionProjectPathOf(session),
         sessionPathKnown: hasSessionProjectPath(session),
         sessionPathReceipt: sessionPathRevisionOf(session),
+        ...sessionPathProvenanceOf(session),
       };
       // The selection this window reported may name media the mirror only just
       // received (an asset imported and selected inside the push debounce);
@@ -1338,6 +1342,7 @@ export function attachSessionEditorPush(session: Session): void {
         sessionFilePath: sessionProjectPathOf(session),
         sessionPathKnown: hasSessionProjectPath(session),
         sessionPathReceipt: sessionPathRevisionOf(session),
+        ...sessionPathProvenanceOf(session),
       };
       collapsedKind = 'playhead';
       const payload = JSON.stringify(session.controller.getProject());

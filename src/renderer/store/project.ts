@@ -11,7 +11,7 @@ import { create } from 'zustand';
 import { useTimelineStore } from './timeline';
 import type { Project, ProjectSaveWitness } from '../../shared/types/project';
 import { sameProjectExceptPlayhead } from '../../shared/editor/controller';
-import { hasHardMainHistoryFailure } from './main-history-authority';
+import { hasHardMainHistoryFailure, hardMainHistoryRecoveryNotice } from './main-history-authority';
 
 export interface ProjectOpenCoordinator {
   runOpen: (stillCurrent: () => boolean) => Promise<void>;
@@ -137,7 +137,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     const controller = useTimelineStore.getState().controller;
     if (hasHardMainHistoryFailure(controller)) {
       set({ sessionIdentityUnverified: true });
-      get().recordUndoRefusal('The editor history is not verified. Reload the window before starting a new project.');
+      get().recordUndoRefusal(hardMainHistoryRecoveryNotice(controller));
       return;
     }
     controller.reset();
@@ -171,7 +171,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     return enqueueFileOperation(async () => {
       set({ openRefusal: null });
       try {
-        if (hasHardMainHistoryFailure(controller)) throw new Error('The editor history is not verified. Reload the window before opening another project.');
+        if (hasHardMainHistoryFailure(controller)) throw new Error(hardMainHistoryRecoveryNotice(controller));
         if (!sameDocumentAndAuthoredData()) throw new Error('The current project changed. Please open the project again.');
         // A preceding Save As may have updated the path; capture it when this
         // operation starts, while discard consent still covers the same bytes.
@@ -181,8 +181,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
           && get().filePath === filePath && get().documentSwitchRevision === documentSwitchRevision
           && get().openCoordinator === openCoordinator;
         await openCoordinator.runOpen(stillCurrent);
-        if (hasHardMainHistoryFailure(controller) || hasHardMainHistoryFailure(useTimelineStore.getState().controller)) {
-          throw new Error('Could not sync the editor history. Reload the window before continuing.');
+        const live = useTimelineStore.getState().controller;
+        if (hasHardMainHistoryFailure(controller) || hasHardMainHistoryFailure(live)) {
+          throw new Error(hardMainHistoryRecoveryNotice(hasHardMainHistoryFailure(live) ? live : controller));
         }
       } catch (error: unknown) {
         const detail = error instanceof Error ? error.message : String(error ?? '');
@@ -207,11 +208,12 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       retireQueuedSaves();
       // The already-completed write may contain older bytes. Do not
       // promote or repair its path, mark these edits clean, or clear recovery.
-      throw new Error('The file was written, but the editor could not sync its history. Reload the window before continuing.');
+      const live = useTimelineStore.getState().controller;
+      throw new Error('The file was written. ' + hardMainHistoryRecoveryNotice(hasHardMainHistoryFailure(live) ? live : controller));
     };
     const writeCurrent = async () => {
       if (!isCurrentDocument()) return;
-      if (hasHardMainHistoryFailure(controller)) throw new Error('The editor history is not verified. Reload the window before saving.');
+      if (hasHardMainHistoryFailure(controller)) throw new Error(hardMainHistoryRecoveryNotice(controller));
       const coordinator = get().openCoordinator;
       // A live coordinator may resolve verified peer identity before saving;
       // never issue a disk write if this window remains unverified.
@@ -219,7 +221,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       const openBarrier = coordinator?.beforeSave();
       if (openBarrier) await openBarrier;
       if (!isCurrentDocument()) return;
-      if (hasHardMainHistoryFailure(controller) || get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
+      if (hasHardMainHistoryFailure(controller)) throw new Error(hardMainHistoryRecoveryNotice(controller));
+      if (get().sessionIdentityUnverified) throw new Error('Project document is still synchronizing. Please try again or reload the window.');
       if (get().openCoordinator !== coordinator) throw new Error('The editor session changed. Please try saving again.');
       const witness=coordinator?.captureSaveWitness?.();
       const {name,filePath}=get();
