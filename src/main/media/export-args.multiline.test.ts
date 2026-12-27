@@ -15,25 +15,10 @@ const HEIGHT = 180;
 const FPS = 30;
 const PROCESS_TIMEOUT = 30_000;
 
+const FIXTURE_FONT = 'fixture.ttf';
 
-function fontconfigPath(value: string): string {
-  return path.resolve(value).replace(/\\/g, '/');
-}
-
-function xmlText(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
-async function windowsFontFixture(tmpDir: string): Promise<{
-  family?: string;
-  env?: NodeJS.ProcessEnv;
-}> {
-  if (process.platform !== 'win32') return {};
+async function windowsFontFixture(tmpDir: string): Promise<string | undefined> {
+  if (process.platform !== 'win32') return undefined;
 
   const readEnv = (name: string) =>
     Object.entries(process.env).find(([key]) => key.toUpperCase() === name)?.[1];
@@ -64,35 +49,32 @@ async function windowsFontFixture(tmpDir: string): Promise<{
     throw new Error(`No expected test font found in ${systemFonts}`);
   }
 
-  // Isolate the real renderer's font config from the Windows runner's global
-  // setup. No fonts are downloaded or committed, or system settings changed.
-  const fontDir = path.join(tmpDir, 'fonts');
-  const cacheDir = path.join(tmpDir, 'font-cache');
-  const configPath = path.join(tmpDir, 'fonts.conf');
-  await fs.mkdir(fontDir);
-  await fs.mkdir(cacheDir);
-  await fs.copyFile(selected.source, path.join(fontDir, selected.file));
-  await fs.writeFile(
-    configPath,
-    [
-      '<?xml version="1.0" encoding="UTF-8"?>',
-      '<fontconfig>',
-      `  <dir>${xmlText(fontconfigPath(fontDir))}</dir>`,
-      `  <cachedir>${xmlText(fontconfigPath(cacheDir))}</cachedir>`,
-      '</fontconfig>',
-      '',
-    ].join('\n'),
-    'utf8',
-  );
+  // Drawtext can open an explicit file directly through FreeType. Copy an
+  // existing installed font locally to avoid the independent Windows runner
+  // Fontconfig setup (and Windows path escaping inside a filter expression).
+  await fs.copyFile(selected.source, path.join(tmpDir, FIXTURE_FONT));
+  return selected.family;
+}
 
-  // Windows env keys are case-insensitive. Keep these overrides child-local.
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/^FONTCONFIG_(FILE|PATH|SYSROOT)$/i.test(key)) delete env[key];
+async function runFfmpeg(args: string[], cwd?: string): Promise<void> {
+  try {
+    await execFileAsync('ffmpeg', args, {
+      timeout: PROCESS_TIMEOUT,
+      killSignal: 'SIGKILL',
+      ...(cwd ? { cwd } : {}),
+    });
+  } catch (err) {
+    const failure = err as {
+      code?: number | string;
+      signal?: string;
+      killed?: boolean;
+      stderr?: string;
+    };
+    const code = typeof failure.code === 'number'
+      ? `${failure.code} (0x${(failure.code >>> 0).toString(16).padStart(8,'0')})`
+      : failure.code ?? 'unknown';
+    throw new Error(`FFmpeg failed: code=${code}, signal=${failure.signal ?? 'none'}, killed=${failure.killed ?? false}\n${failure.stderr ?? ''}\n${String(err)}`, { cause: err });
   }
-  env.FONTCONFIG_FILE = fontconfigPath(configPath);
-  env.FONTCONFIG_PATH = fontconfigPath(tmpDir);
-  return { family: selected.family, env };
 }
 
 function occupiedRowBands(pixels: Buffer): Array<{ first: number; last: number; left: number; right: number }> {
@@ -135,7 +117,7 @@ it.each(cases)(
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'palmier-multiline-export-'));
     let scriptDir: string | undefined;
     try {
-      const fontFixture = await windowsFontFixture(tmpDir);
+      const fixtureFamily = await windowsFontFixture(tmpDir);
       const project = createEmptyProject();
       project.settings.width = WIDTH;
       project.settings.height = HEIGHT;
@@ -161,7 +143,7 @@ it.each(cases)(
         draft.titleSizeRatio = 24 / HEIGHT;
         draft.titleColor = '#ffffff';
         draft.titleLineSpacing = 12;
-        if (fontFixture.family !== undefined) draft.titleFontFamily = fontFixture.family;
+        if (fixtureFamily !== undefined) draft.titleFontFamily = fixtureFamily;
         return true;
       });
       const outputPath = path.join(tmpDir, 'title.mp4');
@@ -171,6 +153,15 @@ it.each(cases)(
       );
       const graphIndex = args.indexOf('-filter_complex');
       expect(graphIndex).toBeGreaterThanOrEqual(0);
+      if (fixtureFamily !== undefined) {
+        // Keep the application's generated text/options; only supply a known
+        // test font file at the existing family option before real transport.
+        // This tests multiline rendering, not OS font-family discovery.
+        const fontOption = `:font='${fixtureFamily}'`;
+        const graph = args[graphIndex + 1]!;
+        expect(graph.split(fontOption)).toHaveLength(2);
+        args[graphIndex + 1] = graph.replace(fontOption, `${fontOption}:fontfile=${FIXTURE_FONT}`);
+      }
       const originalGraph = args[graphIndex + 1]!;
 
       // Exercise the real transport, including UTF-8 script writing.
@@ -183,18 +174,18 @@ it.each(cases)(
         expect(prepared.tempFile).toBeUndefined();
       }
 
-      const childOptions = { timeout: PROCESS_TIMEOUT, killSignal: 'SIGKILL' as const };
-      // Render the actual app-generated export, not a hand-written graph.
-      await execFileAsync(
-        'ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', ...prepared.args],
-        { ...childOptions, ...(fontFixture.env ? { env: fontFixture.env } : {}) },
+      // Render the app-generated graph with only the explicit test font
+      // dependency described above. The file's basename is relative to cwd.
+      await runFfmpeg(
+        ['-nostdin', '-hide_banner', '-loglevel', 'verbose', ...prepared.args],
+        fixtureFamily !== undefined ? tmpDir : undefined,
       );
       const rawPath = path.join(tmpDir, 'frame.gray');
-      await execFileAsync('ffmpeg', [
+      await runFfmpeg([
         '-nostdin', '-hide_banner', '-loglevel', 'error',
         '-y', '-i', outputPath, '-frames:v', '1', '-f', 'rawvideo',
         '-pix_fmt', 'gray', rawPath,
-      ], childOptions);
+      ]);
       const observed = occupiedRowBands(await fs.readFile(rawPath));
       expect(observed).toHaveLength(bands);
       for (const band of observed) expect(band.last - band.first + 1).toBeGreaterThan(5);
