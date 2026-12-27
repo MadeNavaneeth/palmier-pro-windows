@@ -534,12 +534,18 @@ describe('sibling fragment rebuilds carry the same speed term', () => {
     });
     expect(controller.setClipSpeed(victim, 2)).toBe(true);
 
-    controller.placeClipWithMode({
+    const placed = controller.placeClipWithMode({
       assetId: 'asset-video', trackId: TRACK, mode: 'overwrite',
       startFrame: 250, durationFrames: 60,
     });
+    expect(placed?.clipIds).toHaveLength(1);
+    const placedId = placed!.clipIds[0];
 
-    const kept = onTrack(controller).filter((item) => item.id === victim);
+    const clips = onTrack(controller);
+    const kept = clips.filter((item) => item.id !== placedId);
+    expect(kept[0]?.id).toBe(victim);
+    expect(new Set(clips.map((item) => item.id)).size).toBe(3);
+    expect(kept.map((item) => item.speed)).toEqual([2, 2]);
     expect(spans(kept)).toEqual([[200, 250], [310, 400]]);
     expect(windows(kept)).toEqual([[0, 100], [220, 400]]);
   });

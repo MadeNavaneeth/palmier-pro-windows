@@ -272,9 +272,13 @@ describe('overwriteClearSpan scoped spans', () => {
     );
 
     expect(result).not.toBeNull();
-    const fragments = ctrl.getClips()
-      .filter((clip) => clip.id === a)
-      .map((clip) => [clip.startFrame, clip.startFrame + clip.durationFrames]);
-    expect(fragments).toEqual([[0, 10], [20, 30], [40, 50]]);
+    // b was protected; all other clips are the three surviving pieces of a.
+    // Their ranges are unchanged, but only the first keeps a's original ID.
+    const fragments = ctrl.getClips().filter((clip) => clip.id !== b);
+    expect(fragments.map((clip) => [clip.startFrame, clip.startFrame + clip.durationFrames]))
+      .toEqual([[0, 10], [20, 30], [40, 50]]);
+    expect(fragments[0]?.id).toBe(a);
+    expect(new Set(fragments.map((clip) => clip.id)).size).toBe(3);
+    expect(result).toEqual({ removedClipIds: [], trimmedClipIds: [a] });
   });
 });

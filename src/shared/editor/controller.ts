@@ -1739,20 +1739,16 @@ export class EditorController {  private project: Project;
         [...spansFor(trackId)].sort((a, b) => a.start - b.start || a.end - b.end),
       ]),
     );
-    const cleared = this.clearTrackSpans(others, spansByTrack);
-    const fragmentsById = new Map<string, Clip[]>();
-    for (const fragment of cleared) {
-      const list = fragmentsById.get(fragment.id);
-      if (list) list.push(fragment);
-      else fragmentsById.set(fragment.id, [fragment]);
-    }
+    const { fragmentsByOriginal } = this.clearTrackSpans(others, spansByTrack);
 
     const removedClipIds: string[] = [];
     const trimmedClipIds: string[] = [];
     const final = before.flatMap((clip) => {
       if (keep.has(clip.id)) return [clip];
-      const fragments = fragmentsById.get(clip.id);
-      if (!fragments) {
+      // The new right-hand fragments have their own clip identities. Keep
+      // receipt provenance keyed by the original object, not fragment IDs.
+      const fragments = fragmentsByOriginal.get(clip);
+      if (!fragments?.length) {
         removedClipIds.push(clip.id);
         return [];
       }
@@ -1779,17 +1775,32 @@ export class EditorController {  private project: Project;
   private clearTrackSpans(
     clips: Clip[],
     spansByTrack: Map<string, Array<{ start: Frame; end: Frame }>>,
-  ): Clip[] {
-    return clips.flatMap((clip) => {
+  ): { clips: Clip[]; fragmentsByOriginal: Map<Clip, Clip[]> } {
+    // Include protected clips and all other current IDs in the allocation
+    // set, even when this invocation clears only a subset of the timeline.
+    const usedIds = new Set(this.scopedTimeline().clips.map(clip => clip.id));
+    for (const clip of clips) usedIds.add(clip.id);
+    const freshFragmentId = (): string => {
+      let id = nanoid();
+      while (usedIds.has(id)) id = nanoid();
+      usedIds.add(id);
+      return id;
+    };
+    const fragmentsByOriginal = new Map<Clip, Clip[]>();
+    const cleared = clips.flatMap((clip) => {
+      const remember = (fragments: Clip[]): Clip[] => {
+        fragmentsByOriginal.set(clip, fragments);
+        return fragments;
+      };
       const spans = spansByTrack.get(clip.trackId);
-      if (!spans) return [clip];
+      if (!spans) return remember([clip]);
       const intersections = spans
         .map((span) => ({
           start: Math.max(clip.startFrame, span.start),
           end: Math.min(clip.startFrame + clip.durationFrames, span.end),
         }))
         .filter((span) => span.end > span.start);
-      if (intersections.length === 0) return [clip];
+      if (intersections.length === 0) return remember([clip]);
 
       const kept: Array<{ start: Frame; end: Frame }> = [];
       let cursor = clip.startFrame;
@@ -1800,12 +1811,16 @@ export class EditorController {  private project: Project;
       if (cursor < clip.startFrame + clip.durationFrames) {
         kept.push({ start: cursor, end: clip.startFrame + clip.durationFrames });
       }
-      // Head/tail fragments keep their source mapping; the covered middle goes.
-      return kept.map((segment) => {
+      // As with a normal split, only the first surviving fragment keeps the
+      // old clip ID. Independent later fragments must be addressable without
+      // selecting/removing an earlier one. Source mapping and link policy
+      // remain those of this existing overwrite operation.
+      return remember(kept.map((segment, index) => {
         const headKept = segment.start === clip.startFrame;
         const window = sourceWindowForSlice(clip, segment.start, segment.end);
         return {
           ...clip,
+          id: index === 0 ? clip.id : freshFragmentId(),
           startFrame: segment.start,
           durationFrames: segment.end - segment.start,
           inPoint: window.inPoint,
@@ -1814,8 +1829,9 @@ export class EditorController {  private project: Project;
           fadeOutFrames:
             segment.end === clip.startFrame + clip.durationFrames ? clip.fadeOutFrames : 0,
         };
-      });
+      }));
     });
+    return { clips: cleared, fragmentsByOriginal };
   }
 
   /**
@@ -1905,7 +1921,7 @@ export class EditorController {  private project: Project;
       clips = this.clearTrackSpans(
         clips,
         new Map([[params.trackId, [{ start, end: start + duration }]]]),
-      );
+      ).clips;
     } else if (mode === 'insert') {
       const movingIds = new Set(this.expandLinkedClipIds(
         clips.filter((c) => c.trackId === params.trackId && c.startFrame >= start).map((c) => c.id),
@@ -3153,7 +3169,7 @@ export class EditorController {  private project: Project;
     // Overwrite via the shared span-clearing helper: split survivors, drop
     // covered middles, no ripple shift.
     const clips = [
-      ...this.clearTrackSpans(this.scopedTimeline().clips, spansByTrack),
+      ...this.clearTrackSpans(this.scopedTimeline().clips, spansByTrack).clips,
     ];
 
     for (const placement of placements) {

@@ -322,6 +322,41 @@ describe('trim_clips tool', () => {
     void b;
   });
 
+  it('keeps both retimed middle-overwrite survivors independently addressable and reports the original victim', async () => {
+    const ctrl = new EditorController();
+    for (const id of ['victim', 'lead']) ctrl.addMedia({
+      id, path: '/synthetic/' + id, filename: id, type: 'video', duration: 1000,
+      fileSize: 1, addedAt: '2026-12-27T00:00:00Z',
+    });
+    const victim = ctrl.addClip({ assetId: 'victim', trackId: 'v1', startFrame: 10, durationFrames: 100 });
+    ctrl.trimClip(victim, 20, 120);
+    ctrl.setClipSpeed(victim, 2);
+    // The existing Windows placement model admits an overlapping lead.
+    // Extending it right clears the middle [40,60) of the longer victim.
+    const lead = ctrl.addClip({ assetId: 'lead', trackId: 'v1', startFrame: 39, durationFrames: 10 });
+    const before = structuredClone(ctrl.getClips()), revision = ctrl.getHistoryRevision();
+    const executor = new ToolExecutor(ctrl);
+
+    const result = await executor.execute('trim_clips', { edits: [{clipId:lead,endFrame:60}], ripple:false });
+    expect(result.success).toBe(true);
+    const after = structuredClone(ctrl.getClips());
+    const fragments = ctrl.getClips().filter(clip=>clip.assetId==='victim').sort((a,b)=>a.startFrame-b.startFrame);
+    expect(fragments.map(clip=>[clip.startFrame,clip.durationFrames,clip.inPoint,clip.outPoint]))
+      .toEqual([[10,30,20,80],[60,50,120,220]]);
+    expect(fragments[0]?.id).toBe(victim);
+    expect(fragments[1]?.id).not.toBe(victim);
+    expect(new Set(ctrl.getClips().map(clip=>clip.id)).size).toBe(ctrl.getClips().length);
+    const data = result.data as { notes: string[] };
+    expect(data.notes).toContain('edits[0]: extending the end edge trimmed covered parts of '+victim+'.');
+    expect(data.notes.join(' ')).not.toContain(fragments[1]!.id);
+    expect(ctrl.getHistoryRevision()).toBe(revision+1);
+
+    expect((await executor.execute('undo',{})).success).toBe(true);
+    expect(ctrl.getClips()).toEqual(before);
+    expect((await executor.execute('redo',{})).success).toBe(true);
+    expect(ctrl.getClips()).toEqual(after);
+  });
+
   it('skips an edit whose clip was overwritten by an earlier extend and says so', async () => {
     const { executor, a, b } = await executorOnTwoClips();
 
