@@ -11,6 +11,18 @@ export function stampMatchesScopeView(s: PreviewFrameStamp, v: ScopeView): boole
   return s.frameIndex === v.frameIndex && s.width === v.width && s.height === v.height
     && s.createdAt === v.createdAt && s.updatedAt === v.updatedAt;
 }
+/** Paused pixels may land only for the current renderable view. The
+ * scope stamp is optional: an explicitly requested, settled frame that
+ * cannot produce a histogram can still be a valid preview. Playback keeps
+ * its real-time frame/drop behavior. */
+export function mayPaintPreviewFrame(
+  isPlaying: boolean, canRender: boolean, pendingEpoch: number, currentEpoch: number,
+  stamp: PreviewFrameStamp | null, view: ScopeView,
+): boolean {
+  return isPlaying || (canRender && pendingEpoch === currentEpoch
+    && (stamp === null || stampMatchesScopeView(stamp, view)));
+}
+
 function isHistogram(value: unknown): value is PreviewHistogram {
   if (!value || typeof value !== 'object') return false;
   const channels = value as Record<string, unknown>;

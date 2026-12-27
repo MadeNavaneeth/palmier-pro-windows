@@ -19,6 +19,8 @@ import { visibleShapeRasters } from './shape-raster-cache';
 
 export type PlaybackState = 'stopped' | 'playing' | 'seeking';
 
+type CompositeIntent = { kind: 'frame'; frame: number } | { kind: 'mirror-refresh' };
+
 /**
  * Largest frame gap the loop will try to make up. Anything longer is dropped
  * rather than replayed frame by frame.
@@ -54,7 +56,7 @@ export class PlaybackEngine {
    * issuing an IPC call per tick.
    */
   private compositeInFlight: Promise<void> | null = null;
-  private pendingCompositeFrame: number | null = null;
+  private pendingCompositeIntent: CompositeIntent | null = null;
   /** Per-tick observers (preview audio reconciliation, R2). */
   private tickListeners = new Set<(playhead: number) => void>();
 
@@ -114,10 +116,24 @@ export class PlaybackEngine {
     void this.requestComposite(frame);
   }
 
-  /** Refresh a settled paused root frame without writing the playhead or mirror. */
+  /** Immediate root-surface render, without writing the playhead or mirror. */
   refreshRootFrame(): void {
     if (this.disposed || useTimelineStore.getState().isPlaying) return;
     void this.requestComposite(useTimelineStore.getState().project.timeline.playheadFrame);
+  }
+
+  /** An accepted mirror settled. Queue an optional redraw of the CURRENT
+   * paused root frame, never the cursor of an older acknowledgement. */
+  refreshAfterMirror(): void {
+    if (this.mirrorRefreshFrame() === null) return;
+    void this.queueComposite({ kind: 'mirror-refresh' });
+  }
+
+  private mirrorRefreshFrame(): number | null {
+    const store = useTimelineStore.getState();
+    if (this.disposed || store.isPlaying || store.isGestureFrameStaged()) return null;
+    const frame = store.project.timeline.playheadFrame;
+    return !this.mayDispatchPaused || this.mayDispatchPaused(frame) ? frame : null;
   }
 
   setLoopRange(enabled: boolean, start?: number, end?: number): void {
@@ -247,7 +263,7 @@ export class PlaybackEngine {
    * and playback appears frozen even though the compositor is busy.
    *
    * So while a composite is outstanding, requests collapse to the newest
-   * frame only (`pendingCompositeFrame`, replaced wholesale); when the
+   * intent only (`pendingCompositeIntent`, replaced wholesale); when the
    * in-flight composite lands, the newest queued frame dispatches next.
    * Every completion is therefore the newest *dispatched* work and main's
    * freshness gate lets it publish. A seek during flight lands in the same
@@ -263,16 +279,31 @@ export class PlaybackEngine {
    * covers the non-playback issuers.)
    */
   private requestComposite(frame: number): Promise<void> {
+    return this.queueComposite({ kind: 'frame', frame });
+  }
+
+  private queueComposite(intent: CompositeIntent): Promise<void> {
     if (this.compositeInFlight) {
-      this.pendingCompositeFrame = frame;
+      // A valid queued explicit current-frame request will use the accepted
+      // mirror when dispatched; do not downgrade it to an optional redraw.
+      if (intent.kind === 'mirror-refresh'
+        && this.pendingCompositeIntent?.kind === 'frame'
+        && this.pendingCompositeIntent.frame === this.mirrorRefreshFrame()) {
+        return this.compositeInFlight;
+      }
+      this.pendingCompositeIntent = intent;
       return this.compositeInFlight;
     }
     const drain = async (): Promise<void> => {
-      let current = frame;
+      let current = intent;
       for (;;) {
-        await this.dispatchComposite(current);
-        const pending = this.pendingCompositeFrame;
-        this.pendingCompositeFrame = null;
+        // An acknowledgement can wait behind a real renderer request.
+        // Recheck root cursor, playback, staging and editorial authority
+        // when it actually dispatches, not only on enqueue.
+        const frame = current.kind === 'frame' ? current.frame : this.mirrorRefreshFrame();
+        if (frame !== null) await this.dispatchComposite(frame);
+        const pending = this.pendingCompositeIntent;
+        this.pendingCompositeIntent = null;
         if (pending === null || this.disposed) break;
         current = pending;
       }

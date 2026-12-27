@@ -7,6 +7,7 @@
 import { create } from 'zustand';
 import { nanoid } from 'nanoid';
 import { EditorController } from '../../shared/editor/controller';
+import { hasHardMainHistoryFailure } from './main-history-authority';
 import type { Clip, Track, Frame, Project, MediaAsset, Timeline } from '../../shared/types/project';
 import type { TimelineBreadcrumb } from '../../shared/editor/compound';
 import type { BlendMode } from '../../shared/types/blend-mode';
@@ -1365,6 +1366,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         delegateHistory('undo');
         return;
       }
+      if (hasHardMainHistoryFailure(controller)) return;
       controller.undo();
     },
     redo: () => {
@@ -1373,6 +1375,7 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         delegateHistory('redo');
         return;
       }
+      if (hasHardMainHistoryFailure(controller)) return;
       controller.redo();
     },
 

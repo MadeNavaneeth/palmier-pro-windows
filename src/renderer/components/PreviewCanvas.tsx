@@ -19,7 +19,7 @@ import { canRenderPreview } from '../hooks/useEditorSync';
 import { carriesAuthoredChange } from '../../shared/editor/controller';
 import { isPreviewFrameStamp, type PreviewFrameStamp } from '../../shared/preview/histogram-wire';
 import { PreviewScopeReporter } from '../lib/preview-scope-reporter';
-import { scopeViewOfProject, stampMatchesScopeView } from '../lib/preview-scope-view';
+import { mayPaintPreviewFrame, scopeViewOfProject, stampMatchesScopeView } from '../lib/preview-scope-view';
 
 interface PreviewCanvasProps {
   /** Project canvas width in pixels */
@@ -123,17 +123,34 @@ export function PreviewCanvas({ width, height, emptyMessage }: PreviewCanvasProp
 
     if (canvas && pending && imageData) {
       pendingFrameRef.current = null;
-      if (pending.bytes.length === imageData.data.length) {
+      const state = useTimelineStore.getState();
+      const stamp = pending.stamp;
+      const view = scopeViewOfProject(state.project);
+      const ready = state.isPlaying || canRenderPreview();
+      if (!mayPaintPreviewFrame(state.isPlaying, ready, pending.epoch, scopeEpochRef.current, stamp, view)) {
+        // A paused frame queued just before a mirror/peer hold is not
+        // authorized to replace the current bitmap. A settled redraw will
+        // supply the current root frame. Don't erase an already accepted
+        // newer scope with an older rejected frame.
+        const last = lastPaintedStampRef.current;
+        const lastStillCurrent = ready && last && last.epoch === scopeEpochRef.current
+          && stampMatchesScopeView(last.stamp, view);
+        if (!lastStillCurrent) {
+          lastPaintedStampRef.current = null;
+          scopeReporterRef.current?.clear();
+        } else if (stamp) {
+          scopeReporterRef.current?.clear(stamp.generation);
+          if (stamp.generation >= last.stamp.generation) lastPaintedStampRef.current = null;
+        }
+      } else if (pending.bytes.length === imageData.data.length) {
         imageData.data.set(pending.bytes);
         const ctx = canvas.getContext('2d', { alpha: true });
         if (ctx) {
           ctx.putImageData(imageData, 0, 0);
-          const state = useTimelineStore.getState();
-          const stamp = pending.stamp;
           if (stamp && pending.epoch === scopeEpochRef.current
-            && stampMatchesScopeView(stamp, scopeViewOfProject(state.project))) {
+            && stampMatchesScopeView(stamp, view)) {
             lastPaintedStampRef.current = { stamp, epoch: pending.epoch };
-            if (!state.isPlaying && canRenderPreview()) scopeReporterRef.current?.painted(stamp);
+            if (!state.isPlaying && ready) scopeReporterRef.current?.painted(stamp);
           } else {
             lastPaintedStampRef.current = null;
             if (!state.isPlaying) scopeReporterRef.current?.clear();

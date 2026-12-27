@@ -129,7 +129,7 @@ export function Preview() {
   }, [playhead, isPlaying, projectUpdatedAt]);
 
   useEffect(() => subscribePreviewMirrorReady(() => {
-    engine.current.refreshRootFrame();
+    engine.current.refreshAfterMirror();
   }), []);
 
   // Sync loop state to engine (upstream #428)

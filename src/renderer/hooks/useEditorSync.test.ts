@@ -360,7 +360,8 @@ describe('unsent cursor-only writes yield to newer accepted peer edits', () => {
       expect(controller().getHistoryEpoch()).toBeGreaterThan(epoch);
       expect(controller().getProject().timeline.playheadFrame).toBe(20);
       expect(redo).not.toHaveBeenCalled();
-      expect(useProjectStore.getState().undoRefusal).toMatch(/document changed/i);
+      // The original press is refused before delegating an old document's history.
+      expect(useProjectStore.getState().undoRefusal).toMatch(/identity is not verified/i);
     } finally { window.sync.dispose(); }
   });
 
@@ -475,6 +476,59 @@ describe('unsent cursor-only writes yield to newer accepted peer edits', () => {
 });
 
 describe('confirmed paused preview refresh', () => {
+  it('defers early origin refresh signals and deduplicates late signals against the accepted latest receipt', async () => {
+    const snapshots: number[] = [];
+    const replies: Array<(value: unknown) => void> = [];
+    const window = mount({
+      pull: async () => projectWithWork('Origin refresh'),
+      onPreviewMirrorReady: () => snapshots.push(controller().getProject().timeline.playheadFrame),
+      reply: () => new Promise(done => { replies.push(done); }),
+    });
+    try {
+      await window.sync.ready;
+      await vi.advanceTimersByTimeAsync(0);
+      const initial = controller().getProject().timeline.playheadFrame;
+      expect(snapshots).toEqual([initial]);
+      controller().setPlayhead(42);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1);
+      window.sync.requestPreviewRefresh(); // accepted signal arrives before invoke receipt
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots).toEqual([initial]);
+      expect(window.sync.canRenderPreview()).toBe(false);
+
+      controller().setPlayhead(43);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(1); // the newer write waits for the old one
+      replies.shift()!({ success: true, sequence: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.pushes).toHaveLength(2);
+      expect(snapshots).toEqual([initial]);
+      window.sync.requestPreviewRefresh(); // early signal for the newer accepted write
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots).toEqual([initial]);
+      replies.shift()!({ success: true, sequence: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.sync.isPreviewMirrorReady()).toBe(true);
+      expect(snapshots).toEqual([initial, 43]);
+      for (let i = 0; i < 3; i++) {
+        window.sync.requestPreviewRefresh(); // same signal delivered late
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(snapshots).toEqual([initial, 43]);
+      expect(window.pushes).toHaveLength(2);
+
+      // A cursor excursion changes the local immutable Project reference,
+      // even if no new accepted write is needed. The scope cleared during
+      // the excursion must still regain its current-frame redraw.
+      controller().setPlayhead(44);
+      controller().setPlayhead(43);
+      await vi.advanceTimersByTimeAsync(PUSH_DEBOUNCE_MS);
+      expect(window.pushes).toHaveLength(2);
+      expect(snapshots).toEqual([initial, 43, 43]);
+    } finally { window.sync.dispose(); }
+  });
+
   it.each([
     { source: 'renderer', sequence: 1, sessionFilePath: null, sessionPathKnown: true, documentEpoch: 0 },
     { source: 'main', kind: 'edit', sequence: 1, sessionFilePath: null, sessionPathKnown: true, documentEpoch: 0 },
@@ -639,6 +693,10 @@ describe('confirmed paused preview refresh', () => {
       window.apply(JSON.stringify(peer), { source: 'renderer', sequence: 2, sessionFilePath: null, sessionPathKnown: true, documentEpoch: 0 });
       publish(2, Uint8Array.of(0, 255, 0, 255), peer);
       expect(latest).toBeNull();
+      window.sync.requestPreviewRefresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(latest).toBeNull();
+      expect(subscribe).toHaveBeenCalledTimes(1);
       resolve({ success: true, sequence: 1 });
       await vi.advanceTimersByTimeAsync(0);
       expect(controller().getProject().timeline.clips[0]?.opacity).toBe(0.5);
@@ -653,6 +711,8 @@ describe('confirmed paused preview refresh', () => {
       onScope?.({ ...accepted, stamp: { ...accepted?.stamp, generation: 1 } }, secondId);
       expect(latest).toEqual(accepted);
       for (let i = 0; i < 10; i++) onReady?.();
+      window.sync.requestPreviewRefresh();
+      await vi.advanceTimersByTimeAsync(0);
       expect(subscribe).toHaveBeenCalledTimes(2);
       controller().setPlayhead(10);
       await vi.advanceTimersByTimeAsync(0);

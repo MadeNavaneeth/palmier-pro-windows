@@ -359,6 +359,7 @@ const api = {
       'editor:state-changed',
       'editor:apply-from-main',
       'preview:frame',
+      'preview:refresh',
       'preview:histogram',
       'export:progress',
       'export:complete',

@@ -536,6 +536,75 @@ describe('attachSessionEditorPush (#137 Slice 1)', () => {
 });
 
 describe('renderer-originated editor sync', () => {
+  it('requests only the accepted origin to refresh preview; sibling and main-origin pushes retain their own path', async () => {
+    const session = createSession();
+    const other = createSession();
+    const main = fakeWindow(1);
+    const detached = fakeWindow(2);
+    const otherMain = fakeWindow(3);
+    addWindow(session.id, main);
+    addWindow(session.id, detached);
+    addWindow(other.id, otherMain);
+    attachSessionEditorPush(session);
+
+    const atRefresh: Array<{ sender: number; cursor: number; name: string }> = [];
+    const refreshWindow = (sender: number) => ({
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        send: vi.fn((channel: string) => {
+          expect(channel).toBe('preview:refresh');
+          const project = session.controller.getProject();
+          atRefresh.push({ sender, cursor: project.timeline.playheadFrame, name: project.name });
+        }),
+      },
+    });
+    const origin = refreshWindow(1);
+    const panel = refreshWindow(2);
+    const unrelated = refreshWindow(3);
+    electronMocks.fromWebContents.mockImplementation(({ id }) =>
+      id === 1 ? origin : id === 2 ? panel : id === 3 ? unrelated : null,
+    );
+
+    const project = session.controller.getProject();
+    expect(await syncFrom(1, {
+      ...project, timeline: { ...project.timeline, playheadFrame: 5 },
+    })).toEqual({ success: true, sequence: 1 });
+    expect(origin.webContents.send).toHaveBeenCalledExactlyOnceWith('preview:refresh');
+    expect(panel.webContents.send).not.toHaveBeenCalled();
+    expect(unrelated.webContents.send).not.toHaveBeenCalled();
+    expect(detached.calls.map(({ channel }) => channel)).toEqual(['editor:apply-from-main']);
+    expect(main.calls).toEqual([]);
+    expect(otherMain.calls).toEqual([]);
+
+    const name = 'Edited in detached inspector';
+    expect(await syncFrom(2, { ...session.controller.getProject(), name }))
+      .toEqual({ success: true, sequence: 2 });
+    expect(atRefresh).toEqual([
+      { sender: 1, cursor: 5, name: project.name },
+      { sender: 2, cursor: 5, name },
+    ]);
+    expect(panel.webContents.send).toHaveBeenCalledExactlyOnceWith('preview:refresh');
+    expect(origin.webContents.send).toHaveBeenCalledTimes(1);
+    expect(main.calls.map(({ channel }) => channel)).toEqual(['editor:apply-from-main']);
+    expect(otherMain.calls).toEqual([]);
+
+    // Main/agent cursor changes still use the normal project broadcast,
+    // never this renderer-acceptance signal. A refused push does not signal.
+    session.controller.setPlayhead(11);
+    await settle();
+    const handler = electronMocks.handlers.get('editor:sync-from-renderer')!;
+    expect(await handler({ sender: { id: 1 } }, '{')).toMatchObject({ success: false });
+    expect(await syncFrom(999, session.controller.getProject())).toMatchObject({ success: false });
+    expect(atRefresh).toHaveLength(2);
+    expect(origin.webContents.send).toHaveBeenCalledTimes(1);
+    expect(panel.webContents.send).toHaveBeenCalledTimes(1);
+    expect(unrelated.webContents.send).not.toHaveBeenCalled();
+    expect(main.calls.every(({ channel }) => channel === 'editor:apply-from-main')).toBe(true);
+    expect(detached.calls.every(({ channel }) => channel === 'editor:apply-from-main')).toBe(true);
+    expect(session.controller.canUndo()).toBe(false);
+  });
+
   it('reaches a same-session detached panel and skips every other window', async () => {
     const session = createSession();
     const other = createSession();

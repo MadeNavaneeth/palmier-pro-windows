@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readHistogramEvent, stampMatchesScopeView } from './preview-scope-view';
+import { mayPaintPreviewFrame, readHistogramEvent, stampMatchesScopeView } from './preview-scope-view';
 import { samplePreviewHistogram } from '../../shared/preview/histogram';
 
 const stamp = { generation: 1, projectToken: 1, frameIndex: 0, width: 1, height: 1,
@@ -17,6 +17,20 @@ describe('renderer histogram wire validation', () => {
       }
     }
   });
+  it('authorizes paused bitmap paint only for the renderable current view, preserving settled unstamped pixels', () => {
+    const view = { width: 1, height: 1, frameIndex: 0, createdAt: stamp.createdAt, updatedAt: stamp.updatedAt };
+    for (const pending of [stamp, null]) {
+      expect(mayPaintPreviewFrame(false, false, 1, 1, pending, view)).toBe(false);
+      expect(mayPaintPreviewFrame(false, true, 0, 1, pending, view)).toBe(false);
+      expect(mayPaintPreviewFrame(false, true, 1, 1, pending, view)).toBe(true);
+      // Playback retains its normal real-time frame/drop path.
+      expect(mayPaintPreviewFrame(true, false, 0, 1, pending, { ...view, frameIndex: 99 })).toBe(true);
+    }
+    for (const changed of [{ width: 2 }, { height: 2 }, { frameIndex: 1 }, { createdAt: 'different' }, { updatedAt: 'different' }]) {
+      expect(mayPaintPreviewFrame(false, true, 1, 1, stamp, { ...view, ...changed })).toBe(false);
+    }
+  });
+
   it('rejects stale project, frame, and canvas dimension metadata', () => {
     const view = { width: 1, height: 1, frameIndex: 0, createdAt: stamp.createdAt, updatedAt: stamp.updatedAt };
     expect(stampMatchesScopeView(stamp, view)).toBe(true);
