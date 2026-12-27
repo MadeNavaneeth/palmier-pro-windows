@@ -88,6 +88,7 @@ import {
   type StateChangeKind,
 } from '../../shared/editor/controller';
 import { republishMediaSelection } from './media-selection-sync';
+import { createTimecodeSyncService } from './timecode-sync';
 import {
   narrowHistoryRegistration,
   type HistoryRegistration,
@@ -115,6 +116,9 @@ const MAIN_SYNC_SOURCE = 'main';
  * report the counter's current value without drawing a new one.
  */
 const rendererSyncSequences = new WeakMap<Session, number>();
+// Authored renderer transitions, including A → B → A, invalidate an
+// authorized timecode prepare. Cursor and review-only writes do not.
+const rendererAuthoredRevisions = new WeakMap<Session, number>();
 
 /** One ToolExecutor per session controller, built on first use. */
 const executors = new WeakMap<EditorController, ToolExecutor>();
@@ -208,6 +212,8 @@ interface SessionHistoryLedger {
 }
 
 const historyLedgers = new WeakMap<Session, SessionHistoryLedger>();
+// Idle silent renderer history clears are the next main emission baseline.
+const rebaseIdleSessionPush = new WeakMap<Session, () => void>();
 
 function ledgerFor(session: Session): SessionHistoryLedger {
   let ledger = historyLedgers.get(session);
@@ -653,6 +659,7 @@ function registerWindowHistory(
     // from resurrecting a document the user has already left - the same
     // outcome the stale counter gave, without keeping the entries around.
     session.controller.forgetHistory();
+    rebaseIdleSessionPush.get(session)?.();
     ledger.windows.clear();
     ledger.unregisteredWrites = 0;
     ledger.diverged = null;
@@ -837,6 +844,27 @@ function broadcastRendererSync(
 export function registerEditorSyncHandlers(
   onRendererSync?: (project: Project, win: BrowserWindow | null) => Promise<void> | void,
 ): void {
+  const timecodeSync = createTimecodeSyncService({
+    readAuthority: (session, sender) => {
+      const ledger = currentLedger(session);
+      const registration = ledger.windows.get(sender.id);
+      if (!registration || ledger.transferred.has(sender.id) || ledger.diverged !== null
+        || !reportLinesUpWithMain(session, registration)) return null;
+      // A fresh report acknowledges receipt, not correctness of a stale
+      // main-history prefix. A timecode command must remain undoable in the
+      // actual merged ledger; never append over an already-refused order.
+      const tip = mergedUndoTip(session, ledger);
+      if (tip.kind === 'refused') return null;
+      return JSON.stringify([rendererAuthoredRevisions.get(session) ?? 0, registration, tip]);
+    },
+  });
+  ipcMain.handle('editor:prepare-timecode-sync', (event, request: unknown) =>
+    timecodeSync.prepare(event.sender, request));
+  ipcMain.handle('editor:finalize-timecode-sync', (event, ticket: unknown) =>
+    timecodeSync.finalize(event.sender, ticket));
+  ipcMain.handle('editor:cancel-timecode-sync', (event) =>
+    timecodeSync.cancel(event.sender));
+
   // A prepared open becomes visible to main as one document switch, never
   // a path-only report. The receipt shares the broadcast/history order.
   ipcMain.handle('project:commit-open', async (event, token: unknown) => {
@@ -1037,7 +1065,11 @@ export function registerEditorSyncHandlers(
       // old redo entry looking current. The registration instead lets the
       // undo guard PROVE the merged order and override the counter when the
       // step really is the top.
+      const authoredChange = carriesAuthoredChange(before, parsed);
       session.controller.setProjectFromMirror(parsed);
+      if (authoredChange) {
+        rendererAuthoredRevisions.set(session, (rendererAuthoredRevisions.get(session) ?? 0) + 1);
+      }
       if (registration) {
         const ledger = currentLedger(session);
         noteBranchStashOnPush(
@@ -1046,7 +1078,7 @@ export function registerEditorSyncHandlers(
           event.sender.id,
           registration,
           before,
-          carriesAuthoredChange(before, parsed),
+          authoredChange,
           JSON.stringify(session.controller.getProject()),
         );
         registerWindowHistory(session, ledger, event.sender.id, registration);
@@ -1054,7 +1086,7 @@ export function registerEditorSyncHandlers(
         // is a real divergence, not a lagging view: record it while the write
         // is here, and keep it after the window and its report are gone.
         noteRegistrationConflict(session, ledger, registration);
-      } else if (carriesAuthoredChange(before, parsed)) {
+      } else if (authoredChange) {
         currentLedger(session).unregisteredWrites += 1;
       }
       // The window that just replaced the session's project also says which file
@@ -1171,6 +1203,14 @@ export function attachSessionEditorPush(session: Session): void {
   let lastSentRevision = session.controller.getHistoryRevision();
   let lastSentUndoIds = mainUndoIds(session);
   let lastSentNextEntryId = session.controller.getNextHistoryEntryId();
+  rebaseIdleSessionPush.set(session, () => {
+    // A pending burst can include an actual old-document edit. Do not
+    // relabel that mixed burst as a clean single command after the clear.
+    if (pushTimer !== null) return;
+    lastSentRevision = session.controller.getHistoryRevision();
+    lastSentUndoIds = mainUndoIds(session);
+    lastSentNextEntryId = session.controller.getNextHistoryEntryId();
+  });
   session.controller.subscribe((_project, kind) => {
     if (kind === 'edit') collapsedKind = 'edit';
     if (pushTimer) clearTimeout(pushTimer);
