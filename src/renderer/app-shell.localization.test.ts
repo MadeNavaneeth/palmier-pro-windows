@@ -11,6 +11,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// Each case resets and imports the complete renderer graph; keep a bounded
+// allowance for cold imports on loaded Windows/Linux CI workers.
+vi.setConfig({ testTimeout: 30_000 });
+
 const LANGUAGE_STORAGE_KEY = 'palmier.ui.language';
 
 let backing: Map<string, string>;

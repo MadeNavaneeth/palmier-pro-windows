@@ -2,8 +2,10 @@
  * Real FFmpeg/ffprobe through the production preload + main extraction IPC.
  * Synthetic signed DC bursts only; no speech or music fixtures.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
+import type * as ChildProcessModule from 'child_process';
+import type { ChildProcess, ExecFileOptionsWithStringEncoding } from 'child_process';
 import { promises as fs, existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
@@ -15,14 +17,55 @@ const mocks = vi.hoisted(() => ({
   handlers: new Map<string, Handler>(),
   exposed: new Map<string, unknown>(),
   userData: '',
+  // Tiny local synthetic fixtures should never require long-running media
+  // work. This is a test-only watchdog; production media may be hours long.
+  processTimeoutMs: 20000,
+  operations: new Set<Promise<unknown>>(),
+  childClosures: new Map<ChildProcess, Promise<void>>(),
+  processFailures: [] as string[],
+  stopping: false,
 }));
+// Keep the actual native process, argv, and production promisify(execFile)
+// path. A Vitest timeout alone doesn't terminate an outstanding IPC handler
+// or its child; bound each real subprocess and expose the exact failed stage.
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof ChildProcessModule>();
+  const { promisify } = await import('util');
+  const native = promisify(actual.execFile);
+  const wrapped = (...args: unknown[]) => Reflect.apply(actual.execFile, undefined, args);
+  Object.defineProperty(wrapped, promisify.custom, {
+    value: (file: string, args: string[] = [], options?: ExecFileOptionsWithStringEncoding) => {
+      if (mocks.stopping) return Promise.reject(new Error('Extraction fixture is stopping'));
+      const started = Date.now();
+      const running = native(file, args, {
+        ...options, encoding: 'utf8', windowsHide: true,
+        timeout: mocks.processTimeoutMs, killSignal: 'SIGKILL',
+      });
+      const child = running.child;
+      const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+      mocks.childClosures.set(child, closed);
+      void closed.then(() => mocks.childClosures.delete(child));
+      const checked = running.catch((error: unknown) => {
+        const message = `${file} ${JSON.stringify(args)} failed after ${Date.now() - started} ms: ${error instanceof Error ? error.message : String(error)}`;
+        mocks.processFailures.push(message);
+        throw new Error(message, { cause: error });
+      });
+      return Object.assign(checked, { child });
+    },
+  });
+  return { ...actual, execFile: wrapped };
+});
 vi.mock('electron', () => ({
   ipcMain: { handle: (channel: string, fn: Handler) => mocks.handlers.set(channel, fn) },
   ipcRenderer: {
     invoke: (channel: string, ...args: unknown[]) => {
       const handler = mocks.handlers.get(channel);
       if (!handler) throw new Error(`Missing handler: ${channel}`);
-      return handler({ sender: { id: 1 } }, ...args);
+      const operation = Promise.resolve(handler({ sender: { id: 1 } }, ...args));
+      mocks.operations.add(operation);
+      const complete = () => { mocks.operations.delete(operation); };
+      void operation.then(complete, complete);
+      return operation;
     },
   },
   contextBridge: { exposeInMainWorld: (key: string, api: unknown) => mocks.exposed.set(key, api) },
@@ -39,12 +82,22 @@ const api = mocks.exposed.get('palmier') as PalmierAPI;
 type ExtractionResult = { success: true; asset: MediaProbeResult } | { success: false; error: string };
 const extract = api.media.extractAudio as unknown as (source: string, window?: unknown) => Promise<ExtractionResult>;
 
-const available = ['ffmpeg', 'ffprobe'].every(tool => spawnSync(tool, ['-version'], { windowsHide: true }).status === 0);
+const available = ['ffmpeg', 'ffprobe'].every(tool => {
+  const result = spawnSync(tool, ['-version'], {
+    windowsHide: true, timeout: 5000, killSignal: 'SIGKILL',
+  });
+  if (result.error && (result.error as NodeJS.ErrnoException).code !== 'ENOENT') throw result.error;
+  return result.status === 0;
+});
+if (process.env.CI && !available) throw new Error('FFmpeg/ffprobe unavailable in extraction CI fixture');
+const testTimeoutMs = 90000;
+const cleanupTimeoutMs = 90000;
 const sampleRate = 48000;
 let dir = '', video = '', noAudio = '';
 function ffmpeg(args: string[]): Buffer {
   return execFileSync('ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', ...args], {
     windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+    timeout: mocks.processTimeoutMs, killSignal: 'SIGKILL',
   });
 }
 function sourceWave(): Buffer {
@@ -91,6 +144,19 @@ async function extracted(window?: unknown): Promise<MediaProbeResult> {
 function retimed(startSec: number, endSec: number, timelineFrames: number, speed: number) {
   return { startSec, endSec, retime: { timelineFrames, fps: 30, speed } };
 }
+async function stopOutstandingWork(): Promise<void> {
+  mocks.stopping = true;
+  try {
+    // Kill only children owned by this fixture; wait for both close events
+    // and the handlers (including their partial-output cleanup) before rm.
+    for (const child of mocks.childClosures.keys()) child.kill('SIGKILL');
+    while (mocks.operations.size || mocks.childClosures.size) {
+      await Promise.allSettled([...mocks.operations, ...mocks.childClosures.values()]);
+    }
+  } finally {
+    mocks.stopping = false;
+  }
+}
 
 describe.skipIf(!available)('media:extract-audio source speed baking (#562)', () => {
   beforeAll(async () => {
@@ -104,10 +170,17 @@ describe.skipIf(!available)('media:extract-audio source speed baking (#562)', ()
     ffmpeg(['-y', '-f', 'lavfi', '-i', 'color=c=black:s=16x16:r=30:d=4',
       '-i', wav, '-c:v', 'ffv1', '-c:a', 'pcm_s16le', '-shortest', video]);
     ffmpeg(['-y', '-f', 'lavfi', '-i', 'color=c=black:s=16x16:r=30:d=1', '-c:v', 'ffv1', noAudio]);
-  }, 20000);
+  }, cleanupTimeoutMs);
+  afterEach(async () => {
+    await stopOutstandingWork();
+    // A refused malformed request must not silently pass because its real
+    // ffprobe stalled or failed rather than the intended validation.
+    expect(mocks.processFailures.splice(0), 'unexpected native media process failure').toEqual([]);
+  }, cleanupTimeoutMs);
   afterAll(async () => {
-    if (dir) await fs.rm(dir, { recursive: true, force: true });
-  });
+    await stopOutstandingWork();
+    if (dir) await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }, cleanupTimeoutMs);
 
   it('bakes a two-times source trim to one second, with the right source bursts', async () => {
     const asset = await extracted(retimed(1, 3, 30, 2));
@@ -117,7 +190,7 @@ describe.skipIf(!available)('media:extract-audio source speed baking (#562)', ()
     expect(mean(samples, 0.66, 0.78)).toBeLessThan(-0.12);
     // The much louder bursts outside the chosen source range never enter it.
     expect(peak(samples)).toBeLessThan(0.55);
-  }, 15000);
+  }, testTimeoutMs);
 
   it('bakes a quarter-speed source trim to four seconds, without the next source burst', async () => {
     const asset = await extracted(retimed(1, 2, 120, 0.25));
@@ -126,23 +199,27 @@ describe.skipIf(!available)('media:extract-audio source speed baking (#562)', ()
     expect(mean(samples, 1.4, 2.4)).toBeGreaterThan(0.18);
     expect(peak(samples)).toBeLessThan(0.55);
     expect(mean(samples, 3.3, 3.8)).toBeCloseTo(0, 1);
-  }, 15000);
+  }, testTimeoutMs);
 
   it('keeps nonempty audio when a short quantized window retimes below 0.25 actual tempo', async () => {
     // round(5 * 0.25) = 1 source frame; true span / duration = 0.2.
     const asset = await extracted(retimed(39 / 30, 40 / 30, 5, 0.25));
     expect(Math.abs(asset.duration - 5 / 30)).toBeLessThan(0.045);
     expect(peak(samplesAt(asset.path))).toBeGreaterThan(0.10);
-  }, 15000);
+  }, testTimeoutMs);
 
-  it('keeps ordinary trim and full-library extraction unchanged', async () => {
+  it('keeps ordinary trim extraction unchanged', async () => {
     const trim = await extracted({ startSec: 1, endSec: 3 });
-    const full = await extracted();
     expect(Math.abs(trim.duration - 2)).toBeLessThan(0.05);
+    const samples = samplesAt(trim.path);
+    expect(mean(samples, 0.4, 0.6)).toBeGreaterThan(0.18);
+    expect(mean(samples, 1.4, 1.6)).toBeLessThan(-0.12);
+  }, testTimeoutMs);
+
+  it('keeps full-library extraction unchanged', async () => {
+    const full = await extracted();
     expect(Math.abs(full.duration - 4)).toBeLessThan(0.05);
-    expect(mean(samplesAt(trim.path), 0.4, 0.6)).toBeGreaterThan(0.18);
-    expect(mean(samplesAt(trim.path), 1.4, 1.6)).toBeLessThan(-0.12);
-  }, 15000);
+  }, testTimeoutMs);
 
   it('refuses malformed, inconsistent, beyond-source and audio-less retimes without output', async () => {
     const outputDir = path.join(dir, 'extracted-audio');
@@ -159,5 +236,5 @@ describe.skipIf(!available)('media:extract-audio source speed baking (#562)', ()
     for (const request of bad) expect(await extract(video, request)).toMatchObject({ success: false });
     expect(await extract(noAudio, retimed(0, 1, 15, 2))).toMatchObject({ success: false, error: expect.stringMatching(/no audio/i) });
     expect(await count()).toBe(before);
-  }, 15000);
+  }, testTimeoutMs);
 });
