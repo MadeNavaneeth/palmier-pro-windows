@@ -134,7 +134,7 @@ import { computeRippleShifts, mergeRippleRanges, type RippleRange } from './ripp
 import { timelineSilenceRanges } from './silence-scoping';
 
 /**
- * What a notification is about, for the subscriber that must tell the two apart.
+ * What a notification is about, for subscribers that distinguish authored work from view state.
  *
  * `edit` is editorial work: something the user would expect to undo, and work a
  * crash-recovery snapshot exists to protect. `playhead` is the cursor. It lives
@@ -142,9 +142,11 @@ import { timelineSilenceRanges } from './silence-scoping';
  * moving it authors nothing, so a subscriber must not treat it as unsaved work
  * — otherwise opening a saved project and pressing Play marks it dirty, the
  * autosave writes a snapshot, and the next launch offers to recover a project
- * nobody edited.
+ * nobody edited. `scope` changes only the controller's local breadcrumb path:
+ * it updates the view but neither the project bytes nor its history.
+ * It must not be mirrored or re-arm an autosave.
  */
-export type StateChangeKind = 'edit' | 'playhead';
+export type StateChangeKind = 'edit' | 'playhead' | 'scope';
 
 export type StateChangeListener = (project: Project, kind: StateChangeKind) => void;
 
@@ -1173,7 +1175,7 @@ export class EditorController {  private project: Project;
       );
     }
     this.activeTimelinePath = chain.slice(1).map((crumb) => crumb.id as string);
-    this.notify();
+    this.notify('scope');
     return chain;
   }
 
@@ -1199,7 +1201,7 @@ export class EditorController {  private project: Project;
   navigateTimelineUp(): TimelineBreadcrumb[] {
     if (this.activeTimelinePath.length > 0) {
       this.activeTimelinePath.pop();
-      this.notify();
+      this.notify('scope');
     }
     return this.getTimelineBreadcrumbs();
   }
@@ -1213,7 +1215,7 @@ export class EditorController {  private project: Project;
     if (scopeId === null) {
       if (this.activeTimelinePath.length > 0) {
         this.activeTimelinePath = [];
-        this.notify();
+        this.notify('scope');
       }
       return this.getTimelineBreadcrumbs();
     }
@@ -1222,7 +1224,7 @@ export class EditorController {  private project: Project;
       throw new Error(`Timeline "${scopeId}" is not on the current breadcrumb path.`);
     }
     this.activeTimelinePath = this.activeTimelinePath.slice(0, at + 1);
-    this.notify();
+    this.notify('scope');
     return this.getTimelineBreadcrumbs();
   }
 
