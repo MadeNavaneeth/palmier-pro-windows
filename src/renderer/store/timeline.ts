@@ -196,6 +196,8 @@ export interface TimelineState {
    * the selection untouched — when the track is missing or has no clips.
    */
   selectAllClipsOnTrack: (trackId: string) => boolean;
+  /** Select clips starting at or after the clicked anchor, or the earliest selected clip. */
+  selectForward: (scope: 'track' | 'allTracks', anchorId?: string) => boolean;
   deselectAll: () => void;
   selectClipsInRange: (startFrame: Frame, endFrame: Frame, trackId?: string) => void;
   setHoveredClip: (clipId: string | null) => void;
@@ -637,6 +639,43 @@ export const useTimelineStore = create<TimelineState>((set, get) => {
         selectedGap: null,
         selectedMarkerIds: new Set(),
       });
+      return true;
+    },
+
+    selectForward: (scope, anchorId) => {
+      const { controller, selectedClipIds, drag, marqueeBaseIds } = get();
+      // A pointer gesture owns its selection and may be holding an uncommitted
+      // timeline frame. Do not change group membership or marks mid-gesture.
+      if (drag.mode !== 'none' || marqueeBaseIds !== null) return false;
+      // Match the timeline's visible row order (higher order first), not the
+      // storage order or the order in which the user clicked selected clips.
+      const tracks = [...controller.getTracks()].sort((a, b) => b.order - a.order);
+      const row = new Map(tracks.map((track, index) => [track.id, index]));
+      const clips = controller.getClips().filter((clip) => row.has(clip.trackId));
+      const anchor = anchorId !== undefined
+        ? clips.find((clip) => clip.id === anchorId)
+        : clips
+          .filter((clip) => selectedClipIds.has(clip.id))
+          .sort((a, b) => a.startFrame - b.startFrame
+            || row.get(a.trackId)! - row.get(b.trackId)!)[0];
+      if (!anchor) return false;
+
+      const ids = clips
+        .filter((clip) => (scope === 'allTracks' || clip.trackId === anchor.trackId)
+          && clip.startFrame >= anchor.startFrame)
+        .map((clip) => clip.id);
+      // Expand links only after applying the start threshold: a linked
+      // companion may be earlier than the anchor or on another track.
+      set({
+        selectedClipIds: new Set(controller.expandLinkedClipIds(ids, clips)),
+        selectedGap: null,
+        selectedMarkerIds: new Set(),
+      });
+      // In/out marks are view state in this timeline scope, but take
+      // precedence over clip selection for Ripple Delete. Clear stale marks
+      // after a valid selection, without an undo entry or redundant notify.
+      const { inFrame, outFrame } = controller.getTimeline();
+      if (inFrame !== undefined || outFrame !== undefined) controller.clearMarkedRange();
       return true;
     },
 

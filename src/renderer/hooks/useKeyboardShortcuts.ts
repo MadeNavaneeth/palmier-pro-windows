@@ -11,6 +11,7 @@
 
 import { useEffect, useCallback } from 'react';
 import { dispatchShortcut } from '../lib/shortcut-dispatcher';
+import { useUiStore } from '../store/ui';
 import { matchShortcut, shortcutsForPreset, type ShortcutId } from '../../shared/editor/shortcuts';
 
 /**
@@ -60,8 +61,7 @@ export function useKeyboardShortcuts() {
       if (event.key !== 'Escape') return;
     }
 
-    const { useUiStore } = require('../store/ui');
-    const ui = useUiStore.getState() as ReturnType<typeof useUiStore.getState>;
+    const ui = useUiStore.getState();
 
     // The preset is resolved per event rather than cached, so a switch takes
     // effect on the next keypress without re-binding the listener.
@@ -74,7 +74,21 @@ export function useKeyboardShortcuts() {
     const modalOpen = ui.shortcutHelpOpen || ui.commandPaletteOpen;
     if (modalOpen && !MODAL_SAFE_SHORTCUTS.has(shortcut.id)) return;
 
+    const selectForward = shortcut.id === 'selectForwardOnTrack'
+      || shortcut.id === 'selectForwardOnAllTracks';
+    // These two selection commands belong to the timeline. When a different
+    // panel's control owns focus (media grid, preview, curve editor, etc.),
+    // leave its unhandled A/Shift+A alone. A plain body/document target is
+    // still the normal focus after clicking a non-focusable timeline clip.
+    if (selectForward && event.target instanceof HTMLElement
+      && event.target.tagName !== 'BODY' && event.target.tagName !== 'HTML'
+      && !event.target.closest('[data-tour-anchor="timeline"]')) return;
+
     event.preventDefault();
+    // Link expansion can introduce an earlier member on another track.
+    // Re-running on OS key auto-repeat would unexpectedly re-anchor the
+    // selection; a separate press is still an intentional new command.
+    if (selectForward && event.repeat) return;
     dispatchShortcut(shortcut.id);
   }, []);
 

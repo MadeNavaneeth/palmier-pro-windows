@@ -70,6 +70,8 @@ export type ShortcutId =
   | 'pasteAtPlayhead'
   | 'duplicateSelected'
   | 'selectAll'
+  | 'selectForwardOnTrack'
+  | 'selectForwardOnAllTracks'
   | 'deselectAll'
   | 'zoomIn'
   | 'zoomOut'
@@ -162,6 +164,8 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
 
   // ── Selection ──────────────────────────────────────────────────────────────
   { id: 'selectAll', label: 'Select all clips', category: 'Selection', bindings: [{ key: 'a', ctrl: true }] },
+  { id: 'selectForwardOnTrack', label: 'Select Forward on Track', category: 'Selection', bindings: [{ key: 'a' }] },
+  { id: 'selectForwardOnAllTracks', label: 'Select Forward on All Tracks', category: 'Selection', bindings: [{ key: 'a', shift: true }] },
   { id: 'deselectAll', label: 'Deselect all', category: 'Selection', bindings: [{ key: 'Escape' }] },
 
   // ── View ───────────────────────────────────────────────────────────────────
@@ -299,6 +303,10 @@ const FCP_BINDINGS: Partial<Record<ShortcutId, readonly ShortcutBinding[]>> = {
   // FCP marks: Next Marker ⌃' and Previous Marker ⌃;.
   nextMarker: [{ key: "'", ctrl: true }],
   previousMarker: [{ key: ';', ctrl: true }],
+  // FCP uses A for the Select tool and Shift+A for multicam audio monitoring.
+  // Keep these Palmier commands available in the palette/menu, unbound here.
+  selectForwardOnTrack: [],
+  selectForwardOnAllTracks: [],
   // FCP's Deselect All is ⇧⌘A; Escape is kept because it dismisses every overlay,
   // not because FCP binds it.
   deselectAll: [{ key: 'Escape' }, { key: 'a', ctrl: true, shift: true }],

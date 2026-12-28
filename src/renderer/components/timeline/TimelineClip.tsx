@@ -53,6 +53,7 @@ export function TimelineClip({ clip }: TimelineClipProps) {
   const selectedClipIds = useTimelineStore((s) => s.selectedClipIds);
   const hoveredClipId = useTimelineStore((s) => s.hoveredClipId);
   const selectClip = useTimelineStore((s) => s.selectClip);
+  const selectForward = useTimelineStore((s) => s.selectForward);
   const setHoveredClip = useTimelineStore((s) => s.setHoveredClip);
   const startDrag = useTimelineStore((s) => s.startDrag);
 
@@ -763,6 +764,28 @@ export function TimelineClip({ clip }: TimelineClipProps) {
               className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
             >
               {t('Duplicate')}
+            </button>
+            <button
+              role="menuitem"
+              lang={messageLang('Select Forward on Track')}
+              onClick={() => {
+                setMenuPos(null);
+                selectForward('track', clip.id);
+              }}
+              className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
+            >
+              {t('Select Forward on Track')}
+            </button>
+            <button
+              role="menuitem"
+              lang={messageLang('Select Forward on All Tracks')}
+              onClick={() => {
+                setMenuPos(null);
+                selectForward('allTracks', clip.id);
+              }}
+              className="block w-full px-2 py-1 text-left text-[10px] text-text-secondary hover:bg-white/10"
+            >
+              {t('Select Forward on All Tracks')}
             </button>
             {clip.type === 'compound' && (
               <button
