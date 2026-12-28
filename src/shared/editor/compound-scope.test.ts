@@ -323,20 +323,22 @@ describe('cross-scope nest and flatten', () => {
 
   it('keeps a shared timeline alive across scopes until the last reference flattens', () => {
     const ctrl = new EditorController(twoClipProject());
-    const first = ctrl.nestClips(['a', 'b']);
-    // Copy the root compound, then paste it INSIDE the nest: the pasted
-    // compound shares the nest's own timeline id (a self-reference).
+    const first = ctrl.nestClips(['a']);
+    const sibling = ctrl.nestClips(['b']);
+    // A real cross-scope share is a DAG, not a timeline containing itself.
     ctrl.copyClips([first.compoundClipId]);
-    ctrl.openCompoundClip(first.compoundClipId);
+    ctrl.openCompoundClip(sibling.compoundClipId);
     const pasted = ctrl.pasteClips({ startFrame: 200 });
     expect(pasted).toHaveLength(1);
-    // Flattening the root copy must not dangle the in-nest duplicate.
     ctrl.navigateToScope(null);
     ctrl.flattenCompound(first.compoundClipId);
-    const survivor = ctrl.getProject().timelines?.[first.timelineId]?.clips
+    const survivor = ctrl.getProject().timelines?.[sibling.timelineId]?.clips
       .find((clip) => clip.id === pasted[0]);
-    expect(survivor?.type).toBe('compound');
-    expect(resolveRenderTimeline(ctrl.getProject()).clips.length).toBeGreaterThan(0);
+    expect(survivor?.compoundTimelineId).toBe(first.timelineId);
+    expect(ctrl.getProject().timelines?.[first.timelineId]).toBeDefined();
+    ctrl.openCompoundClip(sibling.compoundClipId);
+    ctrl.flattenCompound(pasted[0]);
+    expect(ctrl.getProject().timelines?.[first.timelineId]).toBeUndefined();
   });
 });
 

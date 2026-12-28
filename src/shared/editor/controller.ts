@@ -104,6 +104,7 @@ import type { MediaFolder } from '../types/project';
 import { narrowAiDescription, sanitizeAiDescription } from '../media/ai-description';
 import {
   MAX_COMPOUND_DEPTH,
+  compoundPasteGuard,
   nestedSubtreeDepth,
   planFlatten,
   planNest,
@@ -3108,9 +3109,14 @@ export class EditorController {  private project: Project;
 
     type Placement = { clip: Clip; dstTrackId: string; dstStart: Frame };
     const placements: Placement[] = [];
+    let allowCompound: ReturnType<typeof compoundPasteGuard> | undefined;
     for (const entry of this.clipClipboard) {
       const target = tracks[destIndex + entry.trackOffset];
       if (!target || !isMediaCompatibleWithTrack(mediaKindOf(entry.clip), target.type)) continue;
+      if (entry.clip.type === 'compound') {
+        allowCompound ??= compoundPasteGuard(this.project, this.getActiveTimelineId());
+        if (!allowCompound(entry.clip.compoundTimelineId)) continue;
+      }
       placements.push({
         clip: entry.clip,
         dstTrackId: target.id,

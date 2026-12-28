@@ -252,6 +252,56 @@ function referencedIds(clips: readonly Clip[]): string[] {
 }
 
 /**
+ * Test clipboard references before they contribute an overwrite span. A shared
+ * child is legal; only the new edge's ancestor paths and child subtree matter.
+ * Build once per compound paste, never for ordinary clips.
+ */
+export function compoundPasteGuard(project: Project, host: string | null): (ref: unknown) => boolean {
+  const nested = new Map(Object.entries(nestedTimelinesOf(project)));
+  let budget = MAX_COMPOUND_DEPTH - 1; // the proposed host → child edge
+  if (host !== null) {
+    // Breadcrumbs choose the first holder. The same host may also be reached
+    // through a longer chain; every placement must fit the render depth cap.
+    const parents = new Map<string, Set<string | null>>();
+    const addParents = (parent: string | null, clips: readonly Clip[]) => {
+      for (const child of referencedIds(clips)) {
+        let refs = parents.get(child);
+        if (!refs) parents.set(child, refs = new Set());
+        refs.add(parent);
+      }
+    };
+    addParents(null, project.timeline.clips);
+    for (const [id, timeline] of nested) addParents(id, timeline.clips);
+    let level = new Set<string | null>([host]);
+    while (budget >= 0) {
+      const next = new Set<string | null>();
+      for (const id of level) {
+        if (id !== null) for (const parent of parents.get(id) ?? []) next.add(parent);
+      }
+      if (next.size === 0) break;
+      budget -= 1;
+      level = next;
+    }
+  }
+  // Bounded recursion also refuses cycles already present in the child.
+  // Memoize by remaining budget, not just id: shared paths can differ in depth.
+  const memo = Array.from({ length: MAX_COMPOUND_DEPTH }, () => new Map<string, boolean>());
+  const fits = (raw: unknown, remaining: number): boolean => {
+    const id = sanitizeCompoundTimelineId(raw);
+    if (id === undefined || id === host || remaining < 0) return false;
+    const timeline = nested.get(id);
+    if (!timeline) return false;
+    const cached = memo[remaining].get(id);
+    if (cached !== undefined) return cached;
+    const ok = timeline.clips.every((clip) =>
+      clip.type !== 'compound' || fits(clip.compoundTimelineId, remaining - 1));
+    memo[remaining].set(id, ok);
+    return ok;
+  };
+  return (ref) => fits(ref, budget);
+}
+
+/**
  * Validate the whole compound graph, returning precise error strings (empty
  * when valid). Covers dangling references, direct and transitive cycles, and
  * chains deeper than MAX_COMPOUND_DEPTH. Pure — used by diagnostics, tests,
