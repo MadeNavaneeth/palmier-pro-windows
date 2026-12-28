@@ -3109,6 +3109,7 @@ export class EditorController {  private project: Project;
 
     type Placement = { clip: Clip; dstTrackId: string; dstStart: Frame };
     const placements: Placement[] = [];
+    const mediaIds = new Set(this.project.media.map((asset) => asset.id));
     let allowCompound: ReturnType<typeof compoundPasteGuard> | undefined;
     for (const entry of this.clipClipboard) {
       const target = tracks[destIndex + entry.trackOffset];
@@ -3116,6 +3117,12 @@ export class EditorController {  private project: Project;
       if (entry.clip.type === 'compound') {
         allowCompound ??= compoundPasteGuard(this.project, this.getActiveTimelineId());
         if (!allowCompound(entry.clip.compoundTimelineId)) continue;
+      } else if ((entry.clip.type === 'video' || entry.clip.type === 'audio' || entry.clip.type === 'image' || entry.clip.type === 'generated')
+        && !mediaIds.has(entry.clip.assetId)) {
+        // A library deletion may have removed a copied source. Skip before
+        // collecting overwrite spans; keep the clipboard usable after Undo.
+        // Synthetic title/shape clips don't require a library asset.
+        continue;
       }
       placements.push({
         clip: entry.clip,
