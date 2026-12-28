@@ -2138,6 +2138,10 @@ function reportDroppedSync(kind: DroppedSyncConflict['kind']): void {
 
   // renderer -> main: mirror authoritative state.
   const unsubscribe = controller.subscribe((_project, kind) => {
+    // Compound navigation updates only the window-local breadcrumb path.
+    // Leave pending authored/cursor sends, adoption, retry witnesses and
+    // hard-history recovery timers exactly as they were.
+    if (kind === 'scope') return;
     // An editorial mutation (local UI edit or adopted agent edit) means the
     // project now differs from the last save. A playhead move does not: it
     // authors nothing, so it must not mark the project dirty, or opening a

@@ -34,7 +34,11 @@ export function subscribeAutosaveChanges(
   let storeNotificationRevision = 0;
   let fallbackQueued = false;
   let disposed = false;
-  const unsubscribeController = controller.subscribe(() => {
+  const unsubscribeController = controller.subscribe((_project, kind) => {
+    // Scope navigation is a view notification, not a project mutation.
+    // Neither restart a real edit's timer nor consume a store-only silent
+    // adoption's queued fallback.
+    if (kind === 'scope') return;
     controllerNotifications += 1;
     scheduleAutosave();
   });

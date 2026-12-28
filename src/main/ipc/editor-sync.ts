@@ -82,7 +82,6 @@ import {
 import {
   carriesAuthoredChange,
   type EditorController,
-  type StateChangeKind,
 } from '../../shared/editor/controller';
 import { republishMediaSelection } from './media-selection-sync';
 import {
@@ -1124,7 +1123,9 @@ export function attachSessionEditorPush(session: Session): void {
   // because each of them calls the same controller method.
   installHistoryGuard(session);
   let pushTimer: ReturnType<typeof setTimeout> | null = null;
-  let collapsedKind: StateChangeKind = 'playhead';
+  // The wire contract contains only project mutations and cursor updates,
+  // never a controller-local scope notification.
+  let collapsedKind: 'edit' | 'playhead' = 'playhead';
   // The history revision the last push carried. Diffed at send time to learn
   // how many main steps this window collapsed: a notification fires AFTER its
   // transition, so the window's start cannot be read when it opens.
@@ -1132,6 +1133,7 @@ export function attachSessionEditorPush(session: Session): void {
   let lastSentUndoIds = mainUndoIds(session);
   let lastSentNextEntryId = session.controller.getNextHistoryEntryId();
   session.controller.subscribe((_project, kind) => {
+    if (kind === 'scope') return;
     if (kind === 'edit') collapsedKind = 'edit';
     if (pushTimer) clearTimeout(pushTimer);
     pushTimer = setTimeout(() => {
