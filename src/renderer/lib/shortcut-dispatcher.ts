@@ -132,6 +132,12 @@ export function dispatchShortcut(id: ShortcutId): void {
     case 'selectAll':
       timeline.selectAllClips();
       return;
+    case 'selectForwardOnTrack':
+      timeline.selectForward('track');
+      return;
+    case 'selectForwardOnAllTracks':
+      timeline.selectForward('allTracks');
+      return;
     case 'deselectAll':
       if (ui.commandPaletteOpen) {
         ui.closeCommandPalette();

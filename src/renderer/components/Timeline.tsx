@@ -91,6 +91,9 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      // Marquee suppresses the browser's normal focus transfer. A subsequent
+      // selection command belongs to the timeline, not the last panel used.
+      lanesRef.current?.focus({ preventScroll: true });
       beginMarquee(e.shiftKey);
       setMarquee({ x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY });
 
@@ -277,7 +280,7 @@ export function Timeline({ fill = false, height }: { fill?: boolean; height?: nu
           <TimelineRuler width={containerWidth} />
 
           {/* Track lanes */}
-          <div ref={lanesRef} className="relative">
+          <div ref={lanesRef} tabIndex={-1} className="relative">
             {sortedTracks.map((track) => {
               const rows = laneRowsByTrack.get(track.id) ?? [];
               return (
