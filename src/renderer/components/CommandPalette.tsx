@@ -14,6 +14,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
 import { formatShortcut, primaryShortcutLabel, shortcutsForPreset } from '../../shared/editor/shortcuts';
 import { dispatchShortcut } from '../lib/shortcut-dispatcher';
+import { captureNestPaletteAuthority, markNestPaletteClosed } from '../lib/nest-shortcut';
 import { useUiStore } from '../store/ui';
 import { useTranslation } from '../lib/localization';
 
@@ -39,12 +40,13 @@ export function CommandPalette() {
     if (needle.length === 0) return definitions;
     return definitions.filter((def) => {
       const chord = def.bindings.map(formatShortcut).join(' ').toLowerCase();
-      return def.label.toLowerCase().includes(needle)
+      const label = def.id === 'nestSelected' ? t('Nest selected into sequence') : def.label;
+      return label.toLowerCase().includes(needle)
         || def.category.toLowerCase().includes(needle)
         || chord.toLowerCase().includes(needle)
         || def.id.toLowerCase().includes(needle);
     });
-  }, [definitions, query]);
+  }, [definitions, query, t]);
 
   useEffect(() => {
     if (!open) return;
@@ -66,9 +68,20 @@ export function CommandPalette() {
 
   if (!open) return null;
 
-  const run = (index: number) => {
+  const run = (index: number, event?: React.MouseEvent<HTMLButtonElement> | React.KeyboardEvent<HTMLDivElement>) => {
     const def = filtered[index];
     if (!def) return;
+    if (def.id === 'nestSelected') {
+      // Pin the owner and selected authoring model before the palette closes.
+      // The next frame may otherwise act on a replacement project or selection.
+      const trigger = listRef.current?.querySelector<HTMLButtonElement>(`button[data-index="${index}"]`);
+      const authority = event && trigger ? captureNestPaletteAuthority(event.nativeEvent, trigger, inputRef.current) : null;
+      if (!authority) return;
+      close();
+      if (!markNestPaletteClosed(authority)) return;
+      requestAnimationFrame(() => dispatchShortcut(def.id, authority));
+      return;
+    }
     close();
     // Defer so the palette unmounts before the action mutates the timeline and
     // steals focus back from the closing animation.
@@ -92,7 +105,7 @@ export function CommandPalette() {
             setSelected((prev) => Math.max(prev - 1, 0));
           } else if (e.key === 'Enter') {
             e.preventDefault();
-            run(selected);
+            run(selected, e);
           } else if (e.key === 'Escape') {
             e.preventDefault();
             close();
@@ -126,12 +139,13 @@ export function CommandPalette() {
                   key={def.id}
                   type="button"
                   data-index={index}
+                  data-command-id={def.id === 'nestSelected' ? def.id : undefined}
                   onMouseEnter={() => setSelected(index)}
-                  onClick={() => run(index)}
+                  onClick={(event) => run(index, event)}
                   className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left transition ${active ? 'bg-accent/15 text-text-primary' : 'text-text-secondary hover:bg-white/[0.04] hover:text-text-primary'}`}
                 >
                   <span className="min-w-0">
-                    <span className="block truncate text-xs font-medium">{def.label}</span>
+                    <span className="block truncate text-xs font-medium">{def.id === 'nestSelected' ? t('Nest selected into sequence') : def.label}</span>
                     <span className="block truncate text-[10px] text-text-muted">{def.category}</span>
                   </span>
                   <span className="shrink-0 font-mono text-[10px] text-text-muted">{chord}</span>

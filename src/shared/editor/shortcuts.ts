@@ -51,6 +51,7 @@ export type ShortcutId =
   | 'nextEdit'
   | 'splitAtPlayhead'
   | 'compactTake'
+  | 'nestSelected'
   | 'deleteSelected'
   | 'rippleDeleteSelected'
   | 'extractMarkedRange'
@@ -107,6 +108,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
   // ── Editing ────────────────────────────────────────────────────────────────
   { id: 'splitAtPlayhead', label: 'Split clips at the playhead', category: 'Editing', bindings: [{ key: 'c' }] },
   { id: 'compactTake', label: 'Compact selected take onto comp track', category: 'Editing', bindings: [{ key: 'y' }] },
+  { id: 'nestSelected', label: 'Nest selected into sequence', category: 'Editing', bindings: [{ key: 'g', alt: true }] },
   {
     id: 'deleteSelected',
     label: 'Delete selected clips (leave a gap)',
@@ -289,6 +291,8 @@ const FCP_BINDINGS: Partial<Record<ShortcutId, readonly ShortcutBinding[]>> = {
   splitAtPlayhead: [{ key: 'b', ctrl: true }],
   // FCP has no comp-track compact command.
   compactTake: [],
+  // This first Nest shortcut is verified only for the Default preset.
+  nestSelected: [],
   // FCP's Delete closes the gap and ⇧Delete replaces with a gap, the inverse of
   // our defaults; Windows Backspace stands in for the Mac delete key.
   deleteSelected: [{ key: 'Delete', shift: true }, { key: 'Backspace', shift: true }],

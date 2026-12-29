@@ -14,8 +14,9 @@ import { useTimelineStore } from '../store/timeline';
 import { useUiStore } from '../store/ui';
 import { shuttleForward, shuttleReverse } from '../../shared/editor/playback-rate';
 import type { ShortcutId } from '../../shared/editor/shortcuts';
+import { commitNestShortcut, type NestShortcutAuthority } from './nest-shortcut';
 
-export function dispatchShortcut(id: ShortcutId): void {
+export function dispatchShortcut(id: ShortcutId, nest?: NestShortcutAuthority): void {
   const timeline = useTimelineStore.getState();
   const project = useProjectStore.getState();
   const ui = useUiStore.getState();
@@ -65,6 +66,9 @@ export function dispatchShortcut(id: ShortcutId): void {
     // ── Editing ────────────────────────────────────────────────────────────
     case 'splitAtPlayhead':
       timeline.splitAtPlayhead();
+      return;
+    case 'nestSelected':
+      commitNestShortcut(nest);
       return;
     case 'compactTake': {
       const selected = Array.from(timeline.selectedClipIds);

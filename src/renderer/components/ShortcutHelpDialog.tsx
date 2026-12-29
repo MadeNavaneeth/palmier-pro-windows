@@ -156,7 +156,7 @@ export function ShortcutHelpDialog({ isOpen, onClose }: ShortcutHelpDialogProps)
                       key={item.id}
                       className="flex items-baseline justify-between gap-3 rounded px-1 py-1 hover:bg-white/[0.04]"
                     >
-                      <dt className="min-w-0 text-xs text-text-secondary">{item.label}</dt>
+                      <dt className="min-w-0 text-xs text-text-secondary">{item.id === 'nestSelected' ? t('Nest selected into sequence') : item.label}</dt>
                       <dd className="flex shrink-0 items-center gap-1">
                         {item.bindings.length === 0 ? (
                           // A preset can deliberately leave a command unbound
