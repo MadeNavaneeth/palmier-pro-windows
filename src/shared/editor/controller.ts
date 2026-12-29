@@ -1276,6 +1276,11 @@ export class EditorController {  private project: Project;
     }
   }
 
+  /** Whether a synchronous, unpublished preview frame owns command execution. */
+  isPreviewFrameActive(): boolean {
+    return this.previewFrames > 0;
+  }
+
   /**
    * Roll back one live preview frame, identified by the scope as it stood
    * before and after the frame, without touching the undo/redo stacks.

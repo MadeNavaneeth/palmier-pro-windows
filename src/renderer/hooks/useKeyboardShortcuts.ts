@@ -11,6 +11,7 @@
 
 import { useEffect, useCallback } from 'react';
 import { dispatchShortcut } from '../lib/shortcut-dispatcher';
+import { captureNestKeyboardAuthority } from '../lib/nest-shortcut';
 import { useUiStore } from '../store/ui';
 import { matchShortcut, shortcutsForPreset, type ShortcutId } from '../../shared/editor/shortcuts';
 
@@ -73,6 +74,16 @@ export function useKeyboardShortcuts() {
     // settings between renders. Only the shortcut sheet blocks.
     const modalOpen = ui.shortcutHelpOpen || ui.commandPaletteOpen;
     if (modalOpen && !MODAL_SAFE_SHORTCUTS.has(shortcut.id)) return;
+
+    if (shortcut.id === 'nestSelected') {
+      const authority = captureNestKeyboardAuthority(event);
+      if (!authority) return;
+      event.preventDefault();
+      // A held key must not wrap the newly selected compound again.
+      if (event.repeat) return;
+      dispatchShortcut(shortcut.id, authority);
+      return;
+    }
 
     const selectForward = shortcut.id === 'selectForwardOnTrack'
       || shortcut.id === 'selectForwardOnAllTracks';
